@@ -31,7 +31,13 @@ main() {
   # We don't need these when running the integration tests
   # so you can pass SKIP_SUBMODULE_DEPS
   if [[ ! ${SKIP_SUBMODULE_DEPS-} ]]; then
-    install-deps lib/vscode
+    if [[ ! -f lib/vscode/package.json ]]; then
+      echo "lib/vscode/package.json is missing; did you run git submodule update --init?" >&2
+      exit 1
+    fi
+    pushd lib/vscode
+    PNPM_CONFIG_FROZEN_LOCKFILE=true pnpm install --frozen-lockfile
+    popd
   fi
 }
 

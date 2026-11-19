@@ -134,6 +134,7 @@ bundle_vscode() {
     else
       cp "./lib/vscode-reh-web-$VSCODE_TARGET/node" "$RELEASE_PATH/lib"
     fi
+    return
   fi
 
   # Merge the package.json for the web/remote server so we can include
@@ -169,6 +170,10 @@ create_shrinkwraps() {
   cp package-lock.json package-lock.json.temp
   npm shrinkwrap
   mv package-lock.json.temp package-lock.json
+
+  if [[ $KEEP_MODULES = 1 ]]; then
+    return
+  fi
 
   # Then the shrinkwrap files for the bundled VS Code.
   pushd "$VSCODE_SRC_PATH/remote/"
