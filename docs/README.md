@@ -8,6 +8,24 @@ access it in the browser.
 ![Screenshot](./assets/screenshot-1.png)
 ![Screenshot](./assets/screenshot-2.png)
 
+## 自用补丁维护
+
+当前基于 Coder `v4.146.0` 和微软 VS Code `1.148.0`。更新 VS Code 时，先对照目标版本的实现和测试，再迁移官方尚未覆盖的差异。
+
+[远程 BYOK 补丁](../patches/remote-byok-1.148.0.diff)让远程编辑器中的 Copilot Agent Host 使用自定义模型。兼容的模型可在服务端直连，浏览器断开后配置保留在宿主内存中，宿主重启后需要重新同步。其他模型沿用浏览器桥接。独立远程 Agent Host 和云沙箱仍遵守官方限制。
+
+Linux x64 独立包复用微软的标准 `server-web` 构建和 Coder 的 pnpm 发布流程。使用 `.node-version` 所指定的 Node 版本：
+
+```bash
+corepack enable pnpm
+git submodule update --init
+quilt push -a
+ELECTRON_SKIP_BINARY_DOWNLOAD=1 PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 pnpm install --frozen-lockfile
+pnpm run build
+VERSION=4.148.0-byok VSCODE_TARGET=linux-x64 pnpm run build:vscode
+KEEP_MODULES=1 VSCODE_TARGET=linux-x64 pnpm run release
+```
+
 ## Highlights
 
 - Code on any device with a consistent development environment

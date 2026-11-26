@@ -145,6 +145,7 @@ bundle_vscode() {
     else
       cp "./lib/vscode-reh-web-$VSCODE_TARGET/node" "$RELEASE_PATH/lib"
     fi
+    return
   fi
 
   # - Include the dependencies so unsupported platforms can use this package
