@@ -12,9 +12,11 @@ access it in the browser.
 
 当前基于 Coder `v4.146.0` 和微软 VS Code `1.148.0`。更新 VS Code 时，先对照目标版本的实现和测试，再迁移官方尚未覆盖的差异。
 
-[远程 BYOK 补丁](../patches/remote-byok-1.148.0.diff)让远程编辑器中的 Copilot Agent Host 使用自定义模型。兼容的模型可在服务端直连，浏览器断开后配置保留在宿主内存中，宿主重启后需要重新同步。其他模型沿用浏览器桥接。独立远程 Agent Host 和云沙箱仍遵守官方限制。
+[远程 BYOK 补丁](../patches/my_cloud_studio/remote-byok-1.148.0.diff)让远程编辑器中的 Copilot Agent Host 使用自定义模型。兼容的模型可在服务端直连，浏览器断开后配置保留在宿主内存中，宿主重启后需要重新同步。其他模型沿用浏览器桥接。独立远程 Agent Host 和云沙箱仍遵守官方限制。
 
-[Copilot 新会话目录补丁](../patches/copilot-session-folder-1.148.0.diff)默认选中活动文件所属的工作区根目录。没有活动文件时，使用资源管理器选中的工作区内目录，支持子目录。没有可用的上下文目录时，沿用本窗口上次手选且仍在工作区列表中的目录，否则使用列表第一项。首条消息前可在目录控件里改选，会话启动后固定工作目录。
+[Copilot 新会话目录补丁](../patches/my_cloud_studio/copilot-session-folder-1.148.0.diff)默认选中活动文件所属的工作区根目录。没有活动文件时，使用资源管理器选中的工作区内目录，支持子目录。没有可用的上下文目录时，沿用本窗口上次手选且仍在工作区列表中的目录，否则使用列表第一项。首条消息前可在目录控件里改选，会话启动后固定工作目录。
+
+[聊天会话标签页补丁](../patches/my_cloud_studio/copilot-session-editor-tabs-1.148.0.diff)在普通聊天侧栏按会话保存当前编辑器组的文件标签、顺序和活动文件。切回会话时恢复已记录的标签，保留未保存和置顶的标签。首次打开会话时沿用当前标签。开启 `--enable-remote-storage` 后，快照存到 code-server 端，可以在重启后回到同一工作区和会话继续工作。
 
 Linux x64 独立包复用微软的标准 `server-web` 构建和 Coder 的 pnpm 发布流程。使用 `.node-version` 所指定的 Node 版本：
 
