@@ -121,6 +121,11 @@ EOF
 
   VSCODE_QUALITY=stable pnpm run gulp "vscode-reh-web-$VSCODE_TARGET${MINIFY:+-min}"
 
+  if [[ ${VSCODE_BUILD_WEB_MOBILE-} == true ]]; then
+    VSCODE_QUALITY=stable pnpm run bundle-mobile
+    rsync -a out-mobile/ "../vscode-reh-web-$VSCODE_TARGET/out-mobile/"
+  fi
+
   # Reset so if you develop after building you will not be stuck with the wrong
   # commit (the dev client will use `oss-dev` but the dev server will still use
   # product.json which will have `stable-$commit`).

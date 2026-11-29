@@ -14,9 +14,13 @@ access it in the browser.
 
 [远程 BYOK 补丁](../patches/my_cloud_studio/remote-byok-1.148.0.diff)让远程编辑器中的 Copilot Agent Host 使用自定义模型。兼容的模型可在服务端直连，浏览器断开后配置保留在宿主内存中，宿主重启后需要重新同步。其他模型沿用浏览器桥接。独立远程 Agent Host 和云沙箱仍遵守官方限制。
 
-[Copilot 新会话目录补丁](../patches/my_cloud_studio/copilot-session-folder-1.148.0.diff)默认选中活动文件所属的工作区根目录。没有活动文件时，使用资源管理器选中的工作区内目录，支持子目录。没有可用的上下文目录时，沿用本窗口上次手选且仍在工作区列表中的目录，否则使用列表第一项。首条消息前可在目录控件里改选，会话启动后固定工作目录。
+[Copilot 新会话目录补丁](../patches/my_cloud_studio/copilot-session-folder-1.148.0.diff)创建草稿时预选活动文件所在的工作区根目录。没有活动文件时，使用资源管理器选中的工作区内目录，支持子目录。没有可用的上下文目录时，沿用本窗口上次手选且仍在工作区列表中的目录，否则使用列表第一项。发送首条消息时按当时的活动文件确认目录，优先保留手动选择。会话启动后工作目录固定。
 
-[聊天会话标签页补丁](../patches/my_cloud_studio/copilot-session-editor-tabs-1.148.0.diff)在普通聊天侧栏按会话保存当前编辑器组的文件标签、顺序和活动文件。切回会话时恢复已记录的标签，保留未保存和置顶的标签。首次打开会话时沿用当前标签。开启 `--enable-remote-storage` 后，快照存到 code-server 端，可以在重启后回到同一工作区和会话继续工作。
+普通聊天侧栏在切走会话、收起侧栏或工作区保存状态时，只记住当前活动编辑器组里正在显示的普通文件。再进入会话时，VS Code 打开记录里的原路径，并按自身规则处理文件已移走或删除的情况。开启 `--enable-remote-storage` 后，文件记录保存在 code-server 端，重启后也可以恢复。[聊天会话活动文件补丁](../patches/my_cloud_studio/copilot-session-editor-tabs-1.148.0.diff)
+
+[Agents 手机版补丁](../patches/my_cloud_studio/agents-mobile-1.148.0.diff)在构建时设 `VSCODE_BUILD_WEB_MOBILE=true` 随包发布。手机打开原网址并登录后自动进入手机版，可以打开同一个 Agent Host 上的会话。新建会话时，点 `Select Repository` 并选中服务器上的项目文件夹，按钮会显示所选目录名。
+
+启用 `--enable-remote-storage` 后，可以在同一实例的电脑版通过 `Manage Language Models` 配置 BYOK，并在手机版使用。选好项目后，点输入框旁的模型名称，在 `Configure Session` 的 `Model` 中选好首条消息使用的模型。
 
 Linux x64 独立包复用微软的标准 `server-web` 构建和 Coder 的 pnpm 发布流程。使用 `.node-version` 所指定的 Node 版本：
 

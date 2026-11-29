@@ -48,7 +48,7 @@
  	}
 --- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostNewSessionFolderService.ts
 +++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostNewSessionFolderService.ts
-@@ -6,17 +6,40 @@
+@@ -6,17 +6,43 @@
  import { Emitter, Event } from '../../../../../../base/common/event.js';
  import { Disposable } from '../../../../../../base/common/lifecycle.js';
  import { ResourceMap, ResourceSet } from '../../../../../../base/common/map.js';
@@ -70,7 +70,7 @@
  export const IAgentHostNewSessionFolderService = createDecorator<IAgentHostNewSessionFolderService>('agentHostNewSessionFolderService');
  
 +/** Capture the editor context before a new chat can take focus. */
-+export function getNewSessionContextFolder(accessor: ServicesAccessor): URI | undefined {
++export function getNewSessionContextFolder(accessor: ServicesAccessor, options?: { readonly editorOnly?: boolean }): URI | undefined {
 +	if (accessor.get(IWorkbenchEnvironmentService).isSessionsWindow) {
 +		return undefined;
 +	}
@@ -83,6 +83,9 @@
 +	if (resource) {
 +		return workspace.getWorkspaceFolder(resource)?.uri;
 +	}
++	if (options?.editorOnly) {
++		return undefined;
++	}
 +	return accessor.get(IExplorerService).getContext(false)
 +		.find(item => item.isDirectory && workspace.isInsideWorkspace(item.resource))?.resource;
 +}
@@ -90,7 +93,7 @@
  /**
   * Computes the ordered working-directory set for a new agent-host session:
   * `[primary, …otherWorkspaceFolders]`, with the primary at index 0. The other
-@@ -173,11 +196,11 @@
+@@ -173,11 +199,11 @@
  }
  
  /**
@@ -104,7 +107,7 @@
   * working-directory resolution sites consult it before falling back to the
   * first workspace folder. Keying by the compose resource lets the choice
   * survive the untitled-to-real rebind that happens when the session is created.
-@@ -191,8 +214,8 @@
+@@ -191,8 +217,8 @@
  	readonly onDidChangeFolder: Event<URI>;
  
  	/**
@@ -115,7 +118,17 @@
  	 */
  	getFolder(sessionResource: URI): URI | undefined;
  
-@@ -240,8 +263,8 @@
+@@ -204,6 +230,9 @@
+ 	 */
+ 	setFolder(sessionResource: URI, folder: URI, options?: { readonly updateDefault?: boolean }): void;
+ 
++	/** Select a draft folder from the workbench context, preserving explicit choices. */
++	setContextFolder(sessionResource: URI, folder: URI): void;
++
+ 	/**
+ 	 * Whether the given session resource, not yet shown, is to start in a new worktree of its folder, which its initial
+ 	 * configuration then asks for, such as for New Chat in Worktree.
+@@ -240,8 +269,8 @@
  
  	/**
  	 * The folder a *new* (not-yet-started) session should use, resolved with the
@@ -126,7 +139,15 @@
  	 * else the first current workspace folder, else `undefined` (no folders).
  	 *
  	 * Used to reselect a draft's primary when the folder it pointed at is removed
-@@ -296,8 +319,8 @@
+@@ -256,6 +285,7 @@
+ 	declare readonly _serviceBrand: undefined;
+ 
+ 	private readonly _folders = new ResourceMap<URI>();
++	private readonly _explicitFolders = new ResourceSet();
+ 	private readonly _newWorktree = new ResourceSet();
+ 	private readonly _isolationChosen = new ResourceSet();
+ 
+@@ -296,8 +326,8 @@
  			const currentFolders = this._workspaceContextService.getWorkspace().folders;
  			const staleSessions: URI[] = [];
  			for (const [sessionResource, folder] of this._folders) {
@@ -137,7 +158,40 @@
  				if (wasRemoved && !stillPresent) {
  					staleSessions.push(sessionResource);
  				}
-@@ -360,14 +383,11 @@
+@@ -313,11 +343,23 @@
+ 	}
+ 
+ 	setFolder(sessionResource: URI, folder: URI, options?: { readonly updateDefault?: boolean }): void {
++		this._explicitFolders.add(sessionResource);
+ 		if (options?.updateDefault !== false) {
+ 			this._defaultFolder = folder;
+ 		}
+-		const existing = this._folders.get(sessionResource);
+ 		this._newWorktree.delete(sessionResource);
++		this._setFolder(sessionResource, folder);
++	}
++
++	setContextFolder(sessionResource: URI, folder: URI): void {
++		if (this._explicitFolders.has(sessionResource) || this.isNewWorktree(sessionResource) || this.isIsolationChosen(sessionResource)) {
++			return;
++		}
++		this._setFolder(sessionResource, folder);
++	}
++
++	private _setFolder(sessionResource: URI, folder: URI): void {
++		const existing = this._folders.get(sessionResource);
+ 		if (existing?.toString() === folder.toString()) {
+ 			return;
+ 		}
+@@ -344,6 +386,7 @@
+ 	clear(sessionResource: URI): void {
+ 		const hadNewWorktree = this._newWorktree.delete(sessionResource);
+ 		this._isolationChosen.delete(sessionResource);
++		this._explicitFolders.delete(sessionResource);
+ 		const hadFolder = this._folders.delete(sessionResource);
+ 		if (hadFolder || hadNewWorktree) {
+ 			this._onDidChangeFolder.fire(sessionResource);
+@@ -360,14 +403,11 @@
  
  	resolveNewSessionPrimary(sessionResource: URI): URI | undefined {
  		const folders = this._workspaceContextService.getWorkspace().folders;
@@ -191,13 +245,13 @@
  			|| this.get(sessionResource) || this.getResolvedConfig(sessionResource) || this.getPreparedSessionConfig(sessionResource)) {
  			return;
  		}
-+		// Keep the preview, config and first send on the same directory for the life of the draft.
++		// Prime the pickers with a tentative folder. The first send can refresh it from the active editor.
 +		if (provider === COPILOT_CLI_AGENT_PROVIDER_ID && !this._newSessionFolderService.getFolder(sessionResource) && !this._newSessionFolderService.isNewWorktree(sessionResource)) {
 +			const initialFolder = contextFolder && this._workspaceContextService.isInsideWorkspace(contextFolder)
 +				? contextFolder
 +				: this._newSessionFolderService.resolveNewSessionPrimary(sessionResource);
 +			if (initialFolder) {
-+				this._newSessionFolderService.setFolder(sessionResource, initialFolder, { updateDefault: false });
++				this._newSessionFolderService.setContextFolder(sessionResource, initialFolder);
 +			}
 +		}
  		const seq = ++this._resolvedConfigRequestSequence;
@@ -303,6 +357,24 @@
  import { IChatSessionHistoryStatus } from '../../../../../platform/chat/common/chatSessionHistory.js';
  import { ChatSessionArchiveActionWording, ChatSessionArchiveActionWordingSettingId, getChatSessionArchiveActionWording } from '../../../../../platform/chat/common/sessionArchiveActions.js';
  import { IAgentHostPolicyContinuationService } from '../agentSessions/agentHost/agentHostPolicyContinuation.js';
+@@ -114,7 +114,7 @@
+ import { ChatEditorOptions, SESSIONS_CHAT_CONTENT_HORIZONTAL_PADDING } from './chatOptions.js';
+ import { ChatViewWelcomePart, IChatViewWelcomeContent } from '../viewsWelcome/chatViewWelcomeController.js';
+ import { ChatCustomizationMigrationNotice, IChatCustomizationMigrationNoticeContext } from '../aiCustomization/chatCustomizationMigrationNotice.js';
+-import { hasImmutablePrimaryWorkingDirectory, resolveFolderPickerDecisionUpdate, IAgentHostNewSessionFolderService } from '../agentSessions/agentHost/agentHostNewSessionFolderService.js';
++import { getNewSessionContextFolder, hasImmutablePrimaryWorkingDirectory, resolveFolderPickerDecisionUpdate, IAgentHostNewSessionFolderService } from '../agentSessions/agentHost/agentHostNewSessionFolderService.js';
+ import { IAgentHostCustomizationService } from '../agentSessions/agentHost/agentHostCustomizationService.js';
+ import { IChatTipService } from '../chatTipService.js';
+ import { ChatInputTipPresenter } from './input/chatInputTipPresenter.js';
+@@ -123,7 +123,7 @@
+ import { IAgentSessionsService } from '../agentSessions/agentSessionsService.js';
+ import { isAgentSessionChild } from '../agentSessions/agentSessionsModel.js';
+ import { IChatDebugService } from '../../common/chatDebugService.js';
+-import { getChatSessionType } from '../../common/model/chatUri.js';
++import { getChatSessionType, isUntitledChatSession } from '../../common/model/chatUri.js';
+ import { ICustomizationHarnessService } from '../../common/customizationHarnessService.js';
+ import { CHAT_READ_ONLY_BANNER_HEIGHT, ChatReadOnlyBanner, getArchivedChatReadOnlyBannerContent, IChatReadOnlyBannerContent } from './chatReadOnlyBanner.js';
+ import { ChatSubmitRequestOutcome, IChatSubmitRequestHandlerService, IChatSubmitRequestResult } from '../chatSubmitRequestHandlerService.js';
 @@ -1026,7 +1026,9 @@
  	private _updateFolderPickerDecision(): void {
  		const sessionResource = this.viewModel?.sessionResource;
@@ -323,6 +395,21 @@
  		}
  	}
  
+@@ -4205,6 +4207,14 @@
+ 		if (this.isSubmissionBlockedByManagedSettingsRefresh()) {
+ 			return;
+ 		}
++		// 首发时按活动文件确认目录. 草稿转为正式会话前会等预热目录更新完成.
++		const sessionResource = this.viewModel.sessionResource;
++		if (!this.viewOptions.isSessionsWindow && sessionResource.scheme === SessionType.AgentHostCopilot && isUntitledChatSession(sessionResource)) {
++			const folder = this.instantiationService.invokeFunction(getNewSessionContextFolder, { editorOnly: true });
++			if (folder) {
++				this._agentHostNewSessionFolderService.setContextFolder(sessionResource, folder);
++			}
++		}
+ 		// Immediate silent commands run before the ordinary request collection
+ 		// below. Capture the source composer's context while it still belongs to
+ 		// this input, so callbacks that create another session can retain it.
 --- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/editor/chatEditor.ts
 +++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/editor/chatEditor.ts
 @@ -373,7 +373,7 @@
