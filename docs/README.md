@@ -18,6 +18,8 @@ access it in the browser.
 
 普通聊天侧栏在切走会话、收起侧栏或工作区保存状态时，只记住当前活动编辑器组里正在显示的普通文件。再进入会话时，VS Code 打开记录里的原路径，并按自身规则处理文件已移走或删除的情况。开启 `--enable-remote-storage` 后，文件记录保存在 code-server 端，重启后也可以恢复。[聊天会话活动文件补丁](../patches/my_cloud_studio/copilot-session-editor-tabs-1.148.0.diff)
 
+桌面聊天侧栏会按会话记住离开时选中的一个终端。切回会话时，若该终端仍在面板中，就选回原标签。记录在当前工作台窗口内有效，面板收起时也会切换所选标签。[聊天会话活动终端补丁](../patches/my_cloud_studio/copilot-session-terminal-1.148.0.diff)
+
 [Agents 手机版补丁](../patches/my_cloud_studio/agents-mobile-1.148.0.diff)在构建时设 `VSCODE_BUILD_WEB_MOBILE=true` 随包发布。手机打开原网址并登录后自动进入手机版，可以打开同一个 Agent Host 上的会话。新建会话时，点 `Select Repository` 并选中服务器上的项目文件夹，按钮会显示所选目录名。
 
 启用 `--enable-remote-storage` 后，可以在同一实例的电脑版通过 `Manage Language Models` 配置 BYOK，并在手机版使用。选好项目后，点输入框旁的模型名称，在 `Configure Session` 的 `Model` 中选好首条消息使用的模型。

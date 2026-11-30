@@ -1,0 +1,68 @@
+diff --git a/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/chatViewPane.ts b/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/chatViewPane.ts
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/chatViewPane.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/chatViewPane.ts
+@@ -55,6 +55,7 @@
+ import { ILifecycleService, StartupKind } from '../../../../../services/lifecycle/common/lifecycle.js';
+ import { ITextEditorService } from '../../../../../services/textfile/common/textEditorService.js';
+ import { FileEditorInput } from '../../../../files/browser/editors/fileEditorInput.js';
++import { ITerminalGroupService } from '../../../../terminal/browser/terminal.js';
+ import { IChatViewTitleActionContext } from '../../../common/actions/chatActions.js';
+ import { IChatAgentService } from '../../../common/participants/chatAgents.js';
+ import { ChatContextKeys } from '../../../common/actions/chatContextKeys.js';
+@@ -240,6 +241,7 @@
+ 		@IAgentHostUntitledProvisionalSessionService private readonly provisionalSessionService: IAgentHostUntitledProvisionalSessionService,
+ 		@IEditorGroupsService private readonly editorGroupsService: IEditorGroupsService,
+ 		@ITextEditorService private readonly textEditorService: ITextEditorService,
++		@ITerminalGroupService private readonly terminalGroupService: ITerminalGroupService,
+ 	) {
+ 		super(options, keybindingService2, contextMenuService, configurationService, contextKeyService, viewDescriptorService, instantiationService, openerService, themeService, hoverService);
+ 		this.element.classList.add('chat-viewpane-container');
+@@ -1365,7 +1367,7 @@
+ 	private registerControlsListeners(chatWidget: ChatWidget, welcomeController: ChatViewWelcomeController): void {
+ 		if (!this.workbenchEnvironmentService.isSessionsWindow) {
+-			this.registerSessionActiveFile(chatWidget);
++			this.registerSessionActiveFileAndTerminal(chatWidget);
+ 		}
+ 
+ 		// Sessions control visibility is impacted by multiple things:
+ 		// - chat widget being in empty state or showing a chat
+@@ -1715,6 +1717,7 @@
+-	private registerSessionActiveFile(chatWidget: ChatWidget): void {
++	private registerSessionActiveFileAndTerminal(chatWidget: ChatWidget): void {
+ 		const editorPart = this.editorGroupsService.mainPart;
++		const activeTerminalBySession = new Map<string, string>();
+ 		let session: { readonly key: string; isReady: boolean } | undefined;
+ 		const saveActiveFile = () => {
+ 			// 新会话还没恢复时, 活动文件可能属于上一个会话.
+ 			if (!session?.isReady) {
+@@ -1737,11 +1740,30 @@
+ 
+ 			saveActiveFile();
++			// 按窗口内的终端实例标识记录, 同名终端也能区分.
++			if (session) {
++				const terminal = this.terminalGroupService.activeInstance;
++				if (terminal) {
++					activeTerminalBySession.set(session.key, terminal.sessionId);
++				} else {
++					activeTerminalBySession.delete(session.key);
++				}
++			}
++
+ 			const nextSession = nextKey ? { key: nextKey, isReady: false } : undefined;
+ 			session = nextSession;
+ 			if (!nextSession) {
+ 				return;
+ 			}
+ 
++			// 只切换仍在面板中的实例, 沿用当前面板的可见状态.
++			const terminalId = isCommit ? undefined : activeTerminalBySession.get(nextSession.key);
++			if (terminalId) {
++				const terminal = this.terminalGroupService.instances.find(instance => instance.sessionId === terminalId);
++				if (terminal) {
++					this.terminalGroupService.setActiveInstance(terminal);
++				}
++			}
++
+ 			void editorPart.whenRestored.then(async () => {
+ 				if (session !== nextSession || this._store.isDisposed) {
+ 					return;
