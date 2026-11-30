@@ -1,68 +1,336 @@
+diff --git a/lib/vscode/src/vs/platform/agentHost/node/agentService.ts b/lib/vscode/src/vs/platform/agentHost/node/agentService.ts
+index d483138..7336887 100644
+--- a/lib/vscode/src/vs/platform/agentHost/node/agentService.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/agentService.ts
+@@ -11262,15 +11262,16 @@ export class AgentService extends Disposable implements IAgentService {
+ 		// the deferred `SessionAdded` notification atomically so subscribers
+ 		// see consistent state through both paths.
+ 		this._stateManager.markSessionPersisted(sessionKey, summary);
+-		if (state.lifecycle !== SessionLifecycle.Ready) {
+-			this._stateManager.dispatchServerAction(sessionKey, { type: ActionType.SessionReady });
+-		}
++		// 已订阅的客户端也需要先收到实际工作目录, 再按会话就绪状态启动终端.
+ 		if (workingDirectoryReplacement) {
+ 			this._stateManager.dispatchServerAction(sessionKey, {
+ 				type: ActionType.SessionWorkingDirectoryReplaced,
+ 				...workingDirectoryReplacement,
+ 			});
+ 		}
++		if (state.lifecycle !== SessionLifecycle.Ready) {
++			this._stateManager.dispatchServerAction(sessionKey, { type: ActionType.SessionReady });
++		}
+ 		this._publishWorkingDirectoryIdentities(sessionKey);
+ 		const gitHubState = readSessionGitHubState(summary._meta, materializedWorkingDirectory);
+ 		if (gitHubState) {
+diff --git a/lib/vscode/src/vs/platform/terminal/common/terminal.ts b/lib/vscode/src/vs/platform/terminal/common/terminal.ts
+index 7bc2a77..91dff79 100644
+--- a/lib/vscode/src/vs/platform/terminal/common/terminal.ts
++++ b/lib/vscode/src/vs/platform/terminal/common/terminal.ts
+@@ -204,6 +204,7 @@ export interface IPtyHostAttachTarget {
+ 	fixedDimensions: IFixedTerminalDimensions | undefined;
+ 	environmentVariableCollections: ISerializableEnvironmentVariableCollections | undefined;
+ 	reconnectionProperties?: IReconnectionProperties;
++	chatSessionResource?: string;
+ 	waitOnExit?: WaitOnExitValue;
+ 	hideFromUser?: boolean;
+ 	isFeatureTerminal?: boolean;
+@@ -557,6 +558,9 @@ export interface IShellLaunchConfig {
+ 	 */
+ 	reconnectionProperties?: IReconnectionProperties;
+ 
++	/** 聊天会话专属终端的归属标识, 随终端重连恢复. */
++	chatSessionResource?: string;
++
+ 	/** Whether to wait for a key press before closing the terminal. */
+ 	waitOnExit?: WaitOnExitValue;
+ 
+@@ -601,6 +605,7 @@ export interface IShellLaunchConfig {
+ 		fixedDimensions?: IFixedTerminalDimensions;
+ 		environmentVariableCollections?: ISerializableEnvironmentVariableCollections;
+ 		reconnectionProperties?: IReconnectionProperties;
++		chatSessionResource?: string;
+ 		type?: TerminalType;
+ 		waitOnExit?: WaitOnExitValue;
+ 		hideFromUser?: boolean;
+@@ -754,6 +759,7 @@ export interface IShellLaunchConfigDto {
+ 	useShellEnvironment?: boolean;
+ 	hideFromUser?: boolean;
+ 	reconnectionProperties?: IReconnectionProperties;
++	chatSessionResource?: string;
+ 	type?: 'Task' | 'Local';
+ 	isFeatureTerminal?: boolean;
+ 	forceShellIntegration?: boolean;
+diff --git a/lib/vscode/src/vs/platform/terminal/node/ptyService.ts b/lib/vscode/src/vs/platform/terminal/node/ptyService.ts
+index 0e5f410..2475814 100644
+--- a/lib/vscode/src/vs/platform/terminal/node/ptyService.ts
++++ b/lib/vscode/src/vs/platform/terminal/node/ptyService.ts
+@@ -664,6 +664,7 @@ export class PtyService extends Disposable implements IPtyService {
+ 			fixedDimensions: persistentProcess.fixedDimensions,
+ 			environmentVariableCollections: persistentProcess.processLaunchOptions.options.environmentVariableCollections,
+ 			reconnectionProperties: persistentProcess.shellLaunchConfig.reconnectionProperties,
++			chatSessionResource: persistentProcess.shellLaunchConfig.chatSessionResource,
+ 			waitOnExit: persistentProcess.shellLaunchConfig.waitOnExit,
+ 			hideFromUser: persistentProcess.shellLaunchConfig.hideFromUser,
+ 			isFeatureTerminal: persistentProcess.shellLaunchConfig.isFeatureTerminal,
+diff --git a/lib/vscode/src/vs/server/node/remoteTerminalChannel.ts b/lib/vscode/src/vs/server/node/remoteTerminalChannel.ts
+index f2bbe6a..851fb0b 100644
+--- a/lib/vscode/src/vs/server/node/remoteTerminalChannel.ts
++++ b/lib/vscode/src/vs/server/node/remoteTerminalChannel.ts
+@@ -203,6 +203,7 @@ export class RemoteTerminalChannel extends Disposable implements IServerChannel<
+ 			env: args.shellLaunchConfig.env,
+ 			useShellEnvironment: args.shellLaunchConfig.useShellEnvironment,
+ 			reconnectionProperties: args.shellLaunchConfig.reconnectionProperties,
++			chatSessionResource: args.shellLaunchConfig.chatSessionResource,
+ 			type: args.shellLaunchConfig.type,
+ 			isFeatureTerminal: args.shellLaunchConfig.isFeatureTerminal,
+ 			forceShellIntegration: args.shellLaunchConfig.forceShellIntegration,
 diff --git a/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/chatViewPane.ts b/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/chatViewPane.ts
+index 4cc1067..834966d 100644
 --- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/chatViewPane.ts
 +++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/chatViewPane.ts
-@@ -55,6 +55,7 @@
+@@ -19,7 +19,7 @@ import { MutableDisposable, toDisposable, DisposableStore, IDisposable } from '.
+ import { LRUCache } from '../../../../../../base/common/map.js';
+ import { MarshalledId } from '../../../../../../base/common/marshallingIds.js';
+ import { Schemas } from '../../../../../../base/common/network.js';
+-import { autorun, derived, IObservable, IReader, observableFromEvent, observableValue, runOnChange } from '../../../../../../base/common/observable.js';
++import { autorun, derived, IObservable, IReader, observableFromEvent, observableValue, runOnChange, waitForState } from '../../../../../../base/common/observable.js';
+ import { getComparisonKey, isEqual } from '../../../../../../base/common/resources.js';
+ import { ScrollbarVisibility } from '../../../../../../base/common/scrollable.js';
+ import { URI } from '../../../../../../base/common/uri.js';
+@@ -27,6 +27,9 @@ import { localize } from '../../../../../../nls.js';
+ import { ChatCustomizationsActionViewItem, ChatCustomizationsHover } from '../../aiCustomization/chatCustomizationsHover.js';
+ import { MenuWorkbenchToolBar } from '../../../../../../platform/actions/browser/toolbar.js';
+ import { MenuId, MenuItemAction } from '../../../../../../platform/actions/common/actions.js';
++import { IAgentHostConnectionsService, type IAgentHostSessionResolution } from '../../../../../../platform/agentHost/common/agentHostConnectionsService.js';
++import { type IAgentSubscription } from '../../../../../../platform/agentHost/common/state/agentSubscription.js';
++import { readSessionWorkspaceless, SessionLifecycle, StateComponents } from '../../../../../../platform/agentHost/common/state/sessionState.js';
+ import { CommandsRegistry, ICommandService } from '../../../../../../platform/commands/common/commands.js';
+ import { IConfigurationService } from '../../../../../../platform/configuration/common/configuration.js';
+ import { IContextKey, IContextKeyService } from '../../../../../../platform/contextkey/common/contextkey.js';
+@@ -40,6 +43,7 @@ import { INotificationService } from '../../../../../../platform/notification/co
+ import { IOpenerService } from '../../../../../../platform/opener/common/opener.js';
+ import { IStorageService, StorageScope, StorageTarget } from '../../../../../../platform/storage/common/storage.js';
+ import { ITelemetryService } from '../../../../../../platform/telemetry/common/telemetry.js';
++import { TerminalLocation } from '../../../../../../platform/terminal/common/terminal.js';
+ import { IWorkspaceContextService } from '../../../../../../platform/workspace/common/workspace.js';
+ import { defaultButtonStyles } from '../../../../../../platform/theme/browser/defaultStyles.js';
+ import { editorBackground } from '../../../../../../platform/theme/common/colorRegistry.js';
+@@ -55,6 +59,7 @@ import { IEditorGroupsService } from '../../../../../services/editor/common/edit
  import { ILifecycleService, StartupKind } from '../../../../../services/lifecycle/common/lifecycle.js';
  import { ITextEditorService } from '../../../../../services/textfile/common/textEditorService.js';
  import { FileEditorInput } from '../../../../files/browser/editors/fileEditorInput.js';
-+import { ITerminalGroupService } from '../../../../terminal/browser/terminal.js';
++import { ITerminalService } from '../../../../terminal/browser/terminal.js';
  import { IChatViewTitleActionContext } from '../../../common/actions/chatActions.js';
  import { IChatAgentService } from '../../../common/participants/chatAgents.js';
  import { ChatContextKeys } from '../../../common/actions/chatContextKeys.js';
-@@ -240,6 +241,7 @@
+@@ -79,14 +84,14 @@ import { IProgressService } from '../../../../../../platform/progress/common/pro
+ import { CHAT_WIDGET_VIEW_STATE_CACHE_LIMIT, ChatViewId, IChatWidgetService, IChatWidgetViewModelChangeEvent, IChatWidgetViewState, setModelPreservingInputTypedWhileLoading } from '../../chat.js';
+ import { IChatViewHostNewChatOptions, IChatViewHostService, IChatViewHostShownSession, IChatViewNewChatTarget } from '../../chatViewHost.js';
+ import { IActivityService, ProgressBadge } from '../../../../../services/activity/common/activity.js';
+-import { DeferredPromise, disposableTimeout, raceCancellation, RunOnceScheduler } from '../../../../../../base/common/async.js';
++import { DeferredPromise, disposableTimeout, raceCancellation, RunOnceScheduler, SequencerByKey } from '../../../../../../base/common/async.js';
+ import { AgentSessionsFilter, AgentSessionsGrouping } from '../../agentSessions/agentSessionsFilter.js';
+ import { AgentSessionsWorktreeOpener } from '../../agentSessions/agentSessionsWorktreeOpener.js';
+ import { IAgentSessionsService } from '../../agentSessions/agentSessionsService.js';
+ import { IAgentHostEnablementService } from '../../../../../../platform/agentHost/common/agentHostEnablementService.js';
+ import { requiresCopilotAgentHost, IManagedSettingsService } from '../../../../../../platform/policy/common/copilotManagedSettings.js';
+ import { IAccountPolicyGateService, whenAccountPolicySettled } from '../../../../../services/policies/common/accountPolicyService.js';
+-import { AgentHostSessionInputPills } from '../../agentSessions/agentHost/agentHostSessionInputPills.js';
++import { AgentHostSessionInputPills, getAgentHostSessionChatResource } from '../../agentSessions/agentHost/agentHostSessionInputPills.js';
+ import { IAgentHostUntitledProvisionalSessionService } from '../../agentSessions/agentHost/agentHostUntitledProvisionalSessionService.js';
+ import { HoverPosition } from '../../../../../../base/browser/ui/hover/hoverWidget.js';
+ import { IAgentSession } from '../../agentSessions/agentSessionsModel.js';
+@@ -240,6 +245,8 @@ export class ChatViewPane extends ViewPane implements IViewWelcomeDelegate {
  		@IAgentHostUntitledProvisionalSessionService private readonly provisionalSessionService: IAgentHostUntitledProvisionalSessionService,
  		@IEditorGroupsService private readonly editorGroupsService: IEditorGroupsService,
  		@ITextEditorService private readonly textEditorService: ITextEditorService,
-+		@ITerminalGroupService private readonly terminalGroupService: ITerminalGroupService,
++		@IAgentHostConnectionsService private readonly agentHostConnectionsService: IAgentHostConnectionsService,
++		@ITerminalService private readonly terminalService: ITerminalService,
  	) {
  		super(options, keybindingService2, contextMenuService, configurationService, contextKeyService, viewDescriptorService, instantiationService, openerService, themeService, hoverService);
  		this.element.classList.add('chat-viewpane-container');
-@@ -1365,7 +1367,7 @@
+@@ -1365,6 +1372,7 @@ export class ChatViewPane extends ViewPane implements IViewWelcomeDelegate {
  	private registerControlsListeners(chatWidget: ChatWidget, welcomeController: ChatViewWelcomeController): void {
  		if (!this.workbenchEnvironmentService.isSessionsWindow) {
--			this.registerSessionActiveFile(chatWidget);
-+			this.registerSessionActiveFileAndTerminal(chatWidget);
+ 			this.registerSessionActiveFile(chatWidget);
++			this.registerSessionTerminal(chatWidget);
  		}
  
  		// Sessions control visibility is impacted by multiple things:
- 		// - chat widget being in empty state or showing a chat
-@@ -1715,6 +1717,7 @@
--	private registerSessionActiveFile(chatWidget: ChatWidget): void {
-+	private registerSessionActiveFileAndTerminal(chatWidget: ChatWidget): void {
- 		const editorPart = this.editorGroupsService.mainPart;
-+		const activeTerminalBySession = new Map<string, string>();
- 		let session: { readonly key: string; isReady: boolean } | undefined;
- 		const saveActiveFile = () => {
- 			// 新会话还没恢复时, 活动文件可能属于上一个会话.
- 			if (!session?.isReady) {
-@@ -1737,11 +1740,30 @@
+@@ -1761,6 +1769,108 @@ export class ChatViewPane extends ViewPane implements IViewWelcomeDelegate {
+ 		this._register(Event.any(chatWidget.onDidHide, chatWidget.onDidShow)(() => updateSession(chatWidget.viewModel?.sessionResource)));
+ 	}
  
- 			saveActiveFile();
-+			// 按窗口内的终端实例标识记录, 同名终端也能区分.
-+			if (session) {
-+				const terminal = this.terminalGroupService.activeInstance;
-+				if (terminal) {
-+					activeTerminalBySession.set(session.key, terminal.sessionId);
-+				} else {
-+					activeTerminalBySession.delete(session.key);
-+				}
++	private registerSessionTerminal(chatWidget: ChatWidget): void {
++		const token = cancelOnDispose(this._store);
++		const terminalUpdates = new SequencerByKey<string>();
++		let visibleSession: URI | undefined;
++
++		const ensureTerminal = (resource: URI) => {
++			if (resource.scheme !== SessionType.AgentHostCopilot || isUntitledChatSession(resource)) {
++				return;
 +			}
 +
- 			const nextSession = nextKey ? { key: nextKey, isReady: false } : undefined;
- 			session = nextSession;
- 			if (!nextSession) {
- 				return;
- 			}
- 
-+			// 只切换仍在面板中的实例, 沿用当前面板的可见状态.
-+			const terminalId = isCommit ? undefined : activeTerminalBySession.get(nextSession.key);
-+			if (terminalId) {
-+				const terminal = this.terminalGroupService.instances.find(instance => instance.sessionId === terminalId);
-+				if (terminal) {
-+					this.terminalGroupService.setActiveInstance(terminal);
++			// 同一会话的查找与新建串行执行, 刷新后先等原终端重连.
++			const sessionKey = resource.toString();
++			void terminalUpdates.queue(sessionKey, async () => {
++				await raceCancellation(this.terminalService.whenConnected, token);
++				if (token.isCancellationRequested) {
++					return;
 +				}
++
++				let terminal = this.terminalService.instances.find(instance => instance.shellLaunchConfig.chatSessionResource === sessionKey
++					&& !instance.isDisposed && instance.exitCode === undefined);
++				if (!terminal) {
++					const cwd = await this.getSessionTerminalCwd(resource, token);
++					if (!cwd || token.isCancellationRequested) {
++						return;
++					}
++
++					terminal = await this.terminalService.createTerminal({
++						config: { cwd, chatSessionResource: sessionKey },
++						location: TerminalLocation.Panel,
++					});
++				}
++
++				// 等待期间可能已切到别的会话, 只为当前会话选中标签.
++				if (!token.isCancellationRequested && chatWidget.visible && isEqual(resource, chatWidget.viewModel?.sessionResource)
++					&& !terminal.isDisposed && terminal.exitCode === undefined) {
++					this.terminalService.setActiveInstance(terminal);
++				}
++			}).catch(error => {
++				if (!isCancellationError(error)) {
++					this.logService.error('ChatViewPane: 会话终端创建或恢复失败.', error);
++				}
++			});
++		};
++
++		const updateSession = (resource: URI | undefined, isCommit = false) => {
++			const nextSession = chatWidget.visible ? resource : undefined;
++			const didEnterSession = !!nextSession && !isEqual(nextSession, visibleSession);
++			visibleSession = nextSession;
++			// 首发完成时即使侧栏已收起, 也创建专属终端.
++			if (resource && (didEnterSession || isCommit)) {
++				ensureTerminal(resource);
++			}
++		};
++		this._register(chatWidget.onDidChangeViewModel(({ currentSessionResource, committed }) =>
++			updateSession(currentSessionResource, committed || this._showReason === 'commit')));
++		this._register(Event.any(chatWidget.onDidHide, chatWidget.onDidShow)(() => updateSession(chatWidget.viewModel?.sessionResource)));
++		updateSession(chatWidget.viewModel?.sessionResource);
++	}
++
++	private async getSessionTerminalCwd(resource: URI, token: CancellationToken): Promise<URI | undefined> {
++		const subscriptions = new DisposableStore();
++		const snapshotToken = subscriptions.add(new CancellationTokenSource(token)).token;
++		const readSnapshot = <T>(subscription: IAgentSubscription<T>, isReady: (state: T) => boolean = () => true) => waitForState(
++			observableFromEvent(this, Event.any<unknown>(subscription.onDidChange, subscription.onDidError ?? Event.None), () => subscription.value),
++			(state): state is T => state !== undefined && !(state instanceof Error) && isReady(state),
++			state => state instanceof Error ? state : undefined,
++			snapshotToken,
++		);
++
++		try {
++			// 首发时前端可能先提交会话, 等 Agent Host 公布实际地址再订阅.
++			const { connection, backendSession } = await waitForState(
++				observableFromEvent(this, this.agentHostConnectionsService.onDidChangeSessionResolution, () => this.agentHostConnectionsService.resolveSessionResource(resource)),
++				(resolution): resolution is IAgentHostSessionResolution => resolution?.backendSessionIsAdvertised === true,
++				undefined,
++				snapshotToken,
++			);
++			const session = subscriptions.add(connection.getSubscription(StateComponents.Session, backendSession, 'ChatViewPane.sessionTerminal'));
++			const state = await readSnapshot(session.object, state => state.lifecycle !== SessionLifecycle.Creating);
++			if (state.lifecycle !== SessionLifecycle.Ready || readSessionWorkspaceless(state._meta)) {
++				return undefined;
 +			}
 +
- 			void editorPart.whenRestored.then(async () => {
- 				if (session !== nextSession || this._store.isDisposed) {
- 					return;
++			// 等对话状态就绪, 使用其实际主目录, 包括首发后创建的 worktree.
++			const chatResource = getAgentHostSessionChatResource(resource, state, state.defaultChat);
++			const chat = chatResource ? await readSnapshot(
++				subscriptions.add(connection.getSubscription(StateComponents.Chat, chatResource, 'ChatViewPane.sessionTerminal')).object,
++			) : undefined;
++			const directory = (chat?.workingDirectories ?? state.workingDirectories)?.[0];
++			if (!directory) {
++				return undefined;
++			}
++			const cwd = connection.resourceUris.fromAgentHost(URI.parse(directory));
++			if (cwd.scheme !== Schemas.file && cwd.scheme !== Schemas.vscodeRemote) {
++				throw new Error('会话工作目录无法用于集成终端.');
++			}
++			return cwd;
++		} finally {
++			subscriptions.dispose();
++		}
++	}
++
+ 	/** @param showReason why it shows the chat ({@link shownSession}). */
+ 	private async showModel(token: CancellationToken, modelRef?: IChatModelReference | undefined, startNewSession = true, ignoreTransferredSession = false, inputBeforeLoad?: string, localFallbackSelectionReason?: SessionTypeSelectionReason, showReason: IChatViewHostShownSession['reason'] = 'open', contextFolder?: URI): Promise<IChatModel | undefined> {
+ 		if (token.isCancellationRequested || this._store.isDisposed) {
+diff --git a/lib/vscode/src/vs/workbench/contrib/terminal/browser/remoteTerminalBackend.ts b/lib/vscode/src/vs/workbench/contrib/terminal/browser/remoteTerminalBackend.ts
+index fc1480a..a610777 100644
+--- a/lib/vscode/src/vs/workbench/contrib/terminal/browser/remoteTerminalBackend.ts
++++ b/lib/vscode/src/vs/workbench/contrib/terminal/browser/remoteTerminalBackend.ts
+@@ -193,6 +193,7 @@ class RemoteTerminalBackend extends BaseTerminalBackend implements ITerminalBack
+ 			env: shellLaunchConfig.env,
+ 			useShellEnvironment: shellLaunchConfig.useShellEnvironment,
+ 			reconnectionProperties: shellLaunchConfig.reconnectionProperties,
++			chatSessionResource: shellLaunchConfig.chatSessionResource,
+ 			type: shellLaunchConfig.type,
+ 			isFeatureTerminal: shellLaunchConfig.isFeatureTerminal,
+ 			forceShellIntegration: shellLaunchConfig.forceShellIntegration,
+diff --git a/lib/vscode/src/vs/workbench/contrib/terminal/browser/terminal.ts b/lib/vscode/src/vs/workbench/contrib/terminal/browser/terminal.ts
+index f00d03c..cae3962 100644
+--- a/lib/vscode/src/vs/workbench/contrib/terminal/browser/terminal.ts
++++ b/lib/vscode/src/vs/workbench/contrib/terminal/browser/terminal.ts
+@@ -732,6 +732,7 @@ interface ITerminalEditorInputObject {
+ 	readonly isFeatureTerminal?: boolean;
+ 	readonly hideFromUser?: boolean;
+ 	readonly reconnectionProperties?: IReconnectionProperties;
++	readonly chatSessionResource?: string;
+ 	readonly shellIntegrationNonce: string;
+ }
+ 
+diff --git a/lib/vscode/src/vs/workbench/contrib/terminal/browser/terminalEditorSerializer.ts b/lib/vscode/src/vs/workbench/contrib/terminal/browser/terminalEditorSerializer.ts
+index b054497..298289a 100644
+--- a/lib/vscode/src/vs/workbench/contrib/terminal/browser/terminalEditorSerializer.ts
++++ b/lib/vscode/src/vs/workbench/contrib/terminal/browser/terminalEditorSerializer.ts
+@@ -47,6 +47,7 @@ export class TerminalInputSerializer implements IEditorSerializer {
+ 			isFeatureTerminal: instance.shellLaunchConfig.isFeatureTerminal,
+ 			hideFromUser: instance.shellLaunchConfig.hideFromUser,
+ 			reconnectionProperties: instance.shellLaunchConfig.reconnectionProperties,
++			chatSessionResource: instance.shellLaunchConfig.chatSessionResource,
+ 			shellIntegrationNonce: instance.shellIntegrationNonce
+ 		};
+ 	}
+diff --git a/lib/vscode/src/vs/workbench/contrib/terminal/browser/terminalInstance.ts b/lib/vscode/src/vs/workbench/contrib/terminal/browser/terminalInstance.ts
+index d3163f1..289fded 100644
+--- a/lib/vscode/src/vs/workbench/contrib/terminal/browser/terminalInstance.ts
++++ b/lib/vscode/src/vs/workbench/contrib/terminal/browser/terminalInstance.ts
+@@ -453,6 +453,10 @@ export class TerminalInstance extends Disposable implements ITerminalInstance {
+ 			this._shellLaunchConfig.tabActions = this._shellLaunchConfig.attachPersistentProcess.tabActions;
+ 		}
+ 
++		if (this._shellLaunchConfig.attachPersistentProcess?.chatSessionResource) {
++			this._shellLaunchConfig.chatSessionResource = this._shellLaunchConfig.attachPersistentProcess.chatSessionResource;
++		}
++
+ 		if (this.shellLaunchConfig.cwd) {
+ 			const cwdUri = isString(this._shellLaunchConfig.cwd) ? URI.from({
+ 				scheme: Schemas.file,
+diff --git a/lib/vscode/src/vs/workbench/contrib/terminal/browser/terminalService.ts b/lib/vscode/src/vs/workbench/contrib/terminal/browser/terminalService.ts
+index 4198889..f8228aa 100644
+--- a/lib/vscode/src/vs/workbench/contrib/terminal/browser/terminalService.ts
++++ b/lib/vscode/src/vs/workbench/contrib/terminal/browser/terminalService.ts
+@@ -1004,8 +1004,10 @@ export class TerminalService extends Disposable implements ITerminalService {
+ 		}
+ 		const shellLaunchConfig = config && hasKey(config, { extensionIdentifier: true }) ? {} : this._terminalInstanceService.convertProfileToShellLaunchConfig(config || {});
+ 
+-		// Get the contributed profile if it was provided
+-		const contributedProfile = options?.skipContributedProfileCheck ? undefined : await this._getContributedProfile(shellLaunchConfig, options);
++		// 会话终端使用常规 shell, 创建和重连都需要保留启动配置里的归属标识.
++		const chatSessionResource = shellLaunchConfig.chatSessionResource ?? shellLaunchConfig.attachPersistentProcess?.chatSessionResource;
++		const contributedProfile = options?.skipContributedProfileCheck || chatSessionResource
++			? undefined : await this._getContributedProfile(shellLaunchConfig, options);
+ 
+ 		const splitActiveTerminal = typeof options?.location === 'object' && hasKey(options.location, { splitActiveTerminal: true })
+ 			? options.location.splitActiveTerminal

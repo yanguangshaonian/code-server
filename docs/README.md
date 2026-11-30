@@ -18,7 +18,7 @@ access it in the browser.
 
 普通聊天侧栏在切走会话、收起侧栏或工作区保存状态时，只记住当前活动编辑器组里正在显示的普通文件。再进入会话时，VS Code 打开记录里的原路径，并按自身规则处理文件已移走或删除的情况。开启 `--enable-remote-storage` 后，文件记录保存在 code-server 端，重启后也可以恢复。[聊天会话活动文件补丁](../patches/my_cloud_studio/copilot-session-editor-tabs-1.148.0.diff)
 
-桌面聊天侧栏会按会话记住离开时选中的一个终端。切回会话时，若该终端仍在面板中，就选回原标签。记录在当前工作台窗口内有效，面板收起时也会切换所选标签。[聊天会话活动终端补丁](../patches/my_cloud_studio/copilot-session-terminal-1.148.0.diff)
+桌面聊天侧栏中的 Copilot 会话在首发确认工作目录后，会从该目录创建一个专属终端。同一个项目里的不同会话各有自己的终端。切回会话时，工作台选中它已有的终端，沿用 shell 当前的目录。终端关闭后，再次进入会话会从会话工作目录补建。刷新后，能重连的终端会保留原有绑定。终端面板收起时也会切换选中的标签。[聊天会话专属终端补丁](../patches/my_cloud_studio/copilot-session-terminal-1.148.0.diff)
 
 [Agents 手机版补丁](../patches/my_cloud_studio/agents-mobile-1.148.0.diff)在构建时设 `VSCODE_BUILD_WEB_MOBILE=true` 随包发布。手机打开原网址并登录后自动进入手机版，可以打开同一个 Agent Host 上的会话。新建会话时，点 `Select Repository` 并选中服务器上的项目文件夹，按钮会显示所选目录名。
 
