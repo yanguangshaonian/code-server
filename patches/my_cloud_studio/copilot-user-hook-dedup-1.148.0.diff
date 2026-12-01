@@ -1,0 +1,75 @@
+diff --git a/lib/vscode/src/vs/platform/agentHost/node/copilot/sessionCustomizationDiscovery.ts b/lib/vscode/src/vs/platform/agentHost/node/copilot/sessionCustomizationDiscovery.ts
+--- a/lib/vscode/src/vs/platform/agentHost/node/copilot/sessionCustomizationDiscovery.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/copilot/sessionCustomizationDiscovery.ts
+@@ -930,13 +930,25 @@
+ 			for (const error of result.errors) {
+ 				this._logService.error(`[SessionCustomizationDiscovery] Hook discovery: ${error}`);
+ 			}
++			// The fallback needs all SDK IDs. Keep one project copy of each user hook source for display.
++			const userHookProjects = new Map<string, string>();
++			const hooks = result.hooks.filter(hook => {
++				const source = hook.definitionFileUri ?? hook.source;
++				if (hook.origin !== 'user' || hook.projectPath === undefined || source === undefined) {
++					return true;
++				}
++				if (!userHookProjects.has(source)) {
++					userHookProjects.set(source, hook.projectPath);
++				}
++				return userHookProjects.get(source) === hook.projectPath;
++			});
+ 			return {
+-				discovered: result.hooks.length === 0 ? undefined : {
++				discovered: hooks.length === 0 ? undefined : {
+ 					type: CustomizationType.Directory, id: customizationId(uri.toString()), uri: uri.toString(),
+ 					name: localize('copilot.discoveredHooks', "Copilot hooks"), contents: CustomizationType.Hook,
+ 					enabled: true, writable: false,
+ 					load: { kind: CustomizationLoadStatus.Loaded },
+-					children: result.hooks.map(hook => ({
++					children: hooks.map(hook => ({
+ 						type: CustomizationType.Hook,
+ 						id: hook.id,
+ 						uri: hook.definitionFileUri ? this._definitionUri(hook.definitionFileUri).toString() : uri.with({ fragment: hook.id }).toString(),
+diff --git a/lib/vscode/src/vs/platform/agentHost/test/node/sessionCustomizationDiscovery.test.ts b/lib/vscode/src/vs/platform/agentHost/test/node/sessionCustomizationDiscovery.test.ts
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/sessionCustomizationDiscovery.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/sessionCustomizationDiscovery.test.ts
+@@ -588,16 +588,34 @@
+ 		assert.strictEqual(changes, 1);
+ 	});
+ 
+-	test('lists a user hook once when the runtime reports it for every project path', async () => {
++	test('lists each user hook once across projects and preserves repository fallback hooks', async () => {
+ 		const secondWorkspace = inMemoryPathToUri('/workspace2');
++		const userHookUri = inMemoryPathToUri('/home/.copilot/hooks/test.json').toString();
++		const workspaceHookUri = (await seed('/workspace2/.github/hooks/test.json')).toString();
+ 		const discovery = disposables.add(instantiationService.createInstance(SessionCustomizationDiscovery, [workspace, secondWorkspace], userHome, inMemoryPathToUri));
+-		const client = hookDiscoveryClient(async request => ({
+-			hooks: (request.projectPaths ?? []).map(() => ({ id: 'user', hookType: 'sessionStart' as const, origin: 'user' as const, enabled: true })),
+-			warnings: [], errors: [],
+-		}));
++		const client = hookDiscoveryClient(async request => {
++			const hooks: Awaited<ReturnType<CopilotClient['rpc']['hooks']['discover']>>['hooks'] = [];
++			for (const [index, projectPath] of (request.projectPaths ?? []).entries()) {
++				hooks.push(
++					{ id: `pre-${index}`, hookType: 'preToolUse', origin: 'user', projectPath, definitionFileUri: userHookUri, enabled: true },
++					{ id: `stop-first-${index}`, hookType: 'agentStop', origin: 'user', projectPath, definitionFileUri: userHookUri, enabled: true, disableKey: 'shared-stop' },
++					{ id: `stop-second-${index}`, hookType: 'agentStop', origin: 'user', projectPath, definitionFileUri: userHookUri, enabled: true, disableKey: 'shared-stop' },
++				);
++			}
++			if (request.hookDirectories) {
++				hooks.push({ id: 'workspace-hook', hookType: 'agentStop', origin: 'user', projectPath: secondWorkspace.fsPath, definitionFileUri: workspaceHookUri, enabled: true });
++			}
++			return { hooks, warnings: [], errors: [] };
++		});
+ 		const result = await discovery.discover(client, CancellationToken.None);
+-		assert.deepStrictEqual(result.filter(item => item.contents === CustomizationType.Hook).flatMap(item => item.children?.map(child => child.id) ?? []), ['user']);
++		const hooks = result.filter(item => item.contents === CustomizationType.Hook).flatMap(item => item.children ?? []);
++		assert.deepStrictEqual(hooks.map(hook => [hook.id, readCustomizationDiscoveryMeta(hook)?.source]), [
++			['pre-0', 'user'],
++			['stop-first-0', 'user'],
++			['stop-second-0', 'user'],
++			['workspace-hook', 'repository'],
++		]);
+ 	});
+ 
+ 	test('reports hook files of a folder opened through a symbolic link under the opened path, leaving other files unchanged', async () => {
+ 		const opened = inMemoryPathToUri('/links/link');
