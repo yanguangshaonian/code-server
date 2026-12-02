@@ -1,8 +1,11 @@
-diff --git a/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/chatViewPane.ts b/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/chatViewPane.ts
-index bee92f6c..4cc1067a 100644
 --- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/chatViewPane.ts
 +++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/chatViewPane.ts
-@@ -18,6 +18,7 @@ import { Event } from '../../../../../../base/common/event.js';
+@@ -14,10 +14,11 @@
+ import { IAction } from '../../../../../../base/common/actions.js';
+ import { cancelOnDispose, CancellationToken, CancellationTokenSource } from '../../../../../../base/common/cancellation.js';
+ import { isCancellationError, onUnexpectedError } from '../../../../../../base/common/errors.js';
+-import { Event } from '../../../../../../base/common/event.js';
++import { Emitter, Event } from '../../../../../../base/common/event.js';
  import { MutableDisposable, toDisposable, DisposableStore, IDisposable } from '../../../../../../base/common/lifecycle.js';
  import { LRUCache } from '../../../../../../base/common/map.js';
  import { MarshalledId } from '../../../../../../base/common/marshallingIds.js';
@@ -10,27 +13,42 @@ index bee92f6c..4cc1067a 100644
  import { autorun, derived, IObservable, IReader, observableFromEvent, observableValue, runOnChange } from '../../../../../../base/common/observable.js';
  import { getComparisonKey, isEqual } from '../../../../../../base/common/resources.js';
  import { ScrollbarVisibility } from '../../../../../../base/common/scrollable.js';
-@@ -50,7 +51,10 @@ import { IViewPaneOptions, ViewPane } from '../../../../../browser/parts/views/v
+@@ -46,11 +47,16 @@
+ import { IThemeService } from '../../../../../../platform/theme/common/themeService.js';
+ import { isDark } from '../../../../../../platform/theme/common/theme.js';
+ import { IAccessibilityService } from '../../../../../../platform/accessibility/common/accessibility.js';
++import { ErrorPlaceholderEditor, WorkspaceTrustRequiredPlaceholderEditor } from '../../../../../browser/parts/editor/editorPlaceholder.js';
+ import { IViewPaneOptions, ViewPane } from '../../../../../browser/parts/views/viewPane.js';
  import { Memento } from '../../../../../common/memento.js';
  import { SIDE_BAR_FOREGROUND } from '../../../../../common/theme.js';
  import { IViewDescriptorService, ViewContainerLocation } from '../../../../../common/views.js';
 +import { IEditorGroupsService } from '../../../../../services/editor/common/editorGroupsService.js';
++import { IEditorService } from '../../../../../services/editor/common/editorService.js';
  import { ILifecycleService, StartupKind } from '../../../../../services/lifecycle/common/lifecycle.js';
 +import { ITextEditorService } from '../../../../../services/textfile/common/textEditorService.js';
 +import { FileEditorInput } from '../../../../files/browser/editors/fileEditorInput.js';
  import { IChatViewTitleActionContext } from '../../../common/actions/chatActions.js';
  import { IChatAgentService } from '../../../common/participants/chatAgents.js';
  import { ChatContextKeys } from '../../../common/actions/chatContextKeys.js';
-@@ -224,7 +228,7 @@ export class ChatViewPane extends ViewPane implements IViewWelcomeDelegate {
+@@ -165,6 +171,7 @@
+ 
+ 	private restoringSession: Promise<void> | undefined;
+ 	private readonly loadSessionCts = this._register(new MutableDisposable<CancellationTokenSource>());
++	private readonly _onWillSwitchSession = this._register(new Emitter<DisposableStore>());
+ 	private readonly _openDiagnostics = this._register(new MutableDisposable<IChatOpen>());
+ 	private readonly _applyModelCts = this._register(new MutableDisposable<CancellationTokenSource>());
+ 	/** While > 0 the sessions list is suppressed so a session transition's transiently-empty widget does not reveal it (see {@link beginSessionsListSuppression}). */
+@@ -224,7 +231,8 @@
  		@IChatWidgetService private readonly chatWidgetService: IChatWidgetService,
  		@IAgentTitleBarStatusService _agentTitleBarStatusService: IAgentTitleBarStatusService,
  		@IVoicePlaybackService _voicePlaybackService: IVoicePlaybackService,
 -		@IWorkbenchEnvironmentService _workbenchEnvironmentService: IWorkbenchEnvironmentService,
 +		@IWorkbenchEnvironmentService private readonly workbenchEnvironmentService: IWorkbenchEnvironmentService,
++		@IEditorService private readonly editorService: IEditorService,
  		@IWorkspaceContextService private readonly workspaceContextService: IWorkspaceContextService,
  		@IAgentHostEnablementService private readonly agentHostEnablementService: IAgentHostEnablementService,
  		@ILocalChatAvailabilityService private readonly localChatAvailabilityService: ILocalChatAvailabilityService,
-@@ -234,6 +238,8 @@ export class ChatViewPane extends ViewPane implements IViewWelcomeDelegate {
+@@ -234,6 +242,8 @@
  		@IAccountPolicyGateService private readonly accountPolicyGateService: IAccountPolicyGateService,
  		@IChatOpenDiagnosticsService private readonly chatOpenDiagnosticsService: IChatOpenDiagnosticsService,
  		@IAgentHostUntitledProvisionalSessionService private readonly provisionalSessionService: IAgentHostUntitledProvisionalSessionService,
@@ -39,7 +57,16 @@ index bee92f6c..4cc1067a 100644
  	) {
  		super(options, keybindingService2, contextMenuService, configurationService, contextKeyService, viewDescriptorService, instantiationService, openerService, themeService, hoverService);
  		this.element.classList.add('chat-viewpane-container');
-@@ -1357,6 +1363,9 @@ export class ChatViewPane extends ViewPane implements IViewWelcomeDelegate {
+@@ -902,7 +912,7 @@
+ 		const transition = this.loadSessionCts.value = new CancellationTokenSource();
+ 		// Its own new chat, rather than the chat widget that New Chat acts on, such as one that has focus elsewhere
+ 		this.updateViewState();
+-		await this.showModel(transition.token);
++		await this.withSessionSwitch(() => this.showModel(transition.token));
+ 		if (transition.token.isCancellationRequested) {
+ 			return true;
+ 		}
+@@ -1357,6 +1367,9 @@
  	//#endregion
  
  	private registerControlsListeners(chatWidget: ChatWidget, welcomeController: ChatViewWelcomeController): void {
@@ -49,59 +76,227 @@ index bee92f6c..4cc1067a 100644
  
  		// Sessions control visibility is impacted by multiple things:
  		// - chat widget being in empty state or showing a chat
-@@ -1703,6 +1712,55 @@ export class ChatViewPane extends ViewPane implements IViewWelcomeDelegate {
+@@ -1533,18 +1546,25 @@
+ 	 * picker when the user explicitly selects "Local", and by New Local Chat.
+ 	 */
+ 	async startNewLocalSession(sessionTypeSelectionReason: SessionTypeSelectionReason = 'explicitOverride'): Promise<IChatModel | undefined> {
+-		await whenAccountPolicySettled(this.accountPolicyGateService);
+-		if (requiresCopilotAgentHost(this.managedSettingsService, this.configurationService)) {
+-			return this.showModel(CancellationToken.None, undefined, true, true);
+-		}
+-		// Preempt any in-flight initial session resolution (e.g. the computed
+-		// default provider). Without this, opening the view kicks off a default
+-		// resolution that, when the default is a non-local harness, blocks on
+-		// agent host activation; canceling it lets this explicit local request
+-		// win immediately.
+-		this._applyModelCts.value?.cancel();
+-		const ref = this.chatService.startNewLocalSession(ChatAgentLocation.Chat, { debugOwner: 'ChatViewPane#startNewLocalSession', sessionTypeSelectionReason });
+-		return this.showModel(CancellationToken.None, ref);
++		this.loadSessionCts.value?.cancel();
++		const { token } = this.loadSessionCts.value = new CancellationTokenSource();
++		return this.withSessionSwitch(async () => {
++			await whenAccountPolicySettled(this.accountPolicyGateService);
++			if (token.isCancellationRequested) {
++				return undefined;
++			}
++			if (requiresCopilotAgentHost(this.managedSettingsService, this.configurationService)) {
++				return this.showModel(token, undefined, true, true);
++			}
++			// Preempt any in-flight initial session resolution (e.g. the computed
++			// default provider). Without this, opening the view kicks off a default
++			// resolution that, when the default is a non-local harness, blocks on
++			// agent host activation; canceling it lets this explicit local request
++			// win immediately.
++			this._applyModelCts.value?.cancel();
++			const ref = this.chatService.startNewLocalSession(ChatAgentLocation.Chat, { debugOwner: 'ChatViewPane#startNewLocalSession', sessionTypeSelectionReason });
++			return this.showModel(token, ref);
++		});
+ 	}
+ 
+ 	/** Why a new chat of the view cannot fall back to a local chat, if it cannot: as no agent is available, or as it failed to start. */
+@@ -1703,6 +1723,122 @@
  		this._shownReports++;
  	}
  
++	private async withSessionSwitch<T>(operation: () => Promise<T>): Promise<T> {
++		const transition = new DisposableStore();
++		this._onWillSwitchSession.fire(transition);
++		try {
++			return await operation();
++		} finally {
++			transition.dispose();
++		}
++	}
++
 +	private registerSessionActiveFile(chatWidget: ChatWidget): void {
 +		const editorPart = this.editorGroupsService.mainPart;
-+		let session: { readonly key: string; isReady: boolean } | undefined;
++		let session: { readonly resource: URI; canSave: boolean } | undefined;
++		let pendingSwitch: { didPickEditor: boolean; committedResource?: URI } | undefined;
++		const storageKey = (resource: URI) => `chat.view.editorTabs.${resource.toString()}`;
++
 +		const saveActiveFile = () => {
-+			// 新会话还没恢复时, 活动文件可能属于上一个会话.
-+			if (!session?.isReady) {
++			// 尚未恢复或主动选过编辑器时, 沿用的文件不归当前会话.
++			if (!session?.canSave || isUntitledChatSession(session.resource)) {
 +				return;
 +			}
-+			const editor = editorPart.activeGroup.activeEditor;
++			const { activeEditor: editor, activeEditorPane: pane } = editorPart.activeGroup;
++			if (pane instanceof ErrorPlaceholderEditor || pane instanceof WorkspaceTrustRequiredPlaceholderEditor) {
++				return;
++			}
 +			const active = editor instanceof FileEditorInput
 +				&& (editor.resource.scheme === Schemas.file || editor.resource.scheme === Schemas.vscodeRemote)
 +				? editor.resource.toString() : undefined;
-+			this.storageService.store(session.key, active ? { active } : undefined, StorageScope.WORKSPACE, StorageTarget.MACHINE);
++			this.storageService.store(storageKey(session.resource), active ? { active } : undefined, StorageScope.WORKSPACE, StorageTarget.MACHINE);
 +		};
 +		this._register(this.storageService.onWillSaveState(saveActiveFile));
 +
-+		const updateSession = (resource: URI | undefined, isCommit = false) => {
-+			const nextKey = chatWidget.visible && resource && !isUntitledChatSession(resource)
-+				? `chat.view.editorTabs.${resource.toString()}` : undefined;
-+			if (session?.key === nextKey) {
++		const onEditorPicked = () => {
++			if (!chatWidget.visible) {
++				return;
++			}
++			if (pendingSwitch) {
++				pendingSwitch.didPickEditor = true;
++			} else if (session) {
++				session.canSave = true;
++			}
++		};
++		// 打开请求先于远程文件读取. 同一个标签被手动点选也优先于自动恢复.
++		this._register(this.editorService.onWillOpenEditor(({ groupId, options }) => {
++			if (groupId === editorPart.activeGroup?.id && !options?.inactive && options?.isExplicit !== false) {
++				onEditorPicked();
++			}
++		}));
++		this._register(editorPart.onDidChangeActiveGroup(() => {
++			if (editorPart.isReady) {
++				onEditorPicked();
++			}
++		}));
++
++		const updateSession = (resource: URI | undefined, isCommit = false, didPickEditor = false) => {
++			const nextResource = chatWidget.visible ? resource : undefined;
++			if (pendingSwitch || isEqual(session?.resource, nextResource)) {
 +				return;
 +			}
 +
 +			saveActiveFile();
-+			const nextSession = nextKey ? { key: nextKey, isReady: false } : undefined;
++			const canSave = didPickEditor || (isCommit && !!session?.canSave && isUntitledChatSession(session.resource));
++			const nextSession = nextResource ? { resource: nextResource, canSave } : undefined;
 +			session = nextSession;
-+			if (!nextSession) {
++			if (!nextSession || isCommit || canSave || isUntitledChatSession(nextSession.resource)) {
 +				return;
 +			}
 +
 +			void editorPart.whenRestored.then(async () => {
-+				if (session !== nextSession || this._store.isDisposed) {
++				if (session !== nextSession || nextSession.canSave || this._store.isDisposed) {
 +					return;
 +				}
-+				nextSession.isReady = true;
 +				// 沿用旧记录的 active 字段, 打开错误由 VS Code 处理.
-+				const active = isCommit ? undefined : this.storageService.getObject<{ active?: string }>(nextSession.key, StorageScope.WORKSPACE)?.active;
-+				if (active) {
-+					const editor = this.textEditorService.createTextEditor({ resource: URI.parse(active) });
-+					await editorPart.activeGroup.openEditor(editor, { pinned: true, preserveFocus: true });
++				const active = this.storageService.getObject<{ active?: string }>(storageKey(nextSession.resource), StorageScope.WORKSPACE)?.active;
++				if (!active) {
++					return;
++				}
++
++				const group = editorPart.activeGroup;
++				const editor = this.textEditorService.createTextEditor({ resource: URI.parse(active) });
++				const pane = await group.openEditor(editor, { pinned: true, preserveFocus: true, isExplicit: false });
++				// 只有成功显示该文件的会话才能保存活动文件, 避免记录加载失败后的替代页.
++				if (session === nextSession && pane && !(pane instanceof ErrorPlaceholderEditor)
++					&& !(pane instanceof WorkspaceTrustRequiredPlaceholderEditor)
++					&& group === editorPart.activeGroup && group.activeEditor?.matches(editor)) {
++					nextSession.canSave = true;
 +				}
 +			}).catch(error => this.logService.error('ChatViewPane: Failed to restore active session file', error));
 +		};
 +
-+		this._register(chatWidget.onDidChangeViewModel(({ currentSessionResource, committed }) =>
-+			updateSession(currentSessionResource, committed || this._showReason === 'commit')));
++		this._register(this._onWillSwitchSession.event(transition => {
++			// 在加载目标会话前保存旧路径, 加载期间的选择只交给最后发起的切换.
++			saveActiveFile();
++			session = undefined;
++			pendingSwitch = { didPickEditor: false };
++			const pending = pendingSwitch;
++			transition.add(toDisposable(() => {
++				if (pendingSwitch === pending && !this._store.isDisposed) {
++					pendingSwitch = undefined;
++					const resource = chatWidget.viewModel?.sessionResource;
++					updateSession(resource, !!pending.committedResource && isEqual(resource, pending.committedResource), pending.didPickEditor);
++				}
++			}));
++		}));
++		this._register(chatWidget.onDidChangeViewModel(({ currentSessionResource, committed }) => {
++			const isCommit = committed || this._showReason === 'commit';
++			if (pendingSwitch) {
++				pendingSwitch.committedResource = isCommit ? currentSessionResource : undefined;
++			} else {
++				updateSession(currentSessionResource, isCommit);
++			}
++		}));
 +		this._register(Event.any(chatWidget.onDidHide, chatWidget.onDidShow)(() => updateSession(chatWidget.viewModel?.sessionResource)));
++		updateSession(chatWidget.viewModel?.sessionResource);
 +	}
 +
  	/** @param showReason why it shows the chat ({@link shownSession}). */
  	private async showModel(token: CancellationToken, modelRef?: IChatModelReference | undefined, startNewSession = true, ignoreTransferredSession = false, inputBeforeLoad?: string, localFallbackSelectionReason?: SessionTypeSelectionReason, showReason: IChatViewHostShownSession['reason'] = 'open', contextFolder?: URI): Promise<IChatModel | undefined> {
  		if (token.isCancellationRequested || this._store.isDisposed) {
+@@ -1849,10 +1985,11 @@
+ 		// Cancel any in-flight loadSession call to prevent it from
+ 		// overwriting the fresh session we are about to create.
+ 		this.loadSessionCts.value?.cancel();
++		const { token } = this.loadSessionCts.value = new CancellationTokenSource();
+ 
+ 		// Grab the widget's latest view state because it will be loaded back into the widget
+ 		this.updateViewState();
+-		await this.showModel(CancellationToken.None);
++		await this.withSessionSwitch(() => this.showModel(token));
+ 
+ 		// Update the toolbar context with new sessionId
+ 		this.updateActions();
+@@ -1892,7 +2029,7 @@
+ 
+ 			open?.mark('selectionHandled');
+ 
+-			const loadedModel = await this.progressService.withProgress({ location: ChatViewId, delay: 200 }, async () => {
++			const loadedModel = await this.withSessionSwitch(() => this.progressService.withProgress({ location: ChatViewId, delay: 200 }, async () => {
+ 				let queue: Promise<void> = Promise.resolve();
+ 				let didAcquireSession = false;
+ 
+@@ -1944,7 +2081,7 @@
+ 				} finally {
+ 					clearWidgetCancellationListener.dispose();
+ 				}
+-			});
++			}));
+ 
+ 			// Another chat shown instead of the requested one means the load failed.
+ 			if (loadedModel && isEqual(loadedModel.sessionResource, sessionResource)) {
+--- a/lib/vscode/src/vs/workbench/browser/parts/editor/editorGroupView.ts
++++ b/lib/vscode/src/vs/workbench/browser/parts/editor/editorGroupView.ts
+@@ -1277,7 +1277,7 @@
+ 		}
+ 
+ 		// Fire the event letting everyone know we are about to open an editor
+-		this._onWillOpenEditor.fire({ editor, groupId: this.id });
++		this._onWillOpenEditor.fire({ editor, groupId: this.id, options });
+ 
+ 		// Determine options
+ 		const pinned = options?.sticky
+@@ -1754,6 +1754,7 @@
+ 			const options: IEditorOptions = {
+ 				preserveFocus,
+ 				activation,
++				isExplicit: internalOptions?.fromError ? false : undefined,
+ 				// When closing an editor due to an error we can end up in a loop where we continue closing
+ 				// editors that fail to open (e.g. when the file no longer exists). We do not want to show
+ 				// repeated errors in this case to the user. As such, if we open the next editor and we are
+--- a/lib/vscode/src/vs/workbench/common/editor.ts
++++ b/lib/vscode/src/vs/workbench/common/editor.ts
+@@ -1251,7 +1251,9 @@
+ 	readonly target: GroupIdentifier;
+ }
+ 
+-export interface IEditorWillOpenEvent extends IEditorIdentifier { }
++export interface IEditorWillOpenEvent extends IEditorIdentifier {
++	readonly options?: IEditorOptions;
++}
+ 
+ export interface IWillInstantiateEditorPaneEvent {
+ 
