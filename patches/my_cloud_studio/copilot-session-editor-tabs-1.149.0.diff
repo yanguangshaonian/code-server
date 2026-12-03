@@ -1,6 +1,6 @@
---- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/chatViewPane.ts
-+++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/chatViewPane.ts
-@@ -14,10 +14,11 @@
+--- 437e0b32-e43a-46fa-8ece-c96b53590aca.orig/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/chatViewPane.ts
++++ 437e0b32-e43a-46fa-8ece-c96b53590aca/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/chatViewPane.ts
+@@ -14,18 +14,20 @@ import { DomScrollableElement } from '..
  import { IAction } from '../../../../../../base/common/actions.js';
  import { cancelOnDispose, CancellationToken, CancellationTokenSource } from '../../../../../../base/common/cancellation.js';
  import { isCancellationError, onUnexpectedError } from '../../../../../../base/common/errors.js';
@@ -11,18 +11,30 @@
  import { MarshalledId } from '../../../../../../base/common/marshallingIds.js';
 +import { Schemas } from '../../../../../../base/common/network.js';
  import { autorun, derived, IObservable, IReader, observableFromEvent, observableValue, runOnChange } from '../../../../../../base/common/observable.js';
- import { getComparisonKey, isEqual } from '../../../../../../base/common/resources.js';
+-import { getComparisonKey, isEqual } from '../../../../../../base/common/resources.js';
++import { getComparisonKey, isEqual, isEqualOrParent } from '../../../../../../base/common/resources.js';
  import { ScrollbarVisibility } from '../../../../../../base/common/scrollable.js';
-@@ -46,11 +47,16 @@
+ import { URI } from '../../../../../../base/common/uri.js';
+ import { localize } from '../../../../../../nls.js';
+ import { ChatCustomizationsActionViewItem, ChatCustomizationsHover } from '../../aiCustomization/chatCustomizationsHover.js';
+ import { MenuWorkbenchToolBar } from '../../../../../../platform/actions/browser/toolbar.js';
+ import { MenuId, MenuItemAction } from '../../../../../../platform/actions/common/actions.js';
++import { SessionConfigKey } from '../../../../../../platform/agentHost/common/sessionConfigKeys.js';
+ import { CommandsRegistry, ICommandService } from '../../../../../../platform/commands/common/commands.js';
+ import { IConfigurationService } from '../../../../../../platform/configuration/common/configuration.js';
+ import { IContextKey, IContextKeyService } from '../../../../../../platform/contextkey/common/contextkey.js';
+@@ -46,19 +48,26 @@ import { ChatViewTitleControl } from './
  import { IThemeService } from '../../../../../../platform/theme/common/themeService.js';
  import { isDark } from '../../../../../../platform/theme/common/theme.js';
  import { IAccessibilityService } from '../../../../../../platform/accessibility/common/accessibility.js';
++import { EditorActivation } from '../../../../../../platform/editor/common/editor.js';
++import { EditorGroupView } from '../../../../../browser/parts/editor/editorGroupView.js';
 +import { ErrorPlaceholderEditor, WorkspaceTrustRequiredPlaceholderEditor } from '../../../../../browser/parts/editor/editorPlaceholder.js';
  import { IViewPaneOptions, ViewPane } from '../../../../../browser/parts/views/viewPane.js';
  import { Memento } from '../../../../../common/memento.js';
  import { SIDE_BAR_FOREGROUND } from '../../../../../common/theme.js';
  import { IViewDescriptorService, ViewContainerLocation } from '../../../../../common/views.js';
-+import { IEditorGroupsService } from '../../../../../services/editor/common/editorGroupsService.js';
++import { IEditorGroup, IEditorGroupsService } from '../../../../../services/editor/common/editorGroupsService.js';
 +import { IEditorService } from '../../../../../services/editor/common/editorService.js';
  import { ILifecycleService, StartupKind } from '../../../../../services/lifecycle/common/lifecycle.js';
 +import { ITextEditorService } from '../../../../../services/textfile/common/textEditorService.js';
@@ -30,7 +42,17 @@
  import { IChatViewTitleActionContext } from '../../../common/actions/chatActions.js';
  import { IChatAgentService } from '../../../common/participants/chatAgents.js';
  import { ChatContextKeys } from '../../../common/actions/chatContextKeys.js';
-@@ -165,6 +171,7 @@
+ import { IChatModel, IChatModelInputState } from '../../../common/model/chatModel.js';
+ import { CHAT_PROVIDER_ID } from '../../../common/participants/chatParticipantContribTypes.js';
+-import { IChatModelReference, IChatService } from '../../../common/chatService/chatService.js';
++import { ChatSendResult, IChatModelReference, IChatService } from '../../../common/chatService/chatService.js';
+ import { IChatSessionsService, localChatSessionType, ResolvedChatSessionsExtensionPoint, SessionType } from '../../../common/chatSessionsService.js';
+-import { getNewSessionContextFolder } from '../../agentSessions/agentHost/agentHostNewSessionFolderService.js';
++import { getNewSessionContextFolder, IAgentHostNewSessionFolderService } from '../../agentSessions/agentHost/agentHostNewSessionFolderService.js';
+ import { AICustomizationManagementCommands, IAICustomizationWorkspaceService } from '../../../common/aiCustomizationWorkspaceService.js';
+ import { IChatOpen, IChatOpenDiagnosticsService } from '../../../common/chatOpenDiagnosticsService.js';
+ import { LocalChatSessionUri, getChatSessionType, getNewChatSessionResource, isUntitledChatSession } from '../../../common/model/chatUri.js';
+@@ -166,6 +175,7 @@ export class ChatViewPane extends ViewPa
  
  	private restoringSession: Promise<void> | undefined;
  	private readonly loadSessionCts = this._register(new MutableDisposable<CancellationTokenSource>());
@@ -38,7 +60,7 @@
  	private readonly _openDiagnostics = this._register(new MutableDisposable<IChatOpen>());
  	private readonly _applyModelCts = this._register(new MutableDisposable<CancellationTokenSource>());
  	/** While > 0 the sessions list is suppressed so a session transition's transiently-empty widget does not reveal it (see {@link beginSessionsListSuppression}). */
-@@ -224,7 +231,8 @@
+@@ -225,8 +235,10 @@ export class ChatViewPane extends ViewPa
  		@IChatWidgetService private readonly chatWidgetService: IChatWidgetService,
  		@IAgentTitleBarStatusService _agentTitleBarStatusService: IAgentTitleBarStatusService,
  		@IVoicePlaybackService _voicePlaybackService: IVoicePlaybackService,
@@ -46,9 +68,11 @@
 +		@IWorkbenchEnvironmentService private readonly workbenchEnvironmentService: IWorkbenchEnvironmentService,
 +		@IEditorService private readonly editorService: IEditorService,
  		@IWorkspaceContextService private readonly workspaceContextService: IWorkspaceContextService,
++		@IAgentHostNewSessionFolderService private readonly newSessionFolderService: IAgentHostNewSessionFolderService,
  		@IAgentHostEnablementService private readonly agentHostEnablementService: IAgentHostEnablementService,
  		@ILocalChatAvailabilityService private readonly localChatAvailabilityService: ILocalChatAvailabilityService,
-@@ -234,6 +242,8 @@
+ 		@IAccessibilityService private readonly accessibilityService: IAccessibilityService,
+@@ -235,6 +247,8 @@ export class ChatViewPane extends ViewPa
  		@IAccountPolicyGateService private readonly accountPolicyGateService: IAccountPolicyGateService,
  		@IChatOpenDiagnosticsService private readonly chatOpenDiagnosticsService: IChatOpenDiagnosticsService,
  		@IAgentHostUntitledProvisionalSessionService private readonly provisionalSessionService: IAgentHostUntitledProvisionalSessionService,
@@ -57,7 +81,7 @@
  	) {
  		super(options, keybindingService2, contextMenuService, configurationService, contextKeyService, viewDescriptorService, instantiationService, openerService, themeService, hoverService);
  		this.element.classList.add('chat-viewpane-container');
-@@ -902,7 +912,7 @@
+@@ -904,7 +918,7 @@ export class ChatViewPane extends ViewPa
  		const transition = this.loadSessionCts.value = new CancellationTokenSource();
  		// Its own new chat, rather than the chat widget that New Chat acts on, such as one that has focus elsewhere
  		this.updateViewState();
@@ -66,7 +90,15 @@
  		if (transition.token.isCancellationRequested) {
  			return true;
  		}
-@@ -1357,6 +1367,9 @@
+@@ -1280,6 +1294,7 @@ export class ChatViewPane extends ViewPa
+ 				supportsFileReferences: true,
+ 				clear: () => this.clear(),
+ 				enableFind: true,
++				captureDraftActiveFile: this.workbenchEnvironmentService.isSessionsWindow ? undefined : resource => this.captureDraftActiveFile(resource),
+ 				rendererOptions: {
+ 					renderTextEditsAsSummary: (uri) => {
+ 						return true;
+@@ -1405,6 +1420,9 @@ export class ChatViewPane extends ViewPa
  	//#endregion
  
  	private registerControlsListeners(chatWidget: ChatWidget, welcomeController: ChatViewWelcomeController): void {
@@ -76,7 +108,7 @@
  
  		// Sessions control visibility is impacted by multiple things:
  		// - chat widget being in empty state or showing a chat
-@@ -1533,18 +1546,25 @@
+@@ -1583,18 +1601,25 @@ export class ChatViewPane extends ViewPa
  	 * picker when the user explicitly selects "Local", and by New Local Chat.
  	 */
  	async startNewLocalSession(sessionTypeSelectionReason: SessionTypeSelectionReason = 'explicitOverride'): Promise<IChatModel | undefined> {
@@ -114,7 +146,7 @@
  	}
  
  	/** Why a new chat of the view cannot fall back to a local chat, if it cannot: as no agent is available, or as it failed to start. */
-@@ -1703,6 +1723,122 @@
+@@ -1753,6 +1778,184 @@ export class ChatViewPane extends ViewPa
  		this._shownReports++;
  	}
  
@@ -128,106 +160,168 @@
 +		}
 +	}
 +
++	private getDisplayedSessionFile(group: IEditorGroup): URI | undefined {
++		const { activeEditor: editor, activeEditorPane: pane } = group;
++		if ((group instanceof EditorGroupView && group.isOpeningEditor)
++			|| !(editor instanceof FileEditorInput) || pane?.input !== editor
++			|| pane instanceof ErrorPlaceholderEditor || pane instanceof WorkspaceTrustRequiredPlaceholderEditor) {
++			return undefined;
++		}
++		return editor.resource.scheme === Schemas.file || editor.resource.scheme === Schemas.vscodeRemote ? editor.resource : undefined;
++	}
++
++	private captureDraftActiveFile(resource: URI): URI | undefined {
++		if (resource.scheme !== SessionType.AgentHostCopilot || this.newSessionFolderService.isNewWorktree(resource)
++			|| this.provisionalSessionService.getResolvedConfig(resource)?.values[SessionConfigKey.Isolation] === 'worktree') {
++			return undefined;
++		}
++
++		// 文件可能早于草稿就已打开. 只用首发项目内的文件建立第一条记录.
++		const primary = this.newSessionFolderService.resolveNewSessionPrimary(resource);
++		const file = this.getDisplayedSessionFile(this.editorGroupsService.mainPart.activeGroup);
++		return primary && file && isEqualOrParent(file, primary) ? file : undefined;
++	}
++
 +	private registerSessionActiveFile(chatWidget: ChatWidget): void {
++		type EditorSelection = { didPickEditor?: boolean; file?: URI };
 +		const editorPart = this.editorGroupsService.mainPart;
-+		let session: { readonly resource: URI; canSave: boolean } | undefined;
-+		let pendingSwitch: { didPickEditor: boolean; committedResource?: URI } | undefined;
++		let session: { readonly resource: URI; readonly selection: EditorSelection } | undefined;
++		let pendingSwitch: { readonly selection: EditorSelection; committedResource?: URI } | undefined;
++		let lastPick: object | undefined;
 +		const storageKey = (resource: URI) => `chat.view.editorTabs.${resource.toString()}`;
-+
-+		const saveActiveFile = () => {
-+			// 尚未恢复或主动选过编辑器时, 沿用的文件不归当前会话.
-+			if (!session?.canSave || isUntitledChatSession(session.resource)) {
-+				return;
-+			}
-+			const { activeEditor: editor, activeEditorPane: pane } = editorPart.activeGroup;
-+			if (pane instanceof ErrorPlaceholderEditor || pane instanceof WorkspaceTrustRequiredPlaceholderEditor) {
-+				return;
-+			}
-+			const active = editor instanceof FileEditorInput
-+				&& (editor.resource.scheme === Schemas.file || editor.resource.scheme === Schemas.vscodeRemote)
-+				? editor.resource.toString() : undefined;
-+			this.storageService.store(storageKey(session.resource), active ? { active } : undefined, StorageScope.WORKSPACE, StorageTarget.MACHINE);
++		const readFile = (resource: URI) => this.storageService.getObject<{ active?: string }>(storageKey(resource), StorageScope.WORKSPACE)?.active;
++		const saveFile = (resource: URI, file: URI) => {
++			this.storageService.store(storageKey(resource), { active: file.toString() }, StorageScope.WORKSPACE, StorageTarget.MACHINE);
 +		};
-+		this._register(this.storageService.onWillSaveState(saveActiveFile));
-+
-+		const onEditorPicked = () => {
-+			if (!chatWidget.visible) {
-+				return;
-+			}
-+			if (pendingSwitch) {
-+				pendingSwitch.didPickEditor = true;
-+			} else if (session) {
-+				session.canSave = true;
++		const currentSelection = () => chatWidget.visible ? pendingSwitch?.selection ?? session?.selection : undefined;
++		const rememberFile = (selection: EditorSelection, file: URI) => {
++			selection.file = file;
++			if (session?.selection === selection && !isUntitledChatSession(session.resource)) {
++				saveFile(session.resource, file);
 +			}
 +		};
-+		// 打开请求先于远程文件读取. 同一个标签被手动点选也优先于自动恢复.
-+		this._register(this.editorService.onWillOpenEditor(({ groupId, options }) => {
-+			if (groupId === editorPart.activeGroup?.id && !options?.inactive && options?.isExplicit !== false) {
-+				onEditorPicked();
++
++		this._register(this.editorService.onWillOpenEditor(e => {
++			if (e.options?.inactive || e.options?.isExplicit === false) {
++				return;
++			}
++			const group = editorPart.getGroup(e.groupId);
++			const selection = currentSelection();
++			const activatesGroup = e.options?.activation === EditorActivation.ACTIVATE || (e.options?.activation === undefined && !e.options?.preserveFocus);
++			if (!group || !selection || (group !== editorPart.activeGroup && !activatesGroup)) {
++				return;
++			}
++
++			// 打开意图立即阻止恢复, 文件成功显示后才写入所属会话.
++			selection.didPickEditor = true;
++			const pick = lastPick = {};
++			if (e.editor instanceof FileEditorInput) {
++				const requestedFile = e.editor.resource;
++				e.onDidOpen(pane => {
++					if (this._store.isDisposed || lastPick !== pick || currentSelection() !== selection
++						|| group !== editorPart.activeGroup || pane !== group.activeEditorPane) {
++						return;
++					}
++					const file = this.getDisplayedSessionFile(group);
++					if (file && isEqual(file, requestedFile)) {
++						rememberFile(selection, file);
++					}
++				});
 +			}
 +		}));
-+		this._register(editorPart.onDidChangeActiveGroup(() => {
-+			if (editorPart.isReady) {
-+				onEditorPicked();
++		this._register(editorPart.onDidChangeActiveGroup(group => {
++			const selection = currentSelection();
++			if (!editorPart.isReady || !selection) {
++				return;
++			}
++			selection.didPickEditor = true;
++			const file = this.getDisplayedSessionFile(group);
++			if (file) {
++				lastPick = undefined;
++				rememberFile(selection, file);
 +			}
 +		}));
 +
-+		const updateSession = (resource: URI | undefined, isCommit = false, didPickEditor = false) => {
++		this._register(chatWidget.onDidAcceptRequest(({ result, draftActiveFile }) => {
++			if (!draftActiveFile) {
++				return;
++			}
++			const saveFirstFile = (sent: ChatSendResult) => {
++				const resource = ChatSendResult.isSent(sent) ? sent.newSessionResource : undefined;
++				if (resource && !this._store.isDisposed && !readFile(resource)) {
++					saveFile(resource, draftActiveFile);
++				}
++			};
++			if (ChatSendResult.isQueued(result)) {
++				void result.deferred.then(saveFirstFile).catch(error => this.logService.error('ChatViewPane: 保存首发活动文件失败.', error));
++			} else {
++				saveFirstFile(result);
++			}
++		}));
++
++		const updateSession = (resource: URI | undefined, isCommit = false, selection: EditorSelection = {}) => {
 +			const nextResource = chatWidget.visible ? resource : undefined;
 +			if (pendingSwitch || isEqual(session?.resource, nextResource)) {
 +				return;
 +			}
 +
-+			saveActiveFile();
-+			const canSave = didPickEditor || (isCommit && !!session?.canSave && isUntitledChatSession(session.resource));
-+			const nextSession = nextResource ? { resource: nextResource, canSave } : undefined;
++			const nextSession = nextResource ? { resource: nextResource, selection } : undefined;
 +			session = nextSession;
-+			if (!nextSession || isCommit || canSave || isUntitledChatSession(nextSession.resource)) {
++			if (!nextSession || isUntitledChatSession(nextSession.resource)) {
++				return;
++			}
++			if (selection.file) {
++				saveFile(nextSession.resource, selection.file);
++			}
++			if (isCommit || selection.didPickEditor) {
 +				return;
 +			}
 +
++			const shouldRestore = () => session === nextSession && !selection.didPickEditor && !this._store.isDisposed;
 +			void editorPart.whenRestored.then(async () => {
-+				if (session !== nextSession || nextSession.canSave || this._store.isDisposed) {
++				if (!shouldRestore()) {
 +					return;
 +				}
 +				// 沿用旧记录的 active 字段, 打开错误由 VS Code 处理.
-+				const active = this.storageService.getObject<{ active?: string }>(storageKey(nextSession.resource), StorageScope.WORKSPACE)?.active;
++				const active = readFile(nextSession.resource);
 +				if (!active) {
 +					return;
 +				}
 +
-+				const group = editorPart.activeGroup;
 +				const editor = this.textEditorService.createTextEditor({ resource: URI.parse(active) });
-+				const pane = await group.openEditor(editor, { pinned: true, preserveFocus: true, isExplicit: false });
-+				// 只有成功显示该文件的会话才能保存活动文件, 避免记录加载失败后的替代页.
-+				if (session === nextSession && pane && !(pane instanceof ErrorPlaceholderEditor)
-+					&& !(pane instanceof WorkspaceTrustRequiredPlaceholderEditor)
-+					&& group === editorPart.activeGroup && group.activeEditor?.matches(editor)) {
-+					nextSession.canSave = true;
++				if (!(editor instanceof FileEditorInput)) {
++					throw new Error('会话活动文件记录未指向文件编辑器.');
 +				}
++				// 读取期间保留当前编辑器, 过期的恢复请求不进入编辑器组.
++				await editor.withPreparedOpen({ pinned: true, preserveFocus: true, isExplicit: false }, async options => {
++					if (shouldRestore()) {
++						await editorPart.activeGroup.openEditor(editor, options);
++					}
++				});
 +			}).catch(error => this.logService.error('ChatViewPane: Failed to restore active session file', error));
 +		};
 +
 +		this._register(this._onWillSwitchSession.event(transition => {
-+			// 在加载目标会话前保存旧路径, 加载期间的选择只交给最后发起的切换.
-+			saveActiveFile();
++			// 加载期间的选择只交给最后发起的切换.
 +			session = undefined;
-+			pendingSwitch = { didPickEditor: false };
++			pendingSwitch = { selection: {} };
 +			const pending = pendingSwitch;
 +			transition.add(toDisposable(() => {
 +				if (pendingSwitch === pending && !this._store.isDisposed) {
 +					pendingSwitch = undefined;
 +					const resource = chatWidget.viewModel?.sessionResource;
-+					updateSession(resource, !!pending.committedResource && isEqual(resource, pending.committedResource), pending.didPickEditor);
++					updateSession(resource, !!pending.committedResource && isEqual(resource, pending.committedResource), pending.selection);
 +				}
 +			}));
 +		}));
-+		this._register(chatWidget.onDidChangeViewModel(({ currentSessionResource, committed }) => {
++		this._register(chatWidget.onDidChangeViewModel(({ previousSessionResource, currentSessionResource, committed }) => {
 +			const isCommit = committed || this._showReason === 'commit';
 +			if (pendingSwitch) {
 +				pendingSwitch.committedResource = isCommit ? currentSessionResource : undefined;
 +			} else {
-+				updateSession(currentSessionResource, isCommit);
++				const draft = session && isCommit && session.resource.scheme !== SessionType.AgentHostCopilot
++					&& isUntitledChatSession(session.resource) && isEqual(previousSessionResource, session.resource) ? session : undefined;
++				updateSession(currentSessionResource, isCommit, draft?.selection);
 +			}
 +		}));
 +		this._register(Event.any(chatWidget.onDidHide, chatWidget.onDidShow)(() => updateSession(chatWidget.viewModel?.sessionResource)));
@@ -237,7 +331,7 @@
  	/** @param showReason why it shows the chat ({@link shownSession}). */
  	private async showModel(token: CancellationToken, modelRef?: IChatModelReference | undefined, startNewSession = true, ignoreTransferredSession = false, inputBeforeLoad?: string, localFallbackSelectionReason?: SessionTypeSelectionReason, showReason: IChatViewHostShownSession['reason'] = 'open', contextFolder?: URI): Promise<IChatModel | undefined> {
  		if (token.isCancellationRequested || this._store.isDisposed) {
-@@ -1849,10 +1985,11 @@
+@@ -1899,10 +2102,11 @@ export class ChatViewPane extends ViewPa
  		// Cancel any in-flight loadSession call to prevent it from
  		// overwriting the fresh session we are about to create.
  		this.loadSessionCts.value?.cancel();
@@ -250,7 +344,7 @@
  
  		// Update the toolbar context with new sessionId
  		this.updateActions();
-@@ -1892,7 +2029,7 @@
+@@ -1942,7 +2146,7 @@ export class ChatViewPane extends ViewPa
  
  			open?.mark('selectionHandled');
  
@@ -259,7 +353,7 @@
  				let queue: Promise<void> = Promise.resolve();
  				let didAcquireSession = false;
  
-@@ -1944,7 +2081,7 @@
+@@ -1994,7 +2198,7 @@ export class ChatViewPane extends ViewPa
  				} finally {
  					clearWidgetCancellationListener.dispose();
  				}
@@ -268,18 +362,53 @@
  
  			// Another chat shown instead of the requested one means the load failed.
  			if (loadedModel && isEqual(loadedModel.sessionResource, sessionResource)) {
---- a/lib/vscode/src/vs/workbench/browser/parts/editor/editorGroupView.ts
-+++ b/lib/vscode/src/vs/workbench/browser/parts/editor/editorGroupView.ts
-@@ -1277,7 +1277,7 @@
+--- 437e0b32-e43a-46fa-8ece-c96b53590aca.orig/lib/vscode/src/vs/workbench/browser/parts/editor/editorGroupView.ts
++++ 437e0b32-e43a-46fa-8ece-c96b53590aca/lib/vscode/src/vs/workbench/browser/parts/editor/editorGroupView.ts
+@@ -1277,7 +1277,15 @@ export class EditorGroupView extends The
  		}
  
  		// Fire the event letting everyone know we are about to open an editor
 -		this._onWillOpenEditor.fire({ editor, groupId: this.id });
-+		this._onWillOpenEditor.fire({ editor, groupId: this.id, options });
++		const opening: { didOpen?: Emitter<IEditorPane>; listeners?: DisposableStore } = {};
++		this._onWillOpenEditor.fire({
++			editor, groupId: this.id, options,
++			onDidOpen: (listener, thisArgs, disposables) => {
++				const listeners = opening.listeners ??= new DisposableStore();
++				const didOpen = opening.didOpen ??= listeners.add(new Emitter<IEditorPane>());
++				return listeners.add(didOpen.event(listener, thisArgs, disposables));
++			}
++		});
  
  		// Determine options
  		const pinned = options?.sticky
-@@ -1754,6 +1754,7 @@
+@@ -1367,11 +1375,23 @@ export class EditorGroupView extends The
+ 		};
+ 
+ 		const editorToOpen = this.model.findEditor(editor, openEditorOptions)?.[0] ?? editor;
+-		if (openEditorOptions.active && (!this.activeEditorPane?.input?.matches(editorToOpen) || options?.forceReload)) {
+-			return this.withEditorActionsPending(showEditor);
++		const result = openEditorOptions.active && (!this.activeEditorPane?.input?.matches(editorToOpen) || options?.forceReload)
++			? this.withEditorActionsPending(showEditor)
++			: showEditor();
++		const didOpen = opening.didOpen;
++		if (!didOpen) {
++			return result;
+ 		}
+ 
+-		return showEditor();
++		try {
++			const pane = await result;
++			if (pane) {
++				didOpen.fire(pane);
++			}
++			return pane;
++		} finally {
++			opening.listeners?.dispose();
++		}
+ 	}
+ 
+ 	private async withEditorActionsPending(openEditor: () => Promise<IEditorPane | undefined>): Promise<IEditorPane | undefined> {
+@@ -1754,6 +1774,7 @@ export class EditorGroupView extends The
  			const options: IEditorOptions = {
  				preserveFocus,
  				activation,
@@ -287,16 +416,337 @@
  				// When closing an editor due to an error we can end up in a loop where we continue closing
  				// editors that fail to open (e.g. when the file no longer exists). We do not want to show
  				// repeated errors in this case to the user. As such, if we open the next editor and we are
---- a/lib/vscode/src/vs/workbench/common/editor.ts
-+++ b/lib/vscode/src/vs/workbench/common/editor.ts
-@@ -1251,7 +1251,9 @@
+--- 437e0b32-e43a-46fa-8ece-c96b53590aca.orig/lib/vscode/src/vs/workbench/common/editor.ts
++++ 437e0b32-e43a-46fa-8ece-c96b53590aca/lib/vscode/src/vs/workbench/common/editor.ts
+@@ -1270,7 +1270,11 @@ export interface IEditorWillMoveEvent ex
  	readonly target: GroupIdentifier;
  }
  
 -export interface IEditorWillOpenEvent extends IEditorIdentifier { }
 +export interface IEditorWillOpenEvent extends IEditorIdentifier {
 +	readonly options?: IEditorOptions;
++	/** Subscribe during the will-open event to receive the pane shown by this request, if any. */
++	readonly onDidOpen: Event<IEditorPane>;
 +}
  
  export interface IWillInstantiateEditorPaneEvent {
  
+--- 437e0b32-e43a-46fa-8ece-c96b53590aca.orig/lib/vscode/src/vs/workbench/contrib/chat/browser/chat.ts
++++ 437e0b32-e43a-46fa-8ece-c96b53590aca/lib/vscode/src/vs/workbench/contrib/chat/browser/chat.ts
+@@ -398,6 +398,8 @@ export interface IChatWidgetViewOptions
+ 	submitHandler?: (query: string, mode: ChatModeKind, attachedContext?: IChatRequestVariableEntry[], isVoiceModeInput?: boolean) => Promise<boolean>;
+ 	/** Revalidates a composer submission synchronously after preparation, immediately before dispatch. */
+ 	validateInput?: (query: string) => void;
++	/** Captures the host's active file for the draft being sent, before dispatch can change the active editor. */
++	captureDraftActiveFile?: (sessionResource: URI) => URI | undefined;
+ 	/**
+ 	 * Horizontal space the input part reserves around itself. Hosts that render the
+ 	 * input flush with their own content set this to `0`.
+--- 437e0b32-e43a-46fa-8ece-c96b53590aca.orig/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/chatWidget.ts
++++ 437e0b32-e43a-46fa-8ece-c96b53590aca/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/chatWidget.ts
+@@ -353,6 +353,7 @@ export function computeChatSessionStateI
+ export interface IChatWidgetRequestAcceptedEvent {
+ 	readonly sessionResource: URI;
+ 	readonly result: ChatSendResult;
++	readonly draftActiveFile?: URI;
+ }
+ 
+ export class ChatWidget extends Disposable implements IChatWidget {
+@@ -4516,11 +4517,15 @@ export class ChatWidget extends Disposab
+ 			this.setTranscriptContext(undefined);
+ 		}
+ 		let result: ChatSendResult;
++		let draftActiveFile: URI | undefined;
+ 		try {
+ 			if (isUserQuery && !isEditing && !options.preserveInput) {
+ 				this.viewOptions.validateInput?.(inputValue);
+ 			}
+-			result = await this.chatService.sendRequest(this.viewModel.sessionResource, requestInputs.input, {
++			if (!options.preserveInput && this.visible && isUntitledChatSession(submittedSessionResource)) {
++				draftActiveFile = this.viewOptions.captureDraftActiveFile?.(submittedSessionResource);
++			}
++			result = await this.chatService.sendRequest(submittedSessionResource, requestInputs.input, {
+ 				onDidCreateResponse,
+ 				onDidExecuteSlashCommand: forkPromptSourceInput?.clear,
+ 				...selectedModelRequestOptions,
+@@ -4582,7 +4587,7 @@ export class ChatWidget extends Disposab
+ 		const shouldUnlockQueueOrSteeringMessage = shouldUnlockChatPetQueueOrSteeringMessage(isUserQuery, options.queue);
+ 		const sent = await acceptAndAwaitSentRequest(result, () => {
+ 			if (!options.preserveInput) {
+-				this._onDidAcceptRequest.fire({ sessionResource: submittedSessionResource, result });
++				this._onDidAcceptRequest.fire({ sessionResource: submittedSessionResource, result, draftActiveFile });
+ 			}
+ 			if (shouldUnlockQueueOrSteeringMessage) {
+ 				this.chatPetService.unlockAchievement(ChatPetAchievementIds.QueueOrSteeringMessage);
+--- 437e0b32-e43a-46fa-8ece-c96b53590aca.orig/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widgetHosts/viewPane/chatViewPane.test.ts
++++ 437e0b32-e43a-46fa-8ece-c96b53590aca/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widgetHosts/viewPane/chatViewPane.test.ts
+@@ -24,7 +24,7 @@ import { AgentHostClaudeAgentEnabledSett
+ import { COPILOT_TEMPORARY_ALLOW_LOCAL_HARNESS_KEY, NullManagedSettingsService } from '../../../../../../../platform/policy/common/copilotManagedSettings.js';
+ import { NullLogService } from '../../../../../../../platform/log/common/log.js';
+ import { AccountPolicyGateState } from '../../../../../../services/policies/common/accountPolicyService.js';
+-import { TestContextService, TestStorageService } from '../../../../../../test/common/workbenchTestServices.js';
++import { TestContextService, TestFileService, TestProductService, TestStorageService } from '../../../../../../test/common/workbenchTestServices.js';
+ import { ChatViewPane } from '../../../../browser/widgetHosts/viewPane/chatViewPane.js';
+ import { IChatViewSessionsList, IChatViewSessionsListProvider } from '../../../../browser/widgetHosts/viewPane/chatViewSessionsList.js';
+ import { IChatWidgetViewModelChangeEvent } from '../../../../browser/chat.js';
+@@ -45,6 +45,15 @@ import { ChatConfiguration } from '../..
+ import { AgentSessionsViewerOrientation } from '../../../../browser/agentSessions/agentSessions.js';
+ import { IWorkbenchLayoutService, Position } from '../../../../../../services/layout/browser/layoutService.js';
+ import { IViewDescriptorService, ViewContainerLocation } from '../../../../../../common/views.js';
++import { getCodeEditor } from '../../../../../../../editor/browser/editorBrowser.js';
++import { IStorageService, StorageScope, StorageTarget } from '../../../../../../../platform/storage/common/storage.js';
++import { EditorService } from '../../../../../../services/editor/browser/editorService.js';
++import { IEditorGroupsService } from '../../../../../../services/editor/common/editorGroupsService.js';
++import { IEditorService } from '../../../../../../services/editor/common/editorService.js';
++import { BrowserWorkbenchEnvironmentService } from '../../../../../../services/environment/browser/environmentService.js';
++import { ITextEditorService } from '../../../../../../services/textfile/common/textEditorService.js';
++import { ITextFileService } from '../../../../../../services/textfile/common/textfiles.js';
++import { createEditorParts, registerTestFileEditor, workbenchInstantiationService } from '../../../../../../test/browser/workbenchTestServices.js';
+ 
+ function createChatViewHost(instantiationService: TestInstantiationService): ChatViewHostService {
+ 	stubChatViewHostServiceDependencies(instantiationService);
+@@ -574,6 +583,127 @@ suite('ChatViewPane title actions', () =
+ 	});
+ });
+ 
++suite('ChatViewPane active file restore', () => {
++	const store = ensureNoDisposablesAreLeakedInTestSuite();
++	const sessionA = URI.from({ scheme: SessionType.AgentHostCopilot, path: '/a' });
++	const sessionB = sessionA.with({ path: '/b' });
++	const fileA = URI.file('/session-a.txt');
++	const fileB = URI.file('/session-b.txt');
++	const originalFile = URI.file('/open.txt');
++
++	for (const next of ['session without a record', 'session with a record', 'manual file selection'] as const) {
++		test(`drops a slow restore after ${next}`, async () => {
++			const started = new DeferredPromise<void>();
++			const release = new DeferredPromise<void>();
++			const fileService = store.add(new class extends TestFileService {
++				override async readFileStream(...args: Parameters<TestFileService['readFileStream']>) {
++					if (args[0].toString() === fileA.toString()) {
++						void started.complete();
++						await release.p;
++					}
++					return super.readFileStream(...args);
++				}
++			});
++			store.add(registerTestFileEditor());
++			const instantiationService = workbenchInstantiationService({
++				environmentService: () => new BrowserWorkbenchEnvironmentService('test', URI.file('/logs'), { userDataPath: '/test-data' }, TestProductService),
++				fileService: () => fileService,
++			}, store);
++			const parts = await createEditorParts(instantiationService, store);
++			instantiationService.stub(IEditorGroupsService, parts);
++			const editorService = store.add(instantiationService.createInstance(EditorService, undefined));
++			instantiationService.stub(IEditorService, editorService);
++			const { storageService, textEditorService, textFileService } = instantiationService.invokeFunction(accessor => ({
++				storageService: accessor.get(IStorageService),
++				textEditorService: accessor.get(ITextEditorService),
++				textFileService: accessor.get(ITextFileService),
++			}));
++			const group = parts.mainPart.activeGroup;
++			const original = store.add(textEditorService.createTextEditor({ resource: originalFile }));
++			const oldEditor = store.add(textEditorService.createTextEditor({ resource: fileA }));
++			const nextEditor = store.add(textEditorService.createTextEditor({ resource: fileB }));
++			const readEditor = () => ({
++				tab: group.activeEditor?.resource?.toString(),
++				model: getCodeEditor(group.activeEditorPane?.getControl())?.getModel()?.uri.toString(),
++			});
++			const expectFile = (resource: URI) => ({ tab: resource.toString(), model: resource.toString() });
++			const storageKey = (session: URI) => `chat.view.editorTabs.${session.toString()}`;
++			const saveFile = (session: URI, file: URI) => storageService.store(storageKey(session), { active: file.toString() }, StorageScope.WORKSPACE, StorageTarget.MACHINE);
++			const paneStore = store.add(new DisposableStore());
++			const willSwitch = paneStore.add(new Emitter<DisposableStore>());
++			const changed = paneStore.add(new Emitter<IChatWidgetViewModelChangeEvent>());
++			let shown: URI | undefined;
++			const widget = upcastPartial<ChatWidget>({
++				visible: true,
++				get viewModel() { return shown && upcastPartial<NonNullable<ChatWidget['viewModel']>>({ sessionResource: shown }); },
++				onDidChangeViewModel: changed.event,
++				onDidAcceptRequest: Event.None,
++				onDidShow: Event.None,
++				onDidHide: Event.None,
++			});
++			const pane = Object.assign(Object.create(ChatViewPane.prototype), {
++				_store: paneStore,
++				_onWillSwitchSession: willSwitch,
++				editorGroupsService: parts,
++				editorService,
++				textEditorService,
++				storageService,
++				logService: new NullLogService(),
++			});
++			const switchSession = (resource: URI) => (Reflect.get(pane, 'withSessionSwitch') as (operation: () => Promise<void>) => Promise<void>).call(pane, async () => {
++				const previousSessionResource = shown;
++				shown = resource;
++				changed.fire({ previousSessionResource, currentSessionResource: resource });
++			});
++
++			try {
++				await parts.whenRestored;
++				await group.openEditor(original, { pinned: true });
++				saveFile(sessionA, fileA);
++				if (next === 'session with a record') {
++					saveFile(sessionB, fileB);
++				}
++				(Reflect.get(pane, 'registerSessionActiveFile') as (widget: ChatWidget) => void).call(pane, widget);
++				const oldFileResolved = Event.toPromise(Event.filter(textFileService.files.onDidResolve, ({ model }) => model.resource.toString() === fileA.toString()), paneStore);
++				await switchSession(sessionA);
++				await started.p;
++
++				if (next === 'manual file selection') {
++					await group.openEditor(nextEditor, { pinned: true });
++				} else if (next === 'session with a record') {
++					const newFileShown = Event.toPromise(Event.filter(group.onDidActiveEditorChange, ({ editor }) => editor === nextEditor), paneStore);
++					await switchSession(sessionB);
++					await newFileShown;
++				} else {
++					await switchSession(sessionB);
++				}
++				const beforeRelease = readEditor();
++				await release.complete();
++				await oldFileResolved;
++				await timeout(0);
++
++				const expected = expectFile(next === 'session without a record' ? originalFile : fileB);
++				assert.deepStrictEqual(readEditor(), expected, 'the completed read must not replace the visible file');
++				assert.deepStrictEqual(beforeRelease, expected, 'the pending restore must not replace the visible file');
++				assert.ok(!group.contains(oldEditor), 'the abandoned restore must not add a tab');
++				assert.strictEqual(textFileService.files.get(fileA), undefined, 'the abandoned restore must release the file model');
++				const activeSession = next === 'manual file selection' ? sessionA : sessionB;
++				assert.strictEqual(storageService.getObject<{ active: string }>(storageKey(activeSession), StorageScope.WORKSPACE)?.active,
++					next === 'session without a record' ? undefined : fileB.toString());
++			} finally {
++				if (!release.isSettled) {
++					await release.complete();
++				}
++				paneStore.dispose();
++				await group.closeAllEditors();
++				for (const model of textFileService.files.models) {
++					model.dispose();
++				}
++			}
++		});
++	}
++});
++
+ suite('ChatViewPane session transitions', () => {
+ 	const store = ensureNoDisposablesAreLeakedInTestSuite();
+ 	const previousResource = URI.from({ scheme: SessionType.AgentHostCopilot, path: '/previous' });
+--- 437e0b32-e43a-46fa-8ece-c96b53590aca.orig/lib/vscode/src/vs/workbench/contrib/files/browser/editors/fileEditorInput.ts
++++ 437e0b32-e43a-46fa-8ece-c96b53590aca/lib/vscode/src/vs/workbench/contrib/files/browser/editors/fileEditorInput.ts
+@@ -80,6 +80,10 @@ export class FileEditorInput extends Abs
+ 
+ 	private model: ITextFileEditorModel | undefined = undefined;
+ 	private cachedTextFileModelReference: IReference<ITextFileEditorModel> | undefined = undefined;
++	private static readonly preparedOpens = new WeakMap<IFileEditorInputOptions, {
++		readonly input: FileEditorInput;
++		readonly resolve: () => ITextFileEditorModel | BinaryEditorModel;
++	}>();
+ 
+ 	private readonly modelListeners = this._register(new DisposableStore());
+ 
+@@ -335,42 +339,78 @@ export class FileEditorInput extends Abs
+ 		return editorPanes.find(editorPane => editorPane.typeId === TEXT_FILE_EDITOR_ID);
+ 	}
+ 
++	async withPreparedOpen(options: IFileEditorInputOptions, open: (options: IFileEditorInputOptions) => Promise<void>): Promise<void> {
++		// 预读使用临时引用. 当前恢复请求仍由文件编辑器显示打开错误.
++		const references = new DisposableStore();
++		try {
++			let resolve: () => ITextFileEditorModel | BinaryEditorModel;
++			try {
++				const model = await this.doResolve(options, references);
++				if (model instanceof BinaryEditorModel) {
++					references.add(model);
++				}
++				resolve = () => model;
++			} catch (error) {
++				resolve = () => { throw error; };
++			}
++			FileEditorInput.preparedOpens.set(options, { input: this, resolve });
++			await open(options);
++		} finally {
++			FileEditorInput.preparedOpens.delete(options);
++			references.dispose();
++		}
++	}
++
+ 	override resolve(options?: IFileEditorInputOptions): Promise<ITextFileEditorModel | BinaryEditorModel> {
++		const prepared = options && FileEditorInput.preparedOpens.get(options);
++		if (prepared?.input === this) {
++			return this.doResolveAsText(options, undefined, prepared.resolve);
++		}
++
++		return this.doResolve(options);
++	}
++
++	private doResolve(options?: IFileEditorInputOptions, references?: DisposableStore): Promise<ITextFileEditorModel | BinaryEditorModel> {
+ 
+ 		// Resolve as binary
+ 		if (this.forceOpenAs === ForceOpenAs.Binary) {
+ 			return this.doResolveAsBinary();
+ 		}
+ 
+-		// Resolve as text
+-		return this.doResolveAsText(options);
++		return this.doResolveAsText(options, references);
+ 	}
+ 
+-	private async doResolveAsText(options?: IFileEditorInputOptions): Promise<ITextFileEditorModel | BinaryEditorModel> {
++	private async doResolveAsText(options?: IFileEditorInputOptions, references?: DisposableStore, resolvePrepared?: () => ITextFileEditorModel | BinaryEditorModel): Promise<ITextFileEditorModel | BinaryEditorModel> {
+ 		try {
++			if (resolvePrepared) {
++				const model = resolvePrepared();
++				if (model instanceof BinaryEditorModel) {
++					return model;
++				}
++			} else {
++				// Unset preferred contents after having applied it once
++				// to prevent this property to stick. We still want future
++				// `resolve` calls to fetch the contents from disk.
++				const preferredContents = this.preferredContents;
++				this.preferredContents = undefined;
++
++				// Resolve resource via text file service and only allow
++				// to open binary files if we are instructed so
++				await this.textFileService.files.resolve(this.resource, {
++					languageId: this.preferredLanguageId,
++					encoding: this.preferredEncoding,
++					contents: typeof preferredContents === 'string' ? createTextBufferFactory(preferredContents) : undefined,
++					reload: { async: true }, // trigger a reload of the model if it exists already but do not wait to show the model
++					allowBinary: this.forceOpenAs === ForceOpenAs.Text,
++					reason: TextFileResolveReason.EDITOR,
++					limits: this.ensureLimits(options)
++				});
++			}
+ 
+-			// Unset preferred contents after having applied it once
+-			// to prevent this property to stick. We still want future
+-			// `resolve` calls to fetch the contents from disk.
+-			const preferredContents = this.preferredContents;
+-			this.preferredContents = undefined;
+-
+-			// Resolve resource via text file service and only allow
+-			// to open binary files if we are instructed so
+-			await this.textFileService.files.resolve(this.resource, {
+-				languageId: this.preferredLanguageId,
+-				encoding: this.preferredEncoding,
+-				contents: typeof preferredContents === 'string' ? createTextBufferFactory(preferredContents) : undefined,
+-				reload: { async: true }, // trigger a reload of the model if it exists already but do not wait to show the model
+-				allowBinary: this.forceOpenAs === ForceOpenAs.Text,
+-				reason: TextFileResolveReason.EDITOR,
+-				limits: this.ensureLimits(options)
+-			});
+-
+-			// This is a bit ugly, because we first resolve the model and then resolve a model reference. the reason being that binary
+-			// or very large files do not resolve to a text file model but should be opened as binary files without text. First calling into
+-			// resolve() ensures we are not creating model references for these kind of resources.
+-			// In addition we have a bit of payload to take into account (encoding, reload) that the text resolver does not handle yet.
++			// First resolve the file to apply editor settings and avoid text references for binary or oversized files.
++			if (references) {
++				return references.add(await this.textModelService.createModelReference(this.resource) as IReference<ITextFileEditorModel>).object;
++			}
+ 			if (!this.cachedTextFileModelReference) {
+ 				this.cachedTextFileModelReference = await this.textModelService.createModelReference(this.resource) as IReference<ITextFileEditorModel>;
+ 			}
