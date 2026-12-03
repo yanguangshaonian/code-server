@@ -22,11 +22,11 @@ Code v99.99.999
 
 ## Unreleased
 
-Code v1.146.0
+Code v1.149.0
 
 ### Changed
 
-- Update to Code 1.146.0
+- Update to Code 1.149.0
 - For anyone building code-server, note that we switched to pnpm to match
   upstream VS Code. npm is no longer supported for building from source.
 - The NPM package no longer ships with shrinkwraps, since shrinkwrap support is

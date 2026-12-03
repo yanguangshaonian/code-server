@@ -10,23 +10,25 @@ access it in the browser.
 
 ## 自用补丁维护
 
-当前基于 Coder `v4.146.0` 和微软 VS Code `1.148.0`。更新 VS Code 时，先对照目标版本的实现和测试，再迁移官方尚未覆盖的差异。
+当前基于 Coder `v4.146.0` 和微软 VS Code `1.149.0`。更新 VS Code 时，先对照目标版本的实现和测试，再迁移官方尚未覆盖的差异。
 
-[远程 BYOK 补丁](../patches/my_cloud_studio/remote-byok-1.148.0.diff)让远程编辑器中的 Copilot Agent Host 使用自定义模型。兼容的模型可在服务端直连，浏览器断开后配置保留在宿主内存中，宿主重启后需要重新同步。其他模型沿用浏览器桥接。独立远程 Agent Host 和云沙箱仍遵守官方限制。
+本定制版只在浏览器中使用，覆盖电脑浏览器、浏览器安装的 PWA 和手机浏览器。补丁取舍以 code-server 的 Web 行为为准，发布目标为 `server-web` 和手机版的 `bundle-mobile`，功能验收以相关浏览器入口为准。排查构建依赖时，区分上游全量安装需要的编译依赖与 Web 发布包的运行依赖。
 
-[Copilot 新会话目录补丁](../patches/my_cloud_studio/copilot-session-folder-1.148.0.diff)创建草稿时预选活动文件所在的工作区根目录。没有活动文件时，使用资源管理器选中的工作区内目录，支持子目录。没有可用的上下文目录时，沿用本窗口上次手选且仍在工作区列表中的目录，否则使用列表第一项。发送首条消息时按当时的活动文件确认目录，优先保留手动选择。会话启动后工作目录固定。
+VS Code 1.149.0 恢复 BYOK 会话时会等待前端上报所选模型。兼容的模型可在 code-server 的 Copilot Agent Host 直连，浏览器断开后配置保留在宿主内存中，宿主重启后需要重新同步。其他模型沿用浏览器桥接。独立远程 Agent Host 和云沙箱仍遵守官方限制。[远程 BYOK 补丁](../patches/my_cloud_studio/remote-byok-1.149.0.diff)
 
-普通聊天侧栏在发起会话切换时就保存旧会话的活动文件，也会在收起侧栏或工作区保存状态时保存。回到会话时，VS Code 按原路径打开文件。加载期间手动选择的编辑器优先，恢复成功或主动选过编辑器后才会更新当前会话的文件记录。开启 `--enable-remote-storage` 后，记录保存在 code-server 端，重启后也可以恢复。[聊天会话活动文件补丁](../patches/my_cloud_studio/copilot-session-editor-tabs-1.148.0.diff)
+VS Code 已支持手选会话目录和记住上次选择。定制版创建草稿时预选活动文件所在的工作区根目录。没有活动文件时，使用资源管理器选中的工作区内目录，支持子目录。没有可用的上下文目录时，沿用本窗口上次手选且仍在工作区列表中的目录，否则使用列表第一项。发送首条消息时按当时的活动文件确认目录，优先保留手动选择。会话启动后工作目录固定。[Copilot 新会话目录补丁](../patches/my_cloud_studio/copilot-session-folder-1.149.0.diff)
 
-桌面聊天侧栏中的 Copilot 会话在首发确认工作目录后，会从该目录创建一个专属终端。首发创建可以在后台完成，同一个项目里的不同会话各有自己的终端。切回会话时，工作台先等终端重连，再选中已有的终端并沿用 shell 当前的目录。终端关闭后，再次进入会话会从会话工作目录补建。切走会话或收起侧栏会取消本次进入触发的终端恢复和补建等待。终端面板收起时也会切换选中的标签。[聊天会话专属终端补丁](../patches/my_cloud_studio/copilot-session-terminal-1.148.0.diff)
+普通聊天侧栏在发起会话切换时就保存旧会话的活动文件，也会在收起侧栏或工作区保存状态时保存。回到会话时，VS Code 按原路径打开文件。加载期间手动选择的编辑器优先，恢复成功或主动选过编辑器后才会更新当前会话的文件记录。开启 `--enable-remote-storage` 后，记录保存在 code-server 端，重启后也可以恢复。[聊天会话活动文件补丁](../patches/my_cloud_studio/copilot-session-editor-tabs-1.149.0.diff)
 
-多根工作区的挂钩设置页会合并同一用户配置在各项目中的副本，每条挂钩单独列出。[用户挂钩去重补丁](../patches/my_cloud_studio/copilot-user-hook-dedup-1.148.0.diff)
+桌面聊天侧栏中的 Copilot 会话在首发确认工作目录后，会从该目录创建一个专属终端。首发创建可以在后台完成，同一个项目里的不同会话各有自己的终端。切回会话时，工作台先等终端重连，再选中已有的终端并沿用 shell 当前的目录。终端关闭后，再次进入会话会从会话工作目录补建。切走会话或收起侧栏会取消本次进入触发的终端恢复和补建等待。终端面板收起时也会切换选中的标签。[聊天会话专属终端补丁](../patches/my_cloud_studio/copilot-session-terminal-1.149.0.diff)
 
-聊天时间线展开后的历史列表支持鼠标滚轮和触控板双指上下滑动。[聊天时间线滚动补丁](../patches/my_cloud_studio/chat-timeline-scroll-1.148.0.diff)
+多根工作区的挂钩设置页会合并同一用户配置在各项目中的副本，每条挂钩单独列出。[用户挂钩去重补丁](../patches/my_cloud_studio/copilot-user-hook-dedup-1.149.0.diff)
 
-[Agents 手机版补丁](../patches/my_cloud_studio/agents-mobile-1.148.0.diff)在构建时设 `VSCODE_BUILD_WEB_MOBILE=true` 随包发布。手机打开原网址并登录后自动进入手机版，可以打开同一个 Agent Host 上的会话。新建会话时，点 `Select Repository` 并选中服务器上的项目文件夹，按钮会显示所选目录名。
+聊天时间线展开后的历史列表支持鼠标滚轮和触控板双指上下滑动。[聊天时间线滚动补丁](../patches/my_cloud_studio/chat-timeline-scroll-1.149.0.diff)
 
-[Agents 电脑版补丁](../patches/my_cloud_studio/agents-desktop-web-1.148.0.diff)随标准 `server-web` 构建发布。在电脑浏览器或 PWA 的普通工作台顶部点 `Open Agents`，从 Agents 顶部点 `Back to Editor` 回到原编辑器。第一次打开时加载 Agents，之后在同一页面内切换，保留编辑器和终端状态。可从已启动的 Copilot 会话菜单选 `Open in Agents`，在 Agents 中继续同一条对话。在 Agents 会话列表中选 `Open in` → `Editor Window`，可在原工作台打开所选的 Copilot 对话。`Automations` 使用服务器 Agent Host 的调度功能。
+Agents 手机版复用 VS Code 的 `bundle-mobile`，构建时设 `VSCODE_BUILD_WEB_MOBILE=true` 随包发布。手机打开原网址并登录后自动进入手机版，可以打开同一个 Agent Host 上的会话。新建会话时，点 `Select Repository` 并选中服务器上的项目文件夹，按钮会显示所选目录名。[Agents 手机版补丁](../patches/my_cloud_studio/agents-mobile-1.149.0.diff)
+
+VS Code 的桌面 Agents Web 入口用于 CDN 构建，定制版将桌面 Agents 随 `server-web` 构建发布。在电脑浏览器或 PWA 的普通工作台顶部点 `Open Agents`，从 Agents 顶部点 `Back to Editor` 回到原编辑器。第一次打开时加载 Agents，之后在同一页面内切换，保留编辑器和终端状态。可从已启动的 Copilot 会话菜单选 `Open in Agents`，在 Agents 中继续同一条对话。在 Agents 会话列表中选 `Open in` → `Editor Window`，可在原工作台打开所选的 Copilot 对话。`Automations` 使用服务器 Agent Host 的调度功能。[Agents 电脑版补丁](../patches/my_cloud_studio/agents-desktop-web-1.149.0.diff)
 
 启用 `--enable-remote-storage` 后，可以在同一实例的电脑版通过 `Manage Language Models` 配置 BYOK，并在手机版使用。选好项目后，点输入框旁的模型名称，在 `Configure Session` 的 `Model` 中选好首条消息使用的模型。
 
@@ -38,7 +40,7 @@ git submodule update --init
 quilt push -a
 ELECTRON_SKIP_BINARY_DOWNLOAD=1 PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 pnpm install --frozen-lockfile
 pnpm run build
-VERSION=4.148.0-byok VSCODE_TARGET=linux-x64 pnpm run build:vscode
+VERSION=4.149.0-byok VSCODE_TARGET=linux-x64 pnpm run build:vscode
 KEEP_MODULES=1 VSCODE_TARGET=linux-x64 pnpm run release
 ```
 

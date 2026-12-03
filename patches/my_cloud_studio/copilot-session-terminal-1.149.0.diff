@@ -1,6 +1,6 @@
 --- a/lib/vscode/src/vs/platform/agentHost/node/agentService.ts
 +++ b/lib/vscode/src/vs/platform/agentHost/node/agentService.ts
-@@ -11262,15 +11262,16 @@
+@@ -11547,15 +11547,16 @@
  		// the deferred `SessionAdded` notification atomically so subscribers
  		// see consistent state through both paths.
  		this._stateManager.markSessionPersisted(sessionKey, summary);
@@ -18,7 +18,7 @@
 +			this._stateManager.dispatchServerAction(sessionKey, { type: ActionType.SessionReady });
 +		}
  		this._publishWorkingDirectoryIdentities(sessionKey);
- 		const gitHubState = readSessionGitHubState(summary._meta, materializedWorkingDirectory);
+ 		const gitHubState = readSessionGitHubState(summary._meta, summary.workingDirectories?.[0]);
  		if (gitHubState) {
 --- a/lib/vscode/src/vs/platform/terminal/common/terminal.ts
 +++ b/lib/vscode/src/vs/platform/terminal/common/terminal.ts
@@ -58,7 +58,7 @@
  	forceShellIntegration?: boolean;
 --- a/lib/vscode/src/vs/platform/terminal/node/ptyService.ts
 +++ b/lib/vscode/src/vs/platform/terminal/node/ptyService.ts
-@@ -664,6 +664,7 @@
+@@ -677,6 +677,7 @@
  			fixedDimensions: persistentProcess.fixedDimensions,
  			environmentVariableCollections: persistentProcess.processLaunchOptions.options.environmentVariableCollections,
  			reconnectionProperties: persistentProcess.shellLaunchConfig.reconnectionProperties,
@@ -113,7 +113,7 @@
  import { IChatViewTitleActionContext } from '../../../common/actions/chatActions.js';
  import { IChatAgentService } from '../../../common/participants/chatAgents.js';
  import { ChatContextKeys } from '../../../common/actions/chatContextKeys.js';
-@@ -81,14 +86,14 @@
+@@ -81,7 +86,7 @@
  import { CHAT_WIDGET_VIEW_STATE_CACHE_LIMIT, ChatViewId, IChatWidgetService, IChatWidgetViewModelChangeEvent, IChatWidgetViewState, setModelPreservingInputTypedWhileLoading } from '../../chat.js';
  import { IChatViewHostNewChatOptions, IChatViewHostService, IChatViewHostShownSession, IChatViewNewChatTarget } from '../../chatViewHost.js';
  import { IActivityService, ProgressBadge } from '../../../../../services/activity/common/activity.js';
@@ -121,7 +121,8 @@
 +import { DeferredPromise, disposableTimeout, raceCancellation, RunOnceScheduler, SequencerByKey } from '../../../../../../base/common/async.js';
  import { AgentSessionsFilter, AgentSessionsGrouping } from '../../agentSessions/agentSessionsFilter.js';
  import { AgentSessionsWorktreeOpener } from '../../agentSessions/agentSessionsWorktreeOpener.js';
- import { IAgentSessionsService } from '../../agentSessions/agentSessionsService.js';
+ import { AgentSessionsListDelegate } from '../../agentSessions/agentSessionsViewer.js';
+@@ -89,7 +94,7 @@
  import { IAgentHostEnablementService } from '../../../../../../platform/agentHost/common/agentHostEnablementService.js';
  import { requiresCopilotAgentHost, IManagedSettingsService } from '../../../../../../platform/policy/common/copilotManagedSettings.js';
  import { IAccountPolicyGateService, whenAccountPolicySettled } from '../../../../../services/policies/common/accountPolicyService.js';
@@ -130,7 +131,7 @@
  import { IAgentHostUntitledProvisionalSessionService } from '../../agentSessions/agentHost/agentHostUntitledProvisionalSessionService.js';
  import { HoverPosition } from '../../../../../../base/browser/ui/hover/hoverWidget.js';
  import { IAgentSession } from '../../agentSessions/agentSessionsModel.js';
-@@ -244,6 +249,8 @@
+@@ -245,6 +250,8 @@
  		@IAgentHostUntitledProvisionalSessionService private readonly provisionalSessionService: IAgentHostUntitledProvisionalSessionService,
  		@IEditorGroupsService private readonly editorGroupsService: IEditorGroupsService,
  		@ITextEditorService private readonly textEditorService: ITextEditorService,
@@ -139,7 +140,7 @@
  	) {
  		super(options, keybindingService2, contextMenuService, configurationService, contextKeyService, viewDescriptorService, instantiationService, openerService, themeService, hoverService);
  		this.element.classList.add('chat-viewpane-container');
-@@ -1369,6 +1376,7 @@
+@@ -1417,6 +1424,7 @@
  	private registerControlsListeners(chatWidget: ChatWidget, welcomeController: ChatViewWelcomeController): void {
  		if (!this.workbenchEnvironmentService.isSessionsWindow) {
  			this.registerSessionActiveFile(chatWidget);
@@ -147,7 +148,7 @@
  		}
  
  		// Sessions control visibility is impacted by multiple things:
-@@ -1839,6 +1847,129 @@
+@@ -1889,6 +1897,129 @@
  		updateSession(chatWidget.viewModel?.sessionResource);
  	}
  
@@ -279,7 +280,7 @@
  		if (token.isCancellationRequested || this._store.isDisposed) {
 --- a/lib/vscode/src/vs/workbench/contrib/terminal/browser/remoteTerminalBackend.ts
 +++ b/lib/vscode/src/vs/workbench/contrib/terminal/browser/remoteTerminalBackend.ts
-@@ -193,6 +193,7 @@
+@@ -194,6 +194,7 @@
  			env: shellLaunchConfig.env,
  			useShellEnvironment: shellLaunchConfig.useShellEnvironment,
  			reconnectionProperties: shellLaunchConfig.reconnectionProperties,
@@ -304,9 +305,9 @@
 -	createTerminal(options?: ICreateTerminalOptions): Promise<ITerminalInstance>;
 +	createTerminal(options?: ICreateTerminalOptions, token?: CancellationToken): Promise<ITerminalInstance>;
  
- 	/**
- 	 * Creates and focuses a terminal.
-@@ -732,6 +733,7 @@
+ 	/** Overrides the cwd used by explicit local user terminals created in the main window panel. */
+ 	setPanelDefaultCwd(cwd: Promise<URI> | undefined): void;
+@@ -736,6 +737,7 @@
  	readonly isFeatureTerminal?: boolean;
  	readonly hideFromUser?: boolean;
  	readonly reconnectionProperties?: IReconnectionProperties;
@@ -326,7 +327,7 @@
  	}
 --- a/lib/vscode/src/vs/workbench/contrib/terminal/browser/terminalInstance.ts
 +++ b/lib/vscode/src/vs/workbench/contrib/terminal/browser/terminalInstance.ts
-@@ -453,6 +453,10 @@
+@@ -454,6 +454,10 @@
  			this._shellLaunchConfig.tabActions = this._shellLaunchConfig.attachPersistentProcess.tabActions;
  		}
  
@@ -343,13 +344,13 @@
  
  import * as domStylesheets from '../../../../base/browser/domStylesheets.js';
  import * as cssValue from '../../../../base/browser/cssValue.js';
--import { DeferredPromise, timeout, type MaybePromise } from '../../../../base/common/async.js';
-+import { DeferredPromise, raceCancellationError, timeout, type MaybePromise } from '../../../../base/common/async.js';
+-import { DeferredPromise, disposableTimeout, timeout, type MaybePromise } from '../../../../base/common/async.js';
++import { DeferredPromise, disposableTimeout, raceCancellationError, timeout, type MaybePromise } from '../../../../base/common/async.js';
 +import { CancellationToken } from '../../../../base/common/cancellation.js';
  import { debounce, memoize } from '../../../../base/common/decorators.js';
  import { DynamicListEventMultiplexer, Emitter, Event, IDynamicListEventMultiplexer } from '../../../../base/common/event.js';
  import { Disposable, DisposableMap, DisposableStore, toDisposable } from '../../../../base/common/lifecycle.js';
-@@ -972,7 +973,9 @@
+@@ -982,7 +983,9 @@
  		return this;
  	}
  
@@ -360,7 +361,7 @@
  		// Await the initialization of available profiles as long as this is not a pty terminal or a
  		// local terminal in a remote workspace as profile won't be used in those cases and these
  		// terminals need to be launched before remote connections are established.
-@@ -983,7 +986,8 @@
+@@ -993,7 +996,8 @@
  				if (this._connectionState === TerminalConnectionState.Connecting) {
  					mark(`code/terminal/willGetProfiles`);
  				}
@@ -370,7 +371,7 @@
  				if (this._connectionState === TerminalConnectionState.Connecting) {
  					mark(`code/terminal/didGetProfiles`);
  				}
-@@ -1004,8 +1008,10 @@
+@@ -1014,8 +1018,10 @@
  		}
  		const shellLaunchConfig = config && hasKey(config, { extensionIdentifier: true }) ? {} : this._terminalInstanceService.convertProfileToShellLaunchConfig(config || {});
  
@@ -383,7 +384,7 @@
  
  		const splitActiveTerminal = typeof options?.location === 'object' && hasKey(options.location, { splitActiveTerminal: true })
  			? options.location.splitActiveTerminal
-@@ -1024,6 +1030,7 @@
+@@ -1034,6 +1040,7 @@
  			} else {
  				location = typeof options?.location === 'object' && hasKey(options.location, { viewColumn: true }) ? options.location : resolvedLocation;
  			}
@@ -391,7 +392,7 @@
  			await this.createContributedTerminalProfile(contributedProfile.extensionIdentifier, contributedProfile.id, {
  				icon: contributedProfile.icon,
  				color: contributedProfile.color,
-@@ -1050,6 +1057,7 @@
+@@ -1060,6 +1067,7 @@
  			}
  			const instanceHost = resolvedLocation === TerminalLocation.Editor ? this._terminalEditorService : this._terminalGroupService;
  			for (const fallbackProfile of this._terminalProfileService.contributedProfiles) {
@@ -399,7 +400,7 @@
  				const instanceCount = instanceHost.instances.length;
  				await this.createContributedTerminalProfile(fallbackProfile.extensionIdentifier, fallbackProfile.id, {
  					icon: fallbackProfile.icon,
-@@ -1073,6 +1081,7 @@
+@@ -1083,6 +1091,7 @@
  		const location = await this.resolveLocation(options?.location) || this._terminalConfigurationService.defaultLocation;
  
  		if (shellLaunchConfig.hideFromUser) {
@@ -407,7 +408,7 @@
  			const instance = this._terminalInstanceService.createInstance(shellLaunchConfig, location);
  			this._backgroundedTerminalInstances.push({ instance, terminalLocationOptions: options?.location });
  			this._backgroundedTerminalDisposables.set(instance.instanceId, instance.onDisposed(instance => this._onBackgroundTerminalDisposed(instance)));
-@@ -1081,6 +1090,8 @@
+@@ -1091,6 +1100,8 @@
  		}
  
  		const parent = await this._getSplitParent(options?.location);
