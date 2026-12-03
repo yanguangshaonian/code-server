@@ -22,6 +22,8 @@ access it in the browser.
 
 多根工作区的挂钩设置页会合并同一用户配置在各项目中的副本，每条挂钩单独列出。[用户挂钩去重补丁](../patches/my_cloud_studio/copilot-user-hook-dedup-1.148.0.diff)
 
+聊天时间线展开后的历史列表支持鼠标滚轮和触控板双指上下滑动。[聊天时间线滚动补丁](../patches/my_cloud_studio/chat-timeline-scroll-1.148.0.diff)
+
 [Agents 手机版补丁](../patches/my_cloud_studio/agents-mobile-1.148.0.diff)在构建时设 `VSCODE_BUILD_WEB_MOBILE=true` 随包发布。手机打开原网址并登录后自动进入手机版，可以打开同一个 Agent Host 上的会话。新建会话时，点 `Select Repository` 并选中服务器上的项目文件夹，按钮会显示所选目录名。
 
 [Agents 电脑版补丁](../patches/my_cloud_studio/agents-desktop-web-1.148.0.diff)随标准 `server-web` 构建发布。在电脑浏览器或 PWA 的普通工作台顶部点 `Open Agents`，从 Agents 顶部点 `Back to Editor` 回到原编辑器。第一次打开时加载 Agents，之后在同一页面内切换，保留编辑器和终端状态。可从已启动的 Copilot 会话菜单选 `Open in Agents`，在 Agents 中继续同一条对话。在 Agents 会话列表中选 `Open in` → `Editor Window`，可在原工作台打开所选的 Copilot 对话。`Automations` 使用服务器 Agent Host 的调度功能。
