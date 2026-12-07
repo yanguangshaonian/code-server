@@ -32,6 +32,10 @@ VS Code 已支持手选会话目录和记住上次选择。定制版创建草稿
 
 聊天时间线展开后的历史列表支持鼠标滚轮和触控板双指上下滑动。[聊天时间线滚动补丁](../patches/my_cloud_studio/chat-timeline-scroll-1.149.0.diff)
 
+Web 普通工作台和 Agents 通过远程 Agent Host 打开聊天时自动使用 VS Code 原生历史分页，首屏请求最近 10 轮已完成的对话，每页目标大小约 4 MiB。向上滚动或搜索历史时按需加载更早的对话，断线恢复沿用原生分页恢复机制。单轮超出目标大小时仍可能返回更大的页面。[聊天历史分页补丁](../patches/my_cloud_studio/chat-history-pagination-1.149.0.diff)
+
+当聊天停留在底部或没有可见视图时，已加载历史超过 10 轮且约一分钟没有新历史变化，浏览器会尝试刷新到最近一页。达到 30 轮时会提前尝试。翻看旧消息、查找、生成回复、等待已排队的请求或处理检查点和未审阅编辑时会暂缓回收。每次回收会重新请求最近一页并换用新的分页游标，完整记录仍保存在服务端，旧消息可以再次上翻加载。[聊天历史回收补丁](../patches/my_cloud_studio/chat-history-window-1.149.0.diff)
+
 聊天模型选择器在空间足够时为列表保留至少 10 行高度。窗口空间不足时缩小弹窗，列表仍可滚动。[模型选择器高度补丁](../patches/my_cloud_studio/chat-model-picker-height-1.149.0.diff)
 
 Agents 手机版复用 VS Code 的 `bundle-mobile`，构建时设 `VSCODE_BUILD_WEB_MOBILE=true` 随包发布。手机打开原网址并登录后自动进入手机版，可以打开同一个 Agent Host 上的会话。新建会话时，点 `Select Repository` 并选中服务器上的项目文件夹，按钮会显示所选目录名。[Agents 手机版补丁](../patches/my_cloud_studio/agents-mobile-1.149.0.diff)
