@@ -9,7 +9,7 @@
  import { CancellationTokenSource } from '../../../base/common/cancellation.js';
  import { Codicon } from '../../../base/common/codicons.js';
  import { onUnexpectedError } from '../../../base/common/errors.js';
-@@ -19,26 +19,43 @@
+@@ -19,26 +19,39 @@
  import { ILayoutService } from '../../../platform/layout/browser/layoutService.js';
  import { INotificationService } from '../../../platform/notification/common/notification.js';
  import { IProgressService, ProgressLocation } from '../../../platform/progress/common/progress.js';
@@ -18,18 +18,14 @@
  import { ChatViewId, IChatWidgetService } from '../../../workbench/contrib/chat/browser/chat.js';
  import { ChatContextKeys } from '../../../workbench/contrib/chat/common/actions/chatContextKeys.js';
  import { isChatViewTitleActionContext } from '../../../workbench/contrib/chat/common/actions/chatActions.js';
-+import { IChatService } from '../../../workbench/contrib/chat/common/chatService/chatService.js';
  import { OPEN_AGENTS_WINDOW_COMMAND_ID } from '../../../workbench/contrib/chat/common/constants.js';
-+import { ChatEditingSessionState, ModifiedFileEntryState } from '../../../workbench/contrib/chat/common/editing/chatEditingService.js';
  import { isUntitledChatSession } from '../../../workbench/contrib/chat/common/model/chatUri.js';
  import { SessionType } from '../../../workbench/contrib/chat/common/chatSessionsService.js';
  import { waitForSession, SESSION_OPEN_WAIT_TIMEOUT } from '../../../workbench/contrib/sessions/browser/sessionOpen.js';
  import { ISessionsProvidersService } from '../../../workbench/contrib/sessions/browser/sessionsProvidersService.js';
  import { ISessionsService } from '../../../workbench/contrib/sessions/browser/sessionsService.js';
  import { ISessionsManagementService } from '../../../workbench/contrib/sessions/common/sessionsManagement.js';
-+import { ITerminalService } from '../../../workbench/contrib/terminal/browser/terminal.js';
  import { IChat } from '../../../workbench/services/sessions/common/session.js';
-+import { IWorkingCopyService } from '../../../workbench/services/workingCopy/common/workingCopyService.js';
  
  const sessionHashKey = 'agents-session';
  const agentsFrameId = 'code-server-embedded-agents';
@@ -38,7 +34,7 @@
 +const prepareAgentsUnloadEvent = 'code-server-prepare-agents-unload';
  const agentsStartupTimeoutMs = 30_000;
 +const agentsHiddenTimeoutMs = 2 * 60 * 60 * 1000;
-+const agentsUnloadRetryMs = 60 * 1000;
++const agentsSaveTimeoutMs = 5_000;
  
 -let agentsFrame: Promise<HTMLIFrameElement | undefined> | undefined;
 +interface IEmbeddedAgentsFrame {
@@ -47,14 +43,14 @@
 +}
 +
 +interface IPrepareAgentsUnload {
-+	ready?: Promise<boolean>;
++	ready?: Promise<void>;
 +}
 +
 +let agentsFrame: Promise<IEmbeddedAgentsFrame | undefined> | undefined;
  
  function isSavedCopilotSession(resource: URI | undefined): resource is URI {
  	return resource?.scheme === SessionType.AgentHostCopilot && !isUntitledChatSession(resource);
-@@ -68,7 +85,7 @@
+@@ -68,7 +81,7 @@
  	return frame?.id === agentsFrameId ? frame : undefined;
  }
  
@@ -63,7 +59,7 @@
  	const chatWidgetService = accessor.get(IChatWidgetService);
  	const notificationService = accessor.get(INotificationService);
  	const progressService = accessor.get(IProgressService);
-@@ -76,13 +93,45 @@
+@@ -76,13 +89,45 @@
  	url.searchParams.set('view', 'agents');
  	url.hash = '';
  
@@ -89,15 +85,15 @@
 +			if (!request.ready) {
 +				throw new Error('The embedded Agents workbench did not respond to the unload request.');
 +			}
++			await raceTimeout(request.ready, agentsSaveTimeoutMs, () => {
++				onUnexpectedError(new Error('Timed out saving the embedded Agents workbench state.'));
++			});
++		} finally {
 +			// 保存期间可能已重新打开, 或进入了新一轮隐藏.
-+			if (await request.ready && generation === hideGeneration && frame.isConnected) {
++			if (generation === hideGeneration && frame.isConnected) {
 +				unload.dispose();
 +				frame.remove();
 +				agentsFrame = undefined;
-+			}
-+		} finally {
-+			if (generation === hideGeneration && frame.isConnected) {
-+				unload.schedule(agentsUnloadRetryMs);
 +			}
 +		}
 +	}
@@ -111,7 +107,7 @@
  		layoutService.mainContainer.inert = false;
  		layoutService.focus();
  		if ('detail' in event && URI.isUri(event.detail)) {
-@@ -96,21 +145,24 @@
+@@ -96,21 +141,24 @@
  	mainWindow.document.body.appendChild(frame);
  	return progressService.withProgress({ location: ProgressLocation.Window, title: localize('codeServer.loadingAgents', "Loading Agents…") }, async () => {
  		if (!await raceTimeout(ready, agentsStartupTimeoutMs, () => ready.cancel())) {
@@ -139,15 +135,11 @@
  	if (session) {
  		const frameLocation = frame.contentWindow.location;
  		const url = new URL(frameLocation.href);
-@@ -219,13 +271,35 @@
+@@ -219,13 +267,21 @@
  		@ISessionsProvidersService private readonly sessionsProvidersService: ISessionsProvidersService,
  		@ISessionsService private readonly sessionsService: ISessionsService,
  		@INotificationService private readonly notificationService: INotificationService,
 +		@IStorageService storageService: IStorageService,
-+		@IChatService chatService: IChatService,
-+		@IChatWidgetService chatWidgetService: IChatWidgetService,
-+		@IWorkingCopyService workingCopyService: IWorkingCopyService,
-+		@ITerminalService terminalService: ITerminalService,
  	) {
  		super();
  		const reveal = () => this.revealSession().catch(onUnexpectedError);
@@ -157,19 +149,9 @@
 -		getEmbeddedAgentsFrame()?.dispatchEvent(new Event(agentsReadyEvent));
 +		const frame = getEmbeddedAgentsFrame();
 +		if (frame) {
-+			const canUnload = () => !this.pending && !workingCopyService.hasDirty
-+				&& !terminalService.instances.some(instance => instance.hasChildProcesses)
-+				&& !chatWidgetService.getAllWidgets().some(widget => widget.getInput().length > 0 || widget.attachmentModel.attachments.length > 0)
-+				&& [...chatService.chatModels.get()].every(model => {
-+					const editing = model.editingSession;
-+					return !model.hasActiveRequest.get() && model.getPendingRequests().length === 0
-+						&& (!editing || (editing.state.get() !== ChatEditingSessionState.StreamingEdits && !editing.canRedo.get()
-+							&& !('hasPendingCheckpointNavigation' in editing && editing.hasPendingCheckpointNavigation === true)
-+							&& !editing.entries.get().some(entry => entry.state.get() === ModifiedFileEntryState.Modified)));
-+				});
 +			this._register(addDisposableListener(frame, prepareAgentsUnloadEvent, (event: Event) => {
 +				const { detail } = event as CustomEvent<IPrepareAgentsUnload>;
-+				detail.ready = canUnload() ? storageService.flush(WillSaveStateReason.SHUTDOWN).then(canUnload) : Promise.resolve(false);
++				detail.ready = storageService.flush(WillSaveStateReason.SHUTDOWN);
 +			}));
 +			frame.dispatchEvent(new Event(agentsReadyEvent));
 +		}

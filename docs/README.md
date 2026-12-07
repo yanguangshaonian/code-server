@@ -78,7 +78,7 @@ Agents 手机版复用 VS Code 的 `bundle-mobile`，构建时设 `VSCODE_BUILD_
 
 VS Code 的桌面 Agents Web 入口用于 CDN 构建，定制版将桌面 Agents 随 `server-web` 构建发布。在电脑浏览器或 PWA 的普通工作台顶部点 `Open Agents`，从 Agents 顶部点 `Back to Editor` 回到原编辑器。第一次打开时加载 Agents，之后在同一页面内切换，保留编辑器和终端状态。可从已启动的 Copilot 会话菜单选 `Open in Agents`，在 Agents 中继续同一条对话。在 Agents 会话列表中选 `Open in` → `Editor Window`，可在原工作台打开所选的 Copilot 对话。`Automations` 使用服务器 Agent Host 的调度功能。[Agents 电脑版补丁](../patches/my_cloud_studio/agents-desktop-web-1.149.0.diff)
 
-切回普通工作台后，桌面 Agents 连续隐藏两小时会保存视图状态并移除浏览器里的 Agents iframe，下一次打开时重新加载。已保存的会话和聊天历史仍由 Agent Host 管理。提前打开会取消计时。Agents 内有正在运行的对话或终端子进程、未发送的输入、未审阅的编辑或未保存的文件时，到期后每分钟重试。[Agents 清退补丁](../patches/my_cloud_studio/agents-idle-unload-1.149.0.diff)
+切回普通工作台后，桌面 Agents 连续隐藏两小时就会移除浏览器里的 Agents iframe，下一次打开时重新加载。卸载前最多等待五秒保存视图状态，提前打开会取消本次卸载。已保存的会话和聊天历史仍由 Agent Host 管理，未持久化的草稿或界面状态可能丢失。[Agents 清退补丁](../patches/my_cloud_studio/agents-idle-unload-1.149.0.diff)
 
 在桌面 Agents 的用户设置 JSON 中填写 `"sessions.showTitleBar": false` 并刷新页面，可隐藏整条顶栏。改回 `true` 或删除该设置后刷新可恢复。隐藏顶栏后，可从命令面板运行 `Back to Editor`。[Agents 顶栏补丁](../patches/my_cloud_studio/agents-titlebar-visibility-1.149.0.diff)
 
