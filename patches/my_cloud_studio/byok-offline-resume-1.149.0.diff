@@ -1,0 +1,582 @@
+--- a/lib/vscode/src/vs/platform/agentHost/common/agentHostByokLm.ts
++++ b/lib/vscode/src/vs/platform/agentHost/common/agentHostByokLm.ts
+@@ -3,10 +3,17 @@
+  *  Licensed under the MIT License. See License.txt in the project root for license information.
+  *--------------------------------------------------------------------------------------------*/
+ 
++import { encodeBase64, VSBuffer } from '../../../base/common/buffer.js';
+ import { CancellationToken } from '../../../base/common/cancellation.js';
+ import { Event } from '../../../base/common/event.js';
+ import { createDecorator } from '../../instantiation/common/instantiation.js';
+ 
++export const ServerByokConfigEnvVar = 'CODE_SERVER_BYOK_CONFIG';
++
++export function getDirectByokProviderName(vendor: string, identifier: string): string {
++	return `vscode-byok-${vendor}-${encodeBase64(VSBuffer.fromString(identifier), false, true)}`;
++}
++
+ /**
+  * Serializable bridge contract between the node agent host (where the
+  * {@link IByokLmProxyService} OpenAI-compatible proxy runs) and the renderer
+--- a/lib/vscode/src/vs/platform/agentHost/common/state/protocol/channels-root/state.ts
++++ b/lib/vscode/src/vs/platform/agentHost/common/state/protocol/channels-root/state.ts
+@@ -102,6 +102,8 @@
+  * @category Root State
+  */
+ export interface AgentCapabilities {
++	/** The agent uses only server-configured models and can expose history with no GitHub account or models. */
++	serverManagedByok?: boolean;
+ 	/**
+ 	 * The agent can host more than one concurrent chat per session. When absent,
+ 	 * clients MUST NOT call `createChat` to open chats beyond the default one the
+--- a/lib/vscode/src/vs/platform/agentHost/node/agentHostMain.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/agentHostMain.ts
+@@ -34,6 +34,8 @@
+ import { CodexSdkPackage } from './codex/codexSdk.js';
+ import { createCodexProviderConfiguration } from './codex/codexProviderConfiguration.js';
+ import { ByokLmBridgeRegistry } from './byokLmBridgeRegistry.js';
++import { ServerByokConfigEnvVar } from '../common/agentHostByokLm.js';
++import { readServerByokModels } from './serverByokModels.js';
+ import { AgentHostClientCommandsRegistry } from './agentHostClientCommandsRegistry.js';
+ import { AGENT_HOST_CLIENT_COMMANDS_CHANNEL, createAgentHostClientCommandsConnection } from '../common/agentHostClientCommandsChannel.js';
+ import { IAgentHostProxyResolver } from './agentHostProxyResolver.js';
+@@ -184,7 +186,8 @@
+ 	let proxyResolver!: IAgentHostProxyResolver;
+ 	const hostLaunchKind = readAgentHostLaunchKind(process.env[AgentHostLaunchKindEnvVar]);
+ 	try {
+-		byokLmBridgeRegistry = new ByokLmBridgeRegistry();
++		const byokConfig = process.env[ServerByokConfigEnvVar];
++		byokLmBridgeRegistry = new ByokLmBridgeRegistry(byokConfig ? await readServerByokModels(byokConfig) : undefined);
+ 		runtime = await createAgentHostRuntime({
+ 			environmentService,
+ 			productService,
+--- a/lib/vscode/src/vs/platform/agentHost/node/byokLmBridgeRegistry.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/byokLmBridgeRegistry.ts
+@@ -36,6 +36,7 @@
+  */
+ export interface IByokLmBridgeRegistry {
+ 	readonly _serviceBrand: undefined;
++	readonly serverOnly?: boolean;
+ 
+ 	/** Register a renderer connection. Disposing the result removes it. */
+ 	register(clientId: string, connection: IByokLmBridgeConnection): IDisposable;
+@@ -93,6 +94,12 @@
+ 	private readonly _changeListeners = new Set<() => void>();
+ 	private _directModels: readonly IByokLmModelInfo[] = [];
+ 
++	constructor(private readonly _serverModels?: readonly IByokLmModelInfo[]) { }
++
++	get serverOnly(): boolean {
++		return this._serverModels !== undefined;
++	}
++
+ 	onDidChangeModels(listener: () => void): IDisposable {
+ 		this._changeListeners.add(listener);
+ 		return toDisposable(() => {
+@@ -109,6 +116,9 @@
+ 	}
+ 
+ 	register(clientId: string, connection: IByokLmBridgeConnection): IDisposable {
++		if (this.serverOnly) {
++			return toDisposable(() => { });
++		}
+ 		// Replace any prior entry for the same client id (e.g. a reconnect).
+ 		this._entries.get(clientId)?.store.dispose();
+ 
+@@ -142,6 +152,9 @@
+ 	}
+ 
+ 	getModels(): readonly IByokLmModelInfo[] {
++		if (this._serverModels) {
++			return this._serverModels;
++		}
+ 		const bridged = this._servingEntry()?.models ?? [];
+ 		return [...this._directModels, ...bridged.filter(model => !model.directProvider)];
+ 	}
+--- a/lib/vscode/src/vs/platform/agentHost/node/copilot/copilotAgent.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/copilot/copilotAgent.ts
+@@ -1840,6 +1840,9 @@
+ 			this._logService.info('[Copilot] BYOK bridge changed; refreshing models');
+ 			this._refreshByokModels(true);
+ 		}));
++		if (this._byokBridgeRegistry.serverOnly) {
++			this._refreshByokModels(true);
++		}
+ 		// The BYOK proxy keeps runs going with a capped tool list; tell the user
+ 		// in the affected session's active turn.
+ 		this._register(byokLmProxyService.onDidCapTools(e => {
+@@ -2035,6 +2038,9 @@
+ 
+ 	/** The credentials a session launched for a chat signs in with: the Microsoft account when one is selected and the chat has no scoped GitHub credential. */
+ 	private _getSessionCredentials(chat?: URI): Pick<CopilotSessionLaunchPlan, 'githubCredentials' | 'accountContext'> {
++		if (this._byokBridgeRegistry.serverOnly) {
++			return { githubCredentials: CopilotGitHubSessionCredentials.fromClientAuthentication(undefined) };
++		}
+ 		const scoped = chat && this._scopedClients.get(chat.toString());
+ 		if (scoped?.credentials.usesScopedCredential) {
+ 			return { githubCredentials: scoped.credentials };
+@@ -2853,6 +2859,7 @@
+ 			displayName: 'Copilot',
+ 			description: localize('copilotAgent.description', "Copilot SDK agent running in the local agent host process"),
+ 			capabilities: {
++				...(this._byokBridgeRegistry.serverOnly ? { serverManagedByok: true } : {}),
+ 				multipleChats: { fork: true, sideChat: true },
+ 				multipleWorkingDirectories: { immutablePrimary: true },
+ 			},
+@@ -2860,6 +2867,9 @@
+ 	}
+ 
+ 	getProtectedResources(reader?: IReader): ProtectedResourceMetadata[] {
++		if (this._byokBridgeRegistry.serverOnly) {
++			return [];
++		}
+ 		const copilotResource = this._gitHubEndpointService.getCopilotResource();
+ 		return [
+ 			// Keep the legacy GitHub requirement until the account-choice gate is retired; default-on cleanup is separate.
+@@ -4927,6 +4937,10 @@
+ 			return;
+ 		}
+ 
++		if (this._byokBridgeRegistry.serverOnly) {
++			this._publishModelCatalogStatus('ready');
++			return;
++		}
+ 		const tokenAtRefreshStart = this._githubCredentials.token;
+ 		const accountContext = this._accountService.state.get();
+ 		const unlistedStatus = getUnlistedAccountCatalogStatus(accountContext);
+@@ -5022,6 +5036,10 @@
+ 	 * allocated each call so the observable always notifies its consumers.
+ 	 */
+ 	private _publishModels(): void {
++		if (this._byokBridgeRegistry.serverOnly) {
++			this._models.set(this._byokModels.map(model => this._withModelConfigAliases(model)), undefined);
++			return;
++		}
+ 		const fusion = this._isFusionEnabled();
+ 		const capiModels = this._presentModels(this._capiModels, this._autoTierMetadata, this._managedModelPolicy);
+ 		// CAPI's tiers decide whether this account can run HydraFusion: a HydraFusion tier it can run is also published as
+@@ -5138,13 +5156,13 @@
+ 		this._lastByokModelsEnabledConfig = rootConfigValue;
+ 		const { enabled, trace } = resolveByokLmEnablement(rootConfigValue);
+ 		this._logService.trace(`[Copilot] BYOK model publication ${trace}`);
+-		if (!enabled) {
++		if (!enabled && !this._byokBridgeRegistry.serverOnly) {
+ 			this._byokModels = [];
+ 			this._publishModels();
+ 			return;
+ 		}
+ 		this._byokModels = this._byokBridgeRegistry.getModels().map((m): IAgentModelInfo => {
+-			const byokMeta = createAgentModelByokMeta(m.modelIdentifier);
++			const byokMeta = this._byokBridgeRegistry.serverOnly ? undefined : createAgentModelByokMeta(m.modelIdentifier);
+ 			const thinkingLevel = this._createThinkingLevelConfigSchemaProperty(m.supportedReasoningEfforts, m.defaultReasoningEffort, m.id);
+ 			return {
+ 				provider: this.id,
+@@ -9880,7 +9898,7 @@
+ 		// Session hydration can request history before the returning client republishes its customizations.
+ 		// Keep released canvas continuity cold until that publication can resume the runtime with its providers.
+ 		const releasedCanvasContinuity = !context.target && context.sdkSessionId ? this._releasedCanvasContinuity(context) : undefined;
+-		if (!context.target && context.sdkSessionId && (context.credentials || releasedCanvasContinuity || this._readOnlyChatInputErrors.get(context.chatKey)?.errorType === 'sessionAdoptionPending')) {
++		if (!context.target && context.sdkSessionId && (this._byokBridgeRegistry.serverOnly || context.credentials || releasedCanvasContinuity || this._readOnlyChatInputErrors.get(context.chatKey)?.errorType === 'sessionAdoptionPending')) {
+ 			return (await this._readPersistedChatHistory(context, context.sdkSessionId)).turns;
+ 		}
+ 		const entry = await this._queueChat(context.lifetimeId, context.sequencerKey, 'getChatMessages', async () => {
+@@ -10011,7 +10029,7 @@
+ 			return [];
+ 		}
+ 		const parentContext = this._resolveChatContext(spawnedFrom.chat, { sessionSettings: undefined, launchWorkingDirectories: undefined, workspaceless: false, owner, resource: parentStorage, credentials });
+-		if (!parentContext.target && parentContext.sdkSessionId && (parentContext.credentials || this._readOnlyChatInputErrors.get(parentContext.chatKey)?.errorType === 'sessionAdoptionPending')) {
++		if (!parentContext.target && parentContext.sdkSessionId && (this._byokBridgeRegistry.serverOnly || parentContext.credentials || this._readOnlyChatInputErrors.get(parentContext.chatKey)?.errorType === 'sessionAdoptionPending')) {
+ 			const history = await this._readPersistedChatHistory(parentContext, parentContext.sdkSessionId);
+ 			return history.subagentTurnsByToolCallId.get(spawnedFrom.toolCallId) ?? [];
+ 		}
+@@ -10328,7 +10346,7 @@
+ 	}
+ 
+ 	/** Resolves the live session for an addressed chat from exact recorded backings. */
+-	private async _ensureResolvedChatSession(context: IResolvedCopilotChatContext, workingDirectories?: readonly URI[], stageRecorder?: IAgentProviderSendStageRecorder, token = CancellationToken.None, operationContext?: URI | IAgentChatContext): Promise<CopilotAgentSession | undefined> {
++	private async _ensureResolvedChatSession(context: IResolvedCopilotChatContext, workingDirectories?: readonly URI[], stageRecorder?: IAgentProviderSendStageRecorder, token = CancellationToken.None, operationContext?: URI | IAgentChatContext, resumeModel?: ModelSelection): Promise<CopilotAgentSession | undefined> {
+ 		if (token.isCancellationRequested) {
+ 			throw new CancellationError();
+ 		}
+@@ -10346,7 +10364,7 @@
+ 			return this._materializeProvisional(context, workingDirectories, stageRecorder, { token, operationContext });
+ 		}
+ 		if (context.sdkSessionId !== undefined && context.sdkSessionId === context.sessionBackedId) {
+-			return context.target ? this._withRecordedScratchFolder(context.target, context.ownerSessionId) : this._resumeSession(context.sdkSessionId, context.chat, context.workspaceless, workingDirectories, stageRecorder, token, context.surface);
++			return context.target ? this._withRecordedScratchFolder(context.target, context.ownerSessionId) : this._resumeSession(context.sdkSessionId, context.chat, context.workspaceless, workingDirectories, stageRecorder, token, context.surface, resumeModel);
+ 		}
+ 		if (context.sdkSessionId) {
+ 			const lifetime = this._getOrCreateSessionLifetime(context.sdkSessionId);
+@@ -10359,7 +10377,7 @@
+ 				if (target) {
+ 					return this._withRecordedScratchFolder(target, context.ownerSessionId);
+ 				}
+-				return this._resolveOrResumeChatSession(context, workingDirectories, stageRecorder, token);
++				return this._resolveOrResumeChatSession(context, workingDirectories, stageRecorder, token, resumeModel);
+ 			} finally {
+ 				lease.dispose();
+ 			}
+@@ -10822,7 +10840,7 @@
+ 	}
+ 
+ 	/** Returns the live session for an exact chat, resuming it if necessary. */
+-	private async _resolveOrResumeChatSession(context: IResolvedCopilotChatContext, workingDirectories?: readonly URI[], stageRecorder?: IAgentProviderSendStageRecorder, token = CancellationToken.None): Promise<CopilotAgentSession | undefined> {
++	private async _resolveOrResumeChatSession(context: IResolvedCopilotChatContext, workingDirectories?: readonly URI[], stageRecorder?: IAgentProviderSendStageRecorder, token = CancellationToken.None, resumeModel?: ModelSelection): Promise<CopilotAgentSession | undefined> {
+ 		const { ownerSession, ownerSessionId, chat, chatKey } = context;
+ 		this._throwIfWorkingDirectoryMutationBlocksChat(ownerSession, chat);
+ 		const existing = this._findChatByUri(chat);
+@@ -10842,7 +10860,7 @@
+ 			const releasedContinuity = canvasHandoff ? undefined : this._claimReleasedCanvasContinuity(chat, context.sdkSessionId, context.ownerSession);
+ 			let replacement: CopilotAgentSession | undefined;
+ 			try {
+-				replacement = await this._retryRestoreAfterClientReplacement(acquireClient => this._resumeChatSessionOnce(context, acquireClient, workingDirectories, stageRecorder, token), chat);
++				replacement = await this._retryRestoreAfterClientReplacement(acquireClient => this._resumeChatSessionOnce(context, acquireClient, workingDirectories, stageRecorder, token, resumeModel), chat);
+ 				return replacement;
+ 			} finally {
+ 				if (canvasHandoff) {
+@@ -10855,7 +10873,7 @@
+ 		});
+ 	}
+ 
+-	private async _resumeChatSessionOnce(context: IResolvedCopilotChatContext, acquireClient: () => Promise<CopilotClient>, workingDirectories?: readonly URI[], stageRecorder?: IAgentProviderSendStageRecorder, token = CancellationToken.None): Promise<CopilotAgentSession | undefined> {
++	private async _resumeChatSessionOnce(context: IResolvedCopilotChatContext, acquireClient: () => Promise<CopilotClient>, workingDirectories?: readonly URI[], stageRecorder?: IAgentProviderSendStageRecorder, token = CancellationToken.None, resumeModel?: ModelSelection): Promise<CopilotAgentSession | undefined> {
+ 		const { ownerSession, ownerSessionId, chat, chatKey } = context;
+ 		let agentSession: CopilotAgentSession | undefined;
+ 		let anchor: IReference<CustomizationAnchor> | undefined;
+@@ -10931,6 +10949,7 @@
+ 				extensionSdkPath: this._extensionSdkPathByClient.get(client),
+ 				sessionId: info.sdkSessionId,
+ 				workingDirectory,
++				resumeModel,
+ 				additionalDirectories,
+ 				resolvedAgentName: resolvedAgent?.name,
+ 				snapshot,
+@@ -11058,6 +11077,12 @@
+ 	}
+ 
+ 	private async _validateModelSelection(model: ModelSelection, credentials?: IAgentHostCredentialSource): Promise<void> {
++		if (this._byokBridgeRegistry.serverOnly) {
++			if (!this._byokModels.some(candidate => candidate.id === model.id)) {
++				throw new Error(localize('copilotAgent.selectServerByokModel', "Select a configured BYOK model to continue this chat."));
++			}
++			return;
++		}
+ 		if (credentials) {
+ 			const catalog = this._getScopedModelCatalog(credentials);
+ 			const models = catalog?.models ?? [];
+@@ -11106,7 +11131,8 @@
+ 			} else {
+ 				await this._applyChatCredentialBoundary(current, this._captureChatCredential(current));
+ 				current = this._resolveChatContext(chat, operationContext);
+-				const entry = current.target ?? await this._ensureResolvedChatSession(current, undefined, undefined, token);
++				const resumeModel = this._byokBridgeRegistry.serverOnly ? model : undefined;
++				const entry = current.target ?? await this._ensureResolvedChatSession(current, undefined, undefined, token, undefined, resumeModel);
+ 				const previousModelId = this._chatBackings.get(current.chatKey)?.model?.id;
+ 				if (entry) {
+ 					await this._applyModelSelection(current, entry, model, token);
+@@ -11841,7 +11867,7 @@
+ 		}
+ 	}
+ 
+-	protected _resumeSession(sessionId: string, chatChannelUri: URI, workspaceless: boolean | undefined, workingDirectories?: readonly URI[], stageRecorder?: IAgentProviderSendStageRecorder, token = CancellationToken.None, surface?: CopilotChatSurface): Promise<CopilotAgentSession> {
++	protected _resumeSession(sessionId: string, chatChannelUri: URI, workspaceless: boolean | undefined, workingDirectories?: readonly URI[], stageRecorder?: IAgentProviderSendStageRecorder, token = CancellationToken.None, surface?: CopilotChatSurface, resumeModel?: ModelSelection): Promise<CopilotAgentSession> {
+ 		const current = this._chatBackings.get(chatChannelUri.toString());
+ 		this._chatBackings.set(chatChannelUri.toString(), { ...current, sdkSessionId: sessionId });
+ 		const lifetime = this._getOrCreateSessionLifetime(sessionId);
+@@ -11854,18 +11880,18 @@
+ 				throw new CancellationError();
+ 			}
+ 			try {
+-				return await this._doResumeSession(sessionId, chatChannelUri, workspaceless, workingDirectories, stageRecorder, token, surface);
++				return await this._doResumeSession(sessionId, chatChannelUri, workspaceless, workingDirectories, stageRecorder, token, surface, resumeModel);
+ 			} finally {
+ 				lease.dispose();
+ 			}
+ 		});
+ 	}
+ 
+-	private _doResumeSession(sessionId: string, chatChannelUri: URI, workspaceless: boolean | undefined, workingDirectories?: readonly URI[], stageRecorder?: IAgentProviderSendStageRecorder, token = CancellationToken.None, surface?: CopilotChatSurface): Promise<CopilotAgentSession> {
++	private _doResumeSession(sessionId: string, chatChannelUri: URI, workspaceless: boolean | undefined, workingDirectories?: readonly URI[], stageRecorder?: IAgentProviderSendStageRecorder, token = CancellationToken.None, surface?: CopilotChatSurface, resumeModel?: ModelSelection): Promise<CopilotAgentSession> {
+ 		const canvasHandoff = this._canvasHandoffs.get(chatChannelUri);
+ 		const releasedContinuity = canvasHandoff ? undefined : this._claimReleasedCanvasContinuity(chatChannelUri, sessionId);
+ 		let replacement: CopilotAgentSession | undefined;
+-		return this._retryRestoreAfterClientReplacement(acquireClient => this._resumeSessionOnce(sessionId, chatChannelUri, workspaceless, acquireClient, workingDirectories, stageRecorder, token, surface), chatChannelUri).then(session => {
++		return this._retryRestoreAfterClientReplacement(acquireClient => this._resumeSessionOnce(sessionId, chatChannelUri, workspaceless, acquireClient, workingDirectories, stageRecorder, token, surface, resumeModel), chatChannelUri).then(session => {
+ 			replacement = session;
+ 			return session;
+ 		}).finally(() => {
+@@ -11877,7 +11903,7 @@
+ 		});
+ 	}
+ 
+-	private async _resumeSessionOnce(sessionId: string, chatChannelUri: URI, workspaceless: boolean | undefined, acquireClient: () => Promise<CopilotClient>, workingDirectories?: readonly URI[], stageRecorder?: IAgentProviderSendStageRecorder, token = CancellationToken.None, surface?: CopilotChatSurface): Promise<CopilotAgentSession> {
++	private async _resumeSessionOnce(sessionId: string, chatChannelUri: URI, workspaceless: boolean | undefined, acquireClient: () => Promise<CopilotClient>, workingDirectories?: readonly URI[], stageRecorder?: IAgentProviderSendStageRecorder, token = CancellationToken.None, surface?: CopilotChatSurface, resumeModel?: ModelSelection): Promise<CopilotAgentSession> {
+ 		this._logService.info(`[Copilot:${sessionId}] _resumeSession called — session not in memory, resuming...`);
+ 		// The chat stores in this session's database; its owner is the one the host recorded (a legacy resume no host context recorded is owned by that session).
+ 		const sessionUri = AgentSession.uri(this.id, sessionId);
+@@ -11947,6 +11973,7 @@
+ 				extensionSdkPath: this._extensionSdkPathByClient.get(client),
+ 				sessionId,
+ 				workingDirectory: resolvedWorkingDirectory,
++				resumeModel,
+ 				additionalDirectories,
+ 				resolvedAgentName,
+ 				snapshot,
+--- a/lib/vscode/src/vs/platform/agentHost/node/copilot/copilotSessionLauncher.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/copilot/copilotSessionLauncher.ts
+@@ -548,6 +548,7 @@
+ export interface ICopilotResumeSessionLaunchPlan extends ICopilotSessionLaunchBase {
+ 	readonly kind: 'resume';
+ 	readonly workingDirectory: URI;
++	readonly resumeModel?: ModelSelection;
+ 	/**
+ 	 * Whether the resumed session keeps the permission mode the runtime restored, because the host takes its
+ 	 * approvals from the runtime: an imported chat another client drove.
+@@ -1291,6 +1292,15 @@
+ 	}
+ 
+ 	async launch(plan: CopilotSessionLaunchPlan, runtime: ICopilotSessionRuntime): Promise<CopilotSessionWrapper> {
++		if (this._byokLmBridgeRegistry.serverOnly) {
++			const models = this._byokLmBridgeRegistry.getModels();
++			const model = plan.kind === 'resume' ? plan.resumeModel ?? plan.fallback.model
++				: plan.model ?? (models[0] && { id: getByokLmAgentModelId(models[0]) });
++			if (!model || !models.some(candidate => getByokLmAgentModelId(candidate) === model.id)) {
++				throw new Error(localize('copilotSessionLauncher.selectServerByokModel', "Select a configured BYOK model to continue this chat."));
++			}
++			plan = plan.kind === 'resume' ? { ...plan, resumeModel: model, fallback: { ...plan.fallback, model } } : { ...plan, model };
++		}
+ 		if (plan.workspace?.kind === 'virtual' && !plan.virtualSessionFs) {
+ 			throw new Error('Virtual Copilot sessions require an editor-backed filesystem provider');
+ 		}
+@@ -1561,7 +1571,7 @@
+ 		const rootConfigValue = this._configurationService.getRootValue(platformRootSchema, AgentHostByokModelsEnabledConfigKey);
+ 		const { enabled, trace } = resolveByokLmEnablement(rootConfigValue);
+ 		this._logService.trace(`[Copilot:${sessionId}] BYOK session configuration ${trace}`);
+-		if (!enabled) {
++		if (!enabled && !this._byokLmBridgeRegistry.serverOnly) {
+ 			return Promise.resolve({});
+ 		}
+ 		return synthesizeByokSessionConfig(sessionId, this._byokLmBridgeRegistry, () => {
+@@ -1579,6 +1589,9 @@
+ 	 * renderer does not report in time is left out, and the runtime then reports it as no longer registered.
+ 	 */
+ 	private async _resolveLaunchByokSessionConfig(plan: CopilotSessionLaunchPlan, token: CancellationToken): Promise<ICopilotByokSessionConfig> {
++		if (this._byokLmBridgeRegistry.serverOnly) {
++			return this.resolveByokSessionConfig(plan.sessionId);
++		}
+ 		const modelId = plan.kind === 'resume' ? plan.fallback.model?.id : undefined;
+ 		const awaitsModel = modelId !== undefined && isByokLmAgentModelId(modelId) && !isLocalModelSelectionId(modelId)
+ 			&& resolveByokLmEnablement(this._configurationService.getRootValue(platformRootSchema, AgentHostByokModelsEnabledConfigKey)).enabled;
+@@ -1717,7 +1730,7 @@
+ 			this._logService.info(`[Copilot:${plan.sessionId}] Wired ${externalByok.models.length} BYOK model(s) across ${externalByok.providers?.length ?? 0} provider(s)`);
+ 		}
+ 		// On-device direct-selection rows are added outside the BYOK gate.
+-		const localModelConfig = plan.localModelProvider?.contributeSessionConfig();
++		const localModelConfig = this._byokLmBridgeRegistry.serverOnly ? undefined : plan.localModelProvider?.contributeSessionConfig();
+ 		if (localModelConfig?.models.length) {
+ 			this._logService.info(`[Copilot:${plan.sessionId}] Wired ${localModelConfig.models.length} on-device model row(s)`);
+ 		}
+@@ -1901,6 +1914,7 @@
+ 		const virtualSessionFs = plan.virtualSessionFs;
+ 		const config: ICopilotSessionConfig = {
+ 			clientName: AGENT_HOST_COPILOT_CLIENT_NAME,
++			...(plan.kind === 'resume' && plan.resumeModel ? { model: plan.resumeModel.id } : {}),
+ 			// TODO: Remove on the next Copilot SDK bump. The bundled runtime runs an uncached Team-repository git probe on every session create (~90 ms in non-git folders); this is fixed upstream.
+ 			lifecycleDiagnostics: { persist: false },
+ 			inference: {
+@@ -1945,7 +1959,7 @@
+ 				...toSdkCapiSessionOptions(resumeAutoTier ?? undefined),
+ 				mcp: { disableFormDeferral: true },
+ 				...plan.githubCredentials.sdkSessionOptions,
+-				fetchManagedSettings: true,
++				fetchManagedSettings: !this._byokLmBridgeRegistry.serverOnly,
+ 			},
+ 			enableConfigDiscovery: plan.workspace?.kind !== 'virtual',
+ 			extensions: { enabled: canvasRuntimeEnabled, ...(canvasRuntimeEnabled ? { sdkPath: plan.extensionSdkPath } : {}) },
+--- a/lib/vscode/src/vs/platform/agentHost/node/nodeAgentHostStarter.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/nodeAgentHostStarter.ts
+@@ -21,6 +21,7 @@
+ import { AgentHostAhpJsonlLoggingEnvVar } from '../common/ahpJsonlLogger.js';
+ import { AgentHostAhpJsonlLoggingSettingId, AgentHostClaudeAgentEnabledSettingId, AgentHostCodexAgentBinaryArgsSettingId, AgentHostCodexAgentEnabledSettingId, AgentHostCodexAgentSdkRootSettingId, AgentHostCodexAgentCodexHomeSettingId, AgentHostIpcChannels, AgentHostOTelCaptureContentSettingId, AgentHostOTelCaptureIdentitySettingId, AgentHostOTelDbSpanExporterEnabledSettingId, AgentHostOTelEnabledSettingId, AgentHostOTelExporterTypeSettingId, AgentHostOTelOtlpEndpointSettingId, AgentHostOTelOutfileSettingId, buildAgentHostOTelEnv, buildAgentSdkEnv, IAgentHostManagementService, readAgentHostOTelPolicySettings } from '../common/agentService.js';
+ import { ChatProvidersSettingId } from '../common/agentHostChatProviders.js';
++import { ServerByokConfigEnvVar } from '../common/agentHostByokLm.js';
+ 
+ /**
+  * Options for configuring the agent host WebSocket server in the child process.
+@@ -98,6 +99,7 @@
+ 			VSCODE_ESM_ENTRYPOINT: 'vs/platform/agentHost/node/agentHostMain',
+ 			VSCODE_PIPE_LOGGING: 'true',
+ 			VSCODE_VERBOSE_LOGGING: 'true',
++			[ServerByokConfigEnvVar]: process.env[ServerByokConfigEnvVar],
+ 			[AgentHostLaunchKindEnvVar]: AgentHostLaunchKind.VSCodeCLI,
+ 			[AgentHostAhpJsonlLoggingEnvVar]: String(this._configurationService.getValue<boolean>(AgentHostAhpJsonlLoggingSettingId)),
+ 		};
+--- /dev/null
++++ b/lib/vscode/src/vs/platform/agentHost/node/serverByokModels.ts
+@@ -0,0 +1,81 @@
++import { readFile } from 'fs/promises';
++import { isAbsolute } from 'path';
++import { parse, type ParseError } from '../../../base/common/json.js';
++import { getDirectByokProviderName, type IByokLmModelInfo } from '../common/agentHostByokLm.js';
++
++function asRecord(value: unknown): Record<string, unknown> | undefined {
++	return typeof value === 'object' && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
++}
++
++/** The operator's file uses explicit Custom Endpoint groups and model rows. */
++export async function readServerByokModels(configPath: string): Promise<readonly IByokLmModelInfo[]> {
++	if (!isAbsolute(configPath)) {
++		throw new Error('CODE_SERVER_BYOK_CONFIG must be an absolute path.');
++	}
++	const errors: ParseError[] = [];
++	const groups: unknown = parse(await readFile(configPath, 'utf8'), errors, { allowTrailingComma: true });
++	if (errors.length || !Array.isArray(groups)) {
++		throw new Error('CODE_SERVER_BYOK_CONFIG must contain a JSON array of Custom Endpoint groups.');
++	}
++	const models = new Map<string, IByokLmModelInfo>();
++	for (const [groupIndex, value] of groups.entries()) {
++		const group = asRecord(value);
++		if (group?.vendor !== 'customendpoint' || typeof group.name !== 'string' || !group.name || !Array.isArray(group.models)) {
++			throw new Error(`Invalid Custom Endpoint group at index ${groupIndex} in CODE_SERVER_BYOK_CONFIG.`);
++		}
++		const apiKey = group.apiKey;
++		if (apiKey !== undefined && (typeof apiKey !== 'string' || apiKey.includes('${'))) {
++			throw new Error(`Group ${groupIndex} needs a server-side API key. VS Code input variables are unavailable in CODE_SERVER_BYOK_CONFIG.`);
++		}
++		for (const [modelIndex, value] of group.models.entries()) {
++			const model = asRecord(value);
++			const apiType = model?.apiType ?? group.apiType;
++			const url = model?.url ?? group.url;
++			if (typeof model?.id !== 'string' || !model.id || typeof url !== 'string'
++				|| (apiType !== undefined && apiType !== 'responses' && apiType !== 'chat-completions' && apiType !== 'messages')) {
++				throw new Error(`Invalid model at group ${groupIndex}, index ${modelIndex} in CODE_SERVER_BYOK_CONFIG.`);
++			}
++			const endpoint = URL.canParse(url) ? new URL(url) : undefined;
++			if (!endpoint || !['http:', 'https:'].includes(endpoint.protocol) || endpoint.username || endpoint.password || endpoint.search || endpoint.hash) {
++				throw new Error(`Invalid URL at group ${groupIndex}, model ${modelIndex} in CODE_SERVER_BYOK_CONFIG.`);
++			}
++			const modelIdentifier = `${group.vendor}/${group.name}/${model.id}`;
++			const name = getDirectByokProviderName(group.vendor, modelIdentifier);
++			const pathname = endpoint.pathname.replace(/\/$/, '');
++			const endpointSuffix = /\/(?:chat\/completions|responses|messages)$/.exec(pathname)?.[0];
++			const suffix = apiType === 'chat-completions' ? '/chat/completions' : apiType ? `/${apiType}` : endpointSuffix ?? '/chat/completions';
++			if ((endpointSuffix && endpointSuffix !== suffix) || models.has(modelIdentifier)) {
++				throw new Error(`Conflicting endpoint or duplicate ID at group ${groupIndex}, model ${modelIndex} in CODE_SERVER_BYOK_CONFIG.`);
++			}
++			const basePath = endpointSuffix ? pathname.slice(0, -endpointSuffix.length) : /\/v\d+$/.test(pathname) ? pathname : `${pathname}/v1`;
++			const anthropic = suffix === '/messages';
++			const supportedReasoningEfforts = Array.isArray(model.supportsReasoningEffort)
++				? model.supportsReasoningEffort.filter((effort): effort is string => typeof effort === 'string')
++				: undefined;
++			models.set(modelIdentifier, {
++				vendor: group.vendor,
++				id: model.id,
++				modelIdentifier,
++				name: typeof model.name === 'string' ? model.name : model.id,
++				maxContextWindowTokens: typeof model.contextWindow === 'number' ? model.contextWindow : undefined,
++				maxPromptTokens: typeof model.maxInputTokens === 'number' ? model.maxInputTokens : undefined,
++				maxOutputTokens: typeof model.maxOutputTokens === 'number' ? model.maxOutputTokens : undefined,
++				supportsVision: model.vision === true,
++				supportedReasoningEfforts,
++				directProvider: {
++					name,
++					type: anthropic ? 'anthropic' : 'openai',
++					...(anthropic ? {} : { wireApi: suffix === '/responses' ? 'responses' : 'completions' }),
++					baseUrl: `${endpoint.origin}${basePath}`,
++					apiKey,
++					modelId: model.id,
++				},
++			});
++		}
++	}
++	return [...models.values()];
++}
++/*---------------------------------------------------------------------------------------------
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
+--- a/lib/vscode/src/vs/server/node/serverServices.ts
++++ b/lib/vscode/src/vs/server/node/serverServices.ts
+@@ -83,6 +83,7 @@
+ import { RemoteUserDataProfilesServiceChannel } from '../../platform/userDataProfile/common/userDataProfileIpc.js';
+ import { NodePtyHostStarter } from '../../platform/terminal/node/nodePtyHostStarter.js';
+ import { NodeAgentHostStarter } from '../../platform/agentHost/node/nodeAgentHostStarter.js';
++import { ServerByokConfigEnvVar } from '../../platform/agentHost/common/agentHostByokLm.js';
+ import { readLocalAgentHostEndpoint } from '../../platform/agentHost/node/localAgentHostMetadata.js';
+ import { formatAgentHostUrlHost } from '../../platform/agentHost/node/sshRemoteAgentHostHelpers.js';
+ import '../../platform/agentHost/common/agentHostStarter.config.contribution.js';
+@@ -339,7 +340,7 @@
+ 		}
+ 	} else {
+ 		try {
+-			const registryUserDataPath = getUserDataPath({ _: [] }, productService.nameShort);
++			const registryUserDataPath = process.env[ServerByokConfigEnvVar] ? undefined : getUserDataPath({ _: [] }, productService.nameShort);
+ 			const host = '127.0.0.1';
+ 			const connectionToken = generateUuid();
+ 			let ownPort: Promise<string> | undefined;
+@@ -357,7 +358,7 @@
+ 			const agentHostBridge = disposables.add(new AgentHostChannel<RemoteAgentConnectionContext>(
+ 				socketServer,
+ 				async (options, ctx) => {
+-					const sharedEndpoint = await readLocalAgentHostEndpoint(registryUserDataPath, productService.quality, options?.preferredAgentLocation, logService).catch(error => {
++					const sharedEndpoint = registryUserDataPath && await readLocalAgentHostEndpoint(registryUserDataPath, productService.quality, options?.preferredAgentLocation, logService).catch(error => {
+ 						logService.warn('[AgentHostChannel] Failed to read the agent host endpoint registry; starting our own agent host', error);
+ 						return undefined;
+ 					});
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostByokLmHandler.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostByokLmHandler.ts
+@@ -6,10 +6,11 @@
+ import { CancellationToken } from '../../../../../../base/common/cancellation.js';
+ import { Emitter, Event } from '../../../../../../base/common/event.js';
+ import { Disposable } from '../../../../../../base/common/lifecycle.js';
+-import { decodeBase64, encodeBase64, VSBuffer } from '../../../../../../base/common/buffer.js';
++import { decodeBase64, VSBuffer } from '../../../../../../base/common/buffer.js';
+ import {
+ 	ByokLmImageMimeType,
+ 	getByokLmAgentModelId,
++	getDirectByokProviderName,
+ 	IAgentHostByokLmHandler,
+ 	IByokLmChatRequest,
+ 	IByokLmChatResult,
+@@ -47,7 +48,7 @@
+ }
+ 
+ function toDirectProvider(vendor: string, identifier: string, modelId: string, configuration: Record<string, unknown>): IByokLmDirectProviderConfig | undefined {
+-	const name = `vscode-byok-${vendor}-${encodeBase64(VSBuffer.fromString(identifier), false, true)}`;
++	const name = getDirectByokProviderName(vendor, identifier);
+ 	const apiKey = typeof configuration.apiKey === 'string' ? configuration.apiKey : undefined;
+ 	if (name.length > 16 * 1024 || configuration.zeroDataRetentionEnabled === true
+ 		|| Object.keys(asRecord(configuration.requestHeaders) ?? {}).length || Object.keys(asRecord(configuration.modelOptions) ?? {}).length) {
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSignedOutModelsNotification.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSignedOutModelsNotification.ts
+@@ -220,7 +220,7 @@
+ 		const rootState = this._agentHostService.rootState.value;
+ 		const hasCopilotHarness = !!rootState
+ 			&& !(rootState instanceof Error)
+-			&& rootState.agents.some(agent => agent.provider === COPILOT_AGENT_HOST_PROVIDER_ID);
++			&& rootState.agents.some(agent => agent.provider === COPILOT_AGENT_HOST_PROVIDER_ID && !agent.capabilities?.serverManagedByok);
+ 		const hasModels = this._chatEntitlementService.clientByokEnabled
+ 			&& hasVisibleByokModelsTargetingSessionType(this._languageModelsService, SessionType.AgentHostCopilot);
+ 		// A result computed for another account or resource is unknown until the current lookup finishes.
+--- a/lib/vscode/src/vs/workbench/contrib/sessions/providers/agentHost/browser/baseAgentHostSessionsProvider.ts
++++ b/lib/vscode/src/vs/workbench/contrib/sessions/providers/agentHost/browser/baseAgentHostSessionsProvider.ts
+@@ -830,7 +830,7 @@
+  * GitHub until it does.
+  */
+ export function resolveAgentAuthRequirement(agent: AgentInfo): SessionTypeAuthRequirement {
+-	if (!agent.protectedResources || protectedResourcesRequireGitHubCopilotSignIn(agent.protectedResources)) {
++	if (!agent.capabilities?.serverManagedByok && (!agent.protectedResources || protectedResourcesRequireGitHubCopilotSignIn(agent.protectedResources))) {
+ 		return SessionTypeAuthRequirement.GitHub;
+ 	}
+ 	return agent.models.length > 0 ? SessionTypeAuthRequirement.None : SessionTypeAuthRequirement.Unusable;
+@@ -5655,8 +5655,8 @@
+ 				// Isolation is host-owned; the workspace schema determines the available choices.
+ 				supportsWorktreeConfiguration: true,
+ 				authRequirement: resolveAgentAuthRequirement(agent),
+-				initializationOnSelection: setupAgents.has(agent.provider) ? {
+-					canInitializeWithoutGitHub: agent.provider === CODEX_AGENT_PROVIDER_ID && canInitializeCodexAccount,
++				initializationOnSelection: setupAgents.has(agent.provider) || agent.capabilities?.serverManagedByok ? {
++					canInitializeWithoutGitHub: agent.capabilities?.serverManagedByok === true || (agent.provider === CODEX_AGENT_PROVIDER_ID && canInitializeCodexAccount),
+ 				} : undefined,
+ 				// The chat session contribution and language models for an agent-host
+ 				// agent are registered under its resource scheme (`agent-host-<provider>`),

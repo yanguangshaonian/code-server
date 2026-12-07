@@ -20,6 +20,36 @@ access it in the browser.
 
 VS Code 1.149.0 恢复 BYOK 会话时会等待前端上报所选模型。兼容的模型可在 code-server 的 Copilot Agent Host 直连，浏览器断开后配置保留在宿主内存中，宿主重启后需要重新同步。其他模型沿用浏览器桥接。独立远程 Agent Host 和云沙箱仍遵守官方限制。[远程 BYOK 补丁](../patches/my_cloud_studio/remote-byok-1.149.0.diff)
 
+### 离线 BYOK
+
+在 code-server 服务的环境变量中设 `CODE_SERVER_BYOK_CONFIG=/绝对路径/byok.json`。Copilot Agent Host 启动时读取该文件，只提供其中的模型。只要服务器能访问配置的推理端点，就可以在 GitHub 不可达、未登录 GitHub 的情况下打开聊天和发送消息。修改文件后重启 code-server。
+
+文件沿用 `chatLanguageModels.json` 中 `customendpoint` 组的 `vendor`、`name` 和 `models` 结构。迁移时保留原来的组名和模型 `id`，以便匹配历史会话。直连支持 `responses`、`chat-completions` 和 `messages`。服务器配置使用组级 `apiKey`，不解析 VS Code 的 `${input:…}` 凭据引用。将文件放在项目外，由运行 code-server 的账户读取，建议权限为 `0600`。
+
+```json
+[
+  {
+    "vendor": "customendpoint",
+    "name": "newapi",
+    "apiKey": "YOUR_API_KEY",
+    "models": [
+      {
+        "id": "my-model",
+        "name": "My model",
+        "url": "https://models.example.org/v1/responses",
+        "apiType": "responses",
+        "maxInputTokens": 64000,
+        "maxOutputTokens": 8192
+      }
+    ]
+  }
+]
+```
+
+移除模型后，原聊天仍可打开历史。选择仍在清单里的模型后可在同一条对话继续发送。清单为空时只能查看已有历史。[离线 BYOK 补丁](../patches/my_cloud_studio/byok-offline-resume-1.149.0.diff)
+
+### 工作台定制
+
 VS Code 已支持手选会话目录和记住上次选择。定制版创建草稿时预选活动文件所在的工作区根目录。没有活动文件时，使用资源管理器选中的工作区内目录，支持子目录。没有可用的上下文目录时，沿用本窗口上次手选且仍在工作区列表中的目录，否则使用列表第一项。发送首条消息时按当时的活动文件确认目录，优先保留手动选择。会话启动后主工作目录固定。[Copilot 新会话目录补丁](../patches/my_cloud_studio/copilot-session-folder-1.149.0.diff)
 
 编辑器和 Agents 中的新 Copilot 会话默认使用一个项目目录。需要跨项目时，可在 Agents 新建聊天中通过 `Add Context` → `Folder...` 添加服务器上的目录。Agents 的工作区分组按项目根目录归并两个入口创建的 Copilot 会话，包含旧编辑器会话及同一项目的 worktree。Files 默认打开当前聊天的实际主工作目录，多根会话的其余目录可手动展开。
