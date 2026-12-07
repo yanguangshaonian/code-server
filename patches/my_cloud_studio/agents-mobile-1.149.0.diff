@@ -1,0 +1,1783 @@
+--- a/lib/vscode/build/next/mobilePolicy.json
++++ b/lib/vscode/build/next/mobilePolicy.json
+@@ -103,6 +103,7 @@
+ 		"src/vs/sessions/contrib/providers/agentHost/browser/agentHostSessionConfigPicker.contribution.ts",
+ 		"src/vs/sessions/contrib/providers/agentHost/browser/agentHostSettings.contribution.ts",
+ 		"src/vs/sessions/contrib/providers/agentHost/browser/agentSessionSettings.contribution.ts",
++		"src/vs/sessions/contrib/providers/agentHost/browser/codeServerAgentHost.contribution.ts",
+ 		"src/vs/sessions/contrib/providers/agentHost/browser/mobile/mobileChatInputConfigPicker.contribution.ts",
+ 		"src/vs/sessions/contrib/providers/agentHost/browser/openSubagentChat.contribution.ts",
+ 		"src/vs/sessions/contrib/providers/copilotChatSessions/browser/copilotChatSessions.contribution.ts",
+@@ -132,6 +133,7 @@
+ 		"src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/codexContinuation.contribution.ts",
+ 		"src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/computerUseSetup.contribution.ts",
+ 		"src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/localModel.contribution.ts",
++		"src/vs/workbench/contrib/sessions/providers/remoteAgentHost/browser/devContainerAgentHostService.contribution.ts",
+ 		"src/vs/workbench/contrib/chat/browser/agentSessions/agentSessions.contribution.ts",
+ 		"src/vs/workbench/contrib/chat/browser/agentSessions/experiments/agentSessionsExperiments.contribution.ts",
+ 		"src/vs/workbench/contrib/chat/browser/aiCustomization/aiCustomizationManagement.contribution.ts",
+--- a/lib/vscode/src/vs/code/browser/workbench/workbench.html
++++ b/lib/vscode/src/vs/code/browser/workbench/workbench.html
+@@ -20,6 +20,7 @@
+ 		<!-- Workbench Configuration -->
+ 		<meta id="vscode-workbench-web-configuration" data-settings="{{WORKBENCH_WEB_CONFIGURATION}}">
+ 		<meta id="vscode-workbench-web-base-url" data-settings="{{WORKBENCH_WEB_BASE_URL}}">
++		<meta id="vscode-workbench-mobile" data-available="{{WORKBENCH_MOBILE_AVAILABLE}}" data-nls="{{WORKBENCH_NLS_URL}}">
+ 
+ 		<!-- Workbench Auth Session -->
+ 		<meta id="vscode-workbench-auth-session" data-settings="{{WORKBENCH_AUTH_SESSION}}">
+@@ -28,7 +29,7 @@
+ 		<link rel="icon" href="{{BASE}}/_static/src/browser/media/favicon-dark-support.svg" />
+ 		<link rel="alternate icon" href="{{BASE}}/_static/src/browser/media/favicon.ico" type="image/x-icon" />
+ 		<link rel="manifest" href="{{VS_BASE}}/manifest.json" crossorigin="use-credentials" />
+-		<link rel="stylesheet" href="{{WORKBENCH_WEB_BASE_URL}}/out/vs/code/browser/workbench/workbench.css">
++		<link id="vscode-workbench-stylesheet" rel="stylesheet">
+ 
+ 		<!-- Startup fallback: shown only if the scripts below never run, e.g. because a proxy,
+ 			extension or content filter blocked or rewrote them. Styles are inlined and hardcoded
+@@ -86,17 +87,32 @@
+ 		</div>
+ 	</body>
+ 
+-	<!-- Startup (do not modify order of script tags!) -->
+-	<script nonce="{{WORKBENCH_SCRIPT_NONCE}}">
++	<script type="module" nonce="{{WORKBENCH_SCRIPT_NONCE}}">
+ 		const baseUrl = new URL(document.getElementById('vscode-workbench-web-base-url').getAttribute('data-settings'), window.location).toString();
+-		globalThis._VSCODE_FILE_ROOT = baseUrl + '/out/';
+-	</script>
+-	<script nonce="{{WORKBENCH_SCRIPT_NONCE}}">
++		const mobile = document.getElementById('vscode-workbench-mobile');
++		const userAgent = navigator.userAgent;
++		const isPhone = navigator.userAgentData?.mobile || /iPhone|iPod|Android.*Mobile/i.test(userAgent)
++			|| (navigator.maxTouchPoints > 0 && matchMedia('(max-width: 640px) and (pointer: coarse)').matches);
++		const useMobile = mobile.dataset.available === 'true' && isPhone;
++		const output = baseUrl + (useMobile ? '/out-mobile/out/' : '/out/');
++		const entrypoint = useMobile ? 'vs/sessions/agents.web.mobile.main.internal' : 'vs/code/browser/workbench/workbench';
++
++		// Workers, styles, and localization must resolve against the same bundle.
++		globalThis._VSCODE_FILE_ROOT = output;
++		document.getElementById('vscode-workbench-stylesheet').href = `${output}${entrypoint}.css`;
++		await import(`${output}nls.messages.js`);
++		if (!useMobile && mobile.dataset.nls) {
++			try {
++				await import(new URL(mobile.dataset.nls, window.location).href);
++			} catch (error) {
++				console.warn('Failed to load the configured language pack. Using built-in messages.', error);
++			}
++		}
++
+ 		performance.mark('code/willLoadWorkbenchMain');
++		const workbench = await import(`${output}${entrypoint}.js`);
++		if (useMobile) {
++			workbench.startCodeServerWorkbench();
++		}
+ 	</script>
+-	<!-- always ensure built in english NLS messages -->
+-	<script type="module" src="{{WORKBENCH_NLS_FALLBACK_URL}}"></script>
+-	<!-- attempt to load NLS messages in case non-english -->
+-	<script type="module" src="{{WORKBENCH_NLS_URL}}"></script>
+-	<script type="module" src="{{WORKBENCH_WEB_BASE_URL}}/out/vs/code/browser/workbench/workbench.js"></script>
+ </html>
+--- a/lib/vscode/src/vs/code/browser/workbench/workbench.ts
++++ b/lib/vscode/src/vs/code/browser/workbench/workbench.ts
+@@ -3,660 +3,7 @@
+  *  Licensed under the MIT License. See License.txt in the project root for license information.
+  *--------------------------------------------------------------------------------------------*/
+ 
+-import { isStandalone } from '../../../base/browser/browser.js';
+-import { addDisposableListener } from '../../../base/browser/dom.js';
+-import { mainWindow } from '../../../base/browser/window.js';
+-import { VSBuffer, decodeBase64, encodeBase64 } from '../../../base/common/buffer.js';
+-import { Emitter } from '../../../base/common/event.js';
+-import { Disposable, IDisposable } from '../../../base/common/lifecycle.js';
+-import { parse } from '../../../base/common/marshalling.js';
+-import { Schemas } from '../../../base/common/network.js';
+-import { posix } from '../../../base/common/path.js';
+-import { isEqual } from '../../../base/common/resources.js';
+-import { ltrim } from '../../../base/common/strings.js';
+-import { URI, UriComponents } from '../../../base/common/uri.js';
+-import product from '../../../platform/product/common/product.js';
+-import { ISecretStorageProvider } from '../../../platform/secrets/common/secrets.js';
+-import { isFolderToOpen, isWorkspaceToOpen } from '../../../platform/window/common/window.js';
+-import type { IWorkbenchConstructionOptions, IWorkspace, IWorkspaceProvider } from '../../../workbench/browser/web.api.js';
+-import { AuthenticationSessionInfo } from '../../../workbench/services/authentication/browser/authenticationService.js';
+-import { extractLocalHostUriMetaDataForPortMapping, TunnelOptions, TunnelCreationOptions } from '../../../platform/tunnel/common/tunnel.js';
+-import type { IURLCallbackProvider } from '../../../workbench/services/url/browser/urlService.js';
+ import { create } from '../../../workbench/workbench.web.main.internal.js';
++import { startWebWorkbench } from './workbenchOptions.js';
+ 
+-interface ISecretStorageCrypto {
+-	seal(data: string): Promise<string>;
+-	unseal(data: string): Promise<string>;
+-}
+-
+-class TransparentCrypto implements ISecretStorageCrypto {
+-
+-	async seal(data: string): Promise<string> {
+-		return data;
+-	}
+-
+-	async unseal(data: string): Promise<string> {
+-		return data;
+-	}
+-}
+-
+-const enum AESConstants {
+-	ALGORITHM = 'AES-GCM',
+-	KEY_LENGTH = 256,
+-	IV_LENGTH = 12,
+-}
+-
+-class NetworkError extends Error {
+-
+-	constructor(inner: Error) {
+-		super(inner.message);
+-		this.name = inner.name;
+-		this.stack = inner.stack;
+-	}
+-}
+-
+-class ServerKeyedAESCrypto implements ISecretStorageCrypto {
+-
+-	private serverKey: Uint8Array | undefined;
+-
+-	/**
+-	 * Gets whether the algorithm is supported; requires a secure context
+-	 */
+-	static supported() {
+-		return !!crypto.subtle;
+-	}
+-
+-	constructor(private readonly authEndpoint: string) { }
+-
+-	async seal(data: string): Promise<string> {
+-		// Get a new key and IV on every change, to avoid the risk of reusing the same key and IV pair with AES-GCM
+-		// (see also: https://developer.mozilla.org/en-US/docs/Web/API/AesGcmParams#properties)
+-		const iv = mainWindow.crypto.getRandomValues(new Uint8Array(AESConstants.IV_LENGTH));
+-		// crypto.getRandomValues isn't a good-enough PRNG to generate crypto keys, so we need to use crypto.subtle.generateKey and export the key instead
+-		const clientKeyObj = await mainWindow.crypto.subtle.generateKey(
+-			{ name: AESConstants.ALGORITHM as const, length: AESConstants.KEY_LENGTH as const },
+-			true,
+-			['encrypt', 'decrypt']
+-		);
+-
+-		const clientKey = new Uint8Array(await mainWindow.crypto.subtle.exportKey('raw', clientKeyObj));
+-		const key = await this.getKey(clientKey);
+-		const dataUint8Array = new TextEncoder().encode(data);
+-		const cipherText: ArrayBuffer = await mainWindow.crypto.subtle.encrypt(
+-			{ name: AESConstants.ALGORITHM as const, iv },
+-			key,
+-			dataUint8Array
+-		);
+-
+-		// Base64 encode the result and store the ciphertext, the key, and the IV in localStorage
+-		// Note that the clientKey and IV don't need to be secret
+-		const result = new Uint8Array([...clientKey, ...iv, ...new Uint8Array(cipherText)]);
+-		return encodeBase64(VSBuffer.wrap(result));
+-	}
+-
+-	async unseal(data: string): Promise<string> {
+-		// encrypted should contain, in order: the key (32-byte), the IV for AES-GCM (12-byte) and the ciphertext (which has the GCM auth tag at the end)
+-		// Minimum length must be 44 (key+IV length) + 16 bytes (1 block encrypted with AES - regardless of key size)
+-		const dataUint8Array = decodeBase64(data);
+-
+-		if (dataUint8Array.byteLength < 60) {
+-			throw Error('Invalid length for the value for credentials.crypto');
+-		}
+-
+-		const keyLength = AESConstants.KEY_LENGTH / 8;
+-		const clientKey = dataUint8Array.slice(0, keyLength);
+-		const iv = dataUint8Array.slice(keyLength, keyLength + AESConstants.IV_LENGTH);
+-		const cipherText = dataUint8Array.slice(keyLength + AESConstants.IV_LENGTH);
+-
+-		// Do the decryption and parse the result as JSON
+-		const key = await this.getKey(clientKey.buffer);
+-		const decrypted = await mainWindow.crypto.subtle.decrypt(
+-			{ name: AESConstants.ALGORITHM as const, iv: iv.buffer as Uint8Array<ArrayBuffer> },
+-			key,
+-			cipherText.buffer as Uint8Array<ArrayBuffer>
+-		);
+-
+-		return new TextDecoder().decode(new Uint8Array(decrypted));
+-	}
+-
+-	/**
+-	 * Given a clientKey, returns the CryptoKey object that is used to encrypt/decrypt the data.
+-	 * The actual key is (clientKey XOR serverKey)
+-	 */
+-	private async getKey(clientKey: Uint8Array): Promise<CryptoKey> {
+-		if (!clientKey || clientKey.byteLength !== AESConstants.KEY_LENGTH / 8) {
+-			throw Error('Invalid length for clientKey');
+-		}
+-
+-		const serverKey = await this.getServerKeyPart();
+-		const keyData = new Uint8Array(AESConstants.KEY_LENGTH / 8);
+-
+-		for (let i = 0; i < keyData.byteLength; i++) {
+-			keyData[i] = clientKey[i] ^ serverKey[i];
+-		}
+-
+-		return mainWindow.crypto.subtle.importKey(
+-			'raw',
+-			keyData,
+-			{
+-				name: AESConstants.ALGORITHM as const,
+-				length: AESConstants.KEY_LENGTH as const,
+-			},
+-			true,
+-			['encrypt', 'decrypt']
+-		);
+-	}
+-
+-	private async getServerKeyPart(): Promise<Uint8Array> {
+-		if (this.serverKey) {
+-			return this.serverKey;
+-		}
+-
+-		let attempt = 0;
+-		let lastError: Error | undefined;
+-
+-		while (attempt <= 3) {
+-			try {
+-				const res = await fetch(this.authEndpoint, { credentials: 'include', method: 'POST' });
+-				if (!res.ok) {
+-					throw new Error(res.statusText);
+-				}
+-
+-				const serverKey = new Uint8Array(await res.arrayBuffer());
+-				if (serverKey.byteLength !== AESConstants.KEY_LENGTH / 8) {
+-					throw Error(`The key retrieved by the server is not ${AESConstants.KEY_LENGTH} bit long.`);
+-				}
+-
+-				this.serverKey = serverKey;
+-
+-				return this.serverKey;
+-			} catch (e) {
+-				lastError = e instanceof Error ? e : new Error(String(e));
+-				attempt++;
+-
+-				// exponential backoff
+-				await new Promise(resolve => setTimeout(resolve, attempt * attempt * 100));
+-			}
+-		}
+-
+-		if (lastError) {
+-			throw new NetworkError(lastError);
+-		}
+-
+-		throw new Error('Unknown error');
+-	}
+-}
+-
+-export class LocalStorageSecretStorageProvider implements ISecretStorageProvider {
+-
+-	private readonly storageKey = 'secrets.provider';
+-
+-	private secretsPromise: Promise<Record<string, string>>;
+-
+-	type: 'in-memory' | 'persisted' | 'unknown' = 'persisted';
+-
+-	constructor(
+-		private readonly crypto: ISecretStorageCrypto,
+-	) {
+-		this.secretsPromise = this.load();
+-	}
+-
+-	private async load(): Promise<Record<string, string>> {
+-		const record = this.loadAuthSessionFromElement();
+-
+-		const encrypted = localStorage.getItem(this.storageKey);
+-		if (encrypted) {
+-			try {
+-				const decrypted = JSON.parse(await this.crypto.unseal(encrypted));
+-
+-				return { ...record, ...decrypted };
+-			} catch (err) {
+-				// TODO: send telemetry
+-				console.error('Failed to decrypt secrets from localStorage', err);
+-				if (!(err instanceof NetworkError)) {
+-					localStorage.removeItem(this.storageKey);
+-				}
+-			}
+-		}
+-
+-		return record;
+-	}
+-
+-	private loadAuthSessionFromElement(): Record<string, string> {
+-		let authSessionInfo: (AuthenticationSessionInfo & { scopes: string[][] }) | undefined;
+-		// eslint-disable-next-line eslint-js/no-restricted-syntax
+-		const authSessionElement = mainWindow.document.getElementById('vscode-workbench-auth-session');
+-		const authSessionElementAttribute = authSessionElement ? authSessionElement.getAttribute('data-settings') : undefined;
+-		if (authSessionElementAttribute) {
+-			try {
+-				authSessionInfo = JSON.parse(authSessionElementAttribute);
+-			} catch (error) { /* Invalid session is passed. Ignore. */ }
+-		}
+-
+-		if (!authSessionInfo) {
+-			return {};
+-		}
+-
+-		const record: Record<string, string> = {};
+-
+-		// Settings Sync Entry
+-		record[`${product.urlProtocol}.loginAccount`] = JSON.stringify(authSessionInfo);
+-
+-		// Auth extension Entry
+-		if (authSessionInfo.providerId !== 'github') {
+-			console.error(`Unexpected auth provider: ${authSessionInfo.providerId}. Expected 'github'.`);
+-			return record;
+-		}
+-
+-		const authAccount = JSON.stringify({ extensionId: 'vscode.github-authentication', key: 'github.auth' });
+-		record[authAccount] = JSON.stringify(authSessionInfo.scopes.map(scopes => ({
+-			id: authSessionInfo.id,
+-			scopes,
+-			accessToken: authSessionInfo.accessToken
+-		})));
+-
+-		return record;
+-	}
+-
+-	async get(key: string): Promise<string | undefined> {
+-		const secrets = await this.secretsPromise;
+-
+-		return secrets[key];
+-	}
+-
+-	async set(key: string, value: string): Promise<void> {
+-		const secrets = await this.secretsPromise;
+-		secrets[key] = value;
+-		this.secretsPromise = Promise.resolve(secrets);
+-		this.save();
+-	}
+-
+-	async delete(key: string): Promise<void> {
+-		const secrets = await this.secretsPromise;
+-		delete secrets[key];
+-		this.secretsPromise = Promise.resolve(secrets);
+-		this.save();
+-	}
+-
+-	async keys(): Promise<string[]> {
+-		const secrets = await this.secretsPromise;
+-		return Object.keys(secrets) || [];
+-	}
+-
+-	private async save(): Promise<void> {
+-		try {
+-			const encrypted = await this.crypto.seal(JSON.stringify(await this.secretsPromise));
+-			localStorage.setItem(this.storageKey, encrypted);
+-		} catch (err) {
+-			console.error(err);
+-		}
+-	}
+-}
+-
+-class LocalStorageURLCallbackProvider extends Disposable implements IURLCallbackProvider {
+-
+-	private static REQUEST_ID = 0;
+-
+-	private static QUERY_KEYS: ('scheme' | 'authority' | 'path' | 'query' | 'fragment')[] = [
+-		'scheme',
+-		'authority',
+-		'path',
+-		'query',
+-		'fragment'
+-	];
+-
+-	private readonly _onCallback = this._register(new Emitter<URI>());
+-	readonly onCallback = this._onCallback.event;
+-
+-	private pendingCallbacks = new Set<number>();
+-	private lastTimeChecked = Date.now();
+-	private checkCallbacksTimeout: Timeout | undefined = undefined;
+-	private onDidChangeLocalStorageDisposable: IDisposable | undefined;
+-
+-	constructor(private readonly _callbackRoute: string) {
+-		super();
+-	}
+-
+-	create(options: Partial<UriComponents> = {}): URI {
+-		const id = ++LocalStorageURLCallbackProvider.REQUEST_ID;
+-		const queryParams: string[] = [`vscode-reqid=${id}`];
+-
+-		for (const key of LocalStorageURLCallbackProvider.QUERY_KEYS) {
+-			const value = options[key];
+-
+-			if (value) {
+-				queryParams.push(`vscode-${key}=${encodeURIComponent(value)}`);
+-			}
+-		}
+-
+-		// TODO@joao remove eventually
+-		// https://github.com/microsoft/vscode-dev/issues/62
+-		// https://github.com/microsoft/vscode/blob/159479eb5ae451a66b5dac3c12d564f32f454796/extensions/github-authentication/src/githubServer.ts#L50-L50
+-		if (!(options.authority === 'vscode.github-authentication' && options.path === '/dummy')) {
+-			const key = `vscode-web.url-callbacks[${id}]`;
+-			localStorage.removeItem(key);
+-
+-			this.pendingCallbacks.add(id);
+-			this.startListening();
+-		}
+-
+-		const path = (mainWindow.location.pathname + "/" + this._callbackRoute).replace(/\/\/+/g, "/");
+-		return URI.parse(mainWindow.location.href).with({ path: path, query: queryParams.join('&') });
+-	}
+-
+-	private startListening(): void {
+-		if (this.onDidChangeLocalStorageDisposable) {
+-			return;
+-		}
+-
+-		this.onDidChangeLocalStorageDisposable = addDisposableListener(mainWindow, 'storage', () => this.onDidChangeLocalStorage());
+-	}
+-
+-	private stopListening(): void {
+-		this.onDidChangeLocalStorageDisposable?.dispose();
+-		this.onDidChangeLocalStorageDisposable = undefined;
+-	}
+-
+-	// this fires every time local storage changes, but we
+-	// don't want to check more often than once a second
+-	private async onDidChangeLocalStorage(): Promise<void> {
+-		const ellapsed = Date.now() - this.lastTimeChecked;
+-
+-		if (ellapsed > 1000) {
+-			this.checkCallbacks();
+-		} else if (this.checkCallbacksTimeout === undefined) {
+-			this.checkCallbacksTimeout = setTimeout(() => {
+-				this.checkCallbacksTimeout = undefined;
+-				this.checkCallbacks();
+-			}, 1000 - ellapsed);
+-		}
+-	}
+-
+-	private checkCallbacks(): void {
+-		let pendingCallbacks: Set<number> | undefined;
+-
+-		for (const id of this.pendingCallbacks) {
+-			const key = `vscode-web.url-callbacks[${id}]`;
+-			const result = localStorage.getItem(key);
+-
+-			if (result !== null) {
+-				try {
+-					this._onCallback.fire(URI.revive(JSON.parse(result)));
+-				} catch (error) {
+-					console.error(error);
+-				}
+-
+-				pendingCallbacks = pendingCallbacks ?? new Set(this.pendingCallbacks);
+-				pendingCallbacks.delete(id);
+-				localStorage.removeItem(key);
+-			}
+-		}
+-
+-		if (pendingCallbacks) {
+-			this.pendingCallbacks = pendingCallbacks;
+-
+-			if (this.pendingCallbacks.size === 0) {
+-				this.stopListening();
+-			}
+-		}
+-
+-		this.lastTimeChecked = Date.now();
+-	}
+-
+-	override dispose(): void {
+-		clearTimeout(this.checkCallbacksTimeout);
+-		this.stopListening();
+-		super.dispose();
+-	}
+-}
+-
+-class WorkspaceProvider implements IWorkspaceProvider {
+-
+-	private static QUERY_PARAM_EMPTY_WINDOW = 'ew';
+-	private static QUERY_PARAM_FOLDER = 'folder';
+-	private static QUERY_PARAM_WORKSPACE = 'workspace';
+-
+-	private static QUERY_PARAM_PAYLOAD = 'payload';
+-
+-	static create(config: IWorkbenchConstructionOptions & { folderUri?: UriComponents; workspaceUri?: UriComponents }) {
+-		let foundWorkspace = false;
+-		let workspace: IWorkspace;
+-		let payload = Object.create(null);
+-
+-		const query = new URL(document.location.href).searchParams;
+-		query.forEach((value, key) => {
+-			switch (key) {
+-
+-				// Folder
+-				case WorkspaceProvider.QUERY_PARAM_FOLDER:
+-					if (config.remoteAuthority && value.startsWith(posix.sep)) {
+-						// when connected to a remote and having a value
+-						// that is a path (begins with a `/`), assume this
+-						// is a vscode-remote resource as simplified URL.
+-						workspace = { folderUri: URI.from({ scheme: Schemas.vscodeRemote, path: value, authority: config.remoteAuthority }) };
+-					} else {
+-						workspace = { folderUri: URI.parse(value) };
+-					}
+-					foundWorkspace = true;
+-					break;
+-
+-				// Workspace
+-				case WorkspaceProvider.QUERY_PARAM_WORKSPACE:
+-					if (config.remoteAuthority && value.startsWith(posix.sep)) {
+-						// when connected to a remote and having a value
+-						// that is a path (begins with a `/`), assume this
+-						// is a vscode-remote resource as simplified URL.
+-						workspace = { workspaceUri: URI.from({ scheme: Schemas.vscodeRemote, path: value, authority: config.remoteAuthority }) };
+-					} else {
+-						workspace = { workspaceUri: URI.parse(value) };
+-					}
+-					foundWorkspace = true;
+-					break;
+-
+-				// Empty
+-				case WorkspaceProvider.QUERY_PARAM_EMPTY_WINDOW:
+-					workspace = undefined;
+-					foundWorkspace = true;
+-					break;
+-
+-				// Payload
+-				case WorkspaceProvider.QUERY_PARAM_PAYLOAD:
+-					try {
+-						payload = parse(value); // use marshalling#parse() to revive potential URIs
+-					} catch (error) {
+-						console.error(error); // possible invalid JSON
+-					}
+-					break;
+-			}
+-		});
+-
+-		// If no workspace is provided through the URL, check for config
+-		// attribute from server
+-		if (!foundWorkspace) {
+-			if (config.folderUri) {
+-				workspace = { folderUri: URI.revive(config.folderUri) };
+-			} else if (config.workspaceUri) {
+-				workspace = { workspaceUri: URI.revive(config.workspaceUri) };
+-			}
+-		}
+-
+-		return new WorkspaceProvider(workspace, payload, config);
+-	}
+-
+-	readonly trusted = true;
+-
+-	private constructor(
+-		readonly workspace: IWorkspace,
+-		readonly payload: object,
+-		private readonly config: IWorkbenchConstructionOptions
+-	) {
+-	}
+-
+-	async open(workspace: IWorkspace, options?: { reuse?: boolean; payload?: object }): Promise<boolean> {
+-		if (options?.reuse && !options.payload && this.isSame(this.workspace, workspace)) {
+-			return true; // return early if workspace and environment is not changing and we are reusing window
+-		}
+-
+-		const targetHref = this.createTargetUrl(workspace, options);
+-		if (targetHref) {
+-			if (options?.reuse) {
+-				mainWindow.location.href = targetHref;
+-				return true;
+-			} else {
+-				let result;
+-				if (isStandalone()) {
+-					result = mainWindow.open(targetHref, '_blank', 'toolbar=no'); // ensures to open another 'standalone' window!
+-				} else {
+-					result = mainWindow.open(targetHref);
+-				}
+-
+-				return !!result;
+-			}
+-		}
+-
+-		return false;
+-	}
+-
+-	private createTargetUrl(workspace: IWorkspace, options?: { reuse?: boolean; payload?: object }): string | undefined {
+-
+-		// Empty
+-		let targetHref: string | undefined = undefined;
+-		if (!workspace) {
+-			targetHref = `${document.location.origin}${document.location.pathname}?${WorkspaceProvider.QUERY_PARAM_EMPTY_WINDOW}=true`;
+-		}
+-
+-		// Folder
+-		else if (isFolderToOpen(workspace)) {
+-			const queryParamFolder = this.encodeWorkspacePath(workspace.folderUri);
+-			targetHref = `${document.location.origin}${document.location.pathname}?${WorkspaceProvider.QUERY_PARAM_FOLDER}=${queryParamFolder}`;
+-		}
+-
+-		// Workspace
+-		else if (isWorkspaceToOpen(workspace)) {
+-			const queryParamWorkspace = this.encodeWorkspacePath(workspace.workspaceUri);
+-			targetHref = `${document.location.origin}${document.location.pathname}?${WorkspaceProvider.QUERY_PARAM_WORKSPACE}=${queryParamWorkspace}`;
+-		}
+-
+-		// Append payload if any
+-		if (options?.payload) {
+-			targetHref += `&${WorkspaceProvider.QUERY_PARAM_PAYLOAD}=${encodeURIComponent(JSON.stringify(options.payload))}`;
+-		}
+-
+-		return targetHref;
+-	}
+-
+-	private encodeWorkspacePath(uri: URI): string {
+-		if (this.config.remoteAuthority && uri.scheme === Schemas.vscodeRemote) {
+-
+-			// when connected to a remote and having a folder
+-			// or workspace for that remote, only use the path
+-			// as query value to form shorter, nicer URLs.
+-			// however, we still need to `encodeURIComponent`
+-			// to ensure to preserve special characters, such
+-			// as `+` in the path.
+-
+-			return encodeURIComponent(`${posix.sep}${ltrim(uri.path, posix.sep)}`).replaceAll('%2F', '/');
+-		}
+-
+-		return encodeURIComponent(uri.toString(true));
+-	}
+-
+-	private isSame(workspaceA: IWorkspace, workspaceB: IWorkspace): boolean {
+-		if (!workspaceA || !workspaceB) {
+-			return workspaceA === workspaceB; // both empty
+-		}
+-
+-		if (isFolderToOpen(workspaceA) && isFolderToOpen(workspaceB)) {
+-			return isEqual(workspaceA.folderUri, workspaceB.folderUri); // same workspace
+-		}
+-
+-		if (isWorkspaceToOpen(workspaceA) && isWorkspaceToOpen(workspaceB)) {
+-			return isEqual(workspaceA.workspaceUri, workspaceB.workspaceUri); // same workspace
+-		}
+-
+-		return false;
+-	}
+-
+-	hasRemote(): boolean {
+-		if (this.workspace) {
+-			if (isFolderToOpen(this.workspace)) {
+-				return this.workspace.folderUri.scheme === Schemas.vscodeRemote;
+-			}
+-
+-			if (isWorkspaceToOpen(this.workspace)) {
+-				return this.workspace.workspaceUri.scheme === Schemas.vscodeRemote;
+-			}
+-		}
+-
+-		return true;
+-	}
+-}
+-
+-(function () {
+-
+-	// This script running at all means the page scripts were not blocked or rewritten.
+-	// eslint-disable-next-line eslint-js/no-restricted-syntax
+-	mainWindow.document.getElementById('vscode-startup-fallback')?.remove();
+-
+-	// Find config by checking for DOM
+-	// eslint-disable-next-line eslint-js/no-restricted-syntax
+-	const configElement = mainWindow.document.getElementById('vscode-workbench-web-configuration');
+-	const configElementAttribute = configElement ? configElement.getAttribute('data-settings') : undefined;
+-	if (!configElement || !configElementAttribute) {
+-		throw new Error('Missing web configuration element');
+-	}
+-	const config: IWorkbenchConstructionOptions & { folderUri?: UriComponents; workspaceUri?: UriComponents; callbackRoute: string } = { ...JSON.parse(configElementAttribute), remoteAuthority: location.host }
+-	const secretStorageKeyPath = (window.location.pathname + "/mint-key").replace(/\/\/+/g, "/");
+-	const secretStorageCrypto = secretStorageKeyPath && ServerKeyedAESCrypto.supported()
+-		? new ServerKeyedAESCrypto(secretStorageKeyPath) : new TransparentCrypto();
+-
+-	// Create workbench
+-	create(mainWindow.document.body, {
+-		...config,
+-		windowIndicator: config.windowIndicator ?? { label: '$(remote)', tooltip: `${product.nameShort} Web` },
+-		settingsSyncOptions: config.settingsSyncOptions ? { enabled: config.settingsSyncOptions.enabled, } : undefined,
+-		workspaceProvider: WorkspaceProvider.create(config),
+-		urlCallbackProvider: new LocalStorageURLCallbackProvider(config.callbackRoute),
+-		resolveExternalUri: (uri: URI): Promise<URI> => {
+-			let resolvedUri = uri
+-			const localhostMatch = extractLocalHostUriMetaDataForPortMapping(resolvedUri)
+-			if (localhostMatch && resolvedUri.authority !== location.host) {
+-				if (config.productConfiguration && config.productConfiguration.proxyEndpointTemplate) {
+-					const renderedTemplate = config.productConfiguration.proxyEndpointTemplate
+-						.replace('{{port}}', localhostMatch.port.toString())
+-						.replace('{{host}}', window.location.host)
+-					const proxyUri = URI.parse(new URL(renderedTemplate, window.location.href).toString())
+-					resolvedUri = proxyUri.with({
+-						path: proxyUri.path.replace(/\/$/, '') + uri.path,
+-						query: uri.query,
+-						fragment: uri.fragment,
+-					})
+-				} else {
+-					throw new Error(`Failed to resolve external URI: ${uri.toString()}. Could not determine base url because productConfiguration missing.`)
+-				}
+-			}
+-			// If not localhost, return unmodified.
+-			return Promise.resolve(resolvedUri)
+-		},
+-		tunnelProvider: {
+-			tunnelFactory: (tunnelOptions: TunnelOptions, tunnelCreationOptions: TunnelCreationOptions) => {
+-				const onDidDispose: Emitter<void> = new Emitter();
+-				let isDisposed = false;
+-				return Promise.resolve({
+-					remoteAddress: tunnelOptions.remoteAddress,
+-					localAddress: `localhost:${tunnelOptions.remoteAddress.port}`,
+-					onDidDispose: onDidDispose.event,
+-					dispose: () => {
+-						if (!isDisposed) {
+-							isDisposed = true;
+-							onDidDispose.fire();
+-						}
+-					}
+-				})
+-			}
+-		},
+-		secretStorageProvider: config.remoteStorageEnabled || (config.remoteAuthority && !secretStorageKeyPath)
+-			? undefined /* with remote storage enabled, or without embedder-prefered storage, store on the remote */
+-			: new LocalStorageSecretStorageProvider(secretStorageCrypto),
+-	});
+-})();
++startWebWorkbench(create);
+--- /dev/null
++++ b/lib/vscode/src/vs/code/browser/workbench/workbenchOptions.ts
+@@ -0,0 +1,662 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import { isStandalone } from '../../../base/browser/browser.js';
++import { addDisposableListener } from '../../../base/browser/dom.js';
++import { mainWindow } from '../../../base/browser/window.js';
++import { VSBuffer, decodeBase64, encodeBase64 } from '../../../base/common/buffer.js';
++import { Emitter } from '../../../base/common/event.js';
++import { Disposable, IDisposable } from '../../../base/common/lifecycle.js';
++import { parse } from '../../../base/common/marshalling.js';
++import { Schemas } from '../../../base/common/network.js';
++import { posix } from '../../../base/common/path.js';
++import { isEqual } from '../../../base/common/resources.js';
++import { ltrim } from '../../../base/common/strings.js';
++import { URI, UriComponents } from '../../../base/common/uri.js';
++import product from '../../../platform/product/common/product.js';
++import { ISecretStorageProvider } from '../../../platform/secrets/common/secrets.js';
++import { isFolderToOpen, isWorkspaceToOpen } from '../../../platform/window/common/window.js';
++import type { IWorkbenchConstructionOptions, IWorkspace, IWorkspaceProvider } from '../../../workbench/browser/web.api.js';
++import { AuthenticationSessionInfo } from '../../../workbench/services/authentication/browser/authenticationService.js';
++import { extractLocalHostUriMetaDataForPortMapping, TunnelOptions, TunnelCreationOptions } from '../../../platform/tunnel/common/tunnel.js';
++import type { IURLCallbackProvider } from '../../../workbench/services/url/browser/urlService.js';
++
++interface ISecretStorageCrypto {
++	seal(data: string): Promise<string>;
++	unseal(data: string): Promise<string>;
++}
++
++class TransparentCrypto implements ISecretStorageCrypto {
++
++	async seal(data: string): Promise<string> {
++		return data;
++	}
++
++	async unseal(data: string): Promise<string> {
++		return data;
++	}
++}
++
++const enum AESConstants {
++	ALGORITHM = 'AES-GCM',
++	KEY_LENGTH = 256,
++	IV_LENGTH = 12,
++}
++
++class NetworkError extends Error {
++
++	constructor(inner: Error) {
++		super(inner.message);
++		this.name = inner.name;
++		this.stack = inner.stack;
++	}
++}
++
++class ServerKeyedAESCrypto implements ISecretStorageCrypto {
++
++	private serverKey: Uint8Array | undefined;
++
++	/**
++	 * Gets whether the algorithm is supported; requires a secure context
++	 */
++	static supported() {
++		return !!crypto.subtle;
++	}
++
++	constructor(private readonly authEndpoint: string) { }
++
++	async seal(data: string): Promise<string> {
++		// Get a new key and IV on every change, to avoid the risk of reusing the same key and IV pair with AES-GCM
++		// (see also: https://developer.mozilla.org/en-US/docs/Web/API/AesGcmParams#properties)
++		const iv = mainWindow.crypto.getRandomValues(new Uint8Array(AESConstants.IV_LENGTH));
++		// crypto.getRandomValues isn't a good-enough PRNG to generate crypto keys, so we need to use crypto.subtle.generateKey and export the key instead
++		const clientKeyObj = await mainWindow.crypto.subtle.generateKey(
++			{ name: AESConstants.ALGORITHM as const, length: AESConstants.KEY_LENGTH as const },
++			true,
++			['encrypt', 'decrypt']
++		);
++
++		const clientKey = new Uint8Array(await mainWindow.crypto.subtle.exportKey('raw', clientKeyObj));
++		const key = await this.getKey(clientKey);
++		const dataUint8Array = new TextEncoder().encode(data);
++		const cipherText: ArrayBuffer = await mainWindow.crypto.subtle.encrypt(
++			{ name: AESConstants.ALGORITHM as const, iv },
++			key,
++			dataUint8Array
++		);
++
++		// Base64 encode the result and store the ciphertext, the key, and the IV in localStorage
++		// Note that the clientKey and IV don't need to be secret
++		const result = new Uint8Array([...clientKey, ...iv, ...new Uint8Array(cipherText)]);
++		return encodeBase64(VSBuffer.wrap(result));
++	}
++
++	async unseal(data: string): Promise<string> {
++		// encrypted should contain, in order: the key (32-byte), the IV for AES-GCM (12-byte) and the ciphertext (which has the GCM auth tag at the end)
++		// Minimum length must be 44 (key+IV length) + 16 bytes (1 block encrypted with AES - regardless of key size)
++		const dataUint8Array = decodeBase64(data);
++
++		if (dataUint8Array.byteLength < 60) {
++			throw Error('Invalid length for the value for credentials.crypto');
++		}
++
++		const keyLength = AESConstants.KEY_LENGTH / 8;
++		const clientKey = dataUint8Array.slice(0, keyLength);
++		const iv = dataUint8Array.slice(keyLength, keyLength + AESConstants.IV_LENGTH);
++		const cipherText = dataUint8Array.slice(keyLength + AESConstants.IV_LENGTH);
++
++		// Do the decryption and parse the result as JSON
++		const key = await this.getKey(clientKey.buffer);
++		const decrypted = await mainWindow.crypto.subtle.decrypt(
++			{ name: AESConstants.ALGORITHM as const, iv: iv.buffer as Uint8Array<ArrayBuffer> },
++			key,
++			cipherText.buffer as Uint8Array<ArrayBuffer>
++		);
++
++		return new TextDecoder().decode(new Uint8Array(decrypted));
++	}
++
++	/**
++	 * Given a clientKey, returns the CryptoKey object that is used to encrypt/decrypt the data.
++	 * The actual key is (clientKey XOR serverKey)
++	 */
++	private async getKey(clientKey: Uint8Array): Promise<CryptoKey> {
++		if (!clientKey || clientKey.byteLength !== AESConstants.KEY_LENGTH / 8) {
++			throw Error('Invalid length for clientKey');
++		}
++
++		const serverKey = await this.getServerKeyPart();
++		const keyData = new Uint8Array(AESConstants.KEY_LENGTH / 8);
++
++		for (let i = 0; i < keyData.byteLength; i++) {
++			keyData[i] = clientKey[i] ^ serverKey[i];
++		}
++
++		return mainWindow.crypto.subtle.importKey(
++			'raw',
++			keyData,
++			{
++				name: AESConstants.ALGORITHM as const,
++				length: AESConstants.KEY_LENGTH as const,
++			},
++			true,
++			['encrypt', 'decrypt']
++		);
++	}
++
++	private async getServerKeyPart(): Promise<Uint8Array> {
++		if (this.serverKey) {
++			return this.serverKey;
++		}
++
++		let attempt = 0;
++		let lastError: Error | undefined;
++
++		while (attempt <= 3) {
++			try {
++				const res = await fetch(this.authEndpoint, { credentials: 'include', method: 'POST' });
++				if (!res.ok) {
++					throw new Error(res.statusText);
++				}
++
++				const serverKey = new Uint8Array(await res.arrayBuffer());
++				if (serverKey.byteLength !== AESConstants.KEY_LENGTH / 8) {
++					throw Error(`The key retrieved by the server is not ${AESConstants.KEY_LENGTH} bit long.`);
++				}
++
++				this.serverKey = serverKey;
++
++				return this.serverKey;
++			} catch (e) {
++				lastError = e instanceof Error ? e : new Error(String(e));
++				attempt++;
++
++				// exponential backoff
++				await new Promise(resolve => setTimeout(resolve, attempt * attempt * 100));
++			}
++		}
++
++		if (lastError) {
++			throw new NetworkError(lastError);
++		}
++
++		throw new Error('Unknown error');
++	}
++}
++
++export class LocalStorageSecretStorageProvider implements ISecretStorageProvider {
++
++	private readonly storageKey = 'secrets.provider';
++
++	private secretsPromise: Promise<Record<string, string>>;
++
++	type: 'in-memory' | 'persisted' | 'unknown' = 'persisted';
++
++	constructor(
++		private readonly crypto: ISecretStorageCrypto,
++	) {
++		this.secretsPromise = this.load();
++	}
++
++	private async load(): Promise<Record<string, string>> {
++		const record = this.loadAuthSessionFromElement();
++
++		const encrypted = localStorage.getItem(this.storageKey);
++		if (encrypted) {
++			try {
++				const decrypted = JSON.parse(await this.crypto.unseal(encrypted));
++
++				return { ...record, ...decrypted };
++			} catch (err) {
++				// TODO: send telemetry
++				console.error('Failed to decrypt secrets from localStorage', err);
++				if (!(err instanceof NetworkError)) {
++					localStorage.removeItem(this.storageKey);
++				}
++			}
++		}
++
++		return record;
++	}
++
++	private loadAuthSessionFromElement(): Record<string, string> {
++		let authSessionInfo: (AuthenticationSessionInfo & { scopes: string[][] }) | undefined;
++		// eslint-disable-next-line eslint-js/no-restricted-syntax
++		const authSessionElement = mainWindow.document.getElementById('vscode-workbench-auth-session');
++		const authSessionElementAttribute = authSessionElement ? authSessionElement.getAttribute('data-settings') : undefined;
++		if (authSessionElementAttribute) {
++			try {
++				authSessionInfo = JSON.parse(authSessionElementAttribute);
++			} catch (error) { /* Invalid session is passed. Ignore. */ }
++		}
++
++		if (!authSessionInfo) {
++			return {};
++		}
++
++		const record: Record<string, string> = {};
++
++		// Settings Sync Entry
++		record[`${product.urlProtocol}.loginAccount`] = JSON.stringify(authSessionInfo);
++
++		// Auth extension Entry
++		if (authSessionInfo.providerId !== 'github') {
++			console.error(`Unexpected auth provider: ${authSessionInfo.providerId}. Expected 'github'.`);
++			return record;
++		}
++
++		const authAccount = JSON.stringify({ extensionId: 'vscode.github-authentication', key: 'github.auth' });
++		record[authAccount] = JSON.stringify(authSessionInfo.scopes.map(scopes => ({
++			id: authSessionInfo.id,
++			scopes,
++			accessToken: authSessionInfo.accessToken
++		})));
++
++		return record;
++	}
++
++	async get(key: string): Promise<string | undefined> {
++		const secrets = await this.secretsPromise;
++
++		return secrets[key];
++	}
++
++	async set(key: string, value: string): Promise<void> {
++		const secrets = await this.secretsPromise;
++		secrets[key] = value;
++		this.secretsPromise = Promise.resolve(secrets);
++		this.save();
++	}
++
++	async delete(key: string): Promise<void> {
++		const secrets = await this.secretsPromise;
++		delete secrets[key];
++		this.secretsPromise = Promise.resolve(secrets);
++		this.save();
++	}
++
++	async keys(): Promise<string[]> {
++		const secrets = await this.secretsPromise;
++		return Object.keys(secrets) || [];
++	}
++
++	private async save(): Promise<void> {
++		try {
++			const encrypted = await this.crypto.seal(JSON.stringify(await this.secretsPromise));
++			localStorage.setItem(this.storageKey, encrypted);
++		} catch (err) {
++			console.error(err);
++		}
++	}
++}
++
++class LocalStorageURLCallbackProvider extends Disposable implements IURLCallbackProvider {
++
++	private static REQUEST_ID = 0;
++
++	private static QUERY_KEYS: ('scheme' | 'authority' | 'path' | 'query' | 'fragment')[] = [
++		'scheme',
++		'authority',
++		'path',
++		'query',
++		'fragment'
++	];
++
++	private readonly _onCallback = this._register(new Emitter<URI>());
++	readonly onCallback = this._onCallback.event;
++
++	private pendingCallbacks = new Set<number>();
++	private lastTimeChecked = Date.now();
++	private checkCallbacksTimeout: Timeout | undefined = undefined;
++	private onDidChangeLocalStorageDisposable: IDisposable | undefined;
++
++	constructor(private readonly _callbackRoute: string) {
++		super();
++	}
++
++	create(options: Partial<UriComponents> = {}): URI {
++		const id = ++LocalStorageURLCallbackProvider.REQUEST_ID;
++		const queryParams: string[] = [`vscode-reqid=${id}`];
++
++		for (const key of LocalStorageURLCallbackProvider.QUERY_KEYS) {
++			const value = options[key];
++
++			if (value) {
++				queryParams.push(`vscode-${key}=${encodeURIComponent(value)}`);
++			}
++		}
++
++		// TODO@joao remove eventually
++		// https://github.com/microsoft/vscode-dev/issues/62
++		// https://github.com/microsoft/vscode/blob/159479eb5ae451a66b5dac3c12d564f32f454796/extensions/github-authentication/src/githubServer.ts#L50-L50
++		if (!(options.authority === 'vscode.github-authentication' && options.path === '/dummy')) {
++			const key = `vscode-web.url-callbacks[${id}]`;
++			localStorage.removeItem(key);
++
++			this.pendingCallbacks.add(id);
++			this.startListening();
++		}
++
++		const path = (mainWindow.location.pathname + "/" + this._callbackRoute).replace(/\/\/+/g, "/");
++		return URI.parse(mainWindow.location.href).with({ path: path, query: queryParams.join('&') });
++	}
++
++	private startListening(): void {
++		if (this.onDidChangeLocalStorageDisposable) {
++			return;
++		}
++
++		this.onDidChangeLocalStorageDisposable = addDisposableListener(mainWindow, 'storage', () => this.onDidChangeLocalStorage());
++	}
++
++	private stopListening(): void {
++		this.onDidChangeLocalStorageDisposable?.dispose();
++		this.onDidChangeLocalStorageDisposable = undefined;
++	}
++
++	// this fires every time local storage changes, but we
++	// don't want to check more often than once a second
++	private async onDidChangeLocalStorage(): Promise<void> {
++		const ellapsed = Date.now() - this.lastTimeChecked;
++
++		if (ellapsed > 1000) {
++			this.checkCallbacks();
++		} else if (this.checkCallbacksTimeout === undefined) {
++			this.checkCallbacksTimeout = setTimeout(() => {
++				this.checkCallbacksTimeout = undefined;
++				this.checkCallbacks();
++			}, 1000 - ellapsed);
++		}
++	}
++
++	private checkCallbacks(): void {
++		let pendingCallbacks: Set<number> | undefined;
++
++		for (const id of this.pendingCallbacks) {
++			const key = `vscode-web.url-callbacks[${id}]`;
++			const result = localStorage.getItem(key);
++
++			if (result !== null) {
++				try {
++					this._onCallback.fire(URI.revive(JSON.parse(result)));
++				} catch (error) {
++					console.error(error);
++				}
++
++				pendingCallbacks = pendingCallbacks ?? new Set(this.pendingCallbacks);
++				pendingCallbacks.delete(id);
++				localStorage.removeItem(key);
++			}
++		}
++
++		if (pendingCallbacks) {
++			this.pendingCallbacks = pendingCallbacks;
++
++			if (this.pendingCallbacks.size === 0) {
++				this.stopListening();
++			}
++		}
++
++		this.lastTimeChecked = Date.now();
++	}
++
++	override dispose(): void {
++		clearTimeout(this.checkCallbacksTimeout);
++		this.stopListening();
++		super.dispose();
++	}
++}
++
++class WorkspaceProvider implements IWorkspaceProvider {
++
++	private static QUERY_PARAM_EMPTY_WINDOW = 'ew';
++	private static QUERY_PARAM_FOLDER = 'folder';
++	private static QUERY_PARAM_WORKSPACE = 'workspace';
++
++	private static QUERY_PARAM_PAYLOAD = 'payload';
++
++	static create(config: IWorkbenchConstructionOptions & { folderUri?: UriComponents; workspaceUri?: UriComponents }, isSessionsWindow: boolean) {
++		let foundWorkspace = false;
++		let workspace: IWorkspace;
++		let payload = Object.create(null);
++
++		const query = new URL(document.location.href).searchParams;
++		query.forEach((value, key) => {
++			switch (key) {
++
++				// Folder
++				case WorkspaceProvider.QUERY_PARAM_FOLDER:
++					if (config.remoteAuthority && value.startsWith(posix.sep)) {
++						// when connected to a remote and having a value
++						// that is a path (begins with a `/`), assume this
++						// is a vscode-remote resource as simplified URL.
++						workspace = { folderUri: URI.from({ scheme: Schemas.vscodeRemote, path: value, authority: config.remoteAuthority }) };
++					} else {
++						workspace = { folderUri: URI.parse(value) };
++					}
++					foundWorkspace = true;
++					break;
++
++				// Workspace
++				case WorkspaceProvider.QUERY_PARAM_WORKSPACE:
++					if (config.remoteAuthority && value.startsWith(posix.sep)) {
++						// when connected to a remote and having a value
++						// that is a path (begins with a `/`), assume this
++						// is a vscode-remote resource as simplified URL.
++						workspace = { workspaceUri: URI.from({ scheme: Schemas.vscodeRemote, path: value, authority: config.remoteAuthority }) };
++					} else {
++						workspace = { workspaceUri: URI.parse(value) };
++					}
++					foundWorkspace = true;
++					break;
++
++				// Empty
++				case WorkspaceProvider.QUERY_PARAM_EMPTY_WINDOW:
++					workspace = undefined;
++					foundWorkspace = true;
++					break;
++
++				// Payload
++				case WorkspaceProvider.QUERY_PARAM_PAYLOAD:
++					try {
++						payload = parse(value); // use marshalling#parse() to revive potential URIs
++					} catch (error) {
++						console.error(error); // possible invalid JSON
++					}
++					break;
++			}
++		});
++
++		// If no workspace is provided through the URL, check for config
++		// attribute from server
++		if (!foundWorkspace) {
++			if (config.folderUri) {
++				workspace = { folderUri: URI.revive(config.folderUri) };
++			} else if (config.workspaceUri) {
++				workspace = { workspaceUri: URI.revive(config.workspaceUri) };
++			}
++		}
++
++		return new WorkspaceProvider(workspace, isSessionsWindow
++			? [...(Array.isArray(payload) ? payload : []), ['isSessionsWindow', 'true']]
++			: payload, config);
++	}
++
++	readonly trusted = true;
++
++	private constructor(
++		readonly workspace: IWorkspace,
++		readonly payload: object,
++		private readonly config: IWorkbenchConstructionOptions
++	) {
++	}
++
++	async open(workspace: IWorkspace, options?: { reuse?: boolean; payload?: object }): Promise<boolean> {
++		if (options?.reuse && !options.payload && this.isSame(this.workspace, workspace)) {
++			return true; // return early if workspace and environment is not changing and we are reusing window
++		}
++
++		const targetHref = this.createTargetUrl(workspace, options);
++		if (targetHref) {
++			if (options?.reuse) {
++				mainWindow.location.href = targetHref;
++				return true;
++			} else {
++				let result;
++				if (isStandalone()) {
++					result = mainWindow.open(targetHref, '_blank', 'toolbar=no'); // ensures to open another 'standalone' window!
++				} else {
++					result = mainWindow.open(targetHref);
++				}
++
++				return !!result;
++			}
++		}
++
++		return false;
++	}
++
++	private createTargetUrl(workspace: IWorkspace, options?: { reuse?: boolean; payload?: object }): string | undefined {
++
++		// Empty
++		let targetHref: string | undefined = undefined;
++		if (!workspace) {
++			targetHref = `${document.location.origin}${document.location.pathname}?${WorkspaceProvider.QUERY_PARAM_EMPTY_WINDOW}=true`;
++		}
++
++		// Folder
++		else if (isFolderToOpen(workspace)) {
++			const queryParamFolder = this.encodeWorkspacePath(workspace.folderUri);
++			targetHref = `${document.location.origin}${document.location.pathname}?${WorkspaceProvider.QUERY_PARAM_FOLDER}=${queryParamFolder}`;
++		}
++
++		// Workspace
++		else if (isWorkspaceToOpen(workspace)) {
++			const queryParamWorkspace = this.encodeWorkspacePath(workspace.workspaceUri);
++			targetHref = `${document.location.origin}${document.location.pathname}?${WorkspaceProvider.QUERY_PARAM_WORKSPACE}=${queryParamWorkspace}`;
++		}
++
++		// Append payload if any
++		if (options?.payload) {
++			targetHref += `&${WorkspaceProvider.QUERY_PARAM_PAYLOAD}=${encodeURIComponent(JSON.stringify(options.payload))}`;
++		}
++
++		return targetHref;
++	}
++
++	private encodeWorkspacePath(uri: URI): string {
++		if (this.config.remoteAuthority && uri.scheme === Schemas.vscodeRemote) {
++
++			// when connected to a remote and having a folder
++			// or workspace for that remote, only use the path
++			// as query value to form shorter, nicer URLs.
++			// however, we still need to `encodeURIComponent`
++			// to ensure to preserve special characters, such
++			// as `+` in the path.
++
++			return encodeURIComponent(`${posix.sep}${ltrim(uri.path, posix.sep)}`).replaceAll('%2F', '/');
++		}
++
++		return encodeURIComponent(uri.toString(true));
++	}
++
++	private isSame(workspaceA: IWorkspace, workspaceB: IWorkspace): boolean {
++		if (!workspaceA || !workspaceB) {
++			return workspaceA === workspaceB; // both empty
++		}
++
++		if (isFolderToOpen(workspaceA) && isFolderToOpen(workspaceB)) {
++			return isEqual(workspaceA.folderUri, workspaceB.folderUri); // same workspace
++		}
++
++		if (isWorkspaceToOpen(workspaceA) && isWorkspaceToOpen(workspaceB)) {
++			return isEqual(workspaceA.workspaceUri, workspaceB.workspaceUri); // same workspace
++		}
++
++		return false;
++	}
++
++	hasRemote(): boolean {
++		if (this.workspace) {
++			if (isFolderToOpen(this.workspace)) {
++				return this.workspace.folderUri.scheme === Schemas.vscodeRemote;
++			}
++
++			if (isWorkspaceToOpen(this.workspace)) {
++				return this.workspace.workspaceUri.scheme === Schemas.vscodeRemote;
++			}
++		}
++
++		return true;
++	}
++}
++
++export function startWebWorkbench(create: (domElement: HTMLElement, options: IWorkbenchConstructionOptions) => void, isSessionsWindow = false): void {
++	// This script running at all means the page scripts were not blocked or rewritten.
++	// eslint-disable-next-line eslint-js/no-restricted-syntax
++	mainWindow.document.getElementById('vscode-startup-fallback')?.remove();
++
++	// Find config by checking for DOM
++	// eslint-disable-next-line eslint-js/no-restricted-syntax
++	const configElement = mainWindow.document.getElementById('vscode-workbench-web-configuration');
++	const configElementAttribute = configElement ? configElement.getAttribute('data-settings') : undefined;
++	if (!configElement || !configElementAttribute) {
++		throw new Error('Missing web configuration element');
++	}
++	const config: IWorkbenchConstructionOptions & { folderUri?: UriComponents; workspaceUri?: UriComponents; callbackRoute: string } = { ...JSON.parse(configElementAttribute), remoteAuthority: location.host }
++	const secretStorageKeyPath = (window.location.pathname + "/mint-key").replace(/\/\/+/g, "/");
++	const secretStorageCrypto = secretStorageKeyPath && ServerKeyedAESCrypto.supported()
++		? new ServerKeyedAESCrypto(secretStorageKeyPath) : new TransparentCrypto();
++
++	// Create workbench
++	create(mainWindow.document.body, {
++		...config,
++		windowIndicator: config.windowIndicator ?? { label: '$(remote)', tooltip: `${product.nameShort} Web` },
++		settingsSyncOptions: config.settingsSyncOptions ? { enabled: config.settingsSyncOptions.enabled, } : undefined,
++		workspaceProvider: WorkspaceProvider.create(config, isSessionsWindow),
++		urlCallbackProvider: new LocalStorageURLCallbackProvider(config.callbackRoute),
++		resolveExternalUri: (uri: URI): Promise<URI> => {
++			let resolvedUri = uri
++			const localhostMatch = extractLocalHostUriMetaDataForPortMapping(resolvedUri)
++			if (localhostMatch && resolvedUri.authority !== location.host) {
++				if (config.productConfiguration && config.productConfiguration.proxyEndpointTemplate) {
++					const renderedTemplate = config.productConfiguration.proxyEndpointTemplate
++						.replace('{{port}}', localhostMatch.port.toString())
++						.replace('{{host}}', window.location.host)
++					const proxyUri = URI.parse(new URL(renderedTemplate, window.location.href).toString())
++					resolvedUri = proxyUri.with({
++						path: proxyUri.path.replace(/\/$/, '') + uri.path,
++						query: uri.query,
++						fragment: uri.fragment,
++					})
++				} else {
++					throw new Error(`Failed to resolve external URI: ${uri.toString()}. Could not determine base url because productConfiguration missing.`)
++				}
++			}
++			// If not localhost, return unmodified.
++			return Promise.resolve(resolvedUri)
++		},
++		tunnelProvider: {
++			tunnelFactory: (tunnelOptions: TunnelOptions, tunnelCreationOptions: TunnelCreationOptions) => {
++				const onDidDispose: Emitter<void> = new Emitter();
++				let isDisposed = false;
++				return Promise.resolve({
++					remoteAddress: tunnelOptions.remoteAddress,
++					localAddress: `localhost:${tunnelOptions.remoteAddress.port}`,
++					onDidDispose: onDidDispose.event,
++					dispose: () => {
++						if (!isDisposed) {
++							isDisposed = true;
++							onDidDispose.fire();
++						}
++					}
++				})
++			}
++		},
++		secretStorageProvider: config.remoteStorageEnabled || (config.remoteAuthority && !secretStorageKeyPath)
++			? undefined /* with remote storage enabled, or without embedder-prefered storage, store on the remote */
++			: new LocalStorageSecretStorageProvider(secretStorageCrypto),
++	});
++}
+--- a/lib/vscode/src/vs/server/node/webClientServer.ts
++++ b/lib/vscode/src/vs/server/node/webClientServer.ts
+@@ -3,7 +3,7 @@
+  *  Licensed under the MIT License. See License.txt in the project root for license information.
+  *--------------------------------------------------------------------------------------------*/
+ 
+-import { createReadStream, promises } from 'fs';
++import { createReadStream, existsSync, promises } from 'fs';
+ import type * as http from 'http';
+ import * as cookie from 'cookie';
+ import * as crypto from 'crypto';
+@@ -503,6 +503,7 @@
+ 			WORKBENCH_WEB_CONFIGURATION: asJSON(workbenchWebConfiguration),
+ 			WORKBENCH_AUTH_SESSION: authSessionInfo ? asJSON(authSessionInfo) : '',
+ 			WORKBENCH_WEB_BASE_URL: staticRoute,
++			WORKBENCH_MOBILE_AVAILABLE: String(this._environmentService.isBuilt && existsSync(join(APP_ROOT, 'out-mobile', 'mobile.json'))),
+ 			WORKBENCH_NLS_URL,
+ 			WORKBENCH_NLS_FALLBACK_URL: `${staticRoute}/out/nls.messages.js`,
+ 			WORKBENCH_SCRIPT_NONCE: scriptNonce,
+--- a/lib/vscode/src/vs/sessions/agents.web.mobile.main.internal.ts
++++ b/lib/vscode/src/vs/sessions/agents.web.mobile.main.internal.ts
+@@ -15,6 +15,7 @@
+ import { URI } from '../base/common/uri.js';
+ import { Event, Emitter } from '../base/common/event.js';
+ import { LogLevel } from '../platform/log/common/log.js';
++import { startWebWorkbench } from '../code/browser/workbench/workbenchOptions.js';
+ 
+ /**
+  * Creates the mobile Sessions workbench in the provided container.
+@@ -23,8 +24,13 @@
+ 	return createSessionsWorkbench(domElement, options, createMobileSessionsWorkbench);
+ }
+ 
++function startCodeServerWorkbench(): void {
++	startWebWorkbench(create, true);
++}
++
+ export {
+ 	create,
++	startCodeServerWorkbench,
+ 	URI,
+ 	Event,
+ 	Emitter,
+--- a/lib/vscode/src/vs/sessions/agents.web.mobile.main.ts
++++ b/lib/vscode/src/vs/sessions/agents.web.mobile.main.ts
+@@ -305,6 +305,7 @@
+ import './contrib/providers/agentHost/browser/exportDebugLogsAction.js';
+ import './contrib/providers/agentHost/browser/agentSessionSettings.contribution.js';
+ import './contrib/providers/agentHost/browser/agentHostSettings.contribution.js';
++import './contrib/providers/agentHost/browser/codeServerAgentHost.contribution.js';
+ import './contrib/providers/agentHost/browser/openSubagentChat.contribution.js';
+ 
+ // Providers: remote agent hosts reachable from a phone (tunnels, WebSocket, cloud sandbox)
+--- /dev/null
++++ b/lib/vscode/src/vs/sessions/contrib/providers/agentHost/browser/codeServerAgentHost.contribution.ts
+@@ -0,0 +1,56 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import { Disposable, MutableDisposable } from '../../../../../base/common/lifecycle.js';
++import { autorun } from '../../../../../base/common/observable.js';
++import { IAgentHostByokLmHandler } from '../../../../../platform/agentHost/common/agentHostByokLm.js';
++import { IAgentHostEnablementService } from '../../../../../platform/agentHost/common/agentHostEnablementService.js';
++import { InstantiationType, registerSingleton } from '../../../../../platform/instantiation/common/extensions.js';
++import { IInstantiationService } from '../../../../../platform/instantiation/common/instantiation.js';
++import { registerWorkbenchContribution2, WorkbenchPhase } from '../../../../../workbench/common/contributions.js';
++import { AgentHostByokLmHandler } from '../../../../../workbench/contrib/chat/browser/agentSessions/agentHost/agentHostByokLmHandler.js';
++import { AgentHostContribution } from '../../../../../workbench/contrib/chat/browser/agentSessions/agentHost/agentHostChatContribution.js';
++import { IAgentHostFilterService } from '../../../../../workbench/contrib/sessions/common/agentHostFilter.js';
++import { LOCAL_AGENT_HOST_PROVIDER_ID } from '../../../../../workbench/contrib/sessions/common/agentHostSessionsProvider.js';
++import { registerLocalAgentHostSessionsProvider } from '../../../../../workbench/contrib/sessions/providers/agentHost/browser/localAgentHostSessionsProviderRegistration.js';
++import '../../../../../workbench/contrib/sessions/providers/remoteAgentHost/browser/devContainerAgentHostService.contribution.js';
++import { IWorkbenchEnvironmentService } from '../../../../../workbench/services/environment/common/environmentService.js';
++
++class CodeServerAgentHostContribution extends Disposable {
++	static readonly ID = 'sessions.contrib.codeServerAgentHost';
++
++	constructor(
++		@IWorkbenchEnvironmentService environmentService: IWorkbenchEnvironmentService,
++		@IInstantiationService instantiationService: IInstantiationService,
++		@IAgentHostEnablementService enablementService: IAgentHostEnablementService,
++		@IAgentHostFilterService filterService: IAgentHostFilterService,
++	) {
++		super();
++		if (!environmentService.remoteAuthority) {
++			return;
++		}
++
++		// IAgentHostService in web sessions uses the editor's authenticated IPC connection.
++		this._register(instantiationService.createInstance(AgentHostContribution));
++		this._register(instantiationService.invokeFunction(registerLocalAgentHostSessionsProvider));
++		const group = this._register(new MutableDisposable());
++		this._register(autorun(reader => {
++			if (enablementService.enabled.read(reader)) {
++				group.value = filterService.registerHostGroup({
++					id: 'code-server',
++					label: 'code-server',
++					connectable: false,
++					order: -1,
++					sessionCreationProviderId: LOCAL_AGENT_HOST_PROVIDER_ID,
++				});
++			} else {
++				group.clear();
++			}
++		}));
++	}
++}
++
++registerSingleton(IAgentHostByokLmHandler, AgentHostByokLmHandler, InstantiationType.Delayed);
++registerWorkbenchContribution2(CodeServerAgentHostContribution.ID, CodeServerAgentHostContribution, WorkbenchPhase.AfterRestored);
+--- a/lib/vscode/src/vs/workbench/browser/web.main.ts
++++ b/lib/vscode/src/vs/workbench/browser/web.main.ts
+@@ -34,7 +34,7 @@
+ import { SignService } from '../../platform/sign/browser/signService.js';
+ import { IWorkbenchConstructionOptions, IWorkbench, IWorkspace, ITunnel } from './web.api.js';
+ import { BrowserStorageService } from '../services/storage/browser/storageService.js';
+-import { NativeWorkbenchStorageService } from '../services/storage/electron-browser/storageService.js';
++import { RemoteWorkbenchStorageService } from '../services/storage/common/remoteStorageService.js';
+ import { IStorageService } from '../../platform/storage/common/storage.js';
+ import { toLocalISOString } from '../../base/common/date.js';
+ import { isWorkspaceToOpen, isFolderToOpen } from '../../platform/window/common/window.js';
+@@ -618,7 +618,7 @@
+ 	protected async createStorageService(workspace: IAnyWorkspaceIdentifier, environmentService: IBrowserWorkbenchEnvironmentService, logService: ILogService, userDataProfileService: IUserDataProfileService, userDataProfilesService: IUserDataProfilesService, remoteAgentService: IRemoteAgentService): Promise<IStorageService> {
+ 		const connection = remoteAgentService.getConnection();
+ 		if (this.configuration.remoteStorageEnabled && connection) {
+-			const storageService = new NativeWorkbenchStorageService(workspace, userDataProfileService, userDataProfilesService, connection, environmentService);
++			const storageService = new RemoteWorkbenchStorageService(workspace, userDataProfileService, userDataProfilesService, connection, environmentService);
+ 
+ 			try {
+ 				await storageService.initialize();
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/services/storage/common/remoteStorageService.ts
+@@ -0,0 +1,72 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import { IRemoteService } from '../../../../platform/ipc/common/services.js';
++import { IStorage, Storage, MigratingStorage } from '../../../../base/parts/storage/common/storage.js';
++import { RemoteStorageService } from '../../../../platform/storage/common/storageService.js';
++import { FallbackApplicationStorageDatabaseClient, ApplicationSharedStorageDatabaseClient } from '../../../../platform/storage/common/storageIpc.js';
++import { StorageScope, StorageTarget } from '../../../../platform/storage/common/storage.js';
++import { IUserDataProfilesService } from '../../../../platform/userDataProfile/common/userDataProfile.js';
++import { IAnyWorkspaceIdentifier } from '../../../../platform/workspace/common/workspace.js';
++import { IUserDataProfileService } from '../../userDataProfile/common/userDataProfile.js';
++import { IWorkbenchEnvironmentService } from '../../environment/common/environmentService.js';
++
++export class RemoteWorkbenchStorageService extends RemoteStorageService {
++
++	constructor(
++		workspace: IAnyWorkspaceIdentifier | undefined,
++		private readonly userDataProfileService: IUserDataProfileService,
++		userDataProfilesService: IUserDataProfilesService,
++		remoteService: Pick<IRemoteService, 'getChannel'>,
++		private readonly workbenchEnvironmentService: IWorkbenchEnvironmentService,
++	) {
++		super(workspace, { currentProfile: userDataProfileService.currentProfile, defaultProfile: userDataProfilesService.defaultProfile }, remoteService as IRemoteService, workbenchEnvironmentService);
++
++		this.registerListeners();
++	}
++
++	override readApplicationSharedValue(key: string): Promise<string | undefined> {
++		return this.remoteService.getChannel('storage').call('getValue', { profile: undefined, workspace: undefined, applicationShared: true, key });
++	}
++
++	override async compareAndSwapApplicationSharedValue(key: string, expectedValue: string | undefined, newValue: string): Promise<{ swapped: boolean; currentValue: string | undefined }> {
++		this.updateKeyTarget(key, StorageScope.APPLICATION_SHARED, StorageTarget.MACHINE);
++		return this.remoteService.getChannel('storage').call('compareAndSwap', { profile: undefined, workspace: undefined, applicationShared: true, key, expectedValue, newValue });
++	}
++
++	protected override createApplicationSharedStorage(): IStorage {
++		const channel = this.remoteService.getChannel('storage');
++		const storageDataBaseClient = this._register(new ApplicationSharedStorageDatabaseClient(channel));
++		const applicationSharedStorage = this._register(new MigratingStorage(storageDataBaseClient));
++		this._register(applicationSharedStorage.onDidChangeStorage(e => this.emitDidChangeValue(StorageScope.APPLICATION_SHARED, e)));
++		return applicationSharedStorage;
++	}
++
++	protected override async doInitialize(): Promise<void> {
++		await super.doInitialize();
++		const applicationSharedStorage = this.getStorage(StorageScope.APPLICATION_SHARED);
++		if (applicationSharedStorage instanceof MigratingStorage) {
++			// Fall back to APPLICATION storage for transparent
++			// migration of keys moved to APPLICATION_SHARED scope. On hit, values
++			// are automatically written through to the shared storage.
++			let applicationSharedFallbackStorage;
++			if (this.workbenchEnvironmentService.isSessionsWindow) {
++				const channel = this.remoteService.getChannel('storage');
++				applicationSharedFallbackStorage = this._register(new Storage(this._register(new FallbackApplicationStorageDatabaseClient(channel))));
++				await applicationSharedFallbackStorage.init();
++			} else {
++				applicationSharedFallbackStorage = this.getStorage(StorageScope.APPLICATION);
++			}
++			if (applicationSharedFallbackStorage) {
++				applicationSharedStorage.setFallbackStorage(applicationSharedFallbackStorage, this.workbenchEnvironmentService.isSessionsWindow);
++			}
++		}
++	}
++
++	private registerListeners(): void {
++		this._register(this.userDataProfileService.onDidChangeCurrentProfile(e => e.join(this.switchToProfile(e.profile))));
++	}
++}
++
+--- a/lib/vscode/src/vs/workbench/services/storage/electron-browser/storageService.ts
++++ b/lib/vscode/src/vs/workbench/services/storage/electron-browser/storageService.ts
+@@ -3,70 +3,4 @@
+  *  Licensed under the MIT License. See License.txt in the project root for license information.
+  *--------------------------------------------------------------------------------------------*/
+ 
+-import { IRemoteService } from '../../../../platform/ipc/common/services.js';
+-import { IStorage, Storage, MigratingStorage } from '../../../../base/parts/storage/common/storage.js';
+-import { RemoteStorageService } from '../../../../platform/storage/common/storageService.js';
+-import { FallbackApplicationStorageDatabaseClient, ApplicationSharedStorageDatabaseClient } from '../../../../platform/storage/common/storageIpc.js';
+-import { StorageScope, StorageTarget } from '../../../../platform/storage/common/storage.js';
+-import { IUserDataProfilesService } from '../../../../platform/userDataProfile/common/userDataProfile.js';
+-import { IAnyWorkspaceIdentifier } from '../../../../platform/workspace/common/workspace.js';
+-import { IUserDataProfileService } from '../../userDataProfile/common/userDataProfile.js';
+-import { IWorkbenchEnvironmentService } from '../../environment/common/environmentService.js';
+-
+-export class NativeWorkbenchStorageService extends RemoteStorageService {
+-
+-	constructor(
+-		workspace: IAnyWorkspaceIdentifier | undefined,
+-		private readonly userDataProfileService: IUserDataProfileService,
+-		userDataProfilesService: IUserDataProfilesService,
+-		remoteService: Pick<IRemoteService, 'getChannel'>,
+-		private readonly workbenchEnvironmentService: IWorkbenchEnvironmentService,
+-	) {
+-		super(workspace, { currentProfile: userDataProfileService.currentProfile, defaultProfile: userDataProfilesService.defaultProfile }, remoteService as IRemoteService, workbenchEnvironmentService);
+-
+-		this.registerListeners();
+-	}
+-
+-	override readApplicationSharedValue(key: string): Promise<string | undefined> {
+-		return this.remoteService.getChannel('storage').call('getValue', { profile: undefined, workspace: undefined, applicationShared: true, key });
+-	}
+-
+-	override async compareAndSwapApplicationSharedValue(key: string, expectedValue: string | undefined, newValue: string): Promise<{ swapped: boolean; currentValue: string | undefined }> {
+-		this.updateKeyTarget(key, StorageScope.APPLICATION_SHARED, StorageTarget.MACHINE);
+-		return this.remoteService.getChannel('storage').call('compareAndSwap', { profile: undefined, workspace: undefined, applicationShared: true, key, expectedValue, newValue });
+-	}
+-
+-	protected override createApplicationSharedStorage(): IStorage {
+-		const channel = this.remoteService.getChannel('storage');
+-		const storageDataBaseClient = this._register(new ApplicationSharedStorageDatabaseClient(channel));
+-		const applicationSharedStorage = this._register(new MigratingStorage(storageDataBaseClient));
+-		this._register(applicationSharedStorage.onDidChangeStorage(e => this.emitDidChangeValue(StorageScope.APPLICATION_SHARED, e)));
+-		return applicationSharedStorage;
+-	}
+-
+-	protected override async doInitialize(): Promise<void> {
+-		await super.doInitialize();
+-		const applicationSharedStorage = this.getStorage(StorageScope.APPLICATION_SHARED);
+-		if (applicationSharedStorage instanceof MigratingStorage) {
+-			// Fall back to APPLICATION storage for transparent
+-			// migration of keys moved to APPLICATION_SHARED scope. On hit, values
+-			// are automatically written through to the shared storage.
+-			let applicationSharedFallbackStorage;
+-			if (this.workbenchEnvironmentService.isSessionsWindow) {
+-				const channel = this.remoteService.getChannel('storage');
+-				applicationSharedFallbackStorage = this._register(new Storage(this._register(new FallbackApplicationStorageDatabaseClient(channel))));
+-				await applicationSharedFallbackStorage.init();
+-			} else {
+-				applicationSharedFallbackStorage = this.getStorage(StorageScope.APPLICATION);
+-			}
+-			if (applicationSharedFallbackStorage) {
+-				applicationSharedStorage.setFallbackStorage(applicationSharedFallbackStorage, this.workbenchEnvironmentService.isSessionsWindow);
+-			}
+-		}
+-	}
+-
+-	private registerListeners(): void {
+-		this._register(this.userDataProfileService.onDidChangeCurrentProfile(e => e.join(this.switchToProfile(e.profile))));
+-	}
+-}
+-
++export { RemoteWorkbenchStorageService as NativeWorkbenchStorageService } from '../common/remoteStorageService.js';
+--- a/lib/vscode/src/vs/workbench/contrib/sessions/providers/agentHost/browser/localAgentHostSessionsProvider.ts
++++ b/lib/vscode/src/vs/workbench/contrib/sessions/providers/agentHost/browser/localAgentHostSessionsProvider.ts
+@@ -8,7 +8,8 @@
+ import { DisposableStore } from '../../../../../../base/common/lifecycle.js';
+ import { Schemas } from '../../../../../../base/common/network.js';
+ import { autorun, constObservable, IObservable, observableFromEvent, runOnChange } from '../../../../../../base/common/observable.js';
+-import { basename, dirname, isEqualOrParent, joinPath, relativePath } from '../../../../../../base/common/resources.js';
++import { isWeb } from '../../../../../../base/common/platform.js';
++import { basename, dirname, isEqualAuthority, isEqualOrParent, joinPath, relativePath } from '../../../../../../base/common/resources.js';
+ import { ThemeIcon } from '../../../../../../base/common/themables.js';
+ import { URI } from '../../../../../../base/common/uri.js';
+ import { localize } from '../../../../../../nls.js';
+@@ -23,10 +24,11 @@
+ import { IInstantiationService } from '../../../../../../platform/instantiation/common/instantiation.js';
+ import { ILabelService } from '../../../../../../platform/label/common/label.js';
+ import { ILogService } from '../../../../../../platform/log/common/log.js';
++import { INotificationService } from '../../../../../../platform/notification/common/notification.js';
+ import { IStorageService } from '../../../../../../platform/storage/common/storage.js';
+ import { ITelemetryService } from '../../../../../../platform/telemetry/common/telemetry.js';
+ import { IUriIdentityService } from '../../../../../../platform/uriIdentity/common/uriIdentity.js';
+-import { IDialogService } from '../../../../../../platform/dialogs/common/dialogs.js';
++import { IDialogService, IFileDialogService } from '../../../../../../platform/dialogs/common/dialogs.js';
+ import { IWorkspaceTrustManagementService, IWorkspaceTrustRequestService } from '../../../../../../platform/workspace/common/workspaceTrust.js';
+ import { ISessionsProviderAutomations, type SessionResourceResolveReason } from '../../../common/sessionsProvider.js';
+ import { IAgentHostActiveClientService } from '../../../../chat/browser/agentSessions/agentHost/agentHostActiveClientService.js';
+@@ -84,6 +86,8 @@
+ 	readonly supportsLocalWorkspaces = true;
+ 	readonly supportsQuickChats = true;
+ 
++	private readonly _remoteWorkspaceAuthority: string | undefined;
++
+ 	/** Whether it surfaces every agent, as the Agents window does, rather than only the agents editor windows show. */
+ 	private readonly _surfacesAllAgents: IObservable<boolean>;
+ 	override get order(): number {
+@@ -192,6 +196,8 @@
+ 		@IAgentHostMcpAppToolsService mcpAppToolsService: IAgentHostMcpAppToolsService,
+ 		@IStorageService storageService: IStorageService,
+ 		@IDialogService dialogService: IDialogService,
++		@IFileDialogService fileDialogService: IFileDialogService,
++		@INotificationService notificationService: INotificationService,
+ 		@IWorkbenchEnvironmentService private readonly _environmentService: IWorkbenchEnvironmentService,
+ 		@IWorkspaceTrustManagementService workspaceTrustManagementService: IWorkspaceTrustManagementService,
+ 		@IWorkspaceTrustRequestService workspaceTrustRequestService: IWorkspaceTrustRequestService,
+@@ -229,7 +235,35 @@
+ 
+ 		this.label = localize('localAgentHostLabel', "Local Agent Host");
+ 
+-		this.browseActions = [];
++		this._remoteWorkspaceAuthority = isWeb ? this._environmentService.remoteAuthority : undefined;
++		// 主机筛选只保留绑定到当前 provider 的动作. 文件对话框通过当前连接浏览服务器.
++		this.browseActions = this._remoteWorkspaceAuthority ? [{
++			label: localize('codeServer.selectFolder', "Select Folder..."),
++			group: SESSION_WORKSPACE_GROUP_LOCAL,
++			icon: Codicon.folderOpened,
++			providerId: this.id,
++			run: async () => {
++				try {
++					const selected = await fileDialogService.showOpenDialog({
++						availableFileSystems: [Schemas.vscodeRemote],
++						canSelectFolders: true,
++						canSelectFiles: false,
++						canSelectMany: false,
++					});
++					if (!selected?.length) {
++						return undefined;
++					}
++					const workspace = this.resolveWorkspace(selected[0]);
++					if (!workspace) {
++						notificationService.warn(localize('codeServer.invalidFolder', "Select a folder on the connected server."));
++					}
++					return workspace;
++				} catch (error) {
++					notificationService.error(localize('codeServer.browseFolderFailed', "Could not browse server folders: {0}", error instanceof Error ? error.message : String(error)));
++					return undefined;
++				}
++			},
++		}] : [];
+ 
+ 		// Hydrate previously-persisted session summaries so the sidebar shows
+ 		// local sessions immediately at startup, before the agent host has
+@@ -449,7 +483,10 @@
+ 				isVirtualWorkspace: true,
+ 			};
+ 		}
+-		if (repositoryUri.scheme !== Schemas.file) {
++		// 保留服务器目录的 URI, 由 Agent Host 的传输层在创建会话时转换成服务端 file: URI.
++		const isCurrentRemoteFolder = this._remoteWorkspaceAuthority && repositoryUri.scheme === Schemas.vscodeRemote
++			&& isEqualAuthority(repositoryUri.authority, this._remoteWorkspaceAuthority);
++		if (repositoryUri.scheme !== Schemas.file && !isCurrentRemoteFolder) {
+ 			return undefined;
+ 		}
+ 		const folderName = basename(repositoryUri) || repositoryUri.path;

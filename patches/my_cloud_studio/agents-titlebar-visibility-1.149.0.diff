@@ -1,0 +1,128 @@
+--- a/lib/vscode/src/vs/sessions/browser/workbench.ts
++++ b/lib/vscode/src/vs/sessions/browser/workbench.ts
+@@ -102,6 +102,8 @@ const SESSIONS_SIDE_PANE_DIVIDER_CLASS =
+ /** On the main container while the Session Activity Bar column shows. */
+ const SESSION_ACTIVITY_BAR_COLUMN_VISIBLE_CLASS = 'session-activity-bar-column-visible';
+ 
++export const SESSIONS_SHOW_TITLE_BAR_SETTING = 'sessions.showTitleBar';
++
+ type SessionsWindowLayoutEvent = {
+ 	layout: string;
+ };
+@@ -455,6 +457,7 @@ export abstract class Workbench extends
+ 	protected workbenchGrid!: SerializableGrid<ISerializableView>;
+ 
+ 	private titleBarPartView!: ISerializableView;
++	private hideDesktopTitleBar = false;
+ 	protected sideBarPartView!: ISerializableView;
+ 	private panelPartView!: ISerializableView;
+ 	protected auxiliaryBarPartView!: ISerializableView;
+@@ -1357,6 +1360,8 @@ export abstract class Workbench extends
+ 
+ 		// Resolve the desktop layout mode once (reload to toggle).
+ 		this.layoutPolicy.setDesktop(this.agentWorkbenchLayout === AgentWorkbenchLayout.Desktop);
++		this.hideDesktopTitleBar = isWeb && this.agentWorkbenchLayout === AgentWorkbenchLayout.Desktop
++			&& this.configurationService.getValue<boolean>(SESSIONS_SHOW_TITLE_BAR_SETTING) === false;
+ 
+ 		// Register layout listeners
+ 		this.registerLayoutListeners();
+@@ -1971,7 +1976,7 @@ export abstract class Workbench extends
+ 		const sessionsWidth = this._savedPartSizes.sessions
+ 			?? Math.max(0, rightSectionWidth - effectiveAuxBarWidth - effectiveEditorWidth);
+ 
+-		const contentHeight = Math.max(0, height - titleBarHeight);
++		const contentHeight = Math.max(0, height - (this.hideDesktopTitleBar ? 0 : titleBarHeight));
+ 		const topRightHeight = Math.max(0, contentHeight - panelSize);
+ 
+ 		const isPhone = this.layoutPolicy.viewportClass.get() === 'phone';
+@@ -1980,7 +1985,7 @@ export abstract class Workbench extends
+ 			type: 'leaf',
+ 			data: { type: Parts.TITLEBAR_PART },
+ 			size: titleBarHeight,
+-			visible: !isPhone
++			visible: !isPhone && !this.hideDesktopTitleBar
+ 		};
+ 
+ 		const sideBarNode: ISerializedLeafNode = {
+@@ -2153,8 +2158,10 @@ export abstract class Workbench extends
+ 				// Remove mobile components when leaving phone layout
+ 				this.mobileTopBarDisposables.clear();
+ 				this.mobileTopBarElement = undefined;
+-				// Restore titlebar in grid
+-				this.workbenchGrid.setViewVisible(this.titleBarPartView, true);
++				// Restore the desktop titlebar only when it was enabled at startup.
++				if (!this.hideDesktopTitleBar) {
++					this.workbenchGrid.setViewVisible(this.titleBarPartView, true);
++				}
+ 				// Restore desktop part visibility
+ 				const defaults = this.layoutPolicy.getPartVisibilityDefaults();
+ 				if (this.partVisibility.sidebar !== defaults.sidebar) {
+@@ -2524,7 +2531,8 @@ export abstract class Workbench extends
+ 		switch (part) {
+ 			case Parts.TITLEBAR_PART:
+ 				// On phone layout the grid titlebar is hidden (replaced by MobileTitlebarPart)
+-				return this.layoutPolicy.viewportClass.get() !== 'phone';
++				return this.layoutPolicy.viewportClass.get() !== 'phone'
++					&& (targetWindow !== mainWindow || !this.hideDesktopTitleBar);
+ 			case Parts.SIDEBAR_PART:
+ 				return this.partVisibility.sidebar;
+ 			case Parts.AUXILIARYBAR_PART:
+--- a/lib/vscode/src/vs/sessions/contrib/layout/browser/sessions.layout.contribution.ts
++++ b/lib/vscode/src/vs/sessions/contrib/layout/browser/sessions.layout.contribution.ts
+@@ -5,11 +5,12 @@
+ 
+ import { IWorkbenchContribution, registerWorkbenchContribution2, WorkbenchPhase } from '../../../../workbench/common/contributions.js';
+ import { Disposable } from '../../../../base/common/lifecycle.js';
++import { isWeb } from '../../../../base/common/platform.js';
+ import { IInstantiationService } from '../../../../platform/instantiation/common/instantiation.js';
+ import { IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
+ import { InstantiationType, registerSingleton } from '../../../../platform/instantiation/common/extensions.js';
+ import { MobileLayoutController } from './mobileSessionLayoutController.js';
+-import { IAgentWorkbenchLayoutService } from '../../../browser/workbench.js';
++import { IAgentWorkbenchLayoutService, SESSIONS_SHOW_TITLE_BAR_SETTING } from '../../../browser/workbench.js';
+ import { AgentWorkbenchLayout } from '../../../../workbench/services/sessions/browser/sessionsHostLayoutService.js';
+ import { DesktopLayoutController } from './desktopLayoutController.js';
+ import { localize } from '../../../../nls.js';
+@@ -76,6 +77,13 @@ Registry.as<IConfigurationRegistry>(Exte
+ 	id: 'sessions',
+ 	title: localize('sessionsConfigurationTitle', "Sessions"),
+ 	properties: {
++		[SESSIONS_SHOW_TITLE_BAR_SETTING]: {
++			type: 'boolean',
++			default: true,
++			scope: ConfigurationScope.WINDOW,
++			included: isWeb,
++			description: localize('sessions.showTitleBar', "Controls whether the title bar is shown in the desktop Agents window in the browser. Changes take effect after reloading the page."),
++		},
+ 		[SESSIONS_DETAILS_POSITION_SETTING]: {
+ 			type: 'string',
+ 			enum: ['right', 'left', 'top', 'bottom'],
+--- a/lib/vscode/src/vs/sessions/test/browser/workbench.test.ts
++++ b/lib/vscode/src/vs/sessions/test/browser/workbench.test.ts
+@@ -1380,6 +1380,26 @@ suite('Sessions - Workbench', () => {
+ 		});
+ 	});
+ 
++	test('desktop descriptor gives the content the title bar space when the title bar is hidden', () => {
++		const host = Object.assign(createHost({ single: true }), {
++			_panelAlignment: 'justify' as const,
++			hideDesktopTitleBar: false,
++			layoutPolicy: {
++				getPartSizes: () => ({ sideBarSize: 280, auxiliaryBarSize: 340, panelSize: 300 }),
++				viewportClass: { get: () => 'desktop' },
++			},
++			titleBarPartView: { minimumHeight: 30 },
++		});
++		const visible = createDesktopGridDescriptor.call(host, 1200, 800).root;
++		assert.strictEqual(visible.data[0].visible, true);
++		assert.strictEqual(visible.data[1].size, 770);
++
++		host.hideDesktopTitleBar = true;
++		const hidden = createDesktopGridDescriptor.call(host, 1200, 800).root;
++		assert.strictEqual(hidden.data[0].visible, false);
++		assert.strictEqual(hidden.data[1].size, 800);
++	});
++
+ 	test('desktop descriptor uses the docked detail width for a detail-only first open', () => {
+ 		const host = createHost({ single: true, dockedWidth: 300, partVisibility: { editor: false, auxiliaryBar: true } }) as IGridDescriptorTestHarness;
+ 		host.layoutPolicy = {
