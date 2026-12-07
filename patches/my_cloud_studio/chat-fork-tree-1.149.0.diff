@@ -1,0 +1,490 @@
+diff --git a/lib/vscode/src/vs/sessions/contrib/sessions/test/browser/sessionsList.test.ts b/lib/vscode/src/vs/sessions/contrib/sessions/test/browser/sessionsList.test.ts
+index c01dc42d..5d484f05 100644
+--- a/lib/vscode/src/vs/sessions/contrib/sessions/test/browser/sessionsList.test.ts
++++ b/lib/vscode/src/vs/sessions/contrib/sessions/test/browser/sessionsList.test.ts
+@@ -14491,6 +14491,43 @@ suite('Sessions - SessionsList', () => {
+ 			return [...container.querySelectorAll<HTMLElement>('.session-chat-title')].map(element => element.textContent ?? '');
+ 		}
+ 
++		test('nests a fork under its source and collapses only that branch', () => {
++			const main = createChat('A');
++			const fork = (title: string, parent: IChat): IChat => ({
++				...createChat(title), origin: { kind: ChatOriginKind.Fork, parentChat: parent.resource, turnId: 'source-turn' },
++			});
++			const branch = fork('B', main);
++			const leaf = fork('C', branch);
++			const peer = fork('D', main);
++			const orphan = fork('E', createChat('Missing'));
++			const session: ISession = {
++				...createTestSession('Fork tree').session,
++				chats: constObservable([main, branch, peer, leaf, orphan]),
++				mainChat: constObservable(main),
++				capabilities: constObservable({ supportsMultipleChats: true }),
++			};
++			const container = renderSessionChats(session);
++			const row = (title: string) => [...container.querySelectorAll('.session-chat-title')]
++				.find(element => element.textContent === title)?.closest('.monaco-list-row');
++			const level = (title: string) => Number(row(title)?.getAttribute('aria-level'));
++			assert.strictEqual(level('C'), level('B') + 1);
++			assert.strictEqual(level('D'), level('B'));
++			assert.strictEqual(level('E'), level('B'));
++			assert.strictEqual(row('C')?.getAttribute('aria-expanded'), null);
++
++			const toggle = () => {
++				const twistie = row('B')?.querySelector('.session-fork-twistie.collapsible');
++				assert.ok(twistie);
++				twistie.dispatchEvent(new MouseEvent('click', { bubbles: true, button: 0 }));
++			};
++			toggle();
++			assert.strictEqual(row('B')?.getAttribute('aria-expanded'), 'false');
++			assert.strictEqual(row('C'), undefined);
++			assert.ok(row('D'));
++			toggle();
++			assert.strictEqual(level('C'), level('B') + 1);
++		});
++
+ 		test('marks a collapsed parent session, but not a leaf session, as a disclosure row', () => {
+ 			const main = createChat('Main chat', ChatOriginKind.User);
+ 			const peer = createChat('Peer chat', ChatOriginKind.User);
+diff --git a/lib/vscode/src/vs/workbench/contrib/sessions/browser/media/sessionsList.css b/lib/vscode/src/vs/workbench/contrib/sessions/browser/media/sessionsList.css
+index 61ce50a3..64f1a8fd 100644
+--- a/lib/vscode/src/vs/workbench/contrib/sessions/browser/media/sessionsList.css
++++ b/lib/vscode/src/vs/workbench/contrib/sessions/browser/media/sessionsList.css
+@@ -376,11 +376,11 @@
+ 		pointer-events: none;
+ 	}
+ 
+-	.monaco-list-row .force-no-twistie {
++	.monaco-list-row :is(.force-no-twistie, .session-fork-twistie:not(.collapsible)) {
+ 		display: none !important;
+ 	}
+ 
+-	.monaco-list-row :is(.session-chat-twistie, .session-comparison-twistie, .session-comparison-attempt-twistie) {
++	.monaco-list-row :is(.session-chat-twistie, .session-comparison-twistie, .session-comparison-attempt-twistie, .session-fork-twistie) {
+ 		position: absolute;
+ 		top: var(--vscode-spacing-size80);
+ 		left: var(--vscode-spacing-size120);
+@@ -394,6 +394,11 @@
+ 		z-index: 1;
+ 	}
+ 
++	.monaco-list-row .session-fork-twistie.collapsible {
++		opacity: 1;
++		pointer-events: auto;
++	}
++
+ 	.monaco-list-row :is(.session-comparison-twistie, .session-comparison-attempt-twistie) {
+ 		left: var(--vscode-spacing-size360);
+ 	}
+@@ -986,7 +991,7 @@
+ }
+ 
+ .sessions-list-control.compact {
+-	.monaco-list-row :is(.session-chat-twistie, .session-comparison-twistie, .session-comparison-attempt-twistie) {
++	.monaco-list-row :is(.session-chat-twistie, .session-comparison-twistie, .session-comparison-attempt-twistie, .session-fork-twistie) {
+ 		top: var(--vscode-spacing-size60);
+ 	}
+ 
+@@ -1821,11 +1826,11 @@
+ .session-section,
+ .session-show-more,
+ .session-placeholder {
+-	margin-left: calc(var(--session-group-depth, 0) * var(--session-group-indent, 0px));
++	margin-left: calc((var(--session-group-depth, 0) + var(--session-fork-depth, 0)) * var(--session-group-indent, 0px));
+ }
+ 
+ .sessions-list-control.indent-items :is(.session-item, .session-chat-item, .session-show-more:not(.session-show-more-folders), .session-placeholder) {
+-	margin-left: calc((var(--session-group-depth, 0) + 1) * var(--session-group-indent, 0px));
++	margin-left: calc((var(--session-group-depth, 0) + 1 + var(--session-fork-depth, 0)) * var(--session-group-indent, 0px));
+ }
+ 
+ /*
+@@ -1834,20 +1839,20 @@
+  * in like the section's sessions; one in a custom group is already a level below it.
+  */
+ .sessions-list-control.indent-items :is(.session-comparison-group, .session-item[data-session-group-connector], .session-chat-item.session-comparison-chat) {
+-	margin-left: calc(max(var(--session-group-depth, 0), 1) * var(--session-group-indent, 0px));
++	margin-left: calc((max(var(--session-group-depth, 0), 1) + var(--session-fork-depth, 0)) * var(--session-group-indent, 0px));
+ }
+ 
+ /* Session twisties are positioned within the row, so they step in by the same amount as the row's contents. */
+-.sessions-list-control .monaco-list-row :is(.session-chat-twistie, .session-comparison-twistie, .session-comparison-attempt-twistie) {
+-	translate: calc(var(--session-group-depth, 0) * var(--session-group-indent, 0px)) 0;
++.sessions-list-control .monaco-list-row :is(.session-chat-twistie, .session-comparison-twistie, .session-comparison-attempt-twistie, .session-fork-twistie) {
++	translate: calc((var(--session-group-depth, 0) + var(--session-fork-depth, 0)) * var(--session-group-indent, 0px)) 0;
+ }
+ 
+-.sessions-list-control.indent-items .monaco-list-row .session-chat-twistie {
+-	translate: calc((var(--session-group-depth, 0) + 1) * var(--session-group-indent, 0px)) 0;
++.sessions-list-control.indent-items .monaco-list-row :is(.session-chat-twistie, .session-fork-twistie) {
++	translate: calc((var(--session-group-depth, 0) + 1 + var(--session-fork-depth, 0)) * var(--session-group-indent, 0px)) 0;
+ }
+ 
+-.sessions-list-control.indent-items .monaco-list-row :is(.session-comparison-twistie, .session-comparison-attempt-twistie) {
+-	translate: calc(max(var(--session-group-depth, 0), 1) * var(--session-group-indent, 0px)) 0;
++.sessions-list-control.indent-items .monaco-list-row :is(.session-comparison-twistie, .session-comparison-attempt-twistie, .session-fork-twistie.session-comparison-chat) {
++	translate: calc((max(var(--session-group-depth, 0), 1) + var(--session-fork-depth, 0)) * var(--session-group-indent, 0px)) 0;
+ }
+ 
+ /*
+@@ -2106,7 +2111,7 @@
+ 		left: var(--vscode-spacing-size200);
+ 	}
+ 
+-	.monaco-list-row :is(.session-chat-twistie, .session-comparison-twistie, .session-comparison-attempt-twistie).collapsible {
++	.monaco-list-row :is(.session-chat-twistie, .session-comparison-twistie, .session-comparison-attempt-twistie, .session-fork-twistie).collapsible {
+ 		opacity: 1;
+ 		pointer-events: auto;
+ 		top: var(--vscode-spacing-size100);
+@@ -2281,11 +2286,11 @@
+  */
+ .sessions-list-control.separate-groups-and-workspaces .monaco-list-row:not([aria-level="1"], [aria-level="2"]) {
+ 	:is(.session-item, .session-chat-item, .session-comparison-group) {
+-		margin-inline-start: max(0px, calc((var(--session-group-depth, 0) + 1) * var(--session-group-indent) - var(--vscode-spacing-size80)));
++		margin-inline-start: max(0px, calc((var(--session-group-depth, 0) + 1 + var(--session-fork-depth, 0)) * var(--session-group-indent) - var(--vscode-spacing-size80)));
+ 	}
+ 
+-	:is(.session-chat-twistie, .session-comparison-twistie, .session-comparison-attempt-twistie) {
+-		translate: max(0px, calc((var(--session-group-depth, 0) + 1) * var(--session-group-indent) - var(--vscode-spacing-size80))) 0;
++	:is(.session-chat-twistie, .session-comparison-twistie, .session-comparison-attempt-twistie, .session-fork-twistie) {
++		translate: max(0px, calc((var(--session-group-depth, 0) + 1 + var(--session-fork-depth, 0)) * var(--session-group-indent) - var(--vscode-spacing-size80))) 0;
+ 	}
+ 
+ 	.session-placeholder {
+diff --git a/lib/vscode/src/vs/workbench/contrib/sessions/browser/views/sessionsList.ts b/lib/vscode/src/vs/workbench/contrib/sessions/browser/views/sessionsList.ts
+index d81a36d1..b0f58429 100644
+--- a/lib/vscode/src/vs/workbench/contrib/sessions/browser/views/sessionsList.ts
++++ b/lib/vscode/src/vs/workbench/contrib/sessions/browser/views/sessionsList.ts
+@@ -59,7 +59,7 @@ import { ISessionsListPresentation } from '../sessionsListPresentation.js';
+ import { ISideChatPlacementService } from '../sideChatPlacement.js';
+ import { ILabelService } from '../../../../../platform/label/common/label.js';
+ import { ChatSessionArchiveActionWordingSettingId, getChatSessionArchivedSectionLabel, getChatSessionArchiveActionWording } from '../../../../../platform/chat/common/sessionArchiveActions.js';
+-import { getChatCapabilities, getGitHubPullRequestRefs, getGitHubRepositoryOfUrl, GITHUB_REMOTE_FILE_SCHEME, IChat, isActiveSessionStatus, ISession, SessionArtifactKind, SessionStatus } from '../../../../services/sessions/common/session.js';
++import { ChatOriginKind, getChatCapabilities, getGitHubPullRequestRefs, getGitHubRepositoryOfUrl, GITHUB_REMOTE_FILE_SCHEME, IChat, isActiveSessionStatus, ISession, SessionArtifactKind, SessionStatus } from '../../../../services/sessions/common/session.js';
+ import { AgentSessionApprovalModel } from '../../../chat/browser/agentSessions/agentSessionApprovalModel.js';
+ import { IVoicePlaybackService } from '../../../chat/common/voicePlaybackService.js';
+ import { ChatContextKeys } from '../../../chat/common/actions/chatContextKeys.js';
+@@ -311,7 +311,7 @@ class SessionsListSearchFilter implements IFindFilter<SessionListItem> {
+ 				return TreeVisibility.Hidden;
+ 			}
+ 			const titleMatches = findSearchWords(this.query.words, getChatTitle(element.chat));
+-			return titleMatches.length > 0 ? { data: toSearchFilterData(titleMatches), visibility: TreeVisibility.Visible } : TreeVisibility.Hidden;
++			return titleMatches.length > 0 ? { data: toSearchFilterData(titleMatches), visibility: TreeVisibility.Visible } : TreeVisibility.Recurse;
+ 		}
+ 		if (isSessionItem(element) || isSessionChatItem(element) || isPendingSessionItem(element)) {
+ 			const match = this.getMatch(element);
+@@ -1354,7 +1354,7 @@ export class SessionsList extends Disposable implements ISessionsList {
+ 				multipleSelectionSupport: true,
+ 				allowNonCollapsibleParents: true,
+ 				enableStickyScroll: true,
+-				expandOnlyOnTwistieClick: element => isSessionItem(element) || (isSessionGroupItem(element) && element.comparison !== undefined),
++				expandOnlyOnTwistieClick: element => isSessionItem(element) || isSessionChatItem(element) || (isSessionGroupItem(element) && element.comparison !== undefined),
+ 				// The list's own find widget searches with `searchFilter` instead of fuzzy matching row labels.
+ 				findWidgetEnabled: false,
+ 				filter: this.searchFilter,
+@@ -1385,6 +1385,9 @@ export class SessionsList extends Disposable implements ISessionsList {
+ 				// Indent guides are not in Stable yet; elsewhere they follow `workbench.tree.renderIndentGuides`.
+ 				renderIndentGuides: productService.quality === 'stable' ? RenderIndentGuides.None : undefined,
+ 				twistieAdditionalCssClass: element => {
++					if (isSessionChatItem(element)) {
++						return 'session-fork-twistie';
++					}
+ 					if (!isSessionItem(element) || this.getRenderedSessionListChats(element).length === 0 && !this.comparisonParentSessionIds.has(element.sessionId)) {
+ 						return 'force-no-twistie';
+ 					}
+@@ -1650,7 +1653,11 @@ export class SessionsList extends Disposable implements ISessionsList {
+ 			} else if (element && isSessionItem(element)) {
+ 				this.syncCollapsedSessionIds();
+ 				if (this.persistsCollapseState()) {
+-					this.saveSessionCollapseState(element, e.node.collapsed);
++					this.saveSessionCollapseState(element.resource, e.node.collapsed);
++				}
++			} else if (element && isSessionChatItem(element) && e.node.collapsible) {
++				if (this.persistsCollapseState()) {
++					this.saveSessionCollapseState(element.chat.resource, e.node.collapsed);
+ 				}
+ 			}
+ 			this.updateStickyShowMore();
+@@ -2442,9 +2449,7 @@ export class SessionsList extends Disposable implements ISessionsList {
+ 						: persistedCollapsed
+ 							? ObjectTreeElementCollapseState.Collapsed
+ 							: ObjectTreeElementCollapseState.Expanded),
+-					children: chats.length > 0
+-						? chats.map((chat, index) => ({ element: new SessionChatItem(session, chat, index === chats.length - 1, undefined, this.getPendingMoveSource(session, chat)) }))
+-						: undefined,
++					children: chats.length > 0 ? this.buildChatBranches(session, chats, resolveCollapsed) : undefined,
+ 				};
+ 			});
+ 
+@@ -2984,6 +2989,55 @@ export class SessionsList extends Disposable implements ISessionsList {
+ 		return this.pendingSessionMoves.size > 0 ? this.withPendingMovedChats(session, chats) : chats;
+ 	}
+ 
++	private buildChatBranches(session: ISession, chats: readonly IChat[], resolveCollapsed: (item: SessionListItem, state: ObjectTreeElementCollapseState) => boolean | ObjectTreeElementCollapseState): IObjectTreeElement<SessionListItem>[] {
++		const byResource = new ResourceMap<IChat>(uri => this.uriIdentityService.extUri.getComparisonKey(uri));
++		for (const chat of chats) {
++			byResource.set(chat.resource, chat);
++		}
++		const roots: IChat[] = [];
++		const childrenByParent = new Map<IChat, IChat[]>();
++		for (const chat of chats) {
++			const origin = chat.origin;
++			const parent = origin?.kind === ChatOriginKind.Fork && origin.parentChat ? byResource.get(origin.parentChat) : undefined;
++			if (!parent || parent === chat || this.getPendingMoveSource(session, chat)) {
++				roots.push(chat);
++			} else {
++				let children = childrenByParent.get(parent);
++				if (!children) {
++					children = [];
++					childrenByParent.set(parent, children);
++				}
++				children.push(chat);
++			}
++		}
++
++		const rendered = new Set<IChat>();
++		const render = (chat: IChat, depth: number, isLast: boolean): IObjectTreeElement<SessionListItem> => {
++			rendered.add(chat);
++			const children = childrenByParent.get(chat)?.filter(child => !rendered.has(child)) ?? [];
++			const element = new SessionChatItem(session, chat, isLast, undefined, this.getPendingMoveSource(session, chat), depth);
++			if (!children.length) {
++				return { element, collapsible: false, collapsed: false };
++			}
++			return {
++				element,
++				collapsible: true,
++				collapsed: resolveCollapsed(element, this.collapsedSessionResources.has(chat.resource.toString())
++					? ObjectTreeElementCollapseState.PreserveOrCollapsed
++					: ObjectTreeElementCollapseState.PreserveOrExpanded),
++				children: children.map((child, index) => render(child, depth + 1, index === children.length - 1)),
++			};
++		};
++		const rootChildren = roots.map((chat, index) => render(chat, 0, index === roots.length - 1));
++		// A cycle in saved origins has no root. Render one of its rows at the session level.
++		for (const chat of chats) {
++			if (!rendered.has(chat)) {
++				rootChildren.push(render(chat, 0, true));
++			}
++		}
++		return rootChildren;
++	}
++
+ 	/** `chats`, the chats `session` lists, with the main chats of the sessions moving under it where their moves put them. */
+ 	private withPendingMovedChats(session: ISession, chats: readonly IChat[]): readonly IChat[] {
+ 		let result = chats;
+@@ -3258,8 +3312,8 @@ export class SessionsList extends Disposable implements ISessionsList {
+ 			return;
+ 		}
+ 		const activeChat = shown.chat;
+-		const chatRow = this.findChatRow(session, activeChat.resource);
+-		if (!chatRow) {
++		const chatItem = this.findChatRow(session, activeChat.resource);
++		if (!chatItem) {
+ 			if (this.tree.hasElement(session)) {
+ 				if (!this.keepsKeyboardPosition()) {
+ 					this.tree.setFocus([session]);
+@@ -3268,12 +3322,16 @@ export class SessionsList extends Disposable implements ISessionsList {
+ 			}
+ 			return;
+ 		}
+-		const { parent, chatItem } = chatRow;
+-		if (parent) {
++		if (!chatItem.standalone) {
+ 			const previousSuspendCollapseStatePersistence = this.suspendCollapseStatePersistence;
+ 			this.suspendCollapseStatePersistence = true;
+ 			try {
+-				this.tree.expand(parent);
++				for (let parent = this.tree.getParentElement(chatItem); parent && (isSessionChatItem(parent) || isSessionItem(parent)); parent = this.tree.getParentElement(parent)) {
++					this.tree.expand(parent);
++					if (isSessionItem(parent)) {
++						break;
++					}
++				}
+ 			} finally {
+ 				this.suspendCollapseStatePersistence = previousSuspendCollapseStatePersistence;
+ 			}
+@@ -3450,9 +3508,17 @@ export class SessionsList extends Disposable implements ISessionsList {
+ 		if (!listed || !this.tree.hasElement(listed)) {
+ 			return;
+ 		}
+-		const chatRow = this.findChatRow(listed, shown.chat.resource);
+-		const chatItem = chatRow && (!chatRow.parent || !this.tree.isCollapsed(chatRow.parent)) ? chatRow.chatItem : undefined;
+-		const row = chatItem && this.tree.getNode(chatItem).visible ? chatItem : listed;
++		const chatItem = this.findChatRow(listed, shown.chat.resource);
++		let row: SessionListItem = chatItem && this.tree.getNode(chatItem).visible ? chatItem : listed;
++		// Keep the closed branch selected when the session moves to another section.
++		for (let parent = this.tree.getParentElement(row); parent && (isSessionChatItem(parent) || isSessionItem(parent)); parent = this.tree.getParentElement(parent)) {
++			if (this.tree.isCollapsed(parent)) {
++				row = parent;
++			}
++			if (isSessionItem(parent)) {
++				break;
++			}
++		}
+ 		if (this.tree.getRelativeTop(row) === null) {
+ 			this.tree.reveal(row, 0.5);
+ 		}
+@@ -3462,22 +3528,14 @@ export class SessionsList extends Disposable implements ISessionsList {
+ 	}
+ 
+ 	/**
+-	 * The row of a session's chat and the session row it is nested under, if
+-	 * any: a done chat of a session that is not done has a standalone row in
+-	 * the Done section.
++	 * Finds a chat beneath its session or in the Done section.
+ 	 */
+-	private findChatRow(session: ISession, chat: URI): { readonly parent: SessionListItem | undefined; readonly chatItem: ISessionChatItem } | undefined {
++	private findChatRow(session: ISession, chat: URI): ISessionChatItem | undefined {
+ 		const extUri = this.uriIdentityService.extUri;
+-		const nested = this.tree.hasElement(session)
+-			? this.tree.getNode(session).children
+-				.map(node => node.element)
+-				.find((element): element is ISessionChatItem => !!element && isSessionChatItem(element) && extUri.isEqual(element.chat.resource, chat))
+-			: undefined;
+-		if (nested) {
+-			return { parent: session, chatItem: nested };
+-		}
+-		const standalone = this.findTreeElement((element): element is ISessionChatItem => isSessionChatItem(element) && !!element.standalone && element.session.sessionId === session.sessionId && extUri.isEqual(element.chat.resource, chat));
+-		return standalone && { parent: undefined, chatItem: standalone };
++		const matches = (element: SessionListItem): element is ISessionChatItem =>
++			isSessionChatItem(element) && element.session.sessionId === session.sessionId && extUri.isEqual(element.chat.resource, chat);
++		const nested = this.tree.hasElement(session) ? this.findTreeElement(matches, session) : undefined;
++		return nested ?? this.findTreeElement((element): element is ISessionChatItem => matches(element) && !!element.standalone);
+ 	}
+ 
+ 	getVisibleSessions(): readonly ISession[] {
+@@ -3948,8 +4006,15 @@ export class SessionsList extends Disposable implements ISessionsList {
+ 		if (lastSession?.sessionId !== session.sessionId) {
+ 			return false;
+ 		}
+-		const lastChat = this.tree.isCollapsed(session) ? undefined : findLastVisible(this.tree.getNode(session).children, isSessionChatItem);
+-		return isSessionChatItem(element) ? lastChat?.chat.resource.toString() === element.chat.resource.toString() : !lastChat;
++		let last: ISession | ISessionChatItem = session;
++		while (!this.tree.isCollapsed(last)) {
++			const child: ISessionChatItem | undefined = findLastVisible(this.tree.getNode(last).children, isSessionChatItem);
++			if (!child) {
++				break;
++			}
++			last = child;
++		}
++		return isSessionChatItem(element) ? isSessionChatItem(last) && isEqual(last.chat.resource, element.chat.resource) : last === session;
+ 	}
+ 
+ 	private moveChatByDrop(session: ISession, chat: IChat, drop: SessionsListChatDrop): void {
+@@ -4075,11 +4140,11 @@ export class SessionsList extends Disposable implements ISessionsList {
+ 		}
+ 		let element: SessionListItem = session;
+ 		if (chat && !this.uriIdentityService.extUri.isEqual(session.mainChat.get().resource, chat)) {
+-			const chatRow = this.findChatRow(session, chat);
+-			if (!chatRow) {
++			const chatItem = this.findChatRow(session, chat);
++			if (!chatItem) {
+ 				return false;
+ 			}
+-			element = chatRow.chatItem;
++			element = chatItem;
+ 		}
+ 		if (!this.tree.getNode(element).visible) {
+ 			if (!this.hasFindPattern || this.options.keepFindOpenOnNavigation?.()) {
+@@ -4292,16 +4357,6 @@ export class SessionsList extends Disposable implements ISessionsList {
+ 		});
+ 	}
+ 
+-	/** The nested chat rows of a rendered session in display order, including collapsed ones. */
+-	private getChatRows(session: ISession): readonly ISessionChatItem[] {
+-		if (!this.tree.hasElement(session)) {
+-			return [];
+-		}
+-		return this.tree.getNode(session).children
+-			.map(child => child.element)
+-			.filter((element): element is ISessionChatItem => !!element && isSessionChatItem(element));
+-	}
+-
+ 	/** Nested chats are shown in their session's chat order, which the provider owns, only when sorting by creation. */
+ 	private areChatPositionsShown(): boolean {
+ 		return this.options.sorting() === SessionsSorting.Created;
+@@ -4309,8 +4364,13 @@ export class SessionsList extends Disposable implements ISessionsList {
+ 
+ 	/** The sibling chat row a nested chat swaps with when moved up or down, if any. */
+ 	private getAdjacentChatRow(item: ISessionChatItem, direction: 'up' | 'down'): ISessionChatItem | undefined {
++		if (item.standalone || !this.tree.hasElement(item)) {
++			return undefined;
++		}
+ 		// A chat whose move into the session is pending isn't in it yet.
+-		const rows = this.getChatRows(item.session).filter(row => !row.movingFrom);
++		const rows = this.tree.getNode(this.tree.getParentElement(item)).children
++			.map(child => child.element)
++			.filter((row): row is ISessionChatItem => !!row && isSessionChatItem(row) && !row.movingFrom);
+ 		const index = rows.findIndex(row => isEqual(row.chat.resource, item.chat.resource));
+ 		return index === -1 ? undefined : rows[direction === 'up' ? index - 1 : index + 1];
+ 	}
+@@ -4551,7 +4611,7 @@ export class SessionsList extends Disposable implements ISessionsList {
+ 		});
+ 	}
+ 
+-	private findTreeElement<T extends SessionListItem>(predicate: (element: SessionListItem) => element is T): T | undefined {
++	private findTreeElement<T extends SessionListItem>(predicate: (element: SessionListItem) => element is T, root: SessionListItem | null = null): T | undefined {
+ 		const visit = (nodes: readonly ITreeNode<SessionListItem | null, FuzzyScore>[]): T | undefined => {
+ 			for (const node of nodes) {
+ 				if (node.element && predicate(node.element)) {
+@@ -4564,7 +4624,7 @@ export class SessionsList extends Disposable implements ISessionsList {
+ 			}
+ 			return undefined;
+ 		};
+-		return visit(this.tree.getNode().children);
++		return visit(this.tree.getNode(root).children);
+ 	}
+ 
+ 	addSessionsToGroup(sessions: ISession[], groupId: string): void {
+@@ -6826,8 +6886,8 @@ export class SessionsList extends Disposable implements ISessionsList {
+ 		return new Set();
+ 	}
+ 
+-	private saveSessionCollapseState(session: ISession, collapsed: boolean): void {
+-		const resource = session.resource.toString();
++	private saveSessionCollapseState(uri: URI, collapsed: boolean): void {
++		const resource = uri.toString();
+ 		const changed = collapsed
+ 			? !this.collapsedSessionResources.has(resource)
+ 			: this.collapsedSessionResources.delete(resource);
+diff --git a/lib/vscode/src/vs/workbench/contrib/sessions/browser/views/sessionsListCommon.ts b/lib/vscode/src/vs/workbench/contrib/sessions/browser/views/sessionsListCommon.ts
+index 0a3d8e00..fc8a6e33 100644
+--- a/lib/vscode/src/vs/workbench/contrib/sessions/browser/views/sessionsListCommon.ts
++++ b/lib/vscode/src/vs/workbench/contrib/sessions/browser/views/sessionsListCommon.ts
+@@ -209,6 +209,7 @@ export class SessionChatItem {
+ 		 * session, and the row offers no other actions until the move ends.
+ 		 */
+ 		readonly movingFrom?: ISession,
++		readonly forkDepth?: number,
+ 	) { }
+ }
+ 
+diff --git a/lib/vscode/src/vs/workbench/contrib/sessions/browser/views/sessionsListRenderers.ts b/lib/vscode/src/vs/workbench/contrib/sessions/browser/views/sessionsListRenderers.ts
+index 739f657c..14cfa7a1 100644
+--- a/lib/vscode/src/vs/workbench/contrib/sessions/browser/views/sessionsListRenderers.ts
++++ b/lib/vscode/src/vs/workbench/contrib/sessions/browser/views/sessionsListRenderers.ts
+@@ -651,6 +651,15 @@ export class SessionChatItemRenderer implements ITreeRenderer<SessionListItem, F
+ 		return { container, statusIcon, title, titleContainer, titleSearchHint, titleInputContainer, compactHoverDescription, folderRow, titleToolbar, approvalRow, approvalLabel, approvalButtonContainer, canArchiveContext, canDeleteContext, isUntitledContext, isArchivedContext, isStandaloneContext, disposables, elementDisposables };
+ 	}
+ 
++	renderTwistie(element: SessionListItem, twistie: HTMLElement): boolean {
++		if (isSessionChatItem(element)) {
++			setSessionGroupDepth(twistie, this.getGroupDepth(element));
++			twistie.style.setProperty('--session-fork-depth', String(element.forkDepth ?? 0));
++			twistie.classList.toggle('session-comparison-chat', !element.standalone && this.getComparisonConnectorPosition(element.session) !== undefined);
++		}
++		return false;
++	}
++
+ 	renderElement(node: ITreeNode<SessionListItem, FuzzyScore>, _index: number, template: ISessionChatItemTemplate): void {
+ 		const element = node.element;
+ 		if (!isSessionChatItem(element)) {
+@@ -662,6 +671,8 @@ export class SessionChatItemRenderer implements ITreeRenderer<SessionListItem, F
+ 		template.titleToolbar.context = element;
+ 		const groupDepth = this.getGroupDepth(element);
+ 		setSessionGroupDepth(template.container, groupDepth);
++		template.container.style.setProperty('--session-fork-depth', String(element.forkDepth ?? 0));
++		template.container.closest('.monaco-list-row')?.classList.toggle('sessions-disclosure-row', node.collapsible);
+ 		template.elementDisposables.add(toDisposable(() => template.container.classList.remove('renaming')));
+ 		template.container.classList.toggle('last-chat', element.isLast);
+ 		template.container.classList.toggle('standalone', !!element.standalone);
