@@ -1,0 +1,299 @@
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsControl.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsControl.ts
+@@ -250,13 +250,18 @@
+ 		}
+ 	}
+ 
+-	private getSavedCollapseState(section: AgentSessionSection): boolean | undefined {
++	private sectionCollapseKey(section: IAgentSessionSection): string {
++		return section.projectKey === undefined ? section.section : `${section.section}:${section.projectKey}`;
++	}
++
++	private getSavedCollapseState(section: IAgentSessionSection): boolean | undefined {
++		const key = this.sectionCollapseKey(section);
+ 		const raw = this.storageService.get(AgentSessionsControl.SECTION_COLLAPSE_STATE_KEY, StorageScope.PROFILE);
+ 		if (raw) {
+ 			try {
+ 				const state: Record<string, boolean> = JSON.parse(raw);
+-				if (typeof state[section] === 'boolean') {
+-					return state[section];
++				if (typeof state[key] === 'boolean') {
++					return state[key];
+ 				}
+ 			} catch {
+ 				// ignore corrupt data
+@@ -265,7 +270,7 @@
+ 		return undefined;
+ 	}
+ 
+-	private saveSectionCollapseState(section: AgentSessionSection, collapsed: boolean): void {
++	private saveSectionCollapseState(section: IAgentSessionSection, collapsed: boolean): void {
+ 		let state: Record<string, boolean> = {};
+ 		const raw = this.storageService.get(AgentSessionsControl.SECTION_COLLAPSE_STATE_KEY, StorageScope.PROFILE);
+ 		if (raw) {
+@@ -278,7 +283,7 @@
+ 				// ignore corrupt data
+ 			}
+ 		}
+-		state[section] = collapsed;
++		state[this.sectionCollapseKey(section)] = collapsed;
+ 		this.storageService.store(AgentSessionsControl.SECTION_COLLAPSE_STATE_KEY, JSON.stringify(state), StorageScope.PROFILE, StorageTarget.USER);
+ 	}
+ 
+@@ -289,8 +294,11 @@
+ 	private createList(container: HTMLElement): void {
+ 		const collapseByDefault = (element: unknown) => {
+ 			if (isAgentSessionSection(element)) {
++				if (element.section === AgentSessionSection.Project && this.sessionsListFindIsOpen) {
++					return false;
++				}
+ 				// Check for persisted user preference first
+-				const saved = this.getSavedCollapseState(element.section);
++				const saved = this.getSavedCollapseState(element);
+ 				if (saved !== undefined) {
+ 					return saved;
+ 				}
+@@ -369,7 +377,12 @@
+ 				defaultFindMode: TreeFindMode.Filter,
+ 				keyboardNavigationLabelProvider: new AgentSessionsKeyboardNavigationLabelProvider(),
+ 				overrideStyles: this.options.overrideStyles,
+-				twistieAdditionalCssClass: (element: unknown) => isAgentSession(element) && element.children?.length ? 'agent-session-chat-twistie' : 'force-no-twistie',
++				twistieAdditionalCssClass: (element: unknown) => {
++					if (isAgentSessionSection(element) && element.section === AgentSessionSection.Project) {
++						return undefined;
++					}
++					return isAgentSession(element) && element.children?.length ? 'agent-session-chat-twistie' : 'force-no-twistie';
++				},
+ 				collapseByDefault: (element: unknown) => collapseByDefault(element),
+ 				expandOnlyOnTwistieClick: (element: unknown) => isAgentSession(element),
+ 				renderIndentGuides: RenderIndentGuides.None,
+@@ -679,7 +692,7 @@
+ 			}
+ 			const element = e.node.element?.element;
+ 			if (element && isAgentSessionSection(element)) {
+-				this.saveSectionCollapseState(element.section, e.node.collapsed);
++				this.saveSectionCollapseState(element, e.node.collapsed);
+ 			} else if (element && isAgentSession(element) && !isAgentSessionChild(element) && element.children?.length) {
+ 				this.saveSessionCollapseState(element, e.node.collapsed);
+ 			}
+@@ -865,6 +878,16 @@
+ 					}
+ 					break;
+ 				}
++				case AgentSessionSection.Project: {
++					// 搜索已折叠项目时临时展开, 离开搜索后恢复用户偏好.
++					const shouldCollapse = !this.sessionsListFindIsOpen && this.getSavedCollapseState(child.element) === true;
++					if (shouldCollapse && !child.collapsed) {
++						this.sessionsList.collapse(child.element);
++					} else if (!shouldCollapse && child.collapsed && this.sessionsListFindIsOpen) {
++						this.sessionsList.toggleCollapsed(child.element);
++					}
++					break;
++				}
+ 			}
+ 		}
+ 	}
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsFilter.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsFilter.ts
+@@ -26,6 +26,7 @@
+ export enum AgentSessionsGrouping {
+ 	Capped = 'capped',
+ 	Date = 'date',
++	Project = 'project',
+ 	Repository = 'repository'
+ }
+ 
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsModel.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsModel.ts
+@@ -272,10 +272,14 @@
+ 
+ 	// Repository Grouping
+ 	Repository = 'repository',
++
++	// Project Grouping
++	Project = 'project',
+ }
+ 
+ export interface IAgentSessionSection {
+ 	readonly section: AgentSessionSection;
++	readonly projectKey?: string;
+ 	readonly label: string;
+ 	readonly sessions: IAgentSession[];
+ }
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsViewer.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsViewer.ts
+@@ -46,7 +46,10 @@
+ import { agentSessionNeedsInputForeground } from '../../../../common/agentsColors.js';
+ import { AgentSessionsGrouping, AgentSessionsSorting } from './agentSessionsFilter.js';
+ import { autorun, IObservable } from '../../../../../base/common/observable.js';
++import { basename, extUri } from '../../../../../base/common/resources.js';
+ import { URI } from '../../../../../base/common/uri.js';
++import { parseRemoteAgentHostHarness, parseRemoteAgentHostSessionTypeAuthority } from '../../../../../platform/agentHost/common/agentHostSessionType.js';
++import { getRepositoryRootFromWorktree } from '../../../../../platform/agentHost/common/worktreePaths.js';
+ import { Button } from '../../../../../base/browser/ui/button/button.js';
+ import { defaultButtonStyles } from '../../../../../platform/theme/browser/defaultStyles.js';
+ import { AgentSessionApprovalModel } from './agentSessionApprovalModel.js';
+@@ -972,6 +975,7 @@
+ 	renderElement(element: ITreeNode<IAgentSessionSection, FuzzyScore>, index: number, template: IAgentSessionSectionTemplate, details?: ITreeElementRenderDetails): void {
+ 
+ 		// Label
++		template.container.classList.toggle('agent-session-project-section', element.element.section === AgentSessionSection.Project);
+ 		template.label.textContent = element.element.label;
+ 
+ 		// Count
+@@ -1416,6 +1420,8 @@
+ 			}
+ 
+ 			return this.groupSessionsCapped(sortedSessions);
++		} else if (this.filter?.groupResults?.() === AgentSessionsGrouping.Project) {
++			return this.groupSessionsByProject(sortedSessions);
+ 		} else if (this.filter?.groupResults?.() === AgentSessionsGrouping.Repository) {
+ 			return this.groupSessionsByRepository(sortedSessions);
+ 		} else {
+@@ -1471,6 +1477,60 @@
+ 		return result;
+ 	}
+ 
++	private groupSessionsByProject(sortedSessions: IAgentSession[]): IAgentSessionSection[] {
++		const projects = new Map<string, { root: URI; label: string; sessions: IAgentSession[] }>();
++		const unassigned: IAgentSession[] = [];
++		const archived: IAgentSession[] = [];
++		for (const session of sortedSessions) {
++			if (session.isArchived()) {
++				archived.push(session);
++				continue;
++			}
++			const projectPath = session.metadata?.projectPath ?? session.metadata?.repositoryPath;
++			const workingPath = session.metadata?.worktreePath ?? session.metadata?.workingDirectoryPath;
++			const workingFolder = typeof workingPath === 'string' && workingPath ? URI.file(workingPath) : undefined;
++			// 有项目记录时使用项目根目录, 老会话则从已记录的工作目录识别 worktree.
++			const folder = typeof projectPath === 'string' && projectPath
++				? URI.file(projectPath)
++				: workingFolder && (getRepositoryRootFromWorktree(workingFolder) ?? workingFolder);
++			if (!folder) {
++				unassigned.push(session);
++				continue;
++			}
++			const root = extUri.removeTrailingPathSeparator(folder);
++			const harness = parseRemoteAgentHostHarness(session.providerType);
++			const authority = harness && parseRemoteAgentHostSessionTypeAuthority(session.providerType, harness);
++			const key = JSON.stringify([authority ?? '', root.toString()]);
++			let group = projects.get(key);
++			if (!group) {
++				const host = session.metadata?.remoteAgentHost;
++				const name = basename(root) || root.path;
++				group = { root, label: typeof host === 'string' && host ? `${name} [${host}]` : name, sessions: [] };
++				projects.set(key, group);
++			}
++			group.sessions.push(session);
++		}
++
++		const labelCounts = new Map<string, number>();
++		for (const { label } of projects.values()) {
++			labelCounts.set(label, (labelCounts.get(label) ?? 0) + 1);
++		}
++		const result: IAgentSessionSection[] = [...projects].map(([projectKey, { root, label, sessions }]) => ({
++			section: AgentSessionSection.Project,
++			projectKey,
++			label: labelCounts.get(label) === 1 ? label : `${label} (${root.path})`,
++			sessions,
++		}));
++		result.sort((a, b) => compareIgnoreCase(a.label, b.label));
++		if (unassigned.length > 0) {
++			result.push({ section: AgentSessionSection.Project, label: AgentSessionSectionLabels[AgentSessionSection.Project], sessions: unassigned });
++		}
++		if (archived.length > 0) {
++			result.push({ section: AgentSessionSection.Archived, label: AgentSessionSectionLabels[AgentSessionSection.Archived], sessions: archived });
++		}
++		return result;
++	}
++
+ 	private groupSessionsByRepository(sortedSessions: IAgentSession[]): AgentSessionListItem[] {
+ 		const repoMap = new Map<string, { label: string; sessions: IAgentSession[] }>();
+ 		const pinnedSessions: IAgentSession[] = [];
+@@ -1702,6 +1762,7 @@
+ 	[AgentSessionSection.Archived]: localize('agentSessions.archivedSection', "Archived"),
+ 	[AgentSessionSection.More]: localize('agentSessions.moreSection', "More"),
+ 	[AgentSessionSection.Repository]: localize('agentSessions.noRepository', "Other"),
++	[AgentSessionSection.Project]: localize('agentSessions.noProject', "No project"),
+ };
+ 
+ const DAY_THRESHOLD = 24 * 60 * 60 * 1000;
+@@ -1782,6 +1843,9 @@
+ 
+ 	getId(element: IAgentSessionsModel | AgentSessionListItem): string {
+ 		if (isAgentSessionSection(element)) {
++			if (element.section === AgentSessionSection.Project) {
++				return `section-project-${element.projectKey ?? ''}`;
++			}
+ 			return `section-${element.section}-${element.label}`;
+ 		}
+ 
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/media/agentsessionsviewer.css
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/media/agentsessionsviewer.css
+@@ -527,6 +527,10 @@
+ 		/* align with session item padding */
+ 		padding: 0 6px;
+ 
++		&.agent-session-project-section {
++			text-transform: none;
++		}
++
+ 		.agent-session-section-label {
+ 			flex: 1;
+ 			min-width: 0;
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/chatViewPane.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/chatViewPane.ts
+@@ -20,6 +20,7 @@
+ import { MarshalledId } from '../../../../../../base/common/marshallingIds.js';
+ import { Schemas } from '../../../../../../base/common/network.js';
+ import { autorun, derived, IObservable, IReader, observableFromEvent, observableValue, runOnChange, waitForState } from '../../../../../../base/common/observable.js';
++import { isWeb } from '../../../../../../base/common/platform.js';
+ import { getComparisonKey, isEqual, isEqualOrParent } from '../../../../../../base/common/resources.js';
+ import { ScrollbarVisibility } from '../../../../../../base/common/scrollable.js';
+ import { URI } from '../../../../../../base/common/uri.js';
+@@ -988,10 +989,12 @@
+ 
+ 		// Sessions Filter, which opens a session of the worktree folder the user picks
+ 		const worktreeOpener = this._register(this.instantiationService.createInstance(AgentSessionsWorktreeOpener));
++		const groupByProject = isWeb && !!this.workbenchEnvironmentService.remoteAuthority && !this.workbenchEnvironmentService.isSessionsWindow;
+ 		const sessionsFilter = this._register(this.instantiationService.createInstance(AgentSessionsFilter, {
+ 			filterMenuId: MenuId.AgentSessionsViewerFilterSubMenu,
+ 			onDidPickWorktree: worktree => worktreeOpener.open(worktree).catch(onUnexpectedError),
+-			groupResults: () => this.sessionsViewerOrientation === AgentSessionsViewerOrientation.Stacked ? AgentSessionsGrouping.Capped : AgentSessionsGrouping.Date
++			groupResults: () => groupByProject ? AgentSessionsGrouping.Project
++				: this.sessionsViewerOrientation === AgentSessionsViewerOrientation.Stacked ? AgentSessionsGrouping.Capped : AgentSessionsGrouping.Date
+ 		}));
+ 		this._register(Event.runAndSubscribe(sessionsFilter.onDidChange, () => {
+ 			sessionsToolbarContainer.classList.toggle('filtered', !sessionsFilter.isDefault());
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentSessionsDataSource.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentSessionsDataSource.test.ts
+@@ -199,6 +199,28 @@
+ 
+ 	suite('groupSessionsIntoSections', () => {
+ 
++		test('groups project worktrees together without merging same-named paths', () => {
++			const main = createMockSession({ id: 'main', metadata: { workingDirectoryPath: '/work/app' } });
++			const worktree = createMockSession({ id: 'worktree', metadata: { projectPath: '/work/app', workingDirectoryPath: '/checkouts/feature' } });
++			const legacy = createMockSession({ id: 'legacy', metadata: { workingDirectoryPath: '/work/app.worktrees/legacy' } });
++			const other = createMockSession({ id: 'other', metadata: { workingDirectoryPath: '/other/app' } });
++			const unassigned = createMockSession({ id: 'unassigned' });
++			const archived = createMockSession({ id: 'archived', isArchived: true, metadata: { workingDirectoryPath: '/work/app' } });
++			const dataSource = disposables.add(new AgentSessionsDataSource(createMockFilter({ groupBy: AgentSessionsGrouping.Project }), createMockSorter()));
++			const groups = getSectionsFromResult(dataSource.getChildren(createMockModel([main, worktree, legacy, other, unassigned, archived])));
++
++			assert.deepStrictEqual(groups.map(group => [group.label, [...dataSource.getChildren(group)].map(item => isAgentSession(item) ? item.label : undefined).sort()]), [
++				['app (/other/app)', ['Session other']],
++				['app (/work/app)', ['Session legacy', 'Session main', 'Session worktree']],
++				['No project', ['Session unassigned']],
++				['Archived', ['Session archived']],
++			]);
++			const identity = new AgentSessionsIdentityProvider();
++			const [singleGroup] = getSectionsFromResult(dataSource.getChildren(createMockModel([main])));
++			assert.notStrictEqual(identity.getId(groups[0]), identity.getId(groups[1]));
++			assert.strictEqual(identity.getId(groups[1]), identity.getId(singleGroup));
++		});
++
+ 		test('returns a session chat hierarchy', () => {
+ 			const children = [
+ 				createMockSession({ id: 'default-chat' }),
