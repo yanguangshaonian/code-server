@@ -28,6 +28,16 @@ VS Code 已支持手选会话目录和记住上次选择。定制版创建草稿
 
 聊天时间线展开后的历史列表支持鼠标滚轮和触控板双指上下滑动。[聊天时间线滚动补丁](../patches/my_cloud_studio/chat-timeline-scroll-1.149.0.diff)
 
+### `.13` 项目会话树与流式刷新
+
+普通 Web 工作台的聊天历史默认按项目文件夹分组。同一项目的 worktree 归入同一组，无目录记录的会话放在 `No project`，已归档的会话放在 `Archived`。项目行省略会话数量，平时显示原生状态圆点或运行中的点阵动画，悬停时在同一位置显示展开或收起箭头。项目收起时仍会显示状态，优先显示运行中，其次是待处理、失败和已完成。[项目分组补丁](https://github.com/yanguangshaonian/code-server/blob/9334d63694da71bc17693bf24974cfd93a2c574a/patches/my_cloud_studio/chat-project-groups-1.149.0.diff)
+
+项目下的主会话缩进一级，派生对话按直接来源继续缩进。灰线从文件夹接到主会话，再沿各级派生分支延伸。悬停有子对话的会话行可以单独收起或展开该分支，列表会记住折叠状态。[项目状态与派生层级补丁](https://github.com/yanguangshaonian/code-server/blob/9334d63694da71bc17693bf24974cfd93a2c574a/patches/my_cloud_studio/chat-project-fork-branches-1.149.0.diff)
+
+流式回复的首批正文立即显示，连续到达的正文约每 300 ms 合并刷新一次。工具交互和回复结束等状态变化仍立即刷新，并显示截至当时收到的正文。[流式刷新补丁](https://github.com/yanguangshaonian/code-server/blob/9334d63694da71bc17693bf24974cfd93a2c574a/patches/my_cloud_studio/chat-stream-refresh-1.149.0.diff)
+
+### Agents 浏览器入口
+
 Agents 手机版复用 VS Code 的 `bundle-mobile`，构建时设 `VSCODE_BUILD_WEB_MOBILE=true` 随包发布。手机打开原网址并登录后自动进入手机版，可以打开同一个 Agent Host 上的会话。新建会话时，点 `Select Repository` 并选中服务器上的项目文件夹，按钮会显示所选目录名。[Agents 手机版补丁](../patches/my_cloud_studio/agents-mobile-1.149.0.diff)
 
 VS Code 的桌面 Agents Web 入口用于 CDN 构建，定制版将桌面 Agents 随 `server-web` 构建发布。在电脑浏览器或 PWA 的普通工作台顶部点 `Open Agents`，从 Agents 顶部点 `Back to Editor` 回到原编辑器。第一次打开时加载 Agents，之后在同一页面内切换，保留编辑器和终端状态。可从已启动的 Copilot 会话菜单选 `Open in Agents`，在 Agents 中继续同一条对话。在 Agents 会话列表中选 `Open in` → `Editor Window`，可在原工作台打开所选的 Copilot 对话。`Automations` 使用服务器 Agent Host 的调度功能。[Agents 电脑版补丁](../patches/my_cloud_studio/agents-desktop-web-1.149.0.diff)
