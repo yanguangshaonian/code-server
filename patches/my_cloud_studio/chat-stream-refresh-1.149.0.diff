@@ -1,0 +1,92 @@
+--- a/lib/vscode/src/vs/workbench/contrib/chat/common/model/chatModel.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/common/model/chatModel.ts
+@@ -399,6 +399,7 @@
+ 
+ export type ChatResponseModelChangeReason =
+ 	| { reason: 'other' }
++	| { reason: 'markdown' }
+ 	| { reason: 'completedRequest' }
+ 	| { reason: 'undoStop'; id: string };
+ 
+@@ -950,7 +951,7 @@
+ 	private readonly _store = new DisposableStore();
+ 	private readonly _toolInvocationDisposables = this._store.add(new DisposableStore());
+ 	private readonly _pendingConfirmationCandidates = new Set<ChatResponseConfirmationPart>();
+-	private _onDidChangeValue = this._store.add(new Emitter<void>());
++	private _onDidChangeValue = this._store.add(new Emitter<ChatResponseModelChangeReason>());
+ 	public get onDidChangeValue() {
+ 		return this._onDidChangeValue.event;
+ 	}
+@@ -1062,7 +1063,7 @@
+ 				const idx = this._responseParts.indexOf(lastResponsePart);
+ 				this._responseParts[idx] = { ...lastResponsePart, content: appendMarkdownString(lastResponsePart.content, progress.content) };
+ 			}
+-			this._contentChanged(quiet);
++			this._contentChanged(quiet, { reason: 'markdown' });
+ 		} else if (progress.kind === 'systemNotification') {
+ 			const lastResponsePart = this._responseParts.at(-1);
+ 			if (lastResponsePart?.kind === 'toolInvocation' && IChatToolInvocation.isStreaming(lastResponsePart) && !IChatToolInvocation.isEffectivelyHidden(lastResponsePart)) {
+@@ -1375,10 +1376,10 @@
+ 		return repr;
+ 	}
+ 
+-	private _contentChanged(quiet?: boolean) {
++	private _contentChanged(quiet?: boolean, change = defaultChatResponseModelChangeReason) {
+ 		this._invalidateRepr();
+ 		if (!quiet) {
+-			this._onDidChangeValue.fire();
++			this._onDidChangeValue.fire(change);
+ 		}
+ 	}
+ }
+@@ -1745,7 +1746,7 @@
+ 			return state.value === ResponseModelState.Pending || state.value === ResponseModelState.NeedsInput;
+ 		});
+ 
+-		this._register(this._response.onDidChangeValue(() => this._onDidChange.fire(defaultChatResponseModelChangeReason)));
++		this._register(this._response.onDidChangeValue(change => this._onDidChange.fire(change)));
+ 		this.id = params.restoredId ?? 'response_' + generateUuid();
+ 
+ 		let lastStartedWaitingAt: number | undefined = undefined;
+--- a/lib/vscode/src/vs/workbench/contrib/chat/common/model/chatViewModel.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/common/model/chatViewModel.ts
+@@ -883,13 +883,36 @@
+ 			this.liveUpdateTracker!.update({ totalWordCount: wordCount });
+ 		}, 0)) : undefined;
+ 
+-		this._register(_model.onDidChange(() => {
++		const notifyChange = () => {
+ 			wordCountScheduler?.schedule();
+ 
+ 			// new data -> new id, new content to render
+-			this._modelChangeCount++;
+-
++			this._modelChangeCount += 1;
+ 			this._onDidChange.fire();
++		};
++
++		let hasPendingMarkdown = false;
++		const markdownRefresh = this.liveUpdateTracker ? this._register(new RunOnceScheduler(() => {
++			if (hasPendingMarkdown) {
++				hasPendingMarkdown = false;
++				markdownRefresh?.schedule();
++				notifyChange();
++			}
++		}, 300)) : undefined;
++		this._register(_model.onDidChange(change => {
++			// 首批正文立即刷新, 连续追加合并到固定时间窗口.
++			if (change.reason === 'markdown' && markdownRefresh && !_model.isComplete) {
++				if (markdownRefresh.isScheduled()) {
++					hasPendingMarkdown = true;
++					return;
++				}
++				markdownRefresh.schedule();
++			} else {
++				// 结构或状态变化立即刷新, 同时显示已进入模型的待刷新正文.
++				markdownRefresh?.cancel();
++				hasPendingMarkdown = false;
++			}
++			notifyChange();
+ 		}));
+ 	}
+ 
