@@ -1,0 +1,229 @@
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/actions/chatExecuteActions.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/actions/chatExecuteActions.ts
+@@ -945,6 +945,9 @@ export class CancelAction extends Action
+ 			return;
+ 		}
+ 
++		// 停止请求前保存当前未发送的草稿, 使随后到达的状态更新看到最新输入.
++		widget.inputPart.flushInputStateToModel();
++
+ 		if (widget.cancelTranscriptProgress?.()) {
+ 			return;
+ 		}
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/input/chatInputPart.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/input/chatInputPart.ts
+@@ -895,6 +895,7 @@ export class ChatInputPart extends Dispo
+ 
+ 	// Debounced scheduler for syncing text changes
+ 	private readonly _syncTextDebounced: RunOnceScheduler;
++	private _syncedInputText: { versionId: number | undefined; text: string } | undefined;
+ 
+ 	private executeToolbar!: MenuWorkbenchToolBar;
+ 	private inputActionsToolbar!: MenuWorkbenchToolBar;
+@@ -2077,6 +2078,7 @@ export class ChatInputPart extends Dispo
+ 		this._currentSessionModelObservable.set(undefined, undefined);
+ 		this._inputModel = model;
+ 		this._inputModelSessionResource = forSessionResource;
++		this._syncedInputText = undefined;
+ 		this._modelSyncDisposables.clear();
+ 		const chatModes = this.chatModeService.createModes(forSessionResource);
+ 		this._currentChatModes.value = chatModes;
+@@ -2230,6 +2232,12 @@ export class ChatInputPart extends Dispo
+ 			return;
+ 		}
+ 
++		// 文本防抖期间, 模型可能收到旧草稿或配置更新. 保留尚未同步的本地文字及其附件和引用.
++		const textVersion = this._inputEditor?.getModel()?.getVersionId();
++		const preserveLocalDraft = textVersion !== undefined && this._syncedInputText !== undefined
++			&& textVersion !== this._syncedInputText.versionId
++			&& this.getCurrentInputState().inputText !== this._syncedInputText.text;
++
+ 		try {
+ 			this._isSyncingToOrFromInputModel = true;
+ 
+@@ -2254,19 +2262,21 @@ export class ChatInputPart extends Dispo
+ 				});
+ 			}
+ 
+-			// Sync attachments
+-			const currentAttachments = this._attachmentModel.attachments;
+-			if (!state) {
+-				this._attachmentModel.clear();
+-			} else if (!arraysEqual(currentAttachments, state.attachments)) {
+-				this._attachmentModel.clearAndSetContext(...state.attachments);
+-			}
++			if (!preserveLocalDraft) {
++				// Sync attachments
++				const currentAttachments = this._attachmentModel.attachments;
++				if (!state) {
++					this._attachmentModel.clear();
++				} else if (!arraysEqual(currentAttachments, state.attachments)) {
++					this._attachmentModel.clearAndSetContext(...state.attachments);
++				}
+ 
+-			// Sync input text
+-			if (this._inputEditor) {
+-				this._inputEditor.setValue(state?.inputText || '');
+-				if (state?.selections.length) {
+-					this._inputEditor.setSelections(state.selections);
++				// Sync input text
++				if (this._inputEditor) {
++					this._inputEditor.setValue(state?.inputText || '');
++					if (state?.selections.length) {
++						this._inputEditor.setSelections(state.selections);
++					}
+ 				}
+ 			}
+ 
+@@ -2280,14 +2290,22 @@ export class ChatInputPart extends Dispo
+ 				}
+ 			}
+ 
+-			if (state) {
++			if (state && !preserveLocalDraft) {
+ 				this._widget?.contribs.forEach(contrib => {
+ 					contrib.setInputState?.(state.contrib);
+ 				});
+ 			}
+ 		} finally {
+ 			this._isSyncingToOrFromInputModel = false;
+-			this._syncTextDebounced.cancel();
++			if (preserveLocalDraft) {
++				// 保留原定的同步时间, 避免连续的模型更新推迟本地草稿保存.
++				if (!this._syncTextDebounced.isScheduled()) {
++					this._syncTextDebounced.schedule();
++				}
++			} else {
++				this._syncedInputText = { versionId: this._inputEditor?.getModel()?.getVersionId(), text: state?.inputText ?? '' };
++				this._syncTextDebounced.cancel();
++			}
+ 		}
+ 	}
+ 
+@@ -2312,6 +2330,7 @@ export class ChatInputPart extends Dispo
+ 		// transitions (including transitions to/from undefined) are visible.
+ 		const prevState = this._inputModel?.state.get();
+ 		logChangesToStateModel(this._inputModel, `_syncInputStateToModel boundInputModelSession=${this._inputModelSessionResource?.toString()} widgetSession=${this._currentSessionKey} mismatch=${this._inputModelSessionResource?.toString() !== this._currentSessionKey}`, state, prevState, this.logService);
++		this._syncedInputText = { versionId: this._inputEditor?.getModel()?.getVersionId(), text: state.inputText };
+ 		this._inputModel?.setState(state);
+ 		this._isSyncingToOrFromInputModel = false;
+ 
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/actions/chatExecuteActions.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/actions/chatExecuteActions.test.ts
+@@ -618,10 +618,11 @@ suite('ChatSubmitAction', () => {
+ 				cancelCurrentRequestForSession: async () => { calls.push('request'); },
+ 			});
+ 			const widget = upcastPartial<IChatWidget>({
++				inputPart: upcastPartial<IChatWidget['inputPart']>({ flushInputStateToModel: () => { calls.push('flush draft'); } }),
+ 				cancelTranscriptProgress: () => { calls.push('preparation'); return true; },
+ 			});
+ 			await services.invokeFunction(accessor => new CancelAction().run(accessor, { widget }));
+-			assert.deepStrictEqual(calls, ['preparation']);
++			assert.deepStrictEqual(calls, ['flush draft', 'preparation']);
+ 		});
+ 
+ 		test('Stop continues to cancel ordinary requests once preparation clears', async () => {
+@@ -631,11 +632,12 @@ suite('ChatSubmitAction', () => {
+ 				cancelCurrentRequestForSession: async () => { calls.push('request'); },
+ 			});
+ 			const widget = upcastPartial<IChatWidget>({
++				inputPart: upcastPartial<IChatWidget['inputPart']>({ flushInputStateToModel: () => { calls.push('flush draft'); } }),
+ 				viewModel: upcastPartial<NonNullable<IChatWidget['viewModel']>>({ sessionResource: URI.parse('test:session') }),
+ 				cancelTranscriptProgress: () => false,
+ 			});
+ 			await services.invokeFunction(accessor => new CancelAction().run(accessor, { widget }));
+-			assert.deepStrictEqual(calls, ['request']);
++			assert.deepStrictEqual(calls, ['flush draft', 'request']);
+ 		});
+ 
+ 		test('preparation suppresses Send, queue and steer while showing the normal Stop action', () => {
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widget/input/chatInputPart.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widget/input/chatInputPart.test.ts
+@@ -8,13 +8,13 @@ import sinon from 'sinon';
+ import * as dom from '../../../../../../../base/browser/dom.js';
+ import '../../../../../../../base/browser/ui/codicons/codiconStyles.js';
+ import { mainWindow } from '../../../../../../../base/browser/window.js';
+-import { DeferredPromise, retry, timeout } from '../../../../../../../base/common/async.js';
++import { DeferredPromise, retry, RunOnceScheduler, timeout } from '../../../../../../../base/common/async.js';
+ import { Action } from '../../../../../../../base/common/actions.js';
+ import { Codicon } from '../../../../../../../base/common/codicons.js';
+ import { Emitter, Event } from '../../../../../../../base/common/event.js';
+ import { Lazy } from '../../../../../../../base/common/lazy.js';
+ import { DisposableStore, IDisposable, MutableDisposable, toDisposable } from '../../../../../../../base/common/lifecycle.js';
+-import { constObservable, IObservable, observableValue } from '../../../../../../../base/common/observable.js';
++import { autorun, constObservable, IObservable, observableValue } from '../../../../../../../base/common/observable.js';
+ import { URI } from '../../../../../../../base/common/uri.js';
+ import { mock, upcastPartial } from '../../../../../../../base/test/common/mock.js';
+ import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../../../base/test/common/utils.js';
+@@ -48,12 +48,12 @@ import { IChatWidget, IChatWidgetService
+ import { ChatSessionWorkingSetKeptChanges } from '../../../../browser/widget/input/chatSessionWorkingSet.js';
+ import { ChatSessionReviewPreferencesService, IChatSessionReviewPreferencesService } from '../../../../common/editing/chatSessionReviewPreferences.js';
+ import { CollapsibleListPool } from '../../../../browser/widget/chatContentParts/chatReferencesContentPart.js';
+-import { ChatAgentLocation, ChatConfiguration, ChatModeKind } from '../../../../common/constants.js';
++import { ChatAgentLocation, ChatConfiguration, ChatModeKind, ChatPermissionLevel } from '../../../../common/constants.js';
+ import { ILanguageModelChatMetadata, ILanguageModelChatMetadataAndIdentifier, ILanguageModelsService } from '../../../../common/languageModels.js';
+ import { IChatSessionsService, SessionType } from '../../../../common/chatSessionsService.js';
+ import { ChatContextKeys } from '../../../../common/actions/chatContextKeys.js';
+ import { ChatMode, IChatMode } from '../../../../common/chatModes.js';
+-import { IChatModelInputState } from '../../../../common/model/chatModel.js';
++import { ChatInputStateOrigin, IChatModelInputState, IInputModel } from '../../../../common/model/chatModel.js';
+ import { emptySessionEntryDiff, hasUndecidedChatEditingResourceContextKey, IChatEditingSession, IEditSessionEntryDiff, IModifiedFileEntry, IModifiedFileEntryEditorIntegration, ModifiedFileEntryState } from '../../../../common/editing/chatEditingService.js';
+ import { LocalChatSessionUri } from '../../../../common/model/chatUri.js';
+ import { ChatAttachmentWidgetRegistry, IChatAttachmentWidgetInstance, IChatAttachmentWidgetRegistry, IChatImageAttachmentEditor } from '../../../../browser/attachments/chatAttachmentWidgetRegistry.js';
+@@ -225,6 +225,56 @@ suite('ChatInputPart', () => {
+ 		assert.deepStrictEqual([before.inputText, before.mode.id, draft.get().mode.id], ['draft', savedMode.id, ChatMode.Agent.id]);
+ 	});
+ 
++	test('preserves an unsynced local draft through stale model updates and still accepts a later remote clear', () => {
++		const sessionResource = URI.parse('test:/draft');
++		const editorModel = store.add(createTextModel(''));
++		const state = observableValue<IChatModelInputState>('draft', {
++			inputText: '', attachments: [], mode: { id: ChatMode.Agent.id, kind: ChatModeKind.Agent },
++			selectedModel: undefined, selections: [], contrib: {},
++		});
++		const inputModel = upcastPartial<IInputModel>({
++			state,
++			setState: update => state.set({ ...state.get(), ...update, origin: update.origin }, undefined),
++		});
++		const input: ChatInputPart = Object.assign(Object.create(ChatInputPart.prototype), {
++			_inputModel: inputModel,
++			_inputModelSessionResource: sessionResource,
++			_inputEditor: {
++				getModel: () => editorModel,
++				setValue: (value: string) => editorModel.setValue(value),
++			},
++			_attachmentModel: { attachments: [], clear: () => { } },
++			_currentModeObservable: constObservable(ChatMode.Agent),
++			_currentPermissionLevel: constObservable(ChatPermissionLevel.Default),
++			_modelSelectionDiagnostics: { report: () => { } },
++			configurationService: new TestConfigurationService(),
++			getPermittedPermissionLevel: (level: ChatPermissionLevel) => level,
++			logService: new NullLogService(),
++			getCurrentInputState: (): IChatModelInputState => ({
++				...state.get(), inputText: editorModel.getValue(), origin: undefined,
++			}),
++		});
++		const scheduler = store.add(new RunOnceScheduler(() => input.flushInputStateToModel(), 150));
++		Object.assign(input, { _syncTextDebounced: scheduler });
++		const syncFromModel = Reflect.get(ChatInputPart.prototype, '_syncFromModel') as (this: ChatInputPart, state: IChatModelInputState, resource: URI) => void;
++		store.add(autorun(reader => syncFromModel.call(input, state.read(reader), sessionResource)));
++		store.add(editorModel.onDidChangeContent(() => scheduler.schedule()));
++
++		editorModel.setValue('unsent draft');
++		inputModel.setState({ modelConfiguration: { thinkingLevel: 'high' } });
++		inputModel.setState({ inputText: '', origin: ChatInputStateOrigin.Remote });
++		const pending = { text: editorModel.getValue(), scheduled: scheduler.isScheduled() };
++		scheduler.flush();
++		const saved = state.get().inputText;
++
++		inputModel.setState({ inputText: '', origin: ChatInputStateOrigin.Remote });
++		assert.deepStrictEqual({ pending, saved, cleared: editorModel.getValue() }, {
++			pending: { text: 'unsent draft', scheduled: true },
++			saved: 'unsent draft',
++			cleared: '',
++		});
++	});
++
+ 	test('announces a model once across metadata refreshes and transient loading states', () => {
+ 		const announcements: string[] = [];
+ 		const labels: string[] = [];

@@ -78,6 +78,8 @@ Web 普通工作台和 Agents 通过远程 Agent Host 打开聊天时自动使�
 
 流式回复的首批正文立即刷新，连续到达的正文按约 300 ms 合并刷新。工具交互和回复结束等状态变化立即刷新，并带上已收到的正文。[流式刷新补丁](../patches/my_cloud_studio/chat-stream-refresh-1.149.0.diff)
 
+普通工作台和 Agents 的聊天输入框会保护尚未同步的本地草稿，避免回复期间的模型状态更新覆盖刚输入的文字。停止回复前立即将草稿保存到本地输入模型，远端草稿同步仍使用原有的 500 ms 防抖。[草稿保护补丁](../patches/my_cloud_studio/chat-input-draft-1.149.0.diff)
+
 聊天模型选择器在空间足够时为列表保留至少 10 行高度。窗口空间不足时缩小弹窗，列表仍可滚动。[模型选择器高度补丁](../patches/my_cloud_studio/chat-model-picker-height-1.149.0.diff)
 
 Agents 手机版复用 VS Code 的 `bundle-mobile`，构建时设 `VSCODE_BUILD_WEB_MOBILE=true` 随包发布。手机打开原网址并登录后自动进入手机版，可以打开同一个 Agent Host 上的会话。新建会话时，点 `Select Repository` 并选中服务器上的项目文件夹，按钮会显示所选目录名。[Agents 手机版补丁](../patches/my_cloud_studio/agents-mobile-1.149.0.diff)
