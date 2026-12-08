@@ -1,221 +1,399 @@
---- a/lib/vscode/src/vs/platform/agentHost/node/agentHostStateManager.ts
-+++ b/lib/vscode/src/vs/platform/agentHost/node/agentHostStateManager.ts
-@@ -916,7 +916,8 @@ export class AgentHostStateManager exten
- 	 * Returns a chat's {@link ChatOrigin} from its catalog summary, not its
- 	 * (lazily-materialized) {@link ChatState}: a restored chat registers its
- 	 * summary — origin included — up front, before state resolves via
--	 * {@link resolveChatState}. Origin is immutable, so no hydration is needed.
-+	 * {@link resolveChatState}. Origin changes only when a deleted chat's children are re-pointed
-+	 * ({@link reparentChatsFrom}), so no hydration is needed.
- 	 */
- 	getChatOrigin(chat: URI): ChatOrigin | undefined {
- 		return this._chatEntries.get(chat)?.summary.origin;
-@@ -2409,6 +2410,52 @@ export class AgentHostStateManager exten
- 	}
+--- /dev/null
++++ b/lib/vscode/src/vs/platform/agentHost/common/meta/cloudStudioForkTreeMeta.ts
+@@ -0,0 +1,79 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import { isObject } from '../../../../base/common/types.js';
++import { ChatOriginKind, type SessionChatSummary, type SessionMeta } from '../state/sessionState.js';
++
++export const SESSION_META_DELETED_FORK_PARENTS_KEY = 'cloudStudio.deletedForkParents';
++
++const uriScheme = /^[a-z][a-z0-9+.-]*:/i;
++
++function isDeletedForkParents(value: unknown): value is Record<string, string> {
++	return isObject(value) && Object.entries(value).every(([chat, parent]) =>
++		uriScheme.test(chat) && typeof parent === 'string' && uriScheme.test(parent));
++}
++
++export function readSessionDeletedForkParents(meta: SessionMeta | undefined): Record<string, string> | undefined {
++	const value = meta?.[SESSION_META_DELETED_FORK_PARENTS_KEY];
++	return isDeletedForkParents(value) ? value : undefined;
++}
++
++export function parseSessionDeletedForkParents(value: string | undefined): Record<string, string> | undefined {
++	if (!value) {
++		return undefined;
++	}
++	const parents: unknown = JSON.parse(value);
++	if (!isDeletedForkParents(parents)) {
++		throw new Error('Invalid persisted deleted fork parents');
++	}
++	return parents;
++}
++
++/** 只跨过已删除的来源. 目录中仍有记录的对话继续按原有可见性规则显示. */
++export function resolveForkListParent(parent: string, catalog: { has(chat: string): boolean }, deletedParents: Readonly<Record<string, string>>): string | undefined {
++	if (catalog.has(parent)) {
++		return parent;
++	}
++	const visited = new Set<string>();
++	while (!catalog.has(parent)) {
++		if (visited.has(parent) || !Object.hasOwn(deletedParents, parent)) {
++			return undefined;
++		}
++		visited.add(parent);
++		parent = deletedParents[parent];
++	}
++	return parent;
++}
++
++export function getDeletedForkParentsForRemoval(chats: readonly Pick<SessionChatSummary, 'resource' | 'origin'>[], removed: string, previous: Readonly<Record<string, string>> | undefined): Record<string, string> | undefined {
++	const origin = chats.find(chat => chat.resource === removed)?.origin;
++	if ((!previous || Object.keys(previous).length === 0) && origin?.kind !== ChatOriginKind.Fork) {
++		return undefined;
++	}
++	const catalog = new Set(chats.map(chat => chat.resource));
++	const next = new Map<string, string>();
++	let hasSurvivingChild = false;
++	// 把仍被引用的旧来源压缩到当前目录中的祖先, 避免连续删除导致记录不断增长.
++	for (const chat of chats) {
++		if (chat.origin?.kind !== ChatOriginKind.Fork) {
++			continue;
++		}
++		const source = chat.origin.chat;
++		const parent = previous ? resolveForkListParent(source, catalog, previous) : source;
++		if (parent && parent !== source) {
++			next.set(source, parent);
++		}
++		if (parent === removed && chat.resource !== removed) {
++			hasSurvivingChild = true;
++		}
++	}
++	if (hasSurvivingChild && origin?.kind === ChatOriginKind.Fork) {
++		const parent = previous ? resolveForkListParent(origin.chat, catalog, previous) : origin.chat;
++		if (parent && parent !== removed && catalog.has(parent)) {
++			next.set(removed, parent);
++		}
++	}
++	return next.size || previous ? Object.fromEntries(next) : undefined;
++}
+--- a/lib/vscode/src/vs/platform/agentHost/node/agentHostCatalogProjection.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/agentHostCatalogProjection.ts
+@@ -10,6 +10,7 @@ import { URI } from '../../../base/commo
+ import { IValidator, ValidationError, ValidatorBase, ValidatorType, vArray, vBoolean, vEnum, vObj, vOptionalProp } from '../../../base/common/validation.js';
+ import { AH_META_DEV_CONTAINER_WORKTREE_DB_KEY, isAgentDevContainerWorktreeHandle } from '../common/meta/agentDevContainerWorktreeMeta.js';
+ import { CODEX_SESSION_MODEL_META_KEY, readCodexSessionModel } from '../common/meta/codexSessionModel.js';
++import { SESSION_META_DELETED_FORK_PARENTS_KEY } from '../common/meta/cloudStudioForkTreeMeta.js';
+ import { readRemoteSessionOrigin, REMOTE_SESSION_ORIGIN_METADATA_KEY } from '../common/meta/agentRemoteSessionMeta.js';
+ import { SESSION_INITIATOR_METADATA_KEY } from '../common/meta/agentSessionInitiatorMeta.js';
+ import { SESSION_META_ARTIFACTS_KEY } from '../common/sessionArtifacts.js';
+@@ -393,6 +394,12 @@ export const agentHostCatalogSessionOrig
+ const metadataValidator = plainObject(vObj({
+ 	[SESSION_META_MULTI_ROOT_KEY]: vOptionalProp(multiRootValidator),
+ 	[SESSION_META_FOLDER_PICKER_KEY]: vOptionalProp(folderPickerValidator),
++	[SESSION_META_DELETED_FORK_PARENTS_KEY]: vOptionalProp(new RefinedValidator(
++		plainObject(new RecordValidator(uriString())),
++		value => Object.keys(value).length <= AGENT_HOST_CATALOG_CHILD_LIMIT
++			? value
++			: { message: 'Too many deleted fork parents.' },
++	)),
+ 	/** Written by earlier versions; migrated to the session folder by readers. */
+ 	[SESSION_META_GITHUB_KEY]: vOptionalProp(githubValidator),
+ 	[SESSION_META_GITHUB_DATA_KEY]: vOptionalProp(githubDataValidator),
+--- a/lib/vscode/src/vs/platform/agentHost/node/agentHostCatalogSourceResolver.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/agentHostCatalogSourceResolver.ts
+@@ -8,6 +8,7 @@ import { AgentSession } from '../common/
+ import { AH_META_DEV_CONTAINER_WORKTREE_DB_KEY, readAgentDevContainerWorktreeMetadata } from '../common/meta/agentDevContainerWorktreeMeta.js';
+ import { readChatInputState } from '../common/meta/agentHostChatInputState.js';
+ import { CODEX_SESSION_MODEL_META_KEY, readCodexSessionModel } from '../common/meta/codexSessionModel.js';
++import { parseSessionDeletedForkParents, readSessionDeletedForkParents, SESSION_META_DELETED_FORK_PARENTS_KEY } from '../common/meta/cloudStudioForkTreeMeta.js';
+ import { parseRemoteSessionOrigin, readRemoteSessionOrigin, REMOTE_SESSION_ORIGIN_METADATA_KEY } from '../common/meta/agentRemoteSessionMeta.js';
+ import { parseSessionInitiator, readSessionInitiator, SESSION_INITIATOR_METADATA_KEY } from '../common/meta/agentSessionInitiatorMeta.js';
+ import { parseSessionArtifacts, readSessionArtifacts, SESSION_META_ARTIFACTS_KEY, stringifySessionArtifacts, type ISessionArtifact } from '../common/sessionArtifacts.js';
+@@ -57,6 +58,7 @@ export interface IAgentHostCatalogSource
+ 	readonly worktreeProjectFromRepositoryRoot: (repositoryRoot: string | undefined) => { readonly uri: URI; readonly displayName: string } | undefined;
+ 	readonly reportMalformedArtifacts: (session: string, error: Error | undefined, dropped: number) => void;
+ 	readonly reportMalformedOrigin?: (session: string, error: unknown) => void;
++	readonly reportMalformedForkParents?: (session: string, error: unknown) => void;
+ }
  
- 	/**
-+	 * Re-points the chats forked or side-chatted from `chat` at the chat `chat` itself came from, so that removing
-+	 * `chat` leaves them attached to their nearest surviving ancestor instead of a chat no catalog lists any more.
-+	 * Chats a tool call of `chat` spawned are left alone: they are its private descendants and go away with it.
-+	 * Nothing changes when `chat` has no such ancestor, or when that ancestor is not registered either.
-+	 * @returns the chats whose origin changed, each with the session that owns it.
-+	 */
-+	reparentChatsFrom(chat: URI): readonly { readonly session: URI; readonly chat: URI; readonly origin: ChatOrigin }[] {
-+		const ancestor = this._nearestBranchAncestor(chat);
-+		if (ancestor === undefined) {
-+			return [];
+ export interface IAgentHostCatalogMetadataReference {
+@@ -108,6 +110,7 @@ const sessionMetadata = {
+ 	ehcliAdopted: parsedSessionMetadataKey(AH_META_EHCLI_ADOPTED_DB_KEY, value => value === 'true'),
+ 	multiRoot: parsedSessionMetadataKey(SESSION_META_MULTI_ROOT_KEY, parseSessionMultiRootMetadata),
+ 	folderPicker: parsedSessionMetadataKey(SESSION_META_FOLDER_PICKER_KEY, parseSessionFolderPickerDecision),
++	deletedForkParents: parsedSessionMetadataKey(SESSION_META_DELETED_FORK_PARENTS_KEY, parseSessionDeletedForkParents),
+ 	artifacts: stringSessionMetadataKey(SESSION_ARTIFACTS_KEY),
+ 	changes: parsedSessionMetadataKey(META_CHANGES_SUMMARY, readPersistedChanges),
+ 	chatBacking: stringSessionMetadataKey(CHAT_BACKING_METADATA_KEY),
+@@ -176,6 +179,12 @@ export class AgentHostCatalogSourceResol
+ 		const folderPicker = preferPersistedMetadata
+ 			? (sessionMetadata.folderPicker.has(metadata) ? persistedFolderPicker : readSessionFolderPickerDecision(state.meta))
+ 			: readSessionFolderPickerDecision(state.meta) ?? persistedFolderPicker;
++		let deletedForkParents = readSessionDeletedForkParents(state.meta);
++		try {
++			deletedForkParents = sessionMetadata.deletedForkParents.read(metadata) ?? deletedForkParents;
++		} catch (error) {
++			this._dependencies.reportMalformedForkParents?.(session.toString(), error);
 +		}
-+		const reparented: { session: URI; chat: URI; origin: ChatOrigin }[] = [];
-+		for (const [resource, entry] of this._chatEntries) {
-+			const origin = entry.summary.origin;
-+			if (!entry.valid || origin === undefined || (origin.kind !== ChatOriginKind.Fork && origin.kind !== ChatOriginKind.SideChat) || origin.chat !== chat) {
-+				continue;
-+			}
-+			// The turn the chat was forked at stays: it names a turn of the deleted chat, which no client resolves any more.
-+			const next: ChatOrigin = { ...origin, chat: ancestor };
-+			entry.summary = { ...entry.summary, origin: next };
-+			if (entry.state) {
-+				entry.state = { ...entry.state, origin: next };
-+			}
-+			this.dispatchServerAction(entry.session, { type: ActionType.SessionChatUpdated, chat: resource, changes: { origin: next } });
-+			reparented.push({ session: entry.session, chat: resource, origin: next });
-+		}
-+		return reparented;
-+	}
-+
-+	/** The chat `chat` hangs under in a session tree, walked past the subagent chats between it and that chat. */
-+	private _nearestBranchAncestor(chat: URI): URI | undefined {
-+		const visited = new Set<URI>([chat]);
-+		let origin = this._chatEntries.get(chat)?.summary.origin;
-+		// A subagent chat names the chat whose tool call spawned it, so those edges lead on to the chat above them.
-+		while (origin?.kind === ChatOriginKind.Tool) {
-+			if (visited.has(origin.chat)) {
-+				return undefined;
-+			}
-+			visited.add(origin.chat);
-+			origin = this._chatEntries.get(origin.chat)?.summary.origin;
-+		}
-+		const ancestor = origin?.kind === ChatOriginKind.Fork || origin?.kind === ChatOriginKind.SideChat ? origin.chat : undefined;
-+		return ancestor !== undefined && ancestor !== chat && this._chatEntries.has(ancestor) ? ancestor : undefined;
-+	}
-+
-+	/**
- 	 * Removes a session from in-memory state without emitting a
- 	 * {@link NotificationType.SessionRemoved} notification.
- 	 * Use {@link deleteSession} when the session is being permanently deleted
+ 		const parsedArtifacts = parseSessionArtifacts(sessionMetadata.artifacts.read(metadata));
+ 		if (parsedArtifacts.error || parsedArtifacts.dropped > 0) {
+ 			this._dependencies.reportMalformedArtifacts(session.toString(), parsedArtifacts.error, parsedArtifacts.dropped);
+@@ -266,6 +275,7 @@ export class AgentHostCatalogSourceResol
+ 		const meta: AgentHostCatalogMetadata = {
+ 			...(multiRoot ? { [SESSION_META_MULTI_ROOT_KEY]: multiRoot } : undefined),
+ 			...(folderPicker ? { [SESSION_META_FOLDER_PICKER_KEY]: folderPicker } : undefined),
++			...(deletedForkParents ? { [SESSION_META_DELETED_FORK_PARENTS_KEY]: deletedForkParents } : undefined),
+ 			...(githubData.size > 0 ? { [SESSION_META_GITHUB_DATA_KEY]: Object.fromEntries(githubData) } : undefined),
+ 			...(git ? { [SESSION_META_GIT_KEY]: git } : undefined),
+ 			...(gitData.size > 0 ? { [SESSION_META_GIT_DATA_KEY]: Object.fromEntries(gitData) } : undefined),
+--- a/lib/vscode/src/vs/platform/agentHost/node/agentHostSessionStateMirror.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/agentHostSessionStateMirror.ts
+@@ -17,6 +17,7 @@ import { baseBranchFolderKey, type ISess
+ import { AH_META_DEV_CONTAINER_WORKTREE_DB_KEY } from '../common/meta/agentDevContainerWorktreeMeta.js';
+ import { REMOTE_SESSION_ORIGIN_METADATA_KEY } from '../common/meta/agentRemoteSessionMeta.js';
+ import { SESSION_INITIATOR_METADATA_KEY } from '../common/meta/agentSessionInitiatorMeta.js';
++import { SESSION_META_DELETED_FORK_PARENTS_KEY } from '../common/meta/cloudStudioForkTreeMeta.js';
+ import { SESSION_SANDBOX_PATHS_KEY } from '../common/sandboxPathGrant.js';
+ import { AH_META_AUTO_ARCHIVED_AT_DB_KEY, AH_META_CREATED_BY_SESSION_DB_KEY, AH_META_DEFAULT_CHAT_IS_READ_DB_KEY, AH_META_IS_ARCHIVED_DB_KEY, AH_META_IS_DONE_DB_KEY, AH_META_IS_READ_DB_KEY, AH_META_WORKSPACE_CONVERSION_QUARANTINED_DB_KEY, AH_META_WORKSPACELESS_DB_KEY, SESSION_META_FOLDER_PICKER_KEY, SESSION_META_MULTI_ROOT_KEY } from '../common/state/sessionState.js';
+ import { type IAgentHostSessionChatState, type IAgentHostSessionState } from './agentHostSessionStateDatabase.js';
+@@ -86,6 +87,7 @@ const WORKTREE_BRANCH_KEY = 'copilot.wor
+ const CENTRAL_ONLY_VALUE_KEYS: readonly ISessionStateValueKey[] = [
+ 	{ key: SESSION_SANDBOX_PATHS_KEY, projected: false },
+ 	{ key: SESSION_ORIGIN_KEY, projected: true },
++	{ key: SESSION_META_DELETED_FORK_PARENTS_KEY, projected: true },
+ 	{ key: OLDER_BUILD_WORKTREE_WITHHELD_KEY, projected: false },
+ 	// The session catalog projects its worktree folders as the session's repository (`project`).
+ 	{ key: WORKTREE_FOLDERS_KEY, projected: true },
 --- a/lib/vscode/src/vs/platform/agentHost/node/agentService.ts
 +++ b/lib/vscode/src/vs/platform/agentHost/node/agentService.ts
-@@ -170,7 +170,7 @@ import { IAgentHostChangesetService, CHA
- import { GIT_DB_METADATA_KEYS, IAgentHostGitStateService, META_GIT_DATA_STATE, META_GIT_STATE, META_GITHUB_DATA_STATE, META_GITHUB_STATE, META_SOURCE_CONTROL_STATE } from '../common/agentHostGitStateService.js';
- import { IAgentHostChangesetOperationService } from '../common/agentHostChangesetOperationService.js';
- import { AgentHostCatalogSourceResolver, CHAT_BACKING_METADATA_KEY, chatCatalogV2ToCatalogChats, fromCatalogChatOrigin, type IAgentHostCatalogMetadataReference, isAgentHostChatBacking, readPersistedSessionOrigin } from './agentHostCatalogSourceResolver.js';
--import { AgentHostPeerChatStore, CHAT_PROVIDER_DATA_METADATA_KEY, CHAT_WORKING_DIRECTORIES_METADATA_KEY, IAgentHostPeerChatPersistenceService, IPersistedPeerChat, type IOlderBuildEditsImport } from './agentHostPeerChatStore.js';
-+import { AgentHostPeerChatStore, CHAT_ORIGIN_METADATA_KEY, CHAT_PROVIDER_DATA_METADATA_KEY, CHAT_WORKING_DIRECTORIES_METADATA_KEY, IAgentHostPeerChatPersistenceService, IPersistedPeerChat, type IOlderBuildEditsImport } from './agentHostPeerChatStore.js';
- import { chatCatalogAwaitsReprojection, migrateChatCatalogV2 } from './agentHostChatCatalogMigration.js';
- import { IAgentHostChatContributions } from '../common/agentHostChatContributionsService.js';
- import { IAgentHostTurnService, type IDeferredAgentHostTurn } from './agentHostTurnService.js';
-@@ -8488,6 +8488,22 @@ export class AgentService extends Dispos
- 		return this._worktree.resolveWorkingDirectoryForResume(session, sessionId, workingDirectory);
+@@ -32,6 +32,7 @@ import { IInstantiationService } from '.
+ import { ILogService } from '../../log/common/log.js';
+ import type { IMcpServerConfiguration } from '../../mcp/common/mcpPlatformTypes.js';
+ import { chatUriFormatOf, createChatUriError, mintDefaultChatUri, subagentChatUri } from '../common/agentHostChatMinting.js';
++import { getDeletedForkParentsForRemoval, parseSessionDeletedForkParents, readSessionDeletedForkParents, SESSION_META_DELETED_FORK_PARENTS_KEY } from '../common/meta/cloudStudioForkTreeMeta.js';
+ import { AgentChatMigrationDeferred, type AgentCanvasDefinitionSnapshot, type AgentChatReleaseReason, AgentProvider, AgentSession, AgentSignal, CODEX_AGENT_PROVIDER_ID, COPILOT_CLI_AGENT_PROVIDER_ID, getChatSurfaceOptions, IAgent, type IAgentAdoptedWorktree, type IAgentCanvasCloseRequest, type IAgentCanvasOpenRequest, type AgentCanvasOpenAnswer, type AgentCanvasOpenResult, IAgentChatContext, IAgentChatDataChange, IAgentChatMetadata, IAgentCreateChatOptions, IAgentCreateChatRequestOptions, IAgentCreateChatResult, IAgentCreateChatSideChatSelection, IAgentCreateChatSideChatSource, type IAgentCreateChatWorkspace, IAgentCreateSessionConfig, IAgentCreateSessionResult, IAgentCustomizationInstallation, IAgentCustomizationInstallationApplyRequest, IAgentCustomizationInstallationApplyResult, IAgentCustomizationInstallationPreparation, IAgentCustomizationInstallationRequest, IAgentCustomizationMarketplaceSearchRequest, IAgentCustomizationMarketplaceSearchResult, IAgentDiscoveredChat, type IAgentExtensionInventory, IAgentLegacyChat, type IAgentManagedPluginRetryEntry, IAgentMaterializeChatEvent, IAgentModelInfo, type IAgentPluginInstallRequest, type IAgentPluginUninstallRequest, IAgentResolveSessionConfigParams, IAgentChatAdoptionResult, type AgentChatAdoptionReason, IAgentSessionConfigCompletionsParams, type IAgentSessionChatMetadata, IAgentSessionMetadata, IAgentSpawnChatEvent, AuthenticateParams, AuthenticateResult, SubagentChatSignal, subagentChatTitle, type IAgentImportedChat } from '../common/agent.js';
+ import { getPendingSteeringMessages } from '../common/agentSessionMessage.js';
+ import { AUTOMATION_ACTIVE_CLIENT_ID } from '../common/agentPluginManager.js';
+@@ -1344,6 +1345,7 @@ export class AgentService extends Dispos
+ 		}));
+ 		this._catalogSourceResolver = new AgentHostCatalogSourceResolver({
+ 			reportMalformedOrigin: (session, error) => this._logService.warn(`[AgentService] Ignoring invalid origin for ${session}`, error),
++			reportMalformedForkParents: (session, error) => this._logService.warn(`[AgentService] Ignoring invalid deleted fork parents for ${session}`, error),
+ 			isUnpersistedChatBacking: session => this._unpersistedChatBackings.has(session.toString()),
+ 			worktreeProjectFromRepositoryRoot,
+ 			reportMalformedArtifacts: (session, error, dropped) => {
+@@ -3733,6 +3735,7 @@ export class AgentService extends Dispos
+ 			metadataKeys[SESSION_INITIATOR_METADATA_KEY] = true;
+ 			metadataKeys[SESSION_ORIGIN_KEY] = true;
+ 			metadataKeys[WORKTREE_FOLDERS_KEY] = true;
++			metadataKeys[SESSION_META_DELETED_FORK_PARENTS_KEY] = true;
+ 			const [snapshot] = await this._orchestratorDatabase.readCatalogSnapshot([session]);
+ 			if (snapshot?.authorityVersion === 2) {
+ 				delete metadataKeys[defaultChatTitleKey];
+@@ -3833,6 +3836,10 @@ export class AgentService extends Dispos
+ 			if (folderPickerDecision) {
+ 				updated = { ...updated, _meta: withSessionFolderPickerDecision(updated._meta, folderPickerDecision) };
+ 			}
++			const deletedForkParents = this._readPersistedDeletedForkParents(persisted[SESSION_META_DELETED_FORK_PARENTS_KEY], session);
++			if (deletedForkParents) {
++				updated = { ...updated, _meta: { ...updated._meta, [SESSION_META_DELETED_FORK_PARENTS_KEY]: deletedForkParents } };
++			}
+ 			// Its own recorded worktree, else a shared worktree a move recorded as its primary folder (Block 5).
+ 			const worktreeProject = worktreeProjectFromRepositoryRoot(persisted[WORKTREE_META_REPOSITORY_ROOT]
+ 				?? sessionWorktreeFolderRepositoryRoot(persisted[WORKTREE_FOLDERS_KEY], updated.workingDirectories?.[0]));
+@@ -3872,6 +3879,15 @@ export class AgentService extends Dispos
+ 		return this._registeredSessionMetadata(agent, session, registered.external, registered);
  	}
  
-+	/**
-+	 * Re-points the chats forked or side-chatted from `chat` at the chat `chat` came from, before `chat` leaves the
-+	 * catalog. A chat whose source is deleted would otherwise keep naming a chat nothing lists any more, and the
-+	 * session trees would show it at the session level instead of under its ancestor.
-+	 */
-+	private async _reparentChatsFromDeletedChat(chat: URI): Promise<void> {
-+		for (const { session, chat: child, origin } of this._stateManager.reparentChatsFrom(chat.toString())) {
-+			try {
-+				await this._peerChatStore.persistMetadata(URI.parse(session), URI.parse(child), { [CHAT_ORIGIN_METADATA_KEY]: JSON.stringify(origin) });
-+			} catch (error) {
-+				// The deletion goes on: a chat that keeps naming the deleted one is shown at the session level.
-+				this._logService.error(`[AgentService] Failed to persist the source of ${child} after deleting ${chat}: ${toErrorMessage(error)}`);
-+			}
++	private _readPersistedDeletedForkParents(value: string | undefined, session: string): Record<string, string> | undefined {
++		try {
++			return parseSessionDeletedForkParents(value);
++		} catch (error) {
++			this._logService.warn(`[AgentService] Ignoring invalid deleted fork parents for ${session}`, error);
++			return undefined;
 +		}
 +	}
 +
- 	async disposeChat(session: URI, chat: URI): Promise<void> {
- 		this._chatWatches.deleteAndDispose(chat);
- 		this._chatWatchOwners.delete(chat);
-@@ -8514,6 +8530,8 @@ export class AgentService extends Dispos
- 				// Read before the chat leaves the catalog, which removes its recorded storage.
+ 	private _withLiveSessionMetadata(metadata: IAgentSessionMetadata, liveSummary: SessionSummary, trustLiveMultiRoot = true, trustLiveTitle = true): IAgentSessionMetadata {
+ 		let _meta = liveSummary._meta !== undefined || metadata._meta !== undefined
+ 			? { ...metadata._meta, ...liveSummary._meta }
+@@ -8515,6 +8531,7 @@ export class AgentService extends Dispos
  				const storage = await this._peerChatStorageForDeletion(session, chat);
  				try {
-+					// Before anything of the chat is removed: its children must no longer name it.
-+					await this._reparentChatsFromDeletedChat(chat);
  					await this._checkpointService.discardChatTurnStartCheckpoints(session, chat);
++					await this._saveDeletedForkParents(session, chatKey);
  					if (provider) {
  						await this._disposeChat(provider, session, chat);
+ 					}
+@@ -8567,6 +8584,36 @@ export class AgentService extends Dispos
+ 		}
+ 	}
+ 
++	private async _saveDeletedForkParents(session: URI, chat: string): Promise<void> {
++		const sessionKey = session.toString();
++		const state = this._stateManager.getSessionState(sessionKey);
++		if (this._stateManager.isEphemeralSession(sessionKey) || chat === (state?.defaultChat ?? this._defaultChat(sessionKey))) {
++			return;
++		}
++		const catalog = state?.chats ?? (await this._readCentralChatCatalog(session))?.map(entry => ({ resource: entry.uri, origin: entry.origin }));
++		if (!catalog) {
++			return;
++		}
++		const previous = state
++			? readSessionDeletedForkParents(state._meta)
++			: this._readPersistedDeletedForkParents(
++				(await this._sessionStateStore.readWithoutImport(session, [SESSION_META_DELETED_FORK_PARENTS_KEY])).get(SESSION_META_DELETED_FORK_PARENTS_KEY),
++				sessionKey,
++			);
++		const parents = getDeletedForkParentsForRemoval(catalog, chat, previous);
++		if (parents === undefined || equals(previous, parents)) {
++			return;
++		}
++		// 先保存祖先关系. 只有来源离开目录, 这条关系才会影响列表层级.
++		await this._sessionStateStore.write(session, sessionStatePatch({
++			values: { [SESSION_META_DELETED_FORK_PARENTS_KEY]: JSON.stringify(parents) },
++		}), SessionStateMirrorFlush.Coalesced);
++		const current = this._stateManager.getSessionState(sessionKey);
++		if (current) {
++			this._stateManager.setSessionMeta(sessionKey, { ...current._meta, [SESSION_META_DELETED_FORK_PARENTS_KEY]: parents });
++		}
++	}
++
+ 	async moveChat(session: URI, chat: URI, destination: AgentChatMoveDestination): Promise<URI> {
+ 		// One move at a time: moves are rare and short, and two moves never renumber or add folders concurrently.
+ 		return this._chatMoveSequencer.queue(() => this._withMoveLeases(leases => this._moveChat(session, chat, destination, false, leases)));
+@@ -15715,6 +15762,7 @@ export class AgentService extends Dispos
+ 			[SESSION_META_MULTI_ROOT_KEY]: true,
+ 			[SESSION_ARTIFACTS_KEY]: true,
+ 			[SESSION_META_FOLDER_PICKER_KEY]: true,
++			[SESSION_META_DELETED_FORK_PARENTS_KEY]: true,
+ 			...GIT_DB_METADATA_KEYS,
+ 			...CHANGES_SUMMARY_METADATA_KEYS,
+ 		};
+@@ -15722,6 +15770,10 @@ export class AgentService extends Dispos
+ 		// first: restore must not read what they are about to replace, and the restored state would then persist it.
+ 		await this._peerChatStore.whenSessionsIdle([session]);
+ 		const centralMetadata = this._sessionStateStore.legacyMetadata(session, Object.keys(restoreKeys));
++		const deletedForkParents = this._readPersistedDeletedForkParents(centralMetadata.values[SESSION_META_DELETED_FORK_PARENTS_KEY], sessionStr);
++		if (deletedForkParents) {
++			sessionMetadata = { [SESSION_META_DELETED_FORK_PARENTS_KEY]: deletedForkParents };
++		}
+ 		try {
+ 			persistedOrigin = readPersistedSessionOrigin(centralMetadata.values[SESSION_ORIGIN_KEY]) ?? persistedOrigin;
+ 		} catch (error) {
 --- a/lib/vscode/src/vs/platform/agentHost/test/node/agentService.test.ts
 +++ b/lib/vscode/src/vs/platform/agentHost/test/node/agentService.test.ts
-@@ -32725,6 +32725,37 @@ suite('AgentService (node dispatcher)',
+@@ -122,6 +122,7 @@ import { CopilotEntraAuthentication } fr
+ import { copilotEntraClientId, copilotEntraDiscoveryResource } from '../../common/copilotEntraAuthentication.js';
+ import type { IAgentHostClientConnectionService } from '../../node/agentHostClientConnectionService.js';
+ import { readChatInputState } from '../../common/meta/agentHostChatInputState.js';
++import { readSessionDeletedForkParents, resolveForkListParent } from '../../common/meta/cloudStudioForkTreeMeta.js';
+ import { buildSubagentTurnsFromHistory, buildTurnsFromHistory, mapSessionEventsToHistoryRecords, type IHistoryRecord } from './historyRecordFixtures.js';
+ import { type ISessionEvent } from './copilotTestEvents.js';
+ import { createNoopGitService, createNullSessionDataService, createSessionDataService, TestSessionDatabase } from '../common/sessionTestHelpers.js';
+@@ -43922,6 +43923,61 @@ suite('AgentService (node dispatcher)',
  			});
  		});
  
-+		test('deleting a fork re-points the chats forked from it at its own source', async () => {
++		test('disposeChat keeps forks under the nearest surviving ancestor across a restart', async () => {
 +			class MultiChatAgent extends MockAgent {
-+				override async createChat(): Promise<void> { }
++				override async createChat(): Promise<IAgentCreateChatResult> {
++					return { providerData: 'fork-backing' };
++				}
 +			}
 +			const agent = disposables.add(new MultiChatAgent('copilot'));
-+			registerTestAgentProvider(service, agent);
-+			const session = await service.createSession({ legacyChatUris: true, provider: 'copilot' });
-+			const state = getStateManager(service);
-+			state.seedDefaultChatTurns(session.toString(), [
-+				{ id: 't1', state: TurnState.Complete, message: { text: 'first', origin: { kind: MessageKind.User } }, responseParts: [], usage: undefined },
-+			]);
-+			const branch = URI.parse(buildChatUri(session, 'branch'));
-+			await service.createChat(session, branch, { fork: { source: session, turnId: 't1' } });
-+			const branchTurnId = state.getChatState(branch.toString())?.turns[0]?.id;
-+			const leaf = URI.parse(buildChatUri(session, 'leaf'));
-+			await service.createChat(session, leaf, { fork: { source: branch, turnId: branchTurnId! } });
++			const catalogDatabase = disposables.add(new AgentHostDatabase(':memory:'));
++			const sessionDataService = createSessionDataService();
++			const createService = () => {
++				const host = disposables.add(createTestAgentService(
++					new NullLogService(), fileService, sessionDataService, { _serviceBrand: undefined } as IProductService, createNoopGitService(),
++					undefined, undefined, undefined, undefined, undefined, [], undefined, undefined, catalogDatabase,
++				));
++				registerTestAgentProvider(host, agent);
++				return host;
++			};
++			const host = createService();
++			const session = await createStartedSession(host, { legacyChatUris: true, provider: agent.id });
++			const main = buildDefaultChatUri(session);
++			const [b, c, d, e] = ['b', 'c', 'd', 'e'].map(id => URI.parse(buildChatUri(session, id)));
++			for (const [chat, source] of [[b, URI.parse(main)], [c, b], [d, c], [e, d]]) {
++				await createStartedChat(host, session, chat, { fork: { source, turnId: 'first-turn' } });
++			}
 +
-+			await service.disposeChat(session, branch);
++			const tree = (state: Pick<SessionSummary, 'chats' | '_meta'> | undefined) => {
++				assert.ok(state?.chats);
++				const catalog = new Set(state.chats.map(chat => chat.resource));
++				const parents = readSessionDeletedForkParents(state._meta) ?? {};
++				return state.chats.flatMap(chat => chat.origin?.kind === ChatOriginKind.Fork
++					? [[chat.resource, resolveForkListParent(chat.origin.chat, catalog, parents)]]
++					: []);
++			};
++			const afterDeletingC = [[b.toString(), main], [d.toString(), b.toString()], [e.toString(), d.toString()]];
++			await host.disposeChat(session, c);
++			assert.deepStrictEqual(tree(getStateManager(host).getSessionState(session.toString())), afterDeletingC);
++			await host.whenCatalogReconciliationIdle();
 +
-+			const persisted = await getTestChatPersistenceService(service).readNormalizedChat(session, leaf);
-+			assert.deepStrictEqual({
-+				origin: state.getChatOrigin(leaf.toString()),
-+				listed: state.getSessionState(session.toString())?.chats.some(chat => chat.resource === branch.toString()),
-+				persisted: persisted.chat?.origin === undefined ? undefined : JSON.parse(persisted.chat.origin),
-+			}, {
-+				origin: { kind: ChatOriginKind.Fork, chat: buildDefaultChatUri(session.toString()), turnId: branchTurnId },
-+				listed: false,
-+				persisted: { kind: ChatOriginKind.Fork, chat: buildDefaultChatUri(session.toString()), turnId: branchTurnId },
++			const restarted = createService();
++			const listing = (await restarted.listSessions()).find(item => item.session.toString() === session.toString());
++			assert.deepStrictEqual(tree({
++				_meta: listing?._meta,
++				chats: listing?.chats?.map(chat => ({ resource: chat.chat.toString(), title: chat.summary ?? '', origin: chat.origin })),
++			}), afterDeletingC);
++			await restarted.restoreSession(session);
++			const restored = () => getStateManager(restarted).getSessionState(session.toString());
++			assert.deepStrictEqual(tree(restored()), afterDeletingC);
++			assert.deepStrictEqual(restored()?.chats.find(chat => chat.resource === d.toString())?.origin, {
++				kind: ChatOriginKind.Fork, chat: c.toString(), turnId: 'first-turn',
 +			});
++
++			await restarted.disposeChat(session, b);
++			assert.deepStrictEqual(tree(restored()), [[d.toString(), main], [e.toString(), d.toString()]]);
 +		});
 +
- 		test('a fork copies its source chat\'s own config without Agent Merge\'s elevation', async () => {
- 			class MultiChatAgent extends MockAgent {
- 				override async createChat(): Promise<void> { }
+ 		test('disposeChat ignores a provider-data update emitted during deletion', async () => {
+ 			class UpdatingDisposeAgent extends MockAgent {
+ 				private readonly _onDidUpdateChatData = new Emitter<{ chat: URI; providerData: string }>();
 --- a/lib/vscode/src/vs/sessions/contrib/sessions/test/browser/sessionsList.test.ts
 +++ b/lib/vscode/src/vs/sessions/contrib/sessions/test/browser/sessionsList.test.ts
-@@ -27,6 +27,7 @@ import { ThemeIcon } from '../../../../.
- import { URI } from '../../../../../base/common/uri.js';
- import { getWorktreeFilterKey } from '../../../../../workbench/contrib/chat/common/sessionWorktreeFolders.js';
- import { mock, upcastPartial } from '../../../../../base/test/common/mock.js';
-+import { ResourceMap } from '../../../../../base/common/map.js';
- import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../base/test/common/utils.js';
- import { runWithFakedTimers } from '../../../../../base/test/common/timeTravelScheduler.js';
- import { EditorMarkdownCodeBlockRenderer } from '../../../../../editor/browser/widget/markdownRenderer/browser/editorMarkdownCodeBlockRenderer.js';
-@@ -107,7 +108,7 @@ import { ISessionsProvidersChangeEvent,
- import { SessionsList, SessionsListSnapshotNode } from '../../../../../workbench/contrib/sessions/browser/views/sessionsList.js';
- import { SessionsFlatList } from '../../../../../workbench/contrib/sessions/browser/views/sessionsFlatList.js';
- import { SessionSectionRenderer } from '../../../../../workbench/contrib/sessions/browser/views/sessionsListRenderers.js';
--import { computeReorderSortChanges, groupByDate, groupByEnvironment, groupByRepository, groupByWorkspace, groupSessionsForList, limitSessionsForList, QUICK_CHATS_SECTION_ID, sortSessions, groupByWorkspaces, getSessionGroupingSectionId } from '../../../../../workbench/contrib/sessions/browser/views/sessionsListHelpers.js';
-+import { computeReorderSortChanges, groupByDate, groupByEnvironment, groupByRepository, groupByWorkspace, groupSessionsForList, limitSessionsForList, QUICK_CHATS_SECTION_ID, resolveListedForkParent, sortSessions, groupByWorkspaces, getSessionGroupingSectionId } from '../../../../../workbench/contrib/sessions/browser/views/sessionsListHelpers.js';
- import { ISessionChatItem, ISessionSection, NEW_CANVAS_SESSION_COMMAND_ID, NEW_SESSION_IN_ENVIRONMENT_ACTION_ID, SessionChatItemCanArchiveContext, SessionChatItemCanDeleteContext, SessionChatItemIsArchivedContext, SessionChatItemIsUntitledContext, SessionItemContextMenuId, SessionItemHasPinnedCanvasContext, SessionItemInExternalSectionContext, SessionItemIsCloudContext, SessionSectionHasGitHubRepositoryContext, SessionSectionToolbarMenuId, SessionSectionTypeContext, SESSIONS_LIST_CANVASES_SECTION_SETTING, SESSIONS_LIST_INDENT_ITEMS_SETTING, SESSIONS_LIST_SHOW_ARCHIVED_BY_DEFAULT_SETTING, SESSIONS_LIST_SHOW_EMPTY_DEFAULT_GROUPS_SETTING, SESSIONS_LIST_SHOW_UNREAD_IN_COLLAPSED_SECTIONS_SETTING, SessionsListFocusedChatItemContext, SessionsGrouping, SessionsSorting } from '../../../../../workbench/contrib/sessions/browser/views/sessionsListCommon.js';
- import { ISideChatPlacementService } from '../../../../../workbench/contrib/sessions/browser/sideChatPlacement.js';
- import { AgentSessionApprovalKind, AgentSessionApprovalModel, IAgentSessionApprovalInfo } from '../../../../../workbench/contrib/chat/browser/agentSessions/agentSessionApprovalModel.js';
-@@ -14552,6 +14553,55 @@ suite('Sessions - SessionsList', () => {
+@@ -14552,6 +14552,39 @@ suite('Sessions - SessionsList', () => {
  			assert.strictEqual(level('C'), level('B') + 1);
  		});
  
-+		test('nests a fork under the nearest listed ancestor when its own source is not listed', () => {
-+			const main = createChat('Main');
-+			const peer = createChat('A', ChatOriginKind.User);
-+			const fork = (title: string, parent: IChat, interactivity = ChatInteractivity.Full): IChat => ({
-+				...createChat(title, undefined, interactivity),
-+				origin: { kind: ChatOriginKind.Fork, parentChat: parent.resource, turnId: 'source-turn' },
++		test('reparents the surviving fork branch when an intermediate chat is removed', () => {
++			const main = createChat('A');
++			const fork = (title: string, parent: IChat): IChat => ({
++				...createChat(title), origin: { kind: ChatOriginKind.Fork, parentChat: parent.resource, turnId: 'source-turn' },
 +			});
-+			const branch = fork('B', peer, ChatInteractivity.Hidden);
-+			const leaf = fork('C', branch);
++			const b = fork('B', main);
++			const c = fork('C', b);
++			const d = fork('D', c);
++			const e = fork('E', d);
++			const chats = observableValue<readonly IChat[]>('chats', [main, b, c, d, e]);
++			const forkListParents = observableValue<Readonly<Record<string, URI>> | undefined>('forkListParents', undefined);
 +			const session: ISession = {
-+				...createTestSession('Hidden source').session,
-+				chats: constObservable([main, peer, branch, leaf]),
++				...createTestSession('Fork tree').session,
++				chats,
++				forkListParents,
 +				mainChat: constObservable(main),
 +				capabilities: constObservable({ supportsMultipleChats: true }),
 +			};
-+			const container = renderSessionChats(session);
-+			const row = (title: string) => [...container.querySelectorAll('.session-chat-title')]
-+				.find(element => element.textContent === title)?.closest('.monaco-list-row');
-+			const level = (title: string) => Number(row(title)?.getAttribute('aria-level'));
-+			assert.strictEqual(row('B'), undefined);
-+			assert.strictEqual(level('C'), level('A') + 1);
-+		});
++			const { container, list } = renderSessionChatsList(session);
++			const level = (title: string) => Number([...container.querySelectorAll('.session-chat-title')]
++				.find(element => element.textContent === title)?.closest('.monaco-list-row')?.getAttribute('aria-level'));
++			assert.strictEqual(level('D'), level('C') + 1);
 +
-+		test('resolves a fork to the nearest ancestor the list shows', () => {
-+			const main = createChat('Main');
-+			const peer = createChat('A', ChatOriginKind.User);
-+			const fork = (title: string, parent: IChat, origin: IChat['origin'] = { kind: ChatOriginKind.Fork, parentChat: parent.resource, turnId: 'source-turn' }): IChat => ({
-+				...createChat(title),
-+				origin,
++			transaction(tx => {
++				chats.set([main, b, d, e], tx);
++				forkListParents.set({ [d.resource.toString()]: b.resource }, tx);
 +			});
-+			const hidden = fork('B', peer);
-+			const leaf = fork('C', hidden);
-+			const subagent = fork('S', peer, { kind: ChatOriginKind.Tool, parentChat: peer.resource });
-+			const belowSubagent = fork('E', subagent);
-+			const ofMain = fork('D', main);
-+			const listed = new ResourceMap<IChat>();
-+			for (const chat of [peer, leaf, belowSubagent, ofMain]) {
-+				listed.set(chat.resource, chat);
-+			}
-+			const all = new ResourceMap<IChat>();
-+			for (const chat of [main, peer, hidden, leaf, subagent, belowSubagent, ofMain]) {
-+				all.set(chat.resource, chat);
-+			}
-+			assert.strictEqual(resolveListedForkParent(leaf, listed, all), peer);
-+			assert.strictEqual(resolveListedForkParent(belowSubagent, listed, all), peer);
-+			assert.strictEqual(resolveListedForkParent(ofMain, listed, all), undefined);
-+			assert.strictEqual(resolveListedForkParent(subagent, listed, all), undefined);
++			list.update();
++			assert.deepStrictEqual(chatRowTitles(container), ['B', 'D', 'E']);
++			assert.strictEqual(level('D'), level('B') + 1);
++			assert.strictEqual(level('E'), level('D') + 1);
 +		});
 +
  		test('marks a collapsed parent session, but not a leaf session, as a disclosure row', () => {
@@ -223,203 +401,153 @@
  			const peer = createChat('Peer chat', ChatOriginKind.User);
 --- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSessionListController.ts
 +++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSessionListController.ts
-@@ -48,6 +48,35 @@ export function readSessionSummaryBranch
- 	return (folderGitState ?? readSessionGitState(summary._meta))?.branchName;
- }
- 
-+/**
-+ * The chat a fork hangs under in a session tree: the nearest ancestor of `chat` that the tree shows as a branch.
-+ * Its own source is used when the tree shows it; a source the tree does not show — deleted, archived, hidden or a
-+ * subagent — is walked through to that source's own source, so a fork stays under its family instead of dropping to
-+ * the session level. `undefined` leaves the chat at the session level: it is not a fork, no ancestor is shown, or the
-+ * recorded sources loop.
-+ */
-+export function resolveBranchParent(chats: readonly SessionChatSummary[], chat: SessionChatSummary, shown: ReadonlySet<string>, defaultChat: string | undefined): string | undefined {
-+	if (chat.origin?.kind !== ChatOriginKind.Fork) {
-+		return undefined;
-+	}
-+	const byResource = new Map(chats.map(candidate => [candidate.resource, candidate]));
-+	const visited = new Set<string>([chat.resource]);
-+	let source = chat.origin.chat;
-+	// The session row stands for the default chat, so a fork of it hangs at the session level like any other peer.
-+	while (!visited.has(source) && source !== defaultChat) {
-+		visited.add(source);
-+		if (shown.has(source)) {
-+			return source;
-+		}
-+		const origin = byResource.get(source)?.origin;
-+		if (origin === undefined || origin.kind === ChatOriginKind.User) {
-+			return undefined;
-+		}
-+		source = origin.chat;
-+	}
-+	return undefined;
-+}
-+
- /** An item converted from a store entry, with everything its conversion depends on that is not part of the entry. */
- interface ICachedSessionItem {
- 	readonly entry: IAgentHostSessionListEntry;
-@@ -360,13 +389,13 @@ export class AgentHostSessionListControl
- 			chat.interactivity !== ChatInteractivity.Hidden &&
- 			chat.origin?.kind !== ChatOriginKind.Tool
+@@ -13,6 +13,7 @@ import { getAgentHostChatId } from '../.
+ import { AgentSession } from '../../../../../../platform/agentHost/common/agentService.js';
+ import { IAgentHostConnectionsService } from '../../../../../../platform/agentHost/common/agentHostConnectionsService.js';
+ import { withEphemeralSessionMeta } from '../../../../../../platform/agentHost/common/meta/agentEphemeralSessionMeta.js';
++import { readSessionDeletedForkParents, resolveForkListParent } from '../../../../../../platform/agentHost/common/meta/cloudStudioForkTreeMeta.js';
+ import { ChatInteractivity, SessionOriginKind, type ChangesSummary, type SessionChatSummary } from '../../../../../../platform/agentHost/common/state/protocol/state.js';
+ import { ChatOriginKind, SessionStatus, readFolderScopeGitState, readSessionEhcliAdoptable, readSessionGitState, readWorkingDirectoryScopeId, SESSION_META_EHCLI_ADOPTABLE_KEY, type SessionSummary } from '../../../../../../platform/agentHost/common/state/sessionState.js';
+ import { IWorkspaceContextService } from '../../../../../../platform/workspace/common/workspace.js';
+@@ -362,10 +363,13 @@ export class AgentHostSessionListControl
  		);
--		// Keep archived chats at the session level so filtering them cannot hide their active descendants.
-+		// Archived chats stay at the session level; the forks below them attach to their nearest shown ancestor.
+ 		// Keep archived chats at the session level so filtering them cannot hide their active descendants.
  		const unarchivedPeers = new Set(peerChats.filter(chat => !((chat.status ?? 0) & SessionStatus.IsArchived)).map(chat => chat.resource));
++		const deletedForkParents = readSessionDeletedForkParents(summary._meta);
++		const catalog = deletedForkParents && new Set(summary.chats.map(chat => chat.resource));
  		const roots: SessionChatSummary[] = [];
  		const branches = new Map<string, SessionChatSummary[]>();
  		for (const chat of peerChats) {
 -			const parent = chat.origin?.kind === ChatOriginKind.Fork ? chat.origin.chat : undefined;
--			if (!parent || parent === chat.resource || !unarchivedPeers.has(parent) || !unarchivedPeers.has(chat.resource)) {
-+			const parent = unarchivedPeers.has(chat.resource) ? resolveBranchParent(summary.chats, chat, unarchivedPeers, defaultChat?.resource) : undefined;
-+			if (parent === undefined) {
++			const source = chat.origin?.kind === ChatOriginKind.Fork ? chat.origin.chat : undefined;
++			const parent = source && catalog && deletedForkParents ? resolveForkListParent(source, catalog, deletedForkParents) : source;
+ 			if (!parent || parent === chat.resource || !unarchivedPeers.has(parent) || !unarchivedPeers.has(chat.resource)) {
  				roots.push(chat);
  				continue;
- 			}
 --- a/lib/vscode/src/vs/workbench/contrib/sessions/browser/views/sessionsList.ts
 +++ b/lib/vscode/src/vs/workbench/contrib/sessions/browser/views/sessionsList.ts
-@@ -10,7 +10,7 @@ import { SessionGroupAppearancePicker }
- import { findSearchWords, getSessionSearchHint, ISessionSearchDocument, ISessionSearchField, ISessionSearchHint, ISessionSearchMatch, ISessionsListSearchResults, matchSessionSearch, SessionsListFindController, SessionsListSearchQuery, SessionsListSearchTelemetry, SessionSearchFieldKind, toSearchFilterData } from './sessionsListSearch.js';
- import { ISessionRowIndent, SessionRowIndent, SessionsListIndentGuides } from './sessionsListIndentGuides.js';
- import { CANVASES_SECTION_ID, SessionItemContextMenuId, SessionItemOrganizeMenuGroup, NEW_SESSION_IN_ENVIRONMENT_ACTION_ID, SESSIONS_LIST_SHOW_EMPTY_DEFAULT_GROUPS_SETTING, SESSIONS_LIST_SHOW_UNREAD_IN_COLLAPSED_SECTIONS_SETTING, SESSIONS_LIST_SHOW_ARCHIVED_BY_DEFAULT_SETTING, SESSIONS_LIST_INDENT_ITEMS_SETTING, SESSIONS_LIST_CANVASES_SECTION_SETTING, IsSessionPinnedContext, SessionItemInboxStateContext, SessionItemCanAcknowledgeContext, SessionItemCanMergePullRequestContext, SessionItemHasUnreadNestedSessionsContext, SessionChatItemCanRenameContext, SessionChatItemCanArchiveContext, SessionChatItemCanDeleteContext, SessionChatItemCanMoveContext, SessionChatItemHasMoveDestinationContext, SessionItemHasMoveDestinationContext, SessionChatItemIsArchivedContext, SessionChatItemIsReadContext, SessionChatItemCanSetReadStateContext, SessionChatItemIsUntitledContext, SessionChatItemIsStandaloneContext, SessionChatItemCanMoveUpContext, SessionChatItemCanMoveDownContext, SessionsListFocusedChatItemContext, SessionItemInGroupContext, SessionItemInExternalSectionContext, SessionItemCanImportContext, SessionItemHasPinnedCanvasContext, SessionItemIsAutomationContext, SessionItemIsInSessionsListContext, SessionSectionTypeContext, SessionSectionHasNonCloudRepositoryContext, SessionSectionHasRootFolderContext, SessionGroupHasVisibleSessionsContext, SessionGroupIsEmptyContext, SessionGroupIsComparisonContext, SessionsGrouping, SessionsSorting, ISessionSection, ISessionGroupItem, ISessionShowMore, ISessionPlaceholder, SessionChatItem, ISessionChatItem, SessionListItem, isSessionChatItem, isSessionGroupItem, isSessionSection, isSessionShowMore, isSessionPlaceholder, isSessionItem, SessionsListSearchOpenContext, SessionSectionWorkspaceKindContext, SessionSectionWorkspaceIsLocalContext, SessionSectionOpensLocallyContext, SessionSectionHasSessionsContext } from './sessionsListCommon.js';
--import { NEW_SESSION_SECTION_ID, AUTOMATIONS_SECTION_ID, CUSTOMIZATIONS_SECTION_ID, PINNED_CANVAS_SECTION_PREFIX, EXTERNAL_SESSIONS_SECTION_ID, DATE_SECTION_IDS, getChatTitle, getSessionListChats, isShortcutSection, REPOSITORY_SECTION_PREFIX, ENVIRONMENT_SECTION_PREFIX, isSessionGroupingSection, getSessionSectionType, getSessionsRootFolder, sessionMatchesFolder, sortSessions, sortSessionListChats, sortComparisonGroupMembers, isComparisonLaunchPending, getComparisonGroupConfiguration, getComparisonGroupSummary, limitSessionsForList, computeReorderSortChanges, QUICK_CHATS_SECTION_ID, isQuickChatSession, groupingHasQuickChatsSection, isAutomationSession, groupSessionsForList, IInboxPlacement, inboxPlacementsEqual, compareInboxRows, IInboxRowOrder, isGroupingSpecificCollapseStateId, getSessionRepository, getRepositorySectionId, getSessionGroupingSectionId, labelRepositorySections, getNewSessionSources, RECENTLY_UPDATED_SESSION_THRESHOLD_MS, partitionByDate, GROUPS_SECTION_ID, WORKSPACES_SECTION_ID, ISessionListWorkspaces, getSessionWorkspaceUri, createWorkspaceRow, compareWorkspaceRows } from './sessionsListHelpers.js';
-+import { NEW_SESSION_SECTION_ID, AUTOMATIONS_SECTION_ID, CUSTOMIZATIONS_SECTION_ID, PINNED_CANVAS_SECTION_PREFIX, EXTERNAL_SESSIONS_SECTION_ID, DATE_SECTION_IDS, getChatTitle, getSessionListChats, resolveListedForkParent, isShortcutSection, REPOSITORY_SECTION_PREFIX, ENVIRONMENT_SECTION_PREFIX, isSessionGroupingSection, getSessionSectionType, getSessionsRootFolder, sessionMatchesFolder, sortSessions, sortSessionListChats, sortComparisonGroupMembers, isComparisonLaunchPending, getComparisonGroupConfiguration, getComparisonGroupSummary, limitSessionsForList, computeReorderSortChanges, QUICK_CHATS_SECTION_ID, isQuickChatSession, groupingHasQuickChatsSection, isAutomationSession, groupSessionsForList, IInboxPlacement, inboxPlacementsEqual, compareInboxRows, IInboxRowOrder, isGroupingSpecificCollapseStateId, getSessionRepository, getRepositorySectionId, getSessionGroupingSectionId, labelRepositorySections, getNewSessionSources, RECENTLY_UPDATED_SESSION_THRESHOLD_MS, partitionByDate, GROUPS_SECTION_ID, WORKSPACES_SECTION_ID, ISessionListWorkspaces, getSessionWorkspaceUri, createWorkspaceRow, compareWorkspaceRows } from './sessionsListHelpers.js';
- import { SESSION_SHORTCUT_SECTION_TEMPLATE_ID, SESSION_HEADER_GAP, SESSION_SHORTCUT_ROW_HEIGHT, EMPTY_GUIDE_SESSION_IDS, SessionGroupConnectorPosition, isOpenChat, getSessionRowStatus, INSET_ROW_GAP, DEFAULT_APPROVAL_ROW_MAX_LINES, SessionsTreeDelegate, withSessionsListHoverPresentation, getCreatorHoverData, SessionChatItemRenderer, SessionItemActionRunner, ISessionOnboardingTarget, SessionItemRenderer, getSessionArchiveOnboardingTargetId, getSessionOnboardingTargetId, getWorkspaceSectionOnboardingTargetId, logDefaultSettingExperimentTrigger, ISessionHeaderStatusTrigger, SessionSectionRenderer, SessionShortcutListDelegate, SessionShortcutListRenderer, SessionGroupRenderer, SessionShowMoreRenderer, SessionPlaceholderRenderer, SessionsAccessibilityProvider } from './sessionsListRenderers.js';
- import { SessionListPlacement, getPlacementState, getSectionPlacement, isSamePlacement, getPlacementHeader, ISessionDropAnchor, ISessionDropDestination, SessionDropEffect, ISessionDropTargetHeader, IDraggedHeader, SessionHeaderDrop, SessionsListDragAndDrop, isDateSectionPlacement, keepDateSectionOrder, sectorToPosition, findLastVisible } from './sessionsListDragAndDrop.js';
- import * as DOM from '../../../../../base/browser/dom.js';
-@@ -59,7 +59,7 @@ import { ISessionsListPresentation } fro
- import { ISideChatPlacementService } from '../sideChatPlacement.js';
- import { ILabelService } from '../../../../../platform/label/common/label.js';
- import { ChatSessionArchiveActionWordingSettingId, getChatSessionArchivedSectionLabel, getChatSessionArchiveActionWording } from '../../../../../platform/chat/common/sessionArchiveActions.js';
--import { ChatOriginKind, getChatCapabilities, getGitHubPullRequestRefs, getGitHubRepositoryOfUrl, GITHUB_REMOTE_FILE_SCHEME, IChat, isActiveSessionStatus, ISession, SessionArtifactKind, SessionStatus } from '../../../../services/sessions/common/session.js';
-+import { getChatCapabilities, getGitHubPullRequestRefs, getGitHubRepositoryOfUrl, GITHUB_REMOTE_FILE_SCHEME, IChat, isActiveSessionStatus, ISession, SessionArtifactKind, SessionStatus } from '../../../../services/sessions/common/session.js';
- import { AgentSessionApprovalModel } from '../../../chat/browser/agentSessions/agentSessionApprovalModel.js';
- import { IVoicePlaybackService } from '../../../chat/common/voicePlaybackService.js';
- import { ChatContextKeys } from '../../../chat/common/actions/chatContextKeys.js';
-@@ -2994,12 +2994,16 @@ export class SessionsList extends Dispos
- 		for (const chat of chats) {
- 			byResource.set(chat.resource, chat);
+@@ -1936,6 +1936,7 @@ export class SessionsList extends Dispos
+ 		this.sessionChatsObserver.value = autorun(reader => {
+ 			for (const session of this.sessions) {
+ 				getSessionListChats(session, reader, !this._excludeArchived, this._hideSideChats.read(reader));
++				session.forkListParents?.read(reader);
+ 				session.isExternal?.read(reader);
+ 				session.application.read(reader);
+ 				session.workspace.read(reader);
+@@ -2996,9 +2997,13 @@ export class SessionsList extends Dispos
  		}
-+		// The chats the list does not show — the main chat, and the archived, hidden and subagent chats — are still sources.
-+		const allByResource = new ResourceMap<IChat>(uri => this.uriIdentityService.extUri.getComparisonKey(uri));
-+		for (const chat of session.chats.get()) {
-+			allByResource.set(chat.resource, chat);
-+		}
  		const roots: IChat[] = [];
  		const childrenByParent = new Map<IChat, IChat[]>();
++		const forkListParents = session.forkListParents?.get();
  		for (const chat of chats) {
--			const origin = chat.origin;
+ 			const origin = chat.origin;
 -			const parent = origin?.kind === ChatOriginKind.Fork && origin.parentChat ? byResource.get(origin.parentChat) : undefined;
--			if (!parent || parent === chat || this.getPendingMoveSource(session, chat)) {
-+			const parent = this.getPendingMoveSource(session, chat) ? undefined : resolveListedForkParent(chat, byResource, allByResource);
-+			if (!parent) {
++			const parentResource = origin?.kind === ChatOriginKind.Fork
++				? forkListParents?.[chat.resource.toString()] ?? origin.parentChat
++				: undefined;
++			const parent = parentResource && byResource.get(parentResource);
+ 			if (!parent || parent === chat || this.getPendingMoveSource(session, chat)) {
  				roots.push(chat);
  			} else {
- 				let children = childrenByParent.get(parent);
---- a/lib/vscode/src/vs/workbench/contrib/sessions/browser/views/sessionsListHelpers.ts
-+++ b/lib/vscode/src/vs/workbench/contrib/sessions/browser/views/sessionsListHelpers.ts
-@@ -5,6 +5,7 @@
+--- a/lib/vscode/src/vs/workbench/contrib/sessions/providers/agentHost/browser/baseAgentHostSessionsProvider.ts
++++ b/lib/vscode/src/vs/workbench/contrib/sessions/providers/agentHost/browser/baseAgentHostSessionsProvider.ts
+@@ -67,6 +67,7 @@ import { readAgentCustomizationMeta } fr
+ import { getAgentModelPolicyError, IAgentModelPreferences, resolveAgentModelPreference, resolveAgentModelPreferences, resolveAgentReasoningEffort } from '../../../../chat/common/promptSyntax/languageProviders/promptModelResolver.js';
+ import { readAgentHeadBranchPullRequest, toAgentHeadBranchPullRequestMeta } from '../../../../../../platform/agentHost/common/meta/agentSessionGitHubReferences.js';
+ import { readRemoteSessionOrigin, withRemoteSessionOrigin, type IRemoteSessionOrigin } from '../../../../../../platform/agentHost/common/meta/agentRemoteSessionMeta.js';
++import { readSessionDeletedForkParents, resolveForkListParent, SESSION_META_DELETED_FORK_PARENTS_KEY } from '../../../../../../platform/agentHost/common/meta/cloudStudioForkTreeMeta.js';
+ import { getLegacySessionInitiator, readSessionInitiator, withSessionInitiator, SESSION_INITIATOR_METADATA_KEY } from '../../../../../../platform/agentHost/common/meta/agentSessionInitiatorMeta.js';
+ import type { Implementation } from '../../../../../../platform/agentHost/common/state/protocol/common/commands.js';
+ import { getSessionApplication } from '../../../../../services/sessions/common/sessionApplication.js';
+@@ -325,6 +326,7 @@ interface ISerializedSessionMetadata {
+ 	readonly createdBySession?: IProtocolSessionCreationReference;
+ 	readonly remoteOrigin?: IRemoteSessionOrigin;
+ 	readonly devContainerWorktree?: IAgentDevContainerWorktreeMetadata;
++	readonly deletedForkParents?: Readonly<Record<string, string>>;
+ 	readonly discovery?: {
+ 		readonly summary?: string;
+ 		readonly modifiedTime?: number;
+@@ -382,6 +384,7 @@ function serializeMetadata(meta: IAgentS
+ 		createdBySession: readSessionCreationReference(meta._meta),
+ 		remoteOrigin: readRemoteSessionOrigin(meta),
+ 		devContainerWorktree: readAgentDevContainerWorktreeMetadata(meta._meta),
++		deletedForkParents: readSessionDeletedForkParents(meta._meta),
+ 		discovery: discovery ? {
+ 			summary: discovery.summary,
+ 			modifiedTime: discovery.modifiedTime,
+@@ -457,6 +460,10 @@ function deserializeMetadata(raw: ISeria
+ 		if (raw.devContainerWorktree) {
+ 			_meta = withAgentDevContainerWorktreeMetadata(_meta, raw.devContainerWorktree.handle);
+ 		}
++		const deletedForkParents = readSessionDeletedForkParents({ [SESSION_META_DELETED_FORK_PARENTS_KEY]: raw.deletedForkParents });
++		if (deletedForkParents) {
++			_meta = { ..._meta, [SESSION_META_DELETED_FORK_PARENTS_KEY]: deletedForkParents };
++		}
+ 		return {
+ 			session: URI.parse(raw.session),
+ 			provider: raw.provider,
+@@ -1173,6 +1180,10 @@ class AdditionalChat extends Disposable
+ 		return this._movable;
+ 	}
  
- import { SessionsGrouping, SessionsSorting, ISessionSection, ISessionRepository, ISessionShowMore } from './sessionsListCommon.js';
- import { IReader } from '../../../../../base/common/observable.js';
-+import { ResourceMap } from '../../../../../base/common/map.js';
- import { URI } from '../../../../../base/common/uri.js';
- import { basename, isEqual } from '../../../../../base/common/resources.js';
- import { localize } from '../../../../../nls.js';
-@@ -58,6 +59,35 @@ export function getSessionListChats(sess
- 	);
- }
- 
-+/**
-+ * The listed chat a fork hangs under: its own source when the list shows it, otherwise the nearest source of that
-+ * source the list shows, so a fork of a chat the list does not show — archived into the Done section, hidden or a
-+ * subagent — stays under its family. `undefined` leaves the chat at the session level: it is not a fork, no source
-+ * is shown, or the recorded sources loop.
-+ * @param listed the chats the list shows below the session row
-+ * @param all every chat of the session, the sources that are not listed included
-+ */
-+export function resolveListedForkParent(chat: IChat, listed: ResourceMap<IChat>, all: ResourceMap<IChat>): IChat | undefined {
-+	const origin = chat.origin;
-+	if (origin?.kind !== ChatOriginKind.Fork || !origin.parentChat) {
-+		return undefined;
++	get forkSource(): string | undefined {
++		return this._origin?.kind === ProtocolChatOriginKind.Fork ? this._origin.chat : undefined;
 +	}
-+	const visited = new Set<IChat>([chat]);
-+	let source: URI | undefined = origin.parentChat;
-+	while (source) {
-+		const parent = all.get(source);
-+		if (!parent || visited.has(parent)) {
++
+ 	constructor(resource: URI, summary: AgentHostChatSummary, createdAtFallback: Date, createChangesets: (workspace: IObservable<ISessionWorkspace | undefined>) => IObservable<readonly ISessionChangeset[] | undefined>, backgroundShells: IObservable<readonly IChatBackgroundShell[]>, private readonly _acquireDetails: () => IDisposable, sessionWorkspace: IObservable<ISessionWorkspace | undefined>, mapWorkingDirectoryUri: AgentHostUriMapper, isNew: boolean = false, parentChat?: URI, sessionIsArchived: IObservable<boolean> = constObservable(false), canArchive: IObservable<boolean> = constObservable(false), output?: IChatOutputObs, sessionIsReadOnly: IObservable<boolean> = constObservable(false), connectionStatus?: IObservable<RemoteAgentHostConnectionStatus>, allowOfflineDrafts: IObservable<boolean> = constObservable(false), sessionAgentProvider?: string) {
+ 		super();
+ 		this.backendUri = URI.parse(summary.resource);
+@@ -1486,6 +1497,26 @@ export class AgentHostSessionAdapter ext
+ 
+ 	readonly mainChat: IObservable<IChat>;
+ 	readonly chats: IObservable<readonly IChat[]>;
++	readonly forkListParents = derivedOpts<Readonly<Record<string, URI>> | undefined>({ owner: this, equalsFn: structuralEquals }, reader => {
++		const deletedParents = readSessionDeletedForkParents(this._metaObs.read(reader));
++		if (!deletedParents || Object.keys(deletedParents).length === 0) {
 +			return undefined;
 +		}
-+		if (listed.has(source)) {
-+			return parent;
++		const backends = this.readChatBackends(reader);
++		const parents: Record<string, URI> = {};
++		for (const entry of this._additionalChats.values()) {
++			const source = entry.forkSource;
++			if (!source || !Object.hasOwn(deletedParents, source) || backends.has(source)) {
++				continue;
++			}
++			const parent = resolveForkListParent(source, backends, deletedParents);
++			const parentResource = parent && backends.get(parent);
++			if (parentResource) {
++				parents[entry.chat.resource.toString()] = parentResource;
++			}
 +		}
-+		visited.add(parent);
-+		source = parent.origin?.parentChat;
-+	}
-+	return undefined;
-+}
-+
- export function isShortcutSection(sectionId: string): boolean {
- 	return sectionId === NEW_SESSION_SECTION_ID || sectionId === AUTOMATIONS_SECTION_ID || sectionId === CUSTOMIZATIONS_SECTION_ID || isPinnedCanvasSection(sectionId);
- }
---- /dev/null
-+++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentHost/agentHostSessionListController.test.ts
-@@ -0,0 +1,58 @@
-+/*---------------------------------------------------------------------------------------------
-+ *  Copyright (c) Microsoft Corporation. All rights reserved.
-+ *  Licensed under the MIT License. See 2.0 (the "License"); you may not use this file except in compliance with
-+ *  the License. You may obtain a copy of the License at
-+ *
-+ *      https://www.apache.org/licenses/LICENSE-2.0
-+ *
-+ *  Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on
-+ *  an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for
-+ *  the specific language governing permissions and limitations under the License.
-+ *--------------------------------------------------------------------------------------------*/
-+
-+import assert from 'assert';
-+import { upcastPartial } from '../../../../../../../base/test/common/mock.js';
-+import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../../../base/test/common/utils.js';
-+import { type SessionChatSummary } from '../../../../../../../platform/agentHost/common/state/protocol/state.js';
-+import { ChatOriginKind, SessionStatus } from '../../../../../../../platform/agentHost/common/state/sessionState.js';
-+import { resolveBranchParent } from '../../../../browser/agentSessions/agentHost/agentHostSessionListController.js';
-+
-+suite('AgentHostSessionListController - resolveBranchParent', () => {
-+
-+	ensureNoDisposablesAreLeakedInTestSuite();
-+
-+	const chat = (resource: string, origin?: SessionChatSummary['origin']): SessionChatSummary =>
-+		upcastPartial<SessionChatSummary>({ resource, title: resource, status: SessionStatus.Idle, origin });
-+	const fork = (resource: string, source: string): SessionChatSummary =>
-+		chat(resource, { kind: ChatOriginKind.Fork, chat: source, turnId: 'turn' });
-+
-+	test('hangs a fork under its own source when the tree shows it', () => {
-+		const source = chat('a');
-+		const branch = fork('b', 'a');
-+		assert.strictEqual(resolveBranchParent([source, branch], branch, new Set(['a', 'b']), 'default'), 'a');
++		return parents;
 +	});
-+
-+	test('walks past a source the tree does not show to the nearest shown ancestor', () => {
-+		const source = chat('a');
-+		const branch = fork('b', 'a');
-+		const leaf = fork('c', 'b');
-+		assert.strictEqual(resolveBranchParent([source, branch, leaf], leaf, new Set(['a', 'c']), 'default'), 'a');
-+	});
-+
-+	test('walks past a subagent source to the chat that spawned it', () => {
-+		const source = chat('a');
-+		const subagent = chat('sub', { kind: ChatOriginKind.Tool, chat: 'a', toolCallId: 'call' });
-+		const leaf = fork('c', 'sub');
-+		assert.strictEqual(resolveBranchParent([source, subagent, leaf], leaf, new Set(['a', 'c']), 'default'), 'a');
-+	});
-+
-+	test('leaves a fork at the session level when no ancestor is shown', () => {
-+		const fromDefault = fork('d', 'default');
-+		const fromDeleted = fork('e', 'gone');
-+		const fromItself = fork('s', 's');
-+		const chats = [fromDefault, fromDeleted, fromItself];
-+		assert.strictEqual(resolveBranchParent(chats, fromDefault, new Set(['d']), 'default'), undefined);
-+		assert.strictEqual(resolveBranchParent(chats, fromDeleted, new Set(['e']), 'default'), undefined);
-+		assert.strictEqual(resolveBranchParent(chats, fromItself, new Set(['s']), 'default'), undefined);
-+	});
-+});
+ 	/**
+ 	 * Capabilities combine provider-local policy with the connection's live root
+ 	 * state. Advertised agent capabilities re-emit after hydration; provider-local
+@@ -11694,6 +11725,7 @@ export abstract class BaseAgentHostSessi
+ 				// Omitted summary fields retain their cached values, including opaque default chat URIs.
+ 				const defaultChat = changes.defaultChat ?? cached.getBackendChatResource(cached.resource)?.toString();
+ 				if (cached.applyChatMetadata(chatMetadataFromSummary(changes, defaultChat), tx)) {
++					this._cacheDirty ||= this._metadataBySession.get(rawId)?._meta?.[SESSION_META_DELETED_FORK_PARENTS_KEY] !== undefined;
+ 					didChange = true;
+ 				}
+ 			}
+@@ -11728,6 +11760,7 @@ export abstract class BaseAgentHostSessi
+ 				const storedMeta = this._metadataBySession.get(rawId);
+ 				const wasAdoptable = readSessionEhcliAdoptable(storedMeta?._meta);
+ 				if (storedMeta) {
++					this._cacheDirty ||= !equals(storedMeta._meta?.[SESSION_META_DELETED_FORK_PARENTS_KEY], changes._meta?.[SESSION_META_DELETED_FORK_PARENTS_KEY]);
+ 					this._metadataBySession.set(rawId, { ...storedMeta, _meta: changes._meta });
+ 				}
+ 				if (cached.setMeta(changes._meta, tx)) {
+--- a/lib/vscode/src/vs/workbench/services/sessions/common/session.ts
++++ b/lib/vscode/src/vs/workbench/services/sessions/common/session.ts
+@@ -1216,6 +1216,8 @@ export interface ISession {
+ 	readonly lastTurnEnd: IObservable<Date | undefined>;
+ 	/** The chats belonging to this session group. */
+ 	readonly chats: IObservable<readonly IChat[]>;
++	/** Replacement parents for fork rows whose original parent has been deleted, keyed by the row's resource URI. */
++	readonly forkListParents?: IObservable<Readonly<Record<string, URI>> | undefined>;
+ 	/** The main (first) chat of this session. Providers may replace it for a new session via {@link ISessionsProvider.createNewChat}. */
+ 	readonly mainChat: IObservable<IChat>;
+ 	/**
