@@ -56,6 +56,8 @@ VS Code 已支持手选会话目录和记住上次选择。定制版创建草稿
 
 普通聊天侧栏记住每个会话中最后选中且成功显示的普通文件。Diff、聊天编辑器和打开失败的文件会保留上次记录。新 Copilot 会话首发时，如果已经显示所选目录内的普通文件，就把它记到正式会话。选择新 worktree 时，从实际打开的文件开始记录。切回会话时，记录的文件读取完成后才激活标签。再次切换会话或手动选择编辑器时，旧读取结果会被丢弃。没有记录的会话保留当前编辑器，成功选中文件后建立记录。开启 `--enable-remote-storage` 后，记录保存在 code-server 端，重启后也可以恢复。[聊天会话活动文件补丁](../patches/my_cloud_studio/copilot-session-editor-tabs-1.149.0.diff)
 
+会话也会记住 Markdown 编辑器和预览。切回会话时，优先激活对应的已打开标签。独立预览已关闭或已跟随其他文件时，会用原文件重新打开 Markdown 预览。[会话 Markdown 恢复补丁](../patches/my_cloud_studio/copilot-session-markdown-1.149.0.diff)
+
 桌面聊天侧栏中的 Copilot 会话在首发确认工作目录后，会从该目录创建一个专属终端。首发创建可以在后台完成，同一个项目里的不同会话各有自己的终端。切回会话时，工作台先等终端重连，再选中已有的终端并沿用 shell 当前的目录。终端关闭后，再次进入会话会从会话工作目录补建。切走会话或收起侧栏会取消本次进入触发的终端恢复和补建等待。终端面板收起时也会切换选中的标签。[聊天会话专属终端补丁](../patches/my_cloud_studio/copilot-session-terminal-1.149.0.diff)
 
 多根工作区的挂钩设置页会合并同一用户配置在各项目中的副本，每条挂钩单独列出。[用户挂钩去重补丁](../patches/my_cloud_studio/copilot-user-hook-dedup-1.149.0.diff)
