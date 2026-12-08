@@ -64,7 +64,9 @@ VS Code 已支持手选会话目录和记住上次选择。定制版创建草稿
 
 聊天时间线展开后的历史列表支持鼠标滚轮和触控板双指上下滑动。[聊天时间线滚动补丁](../patches/my_cloud_studio/chat-timeline-scroll-1.149.0.diff)
 
-普通 Web 工作台的聊天历史默认按项目文件夹分组。点击箭头可以单独展开或收起项目，列表会记住折叠状态。同一项目的 worktree 归入该项目，同名目录显示路径。无目录记录的对话集中在 `No project`，已归档的对话仍在 `Archived`。[项目分组补丁](../patches/my_cloud_studio/chat-project-groups-1.149.0.diff)
+普通 Web 工作台的聊天历史默认按项目文件夹分组。项目名旁显示文件夹图标，点击箭头可以单独展开或收起项目，列表会记住折叠状态。同一项目的 worktree 归入该项目，同名目录显示路径。无目录记录的对话集中在 `No project`，已归档的对话仍在 `Archived`。[项目分组补丁](../patches/my_cloud_studio/chat-project-groups-1.149.0.diff)
+
+项目收起时也会显示其对话状态，优先显示运行中，其次是待处理、失败和已完成。项目沿用会话的点阵动画和原生状态图标。派生对话缩进显示在直接来源下方，有子对话时可悬停点击箭头独立折叠。已归档的对话或找不到来源的分支仍显示在主会话下。[项目状态与派生层级补丁](../patches/my_cloud_studio/chat-project-fork-branches-1.149.0.diff)
 
 Agents 会话列表把派生对话显示在直接来源下方。有子对话的分支默认展开，可点左侧箭头单独收起，列表会记住手动选择。如果来源已归档或在当前列表中不可见，派生对话显示在会话下。[派生对话树补丁](../patches/my_cloud_studio/chat-fork-tree-1.149.0.diff)
 
