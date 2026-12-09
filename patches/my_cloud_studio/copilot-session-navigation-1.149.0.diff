@@ -1,0 +1,729 @@
+--- a/lib/vscode/src/vs/sessions/contrib/layout/browser/baseSessionLayoutController.ts
++++ b/lib/vscode/src/vs/sessions/contrib/layout/browser/baseSessionLayoutController.ts
+@@ -10,9 +10,9 @@ import { Codicon } from '../../../../bas
+ import { onUnexpectedError } from '../../../../base/common/errors.js';
+ import { Emitter, Event } from '../../../../base/common/event.js';
+ import { KeyCode, KeyMod } from '../../../../base/common/keyCodes.js';
+-import { autorun, derived, derivedObservableWithCache, derivedOpts, IObservable, IReader, observableFromEvent, runOnChange } from '../../../../base/common/observable.js';
++import { autorun, derived, derivedObservableWithCache, derivedOpts, IObservable, IReader, observableFromEvent, observableValue, runOnChange } from '../../../../base/common/observable.js';
+ import { isEqual } from '../../../../base/common/resources.js';
+-import { Disposable, IDisposable, toDisposable } from '../../../../base/common/lifecycle.js';
++import { Disposable, IDisposable, MutableDisposable, toDisposable } from '../../../../base/common/lifecycle.js';
+ import { ResourceMap, ResourceSet } from '../../../../base/common/map.js';
+ import { URI } from '../../../../base/common/uri.js';
+ import { localize, localize2 } from '../../../../nls.js';
+@@ -20,6 +20,7 @@ import { Categories } from '../../../../
+ import { Action2, MenuId, registerAction2 } from '../../../../platform/actions/common/actions.js';
+ import { IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
+ import { ContextKeyExpr, IContextKeyService } from '../../../../platform/contextkey/common/contextkey.js';
++import { ITextEditorOptions, TextEditorSelectionRevealType } from '../../../../platform/editor/common/editor.js';
+ import { IInstantiationService, ServicesAccessor } from '../../../../platform/instantiation/common/instantiation.js';
+ import { ILifecycleService } from '../../../../workbench/services/lifecycle/common/lifecycle.js';
+ import { KeybindingWeight } from '../../../../platform/keybinding/common/keybindingsRegistry.js';
+@@ -31,9 +32,11 @@ import { registerIcon } from '../../../.
+ import { IWorkspaceContextService } from '../../../../platform/workspace/common/workspace.js';
+ import { AuxiliaryBarVisibleContext, IsAuxiliaryWindowContext, MainEditorAreaVisibleContext } from '../../../../workbench/common/contextkeys.js';
+ import { IViewDescriptorService, ViewContainerLocation } from '../../../../workbench/common/views.js';
++import { FileEditorInput } from '../../../../workbench/contrib/files/browser/editors/fileEditorInput.js';
+ import { TERMINAL_VIEW_ID } from '../../../../workbench/contrib/terminal/common/terminal.js';
+ import { IEditorGroupsService, IEditorWorkingSet } from '../../../../workbench/services/editor/common/editorGroupsService.js';
+ import { IEditorService } from '../../../../workbench/services/editor/common/editorService.js';
++import { IHistoryService } from '../../../../workbench/services/history/common/history.js';
+ import { IUntitledTextEditorService } from '../../../../workbench/services/untitled/common/untitledTextEditorService.js';
+ import { Parts } from '../../../../workbench/services/layout/browser/layoutService.js';
+ import { IPaneCompositePartService } from '../../../../workbench/services/panecomposite/browser/panecomposite.js';
+@@ -310,6 +313,7 @@ export abstract class BaseLayoutControll
+ 		@IConfigurationService protected readonly _configurationService: IConfigurationService,
+ 		@IEditorService protected readonly _editorService: IEditorService,
+ 		@IEditorGroupsService protected readonly _editorGroupsService: IEditorGroupsService,
++		@IHistoryService private readonly _historyService: IHistoryService,
+ 		@IUntitledTextEditorService private readonly _untitledTextEditorService: IUntitledTextEditorService,
+ 		@IWorkspaceContextService private readonly _workspaceContextService: IWorkspaceContextService,
+ 		@ISessionChangesService protected readonly _sessionChangesService: ISessionChangesService,
+@@ -637,6 +641,7 @@ export abstract class BaseLayoutControll
+ 				restore: this._editorWorkingSetService.beginRestore(current.owner),
+ 			});
+ 		}));
++		this._registerSessionNavigationHistory();
+ 
+ 		// [B2] Session state changed (archive, delete)
+ 		this._register(this._sessionManagementService.onDidChangeSessions(e => {
+@@ -695,6 +700,67 @@ export abstract class BaseLayoutControll
+ 		this._registerAuxiliaryControllers();
+ 	}
+ 
++	private _registerSessionNavigationHistory(): void {
++		let owner: URI | undefined;
++		let pendingVisit: object | undefined;
++		const suspension = this._register(new MutableDisposable());
++		const editorsRestored = observableValue(this, false);
++		void this._editorGroupsService.whenRestored.then(() => {
++			editorsRestored.set(true, undefined);
++		}, error => {
++			editorsRestored.set(true, undefined);
++			this._logService.error('[Session Layout] Failed to wait for editor restore', error);
++		});
++		this._register(toDisposable(() => this._historyService.setNavigationHistoryOwner(undefined)));
++		this._register(autorun(reader => {
++			const chat = this._mainWindowChat.read(reader);
++			const nextOwner = chat && chat.status.read(reader) !== SessionStatus.Untitled ? chat.resource : undefined;
++			const restoringWorkingSet = this._editorWorkingSetService.restoreState.read(reader).restoring;
++			const restoring = restoringWorkingSet || (!!nextOwner && !editorsRestored.read(reader));
++			if (restoring && !suspension.value) {
++				suspension.value = this._historyService.suspendNavigationHistory();
++			}
++			if (!isEqual(nextOwner, owner)) {
++				owner = nextOwner;
++				pendingVisit = owner ? {} : undefined;
++				this._historyService.setNavigationHistoryOwner(owner);
++			}
++			if (restoring) {
++				return;
++			}
++			suspension.clear();
++			const visit = pendingVisit;
++			if (!visit || !this._historyService.getNavigationHistoryLocation()) {
++				return;
++			}
++			// 工作集可能替换编辑器组, 等它恢复完成后再恢复代码位置.
++			void this._editorGroupsService.whenRestored.then(async () => {
++				if (this._store.isDisposed || pendingVisit !== visit || this._editorWorkingSetService.restoreState.get().restoring) {
++					return;
++				}
++				pendingVisit = undefined;
++				const location = this._historyService.getNavigationHistoryLocation();
++				const group = this._editorGroupsService.activeGroup;
++				if (!location || !(group.activeEditor instanceof FileEditorInput)) {
++					return;
++				}
++				const editor = group.editors.find(input => input instanceof FileEditorInput && isEqual(input.resource, location.resource));
++				if (editor) {
++					const options: ITextEditorOptions = {
++						pinned: group.isPinned(editor), preserveFocus: true, isExplicit: false,
++						selection: location.selection, selectionRevealType: TextEditorSelectionRevealType.CenterIfOutsideViewport,
++					};
++					const restore = this._historyService.suspendNavigationHistory();
++					try {
++						await group.openEditor(editor, options);
++					} finally {
++						restore.dispose();
++					}
++				}
++			}).catch(error => this._logService.error('[Session Layout] Failed to restore editor navigation position', error));
++		}));
++	}
++
+ 	protected _ownerKeyForChat(sessionResource: URI, chatResource: URI, mainChatResource: URI, reader?: IReader): URI | undefined {
+ 		if (!this._chatLayoutEnabled) {
+ 			return sessionResource;
+--- a/lib/vscode/src/vs/sessions/contrib/layout/test/browser/layoutControllerTestUtils.ts
++++ b/lib/vscode/src/vs/sessions/contrib/layout/test/browser/layoutControllerTestUtils.ts
+@@ -45,7 +45,8 @@ import { ISessionChangesService, Session
+ import { CHANGES_VIEW_CONTAINER_ID } from '../../../../../workbench/contrib/sessions/common/changes.js';
+ import { SESSIONS_FILES_CONTAINER_ID } from '../../../../../workbench/contrib/files/common/files.js';
+ import { TestInstantiationService } from '../../../../../platform/instantiation/test/common/instantiationServiceMock.js';
+-import { TestStorageService } from '../../../../../workbench/test/common/workbenchTestServices.js';
++import { TestHistoryService, TestStorageService } from '../../../../../workbench/test/common/workbenchTestServices.js';
++import { IHistoryService } from '../../../../../workbench/services/history/common/history.js';
+ import { ILifecycleService } from '../../../../../workbench/services/lifecycle/common/lifecycle.js';
+ import { IChangesViewService } from '../../../../../workbench/contrib/sessions/common/changesViewService.js';
+ import { ISessionEditorWorkingSetService, SessionEditorWorkingSetService } from '../../common/sessionEditorWorkingSet.js';
+@@ -345,6 +346,7 @@ export function createTestHarness(store:
+ 		storageService.store('sessions.singlePane.sidePaneVisibility', JSON.stringify(options.sidePaneVisibilityState), StorageScope.WORKSPACE, 0);
+ 	}
+ 	instaService.stub(IStorageService, storageService);
++	instaService.stub(IHistoryService, new TestHistoryService());
+ 
+ 	const configService = new TestConfigurationService();
+ 	configService.setUserConfiguration('workbench.editor.useModal', options.useModal ?? 'all');
+@@ -840,6 +842,7 @@ export function createTestHarness(store:
+ 	const workingSetContents = new Map<string, { readonly resources: URI[]; readonly activeResource: URI | undefined }>();
+ 
+ 	instaService.stub(IEditorGroupsService, new class extends mock<IEditorGroupsService>() {
++		override readonly whenRestored = Promise.resolve();
+ 		override get mainPart() {
+ 			const groups = this.groups;
+ 			return new class extends mock<IEditorGroupsService['mainPart']>() {
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/chatViewPane.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/chatViewPane.ts
+@@ -54,7 +54,7 @@ import { ChatViewTitleControl } from './
+ import { IThemeService } from '../../../../../../platform/theme/common/themeService.js';
+ import { isDark } from '../../../../../../platform/theme/common/theme.js';
+ import { IAccessibilityService } from '../../../../../../platform/accessibility/common/accessibility.js';
+-import { EditorActivation } from '../../../../../../platform/editor/common/editor.js';
++import { EditorActivation, ITextEditorOptions, TextEditorSelectionRevealType } from '../../../../../../platform/editor/common/editor.js';
+ import { EditorGroupView } from '../../../../../browser/parts/editor/editorGroupView.js';
+ import { ErrorPlaceholderEditor, WorkspaceTrustRequiredPlaceholderEditor } from '../../../../../browser/parts/editor/editorPlaceholder.js';
+ import { IViewPaneOptions, ViewPane } from '../../../../../browser/parts/views/viewPane.js';
+@@ -64,6 +64,7 @@ import { IViewDescriptorService, ViewCon
+ import { IEditorGroup, IEditorGroupsService } from '../../../../../services/editor/common/editorGroupsService.js';
+ import { IEditorResolverService } from '../../../../../services/editor/common/editorResolverService.js';
+ import { IEditorService } from '../../../../../services/editor/common/editorService.js';
++import { IHistoryService } from '../../../../../services/history/common/history.js';
+ import { ILifecycleService, StartupKind } from '../../../../../services/lifecycle/common/lifecycle.js';
+ import { ITextEditorService } from '../../../../../services/textfile/common/textEditorService.js';
+ import { CustomEditorInput } from '../../../../customEditor/browser/customEditorInput.js';
+@@ -249,6 +250,7 @@ export class ChatViewPane extends ViewPa
+ 		@IVoicePlaybackService _voicePlaybackService: IVoicePlaybackService,
+ 		@IWorkbenchEnvironmentService private readonly workbenchEnvironmentService: IWorkbenchEnvironmentService,
+ 		@IEditorService private readonly editorService: IEditorService,
++		@IHistoryService private readonly historyService: IHistoryService,
+ 		@IWorkspaceContextService private readonly workspaceContextService: IWorkspaceContextService,
+ 		@IAgentHostNewSessionFolderService private readonly newSessionFolderService: IAgentHostNewSessionFolderService,
+ 		@IAgentHostEnablementService private readonly agentHostEnablementService: IAgentHostEnablementService,
+@@ -1913,7 +1915,18 @@ export class ChatViewPane extends ViewPa
+ 		let pendingSwitch: { readonly selection: EditorSelection; committedResource?: URI } | undefined;
+ 		let lastPick: object | undefined;
+ 		const previewStateListener = this._register(new MutableDisposable());
++		const initialRestore = this._register(new MutableDisposable());
++		let editorPartRestored = false;
++		void editorPart.whenRestored.then(() => {
++			editorPartRestored = true;
++			initialRestore.clear();
++		}, error => {
++			editorPartRestored = true;
++			initialRestore.clear();
++			this.logService.error('ChatViewPane: Failed to wait for editor restore', error);
++		});
+ 		const storageKey = (resource: URI) => `chat.view.editorTabs.${resource.toString()}`;
++		this._register(toDisposable(() => this.historyService.setNavigationHistoryOwner(undefined)));
+ 		const readFile = (resource: URI) => this.storageService.getObject<{ active?: string; editorId?: string; previewTab?: string }>(storageKey(resource), StorageScope.WORKSPACE);
+ 		const saveFile = (resource: URI, file: IChatSessionActiveFile) => {
+ 			this.storageService.store(storageKey(resource), { active: file.resource.toString(), editorId: file.editorId, previewTab: file.previewTab?.toString() }, StorageScope.WORKSPACE, StorageTarget.MACHINE);
+@@ -2004,6 +2017,13 @@ export class ChatViewPane extends ViewPa
+ 
+ 		const updateSession = (resource: URI | undefined, isCommit = false, selection: EditorSelection = {}) => {
+ 			const nextResource = chatWidget.visible ? resource : undefined;
++			if (!pendingSwitch) {
++				const owner = nextResource && !isUntitledChatSession(nextResource) ? nextResource : undefined;
++				if (owner && !editorPartRestored && !initialRestore.value) {
++					initialRestore.value = this.historyService.suspendNavigationHistory();
++				}
++				this.historyService.setNavigationHistoryOwner(owner);
++			}
+ 			if (pendingSwitch || isEqual(session?.resource, nextResource)) {
+ 				return;
+ 			}
+@@ -2030,40 +2050,50 @@ export class ChatViewPane extends ViewPa
+ 				}
+ 				// 沿用旧记录的 active 字段, 打开错误由 VS Code 处理.
+ 				const file = readFile(nextSession.resource);
+-				if (!file?.active) {
++				const savedLocation = this.historyService.getNavigationHistoryLocation();
++				const resource = file?.active ? URI.parse(file.active) : savedLocation?.resource;
++				if (!resource) {
+ 					return;
+ 				}
+ 
+-				const resource = URI.parse(file.active);
+-				const options = { pinned: true, preserveFocus: true, isExplicit: false };
+-				if (file.editorId) {
++				const openWithoutRecording = async (open: () => Promise<unknown>) => {
++					const suspension = this.historyService.suspendNavigationHistory();
++					try {
++						await open();
++					} finally {
++						suspension.dispose();
++					}
++				};
++				const options: ITextEditorOptions = { pinned: true, preserveFocus: true, isExplicit: false };
++				const editorId = file?.editorId;
++				if (editorId) {
+ 					// 未锁定的独立预览可能已跟随其他文件, 只复用仍指向原文件的标签.
+-					if (file.previewTab) {
++					if (file?.previewTab) {
+ 						const previewTab = URI.parse(file.previewTab);
+ 						for (const group of editorPart.groups) {
+ 							const preview = group.editors.find(editor => editor instanceof WebviewInput
+ 								&& editor.viewType === 'mainThreadWebview-markdown.preview' && isEqual(editor.resource, previewTab)
+ 								&& isEqual(this.getMarkdownPreviewResource(editor), resource));
+ 							if (preview) {
+-								await group.openEditor(preview, { ...options, activation: EditorActivation.ACTIVATE });
++								await openWithoutRecording(() => group.openEditor(preview, { ...options, activation: EditorActivation.ACTIVATE }));
+ 								return;
+ 							}
+ 						}
+ 					}
+ 					for (const group of editorPart.groups) {
+-						const editor = group.editors.find(editor => editor.editorId === file.editorId && isEqual(editor.resource, resource));
++						const editor = group.editors.find(editor => editor.editorId === editorId && isEqual(editor.resource, resource));
+ 						if (editor) {
+-							await group.openEditor(editor, { ...options, activation: EditorActivation.ACTIVATE });
++							await openWithoutRecording(() => group.openEditor(editor, { ...options, activation: EditorActivation.ACTIVATE }));
+ 							return;
+ 						}
+ 					}
+ 
+-					const resolved = await this.editorResolverService.resolveEditor({ resource, options: { ...options, override: file.editorId } }, editorPart.activeGroup);
++					const resolved = await this.editorResolverService.resolveEditor({ resource, options: { ...options, override: editorId } }, editorPart.activeGroup);
+ 					if (typeof resolved === 'number') {
+-						throw new Error(`Unable to resolve saved Markdown editor: ${file.editorId}`);
++						throw new Error(`Unable to resolve saved Markdown editor: ${editorId}`);
+ 					}
+ 					if (shouldRestore()) {
+-						await resolved.group.openEditor(resolved.editor, resolved.options);
++						await openWithoutRecording(() => resolved.group.openEditor(resolved.editor, resolved.options));
+ 					} else if (!editorPart.groups.some(group => group.editors.includes(resolved.editor))) {
+ 						resolved.editor.dispose();
+ 					}
+@@ -2075,9 +2105,14 @@ export class ChatViewPane extends ViewPa
+ 					throw new Error('会话活动文件记录未指向文件编辑器.');
+ 				}
+ 				// 读取期间保留当前编辑器, 过期的恢复请求不进入编辑器组.
+-				await editor.withPreparedOpen(options, async options => {
++				await editor.withPreparedOpen(options, async preparedOptions => {
+ 					if (shouldRestore()) {
+-						await editorPart.activeGroup.openEditor(editor, options);
++						const location = this.historyService.getNavigationHistoryLocation();
++						if (location && isEqual(location.resource, resource)) {
++							options.selection = location.selection;
++							options.selectionRevealType = TextEditorSelectionRevealType.CenterIfOutsideViewport;
++						}
++						await openWithoutRecording(() => editorPart.activeGroup.openEditor(editor, preparedOptions));
+ 					}
+ 				});
+ 			}).catch(error => this.logService.error('ChatViewPane: Failed to restore active session file', error));
+@@ -2087,6 +2122,7 @@ export class ChatViewPane extends ViewPa
+ 			// 加载期间的选择只交给最后发起的切换.
+ 			previewStateListener.clear();
+ 			session = undefined;
++			this.historyService.setNavigationHistoryOwner(undefined);
+ 			pendingSwitch = { selection: {} };
+ 			const pending = pendingSwitch;
+ 			transition.add(toDisposable(() => {
+--- a/lib/vscode/src/vs/workbench/services/history/browser/historyService.ts
++++ b/lib/vscode/src/vs/workbench/services/history/browser/historyService.ts
+@@ -13,7 +13,7 @@ import { GoFilter, GoScope, IHistoryServ
+ import { FileChangesEvent, IFileService, FileChangeType, FILES_EXCLUDE_CONFIG, FileOperationEvent, FileOperation } from '../../../../platform/files/common/files.js';
+ import { IWorkspaceContextService, IWorkspaceFoldersChangeEvent, WorkbenchState } from '../../../../platform/workspace/common/workspace.js';
+ import { withoutTrailingSeparator } from '../../../../platform/workspace/common/folderLocations.js';
+-import { Disposable, DisposableStore, IDisposable, DisposableMap } from '../../../../base/common/lifecycle.js';
++import { Disposable, DisposableStore, IDisposable, DisposableMap, MutableDisposable, toDisposable } from '../../../../base/common/lifecycle.js';
+ import { IStorageService, StorageScope, StorageTarget } from '../../../../platform/storage/common/storage.js';
+ import { Emitter, Event } from '../../../../base/common/event.js';
+ import { IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
+@@ -36,6 +36,25 @@ import { ILifecycleService, LifecyclePha
+ import { ILogService, LogLevel } from '../../../../platform/log/common/log.js';
+ import { mainWindow } from '../../../../base/browser/window.js';
+ import { indexOfPath } from '../../../../base/common/extpath.js';
++import { vArray, vNumber, vObj, vOptionalProp, vString, type ValidatorType } from '../../../../base/common/validation.js';
++import { Selection } from '../../../../editor/common/core/selection.js';
++import { TextEditorPaneSelection } from '../../../browser/parts/editor/textEditor.js';
++
++const storedNavigationHistory = vArray(vObj({
++	index: vNumber(),
++	previousIndex: vNumber(),
++	entries: vArray(vObj({
++		resource: vString(),
++		groupId: vNumber(),
++		selection: vOptionalProp(vObj({
++			startLineNumber: vNumber(),
++			startColumn: vNumber(),
++			endLineNumber: vOptionalProp(vNumber()),
++			endColumn: vOptionalProp(vNumber()),
++		})),
++	})),
++}));
++type StoredNavigationStack = ValidatorType<typeof storedNavigationHistory>[number];
+ 
+ interface ISerializedEditorHistoryEntry {
+ 	readonly editor: Omit<IResourceEditorInput, 'resource'> & { resource: string };
+@@ -398,15 +417,100 @@ export class HistoryService extends Disp
+ 	readonly onDidChangeEditorNavigationStack = this._onDidChangeEditorNavigationStack.event;
+ 
+ 	private defaultScopedEditorNavigationStack: IEditorNavigationStacks | undefined = undefined;
++	private navigationHistoryOwner: URI | undefined;
++	private readonly sessionNavigationStack = this._register(new MutableDisposable<EditorNavigationStacks>());
++	private readonly sessionNavigationListener = this._register(new MutableDisposable());
++	private navigationRestoreDepth = 0;
+ 	private readonly editorGroupScopedNavigationStacks = new Map<GroupIdentifier, { stack: IEditorNavigationStacks; disposable: IDisposable }>();
+ 	private readonly editorScopedNavigationStacks = new Map<GroupIdentifier, Map<EditorInput, { stack: IEditorNavigationStacks; disposable: IDisposable }>>();
+ 
+ 	private editorNavigationScope = GoScope.DEFAULT;
+ 
++	setNavigationHistoryOwner(owner: URI | undefined): void {
++		if (this.uriIdentityService.extUri.isEqual(this.navigationHistoryOwner, owner)) {
++			return;
++		}
++		this.saveSessionNavigationHistory();
++		this.sessionNavigationListener.clear();
++		this.sessionNavigationStack.clear();
++		this.navigationHistoryOwner = owner;
++		this.loadSessionNavigationHistory();
++		this.updateContextKeys();
++	}
++
++	suspendNavigationHistory(): IDisposable {
++		if (this.editorNavigationScope !== GoScope.DEFAULT) {
++			return Disposable.None;
++		}
++		this.navigationRestoreDepth += 1;
++		return toDisposable(() => {
++			this.navigationRestoreDepth -= 1;
++			if (this.navigationRestoreDepth === 0) {
++				this.sessionNavigationStack.value?.syncActiveEditor(this.editorService.activeEditorPane);
++			}
++		});
++	}
++
++	getNavigationHistoryLocation(): ReturnType<IHistoryService['getNavigationHistoryLocation']> {
++		const current = this.sessionNavigationStack.value?.currentLocation;
++		if (current?.editor.resource && current.selection instanceof TextEditorPaneSelection) {
++			const selection = current.selection.restore({}).selection;
++			if (selection) {
++				return { resource: current.editor.resource, selection };
++			}
++		}
++		return undefined;
++	}
++
++	private get navigationHistoryKey(): string | undefined {
++		return this.navigationHistoryOwner ? `history.navigation.${this.navigationHistoryOwner.toString()}` : undefined;
++	}
++
++	private loadSessionNavigationHistory(): void {
++		const key = this.navigationHistoryKey;
++		if (!key || this.editorNavigationScope !== GoScope.DEFAULT) {
++			return;
++		}
++		const stack = this.sessionNavigationStack.value = this.instantiationService.createInstance(EditorNavigationStacks, GoScope.DEFAULT);
++		this.sessionNavigationListener.value = stack.onDidChange(() => this._onDidChangeEditorNavigationStack.fire());
++		const raw = this.storageService.get(key, StorageScope.WORKSPACE);
++		if (raw === undefined) {
++			return;
++		}
++		try {
++			const parsed = storedNavigationHistory.validate(JSON.parse(raw));
++			if (parsed.error) {
++				this.logService.warn('[History] Invalid saved session navigation history', parsed.error.message);
++				return;
++			}
++			stack.restore(parsed.content);
++		} catch (error) {
++			stack.clear();
++			this.logService.warn('[History] Failed to restore session navigation history', error);
++		}
++	}
++
++	private saveSessionNavigationHistory(): void {
++		const key = this.navigationHistoryKey;
++		const stack = this.sessionNavigationStack.value;
++		if (!key || !stack) {
++			return;
++		}
++		const snapshots = stack.snapshot();
++		if (snapshots.some(snapshot => snapshot.entries.length > 0)) {
++			this.storageService.store(key, JSON.stringify(snapshots), StorageScope.WORKSPACE, StorageTarget.MACHINE);
++		} else {
++			this.storageService.remove(key, StorageScope.WORKSPACE);
++		}
++	}
++
+ 	private registerEditorNavigationScopeChangeListener(): void {
+ 		const handleEditorNavigationScopeChange = () => {
+ 
+ 			// Ensure to start fresh when setting changes
++			this.saveSessionNavigationHistory();
++			this.sessionNavigationListener.clear();
++			this.sessionNavigationStack.clear();
+ 			this.disposeEditorNavigationStacks();
+ 
+ 			// Update scope
+@@ -418,6 +522,8 @@ export class HistoryService extends Disp
+ 			} else {
+ 				this.editorNavigationScope = GoScope.DEFAULT;
+ 			}
++			this.loadSessionNavigationHistory();
++			this.updateContextKeys();
+ 		};
+ 
+ 		this._register(this.configurationService.onDidChangeConfiguration(event => {
+@@ -474,6 +580,9 @@ export class HistoryService extends Disp
+ 
+ 			// Global
+ 			case GoScope.DEFAULT: {
++				if (this.sessionNavigationStack.value) {
++					return this.sessionNavigationStack.value;
++				}
+ 				if (!this.defaultScopedEditorNavigationStack) {
+ 					this.defaultScopedEditorNavigationStack = this._register(this.instantiationService.createInstance(EditorNavigationStacks, GoScope.DEFAULT));
+ 
+@@ -502,11 +611,15 @@ export class HistoryService extends Disp
+ 	}
+ 
+ 	private handleActiveEditorChangeInNavigationStacks(group: IEditorGroup, editorPane?: IEditorPane): void {
+-		this.getStack(group, editorPane?.input).handleActiveEditorChange(editorPane);
++		if (this.navigationRestoreDepth === 0 || this.editorNavigationScope !== GoScope.DEFAULT) {
++			this.getStack(group, editorPane?.input).handleActiveEditorChange(editorPane);
++		}
+ 	}
+ 
+ 	private handleActiveEditorSelectionChangeInNavigationStacks(group: IEditorGroup, editorPane: IEditorPaneWithSelection, event: IEditorPaneSelectionChangeEvent): void {
+-		this.getStack(group, editorPane.input).handleActiveEditorSelectionChange(editorPane, event);
++		if (this.navigationRestoreDepth === 0 || this.editorNavigationScope !== GoScope.DEFAULT) {
++			this.getStack(group, editorPane.input).handleActiveEditorSelectionChange(editorPane, event);
++		}
+ 	}
+ 
+ 	private handleEditorCloseEventInHistory(e: IEditorCloseEvent): void {
+@@ -528,6 +641,7 @@ export class HistoryService extends Disp
+ 
+ 		// Global
+ 		this.defaultScopedEditorNavigationStack?.remove(group.id);
++		// 会话工作集可能重建编辑器组. 保留位置, 导航时由编辑器服务选取可用的组.
+ 
+ 		// Editor groups
+ 		const editorGroupStack = this.editorGroupScopedNavigationStacks.get(group.id);
+@@ -555,6 +669,9 @@ export class HistoryService extends Disp
+ 		if (this.defaultScopedEditorNavigationStack) {
+ 			fn(this.defaultScopedEditorNavigationStack);
+ 		}
++		if (this.sessionNavigationStack.value) {
++			fn(this.sessionNavigationStack.value);
++		}
+ 
+ 		// Per editor group
+ 		for (const [, entry] of this.editorGroupScopedNavigationStacks) {
+@@ -1786,6 +1903,7 @@ export class HistoryService extends Disp
+ 	}
+ 
+ 	private saveState(): void {
++		this.saveSessionNavigationHistory();
+ 
+ 		// The put away lists can change without the history being used, e.g. when files are moved or deleted
+ 		if (this.putAwayHistory) {
+@@ -1994,6 +2112,27 @@ class EditorNavigationStacks extends Dis
+ 		return this.getStack(filter).canGoForward();
+ 	}
+ 
++	get currentLocation(): IEditorNavigationStackEntry | undefined {
++		return this.selectionsStack.current;
++	}
++
++	snapshot(): StoredNavigationStack[] {
++		return this.stacks.map(stack => stack.snapshot());
++	}
++
++	restore(snapshots: readonly StoredNavigationStack[]): void {
++		for (const [index, stack] of this.stacks.entries()) {
++			const snapshot = snapshots[index];
++			if (snapshot) {
++				stack.restore(snapshot);
++			}
++		}
++	}
++
++	syncActiveEditor(editorPane: IEditorPane | undefined): void {
++		this.selectionsStack.syncActiveEditor(editorPane);
++	}
++
+ 	goForward(filter?: GoFilter): Promise<void> {
+ 		return this.getStack(filter).goForward();
+ 	}
+@@ -2145,6 +2284,60 @@ export class EditorNavigationStack exten
+ 		}
+ 	}
+ 
++	snapshot(): StoredNavigationStack {
++		const entries: StoredNavigationStack['entries'] = [];
++		let index = -1;
++		let previousIndex = -1;
++		for (const [position, entry] of this.stack.entries()) {
++			// 只保存可重新打开的普通文件, 并按保存后的条目重新计算索引.
++			const { editor } = entry;
++			if (!isEditorInput(editor) && (editor.resource.scheme === Schemas.file || editor.resource.scheme === Schemas.vscodeRemote)) {
++				entries.push({
++					resource: editor.resource.toString(),
++					groupId: entry.groupId,
++					selection: entry.selection instanceof TextEditorPaneSelection ? entry.selection.restore({}).selection : undefined,
++				});
++			}
++			if (position === this.index) {
++				index = entries.length - 1;
++			}
++			if (position === this.previousIndex) {
++				previousIndex = entries.length - 1;
++			}
++		}
++		return { entries, index: Math.max(index, entries.length ? 0 : -1), previousIndex };
++	}
++
++	restore(snapshot: StoredNavigationStack): void {
++		const start = Math.max(0, snapshot.entries.length - EditorNavigationStack.MAX_STACK_SIZE);
++		for (const { resource, groupId, selection } of snapshot.entries.slice(start)) {
++			this.registerGroupListeners(groupId);
++			this.stack.push({
++				editor: { resource: URI.parse(resource) },
++				groupId,
++				selection: selection ? new TextEditorPaneSelection(new Selection(
++					selection.startLineNumber, selection.startColumn,
++					selection.endLineNumber ?? selection.startLineNumber, selection.endColumn ?? selection.startColumn,
++				)) : undefined,
++			});
++		}
++		if (this.stack.length > 0) {
++			this.index = Math.max(0, Math.min(this.stack.length - 1, snapshot.index - start));
++			this.previousIndex = snapshot.previousIndex >= start && snapshot.previousIndex - start < this.stack.length ? snapshot.previousIndex - start : -1;
++		}
++	}
++
++	syncActiveEditor(editorPane: IEditorPane | undefined, reason?: EditorPaneSelectionChangeReason): void {
++		// 恢复只建立当前选区基线, 避免下一次移动覆盖另一个文件的位置.
++		const input = editorPane?.input;
++		if (!isEditorPaneWithSelection(editorPane) || !input || input.isDisposed()
++			|| (!this.navigating && (!this.current || !this.editorHelper.matchesEditor(input, this.current.editor)))) {
++			this.currentSelectionState = undefined;
++			return;
++		}
++		this.currentSelectionState = new EditorSelectionState({ groupId: editorPane.group.id, editor: input }, editorPane.getSelection(), reason);
++	}
++
+ 	constructor(
+ 		private readonly filter: GoFilter,
+ 		private readonly scope: GoScope,
+@@ -2272,9 +2465,6 @@ ${entryLabels.join('\n')}
+ 	notifyNavigation(editorPane: IEditorPane | undefined, event?: IEditorPaneSelectionChangeEvent): void {
+ 		this.trace('notifyNavigation()', editorPane?.input, event);
+ 
+-		const isSelectionAwareEditorPane = isEditorPaneWithSelection(editorPane);
+-		const hasValidEditor = editorPane?.input && !editorPane.input.isDisposed();
+-
+ 		// Treat editor changes that happen as part of stack navigation specially
+ 		// we do not want to add a new stack entry as a matter of navigating the
+ 		// stack but we need to keep our currentEditorSelectionState up to date
+@@ -2282,20 +2472,14 @@ ${entryLabels.join('\n')}
+ 		if (this.navigating) {
+ 			this.trace(`notifyNavigation() ignoring (navigating)`, editorPane?.input, event);
+ 
+-			if (isSelectionAwareEditorPane && hasValidEditor) {
+-				this.trace('notifyNavigation() updating current selection state', editorPane?.input, event);
+-
+-				this.currentSelectionState = new EditorSelectionState({ groupId: editorPane.group.id, editor: editorPane.input }, editorPane.getSelection(), event?.reason);
+-			} else {
+-				this.trace('notifyNavigation() dropping current selection state', editorPane?.input, event);
+-
+-				this.currentSelectionState = undefined; // we navigated to a non-selection aware or disposed editor
+-			}
++			this.syncActiveEditor(editorPane, event?.reason);
+ 		}
+ 
+ 		// Normal navigation not part of stack navigation
+ 		else {
+ 			this.trace(`notifyNavigation() not ignoring`, editorPane?.input, event);
++			const isSelectionAwareEditorPane = isEditorPaneWithSelection(editorPane);
++			const hasValidEditor = editorPane?.input && !editorPane.input.isDisposed();
+ 
+ 			// Navigation inside selection aware editor
+ 			if (isSelectionAwareEditorPane && hasValidEditor) {
+--- a/lib/vscode/src/vs/workbench/services/history/common/history.ts
++++ b/lib/vscode/src/vs/workbench/services/history/common/history.ts
+@@ -4,7 +4,8 @@
+  *--------------------------------------------------------------------------------------------*/
+ 
+ import { createDecorator } from '../../../../platform/instantiation/common/instantiation.js';
+-import { IResourceEditorInput } from '../../../../platform/editor/common/editor.js';
++import { IResourceEditorInput, ITextEditorSelection } from '../../../../platform/editor/common/editor.js';
++import { IDisposable } from '../../../../base/common/lifecycle.js';
+ import { GroupIdentifier } from '../../../common/editor.js';
+ import { EditorInput } from '../../../common/editor/editorInput.js';
+ import { URI } from '../../../../base/common/uri.js';
+@@ -63,6 +64,14 @@ export interface IHistoryService {
+ 
+ 	readonly _serviceBrand: undefined;
+ 
++	/** Selects the chat that owns the default editor navigation history in this window. */
++	setNavigationHistoryOwner(owner: URI | undefined): void;
++
++	/** Prevents the workbench's editor restore from appending a navigation entry. */
++	suspendNavigationHistory(): IDisposable;
++
++	getNavigationHistoryLocation(): { readonly resource: URI; readonly selection: ITextEditorSelection } | undefined;
++
+ 	/**
+ 	 * Navigate forwards in editor navigation history.
+ 	 */
+--- a/lib/vscode/src/vs/workbench/services/history/test/browser/historyService.test.ts
++++ b/lib/vscode/src/vs/workbench/services/history/test/browser/historyService.test.ts
+@@ -178,6 +178,42 @@ suite('HistoryService', function () {
+ 		return workbenchTeardown(instantiationService);
+ 	});
+ 
++	test('session navigation restores a file position without discarding forward history', async function () {
++		const [part, historyService, editorService, , instantiationService] = await createServices();
++		const resource = toResource.call(this, '/path/index.txt');
++		const a = URI.parse('copilot:/chat-a');
++		const b = URI.parse('copilot:/chat-b');
++
++		historyService.setNavigationHistoryOwner(a);
++		const pane = await editorService.openEditor({ resource, options: { pinned: true } }) as TestTextFileEditor;
++		await setTextSelection(historyService, pane, new Selection(20, 3, 20, 3));
++		await setTextSelection(historyService, pane, new Selection(80, 5, 80, 5));
++		await historyService.goBack();
++		assertTextSelection(new Selection(20, 3, 20, 3), pane);
++
++		historyService.setNavigationHistoryOwner(b);
++		await setTextSelection(historyService, pane, new Selection(200, 7, 200, 7));
++		assert.strictEqual(historyService.getNavigationHistoryLocation()?.selection.startLineNumber, 200);
++
++		historyService.setNavigationHistoryOwner(a);
++		const location = historyService.getNavigationHistoryLocation();
++		assert.ok(location);
++		assert.strictEqual(location.resource.toString(), resource.toString());
++		assert.strictEqual(location.selection.startLineNumber, 20);
++		assert.strictEqual(location.selection.startColumn, 3);
++
++		const suspension = historyService.suspendNavigationHistory();
++		try {
++			await part.activeGroup.openEditor(pane.input!, { selection: location.selection } satisfies ITextEditorOptions);
++		} finally {
++			suspension.dispose();
++		}
++		await historyService.goForward();
++		assertTextSelection(new Selection(80, 5, 80, 5), pane);
++
++		return workbenchTeardown(instantiationService);
++	});
++
+ 	test('back / forward: in-editor text selection changes (navigation)', async function () {
+ 		const [, historyService, editorService, , instantiationService] = await createServices();
+ 
+--- a/lib/vscode/src/vs/workbench/test/common/workbenchTestServices.ts
++++ b/lib/vscode/src/vs/workbench/test/common/workbenchTestServices.ts
+@@ -193,6 +193,9 @@ export class TestHistoryService implemen
+ 	async goBack(): Promise<void> { }
+ 	async goPrevious(): Promise<void> { }
+ 	async goLast(): Promise<void> { }
++	setNavigationHistoryOwner(): void { }
++	suspendNavigationHistory(): IDisposable { return Disposable.None; }
++	getNavigationHistoryLocation(): undefined { return undefined; }
+ 	removeFromHistory(_input: EditorInput | IResourceEditorInput): void { }
+ 	clear(): void { }
+ 	clearRecentlyOpened(): void { }
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widgetHosts/viewPane/chatViewPane.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widgetHosts/viewPane/chatViewPane.test.ts
+@@ -54,6 +54,7 @@ import { BrowserWorkbenchEnvironmentServ
+ import { ITextEditorService } from '../../../../../../services/textfile/common/textEditorService.js';
+ import { ITextFileService } from '../../../../../../services/textfile/common/textfiles.js';
+ import { createEditorParts, registerTestFileEditor, workbenchInstantiationService } from '../../../../../../test/browser/workbenchTestServices.js';
++import { IHistoryService } from '../../../../../../services/history/common/history.js';
+ 
+ function createChatViewHost(instantiationService: TestInstantiationService): ChatViewHostService {
+ 	stubChatViewHostServiceDependencies(instantiationService);
+@@ -613,7 +614,8 @@ suite('ChatViewPane active file restore'
+ 			instantiationService.stub(IEditorGroupsService, parts);
+ 			const editorService = store.add(instantiationService.createInstance(EditorService, undefined));
+ 			instantiationService.stub(IEditorService, editorService);
+-			const { storageService, textEditorService, textFileService } = instantiationService.invokeFunction(accessor => ({
++			const { historyService, storageService, textEditorService, textFileService } = instantiationService.invokeFunction(accessor => ({
++				historyService: accessor.get(IHistoryService),
+ 				storageService: accessor.get(IStorageService),
+ 				textEditorService: accessor.get(ITextEditorService),
+ 				textFileService: accessor.get(ITextFileService),
+@@ -646,6 +648,7 @@ suite('ChatViewPane active file restore'
+ 				_onWillSwitchSession: willSwitch,
+ 				editorGroupsService: parts,
+ 				editorService,
++				historyService,
+ 				textEditorService,
+ 				storageService,
+ 				logService: new NullLogService(),

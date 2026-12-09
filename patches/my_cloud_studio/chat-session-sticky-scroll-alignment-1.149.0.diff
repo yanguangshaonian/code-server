@@ -1,0 +1,108 @@
+对齐聊天侧栏置顶行和普通滚动行的左右边界.
+展开项目或带派生对话的会话, 向下滚动到父行置顶, 检查边界上下的树线是否对齐.
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/media/agentsessionsviewer.css
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/media/agentsessionsviewer.css
+@@ -12,16 +12,17 @@
+ 	min-height: 0;
+ 
+ 	.pane-body & .monaco-scrollable-element {
+-		padding: 0 6px;
+-	}
++		--agent-session-list-padding-inline: 6px;
++		padding: 0 var(--agent-session-list-padding-inline);
+ 
+-	.agent-sessions-workbench .pane-body & .monaco-scrollable-element {
+-		padding: 0 12px;
++		> .monaco-tree-sticky-container {
++			inset-inline: var(--agent-session-list-padding-inline);
++			width: auto;
++		}
+ 	}
+ 
+-	.agent-sessions-workbench .pane-body & .monaco-tree-sticky-container {
+-		left: 12px;
+-		width: calc(100% - 24px);
++	.agent-sessions-workbench .pane-body & .monaco-scrollable-element {
++		--agent-session-list-padding-inline: 12px;
+ 	}
+ 
+ 	.monaco-list-row {
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentSessionsViewer.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentSessionsViewer.test.ts
+@@ -5,6 +5,9 @@
+ 
+ import assert from 'assert';
+ import '../../../browser/agentSessions/media/agentsessionsviewer.css';
++import '../../../../modernUI/browser/media/padding.css';
++import { $, append } from '../../../../../../base/browser/dom.js';
++import { ObjectTree } from '../../../../../../base/browser/ui/tree/objectTree.js';
+ import { toDisposable } from '../../../../../../base/common/lifecycle.js';
+ import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../../base/test/common/utils.js';
+ import { mainWindow } from '../../../../../../base/browser/window.js';
+@@ -12,6 +15,49 @@ import { mainWindow } from '../../../../
+ suite('AgentSessionsViewer styles', () => {
+ 	const store = ensureNoDisposablesAreLeakedInTestSuite();
+ 
++	for (const { selector, inset } of [
++		{ selector: '.monaco-workbench', inset: 6 },
++		{ selector: '.monaco-workbench.modern-ui', inset: 8 },
++		{ selector: '.monaco-workbench.modern-ui.modern-ui-compact', inset: 4 },
++		{ selector: '.monaco-workbench.agent-sessions-workbench', inset: 12 },
++	]) {
++		test(`aligns sticky rows with scrolling rows in ${selector}`, () => {
++			const root = append(mainWindow.document.body, $(selector));
++			store.add(toDisposable(() => root.remove()));
++			root.style.cssText = '--vscode-spacing-size40: 4px; --vscode-spacing-size80: 8px;';
++			const pane = append(root, $('.pane-body'));
++			const viewer = append(pane, $('.agent-sessions-viewer'));
++			viewer.style.cssText = 'width: 200px; height: 100px;';
++
++			const tree = store.add(new ObjectTree<number>('sessions', viewer, {
++				getHeight: () => 20,
++				getTemplateId: () => 'row',
++			}, [{
++				templateId: 'row',
++				renderTemplate: container => container,
++				renderElement: () => { },
++				disposeTemplate: () => { },
++			}], { enableStickyScroll: true, horizontalScrolling: false }));
++			tree.layout(100, 200);
++			tree.setChildren(null, [{
++				element: 0,
++				children: [1, 2, 3, 4, 5].map(element => ({ element })),
++			}]);
++
++			const scrollingRow = viewer.querySelector('.monaco-list-rows .monaco-list-row');
++			assert.ok(scrollingRow);
++			const scrollingBounds = scrollingRow.getBoundingClientRect();
++			const viewerBounds = viewer.getBoundingClientRect();
++			assert.deepStrictEqual([scrollingBounds.left - viewerBounds.left, viewerBounds.right - scrollingBounds.right], [inset, inset]);
++
++			tree.scrollTop = 1;
++			const stickyRow = tree.stickyScrollDomNode?.querySelector('.monaco-tree-sticky-row');
++			assert.ok(stickyRow);
++			const stickyBounds = stickyRow.getBoundingClientRect();
++			assert.deepStrictEqual([stickyBounds.left, stickyBounds.right], [scrollingBounds.left, scrollingBounds.right]);
++		});
++	}
++
+ 	for (const themeClass of ['', 'hc-black', 'hc-light']) {
+ 		test(`input-needed rows use static icons and ${themeClass ? `left-edge markers in ${themeClass}` : 'warning backgrounds'}`, () => {
+ 			const container = mainWindow.document.createElement('div');
+--- a/lib/vscode/src/vs/workbench/contrib/modernUI/browser/media/padding.css
++++ b/lib/vscode/src/vs/workbench/contrib/modernUI/browser/media/padding.css
+@@ -113,12 +113,11 @@
+ }
+ 
+ .modern-ui.monaco-workbench .pane-body .agent-sessions-viewer .monaco-scrollable-element {
+-	padding: 0 var(--vscode-spacing-size80);
++	--agent-session-list-padding-inline: var(--vscode-spacing-size80);
+ }
+ 
+ .modern-ui.modern-ui-compact.monaco-workbench .pane-body .agent-sessions-viewer .monaco-scrollable-element {
+-	padding-left: var(--vscode-spacing-size40);
+-	padding-right: var(--vscode-spacing-size40);
++	--agent-session-list-padding-inline: var(--vscode-spacing-size40);
+ }
+ 
+ .modern-ui.monaco-workbench .agent-sessions-viewer .monaco-list-row.agent-session-list-row {

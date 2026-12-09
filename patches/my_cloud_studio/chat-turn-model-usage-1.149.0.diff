@@ -1,0 +1,683 @@
+--- a/lib/vscode/src/vs/platform/agentHost/common/meta/agentUsageMeta.ts
++++ b/lib/vscode/src/vs/platform/agentHost/common/meta/agentUsageMeta.ts
+@@ -10,6 +10,7 @@ import { readUsageInfoMeta as readVSCode
+ import { readCopilotContextUsage, readCopilotUsageDetail } from './copilotd/copilotdMetadataReader.js';
+ 
+ export { compactAutoModeResolved, compactContextAttribution, createLocalModelTurnExecutionMeta, isAiCreditsStatus, readChatUsage, readLocalModelTurnExecution, withChatUsage, type AiCreditsStatus, type IAgentChatUsage } from './vscode/agentUsageMeta.js';
++export type { IAgentTurnModelCallUsage } from './vscode/agentUsageMeta.js';
+ 
+ export interface IAgentLatestModelCall {
+ 	readonly cost?: number;
+@@ -43,7 +44,7 @@ export interface IAgentContextUsage {
+ 	readonly toolDefinitionsTokens?: number;
+ }
+ 
+-const vscodeUsageKeys = ['cost', 'autoModeResolved', 'modelRouted', 'modelRouterUnrouted', 'copilotUsage', 'quotaSnapshots', 'contextAttribution', 'turnTokenTotals', 'directTurnTokenTotals', 'directCopilotUsage', 'vscode.modelCall', LOCAL_MODEL_META_KEY] as const;
++const vscodeUsageKeys = ['cost', 'autoModeResolved', 'modelRouted', 'modelRouterUnrouted', 'copilotUsage', 'quotaSnapshots', 'contextAttribution', 'turnTokenTotals', 'turnModelCalls', 'turnModelCallsIncomplete', 'directTurnTokenTotals', 'directCopilotUsage', 'vscode.modelCall', LOCAL_MODEL_META_KEY] as const;
+ 
+ export function readUsageInfoMeta(usage: UsageInfo | undefined): UsageInfoMeta {
+ 	if (hasAgentMetadata(usage, vscodeUsageKeys)) {
+--- a/lib/vscode/src/vs/platform/agentHost/common/meta/vscode/agentUsageMeta.ts
++++ b/lib/vscode/src/vs/platform/agentHost/common/meta/vscode/agentUsageMeta.ts
+@@ -103,6 +103,14 @@ export function createLocalModelTurnExec
+ 	};
+ }
+ 
++export interface IAgentTurnModelCallUsage {
++	readonly model?: string;
++	readonly inputTokens?: number;
++	readonly cacheReadTokens?: number;
++	readonly durationMs?: number;
++	readonly kind?: 'subagent' | 'compaction';
++}
++
+ /**
+  * Well-known keys that may appear on {@link UsageInfo._meta}.
+  * Clients MAY read these to provide enhanced UI (e.g. credit cost display).
+@@ -170,6 +178,9 @@ export interface UsageInfoMeta {
+ 	 * what a completed turn consumed in aggregate.
+ 	 */
+ 	turnTokenTotals?: readonly ITurnTokenTotal[];
++	/** Model calls observed in order, with unreported measurements left absent. */
++	turnModelCalls?: readonly IAgentTurnModelCallUsage[];
++	turnModelCallsIncomplete?: true;
+ 	/** Per-model token totals for this turn only, excluding descendant sub-agents (sum a tree without double-counting). */
+ 	directTurnTokenTotals?: readonly ITurnTokenTotal[];
+ 	/** Copilot usage for this turn only. The root's {@link copilotUsage} stays inclusive of descendants. */
+@@ -247,6 +258,18 @@ export function readUsageInfoMeta(usage:
+ 	if (turnTokenTotals) {
+ 		result.turnTokenTotals = turnTokenTotals;
+ 	}
++	if (Array.isArray(meta.turnModelCalls) && meta.turnModelCalls.length > 0 && meta.turnModelCalls.every(isMetadataRecord)) {
++		result.turnModelCalls = meta.turnModelCalls.map(call => ({
++			model: typeof call.model === 'string' && call.model ? call.model : undefined,
++			inputTokens: isTokenCount(call.inputTokens) ? call.inputTokens : undefined,
++			cacheReadTokens: isTokenCount(call.cacheReadTokens) ? call.cacheReadTokens : undefined,
++			durationMs: typeof call.durationMs === 'number' && Number.isFinite(call.durationMs) && call.durationMs >= 0 ? call.durationMs : undefined,
++			kind: call.kind === 'subagent' || call.kind === 'compaction' ? call.kind : undefined,
++		}));
++	}
++	if (meta.turnModelCallsIncomplete === true) {
++		result.turnModelCallsIncomplete = true;
++	}
+ 	const directTurnTokenTotals = readTurnTokenTotals(meta.directTurnTokenTotals);
+ 	if (directTurnTokenTotals) {
+ 		result.directTurnTokenTotals = directTurnTokenTotals;
+--- a/lib/vscode/src/vs/platform/agentHost/common/state/sessionState.ts
++++ b/lib/vscode/src/vs/platform/agentHost/common/state/sessionState.ts
+@@ -150,6 +150,9 @@ export function mergeLogicalTurnUsage(pr
+ 	const cost = sumDefined(previousMeta.cost, currentMeta.cost);
+ 	const totalNanoAiu = sumDefined(previousMeta.copilotUsage?.totalNanoAiu, currentMeta.copilotUsage?.totalNanoAiu);
+ 	const turnTokenTotals = mergeTurnTokenTotals(previousMeta.turnTokenTotals, currentMeta.turnTokenTotals);
++	const turnModelCalls = [...previousMeta.turnModelCalls ?? [], ...currentMeta.turnModelCalls ?? []];
++	const turnModelCallsIncomplete = previousMeta.turnModelCallsIncomplete || currentMeta.turnModelCallsIncomplete
++		|| !previousMeta.turnModelCalls || !currentMeta.turnModelCalls;
+ 	const directTotalNanoAiu = sumDefined(previousMeta.directCopilotUsage?.totalNanoAiu, currentMeta.directCopilotUsage?.totalNanoAiu);
+ 	const directTurnTokenTotals = mergeTurnTokenTotals(previousMeta.directTurnTokenTotals, currentMeta.directTurnTokenTotals);
+ 	const meta = previous._meta !== undefined || current._meta !== undefined ? {
+@@ -164,6 +167,7 @@ export function mergeLogicalTurnUsage(pr
+ 			},
+ 		} : {}),
+ 		...(turnTokenTotals ? { turnTokenTotals } : {}),
++		...(turnModelCalls.length ? { turnModelCalls, ...(turnModelCallsIncomplete ? { turnModelCallsIncomplete: true } : {}) } : {}),
+ 		...(directTotalNanoAiu !== undefined ? { directCopilotUsage: { totalNanoAiu: directTotalNanoAiu } } : {}),
+ 		...(directTurnTokenTotals ? { directTurnTokenTotals } : {}),
+ 	} : undefined;
+@@ -356,7 +360,8 @@ export function hasReportedUsage(usage:
+ 		// was active advances it without any per-event billing payload — and that is
+ 		// still consumption worth showing.
+ 		|| (typeof meta.copilotUsage?.sessionTotalNanoAiu === 'number' && meta.copilotUsage.sessionTotalNanoAiu >= 0)
+-		|| (typeof meta.cost === 'number' && meta.cost >= 0);
++		|| (typeof meta.cost === 'number' && meta.cost >= 0)
++		|| !!meta.turnModelCalls?.length;
+ }
+ 
+ export {
+--- a/lib/vscode/src/vs/platform/agentHost/node/copilot/copilotAgentSession.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/copilot/copilotAgentSession.ts
+@@ -3,7 +3,7 @@
+  *  Licensed under the MIT License. See License.txt in the project root for license information.
+  *--------------------------------------------------------------------------------------------*/
+ 
+-import { compactAutoModeResolved, compactContextAttribution, createLocalModelTurnExecutionMeta, isAiCreditsStatus, type UsageInfoMeta } from '../../common/meta/agentUsageMeta.js';
++import { compactAutoModeResolved, compactContextAttribution, createLocalModelTurnExecutionMeta, isAiCreditsStatus, type IAgentTurnModelCallUsage, type UsageInfoMeta } from '../../common/meta/agentUsageMeta.js';
+ import type { ILocalTurnExecution } from '../../common/localModel.js';
+ import type { ILocalModelDirectRequestWait } from './localModelBridge/localModelProvider.js';
+ import type { AttributedPermissionResult, CopilotClient, CopilotSession, CurrentToolMetadata, ElicitationContext, ElicitationFieldValue, ElicitationHandlerResult, ElicitationSchema, ElicitationSchemaField, ExitPlanModeCompletedData, ExitPlanModeRequest, ExitPlanModeResult, JsonValue, MessageOptions, MessageSource, PermissionDecisionSource, PermissionHandler, PermissionMode, PermissionRequest, PermissionRequestResult, PermissionResult, CreateSessionOptions, SessionEvent, SessionEventPayload, SessionHooks, SessionMode as CopilotSdkMode, Tool, ToolInvocation, ToolResultObject, McpServerStatus as SdkMcpServerStatus } from '@microsoft/copilot-sdk';
+@@ -1121,6 +1121,8 @@ class CopilotTurn extends Disposable {
+ 
+ 	readonly directUsage = new DirectUsageAccumulator();
+ 	readonly observedTokenUsage = new ObservedTokenUsage();
++	readonly modelCalls = new Map<string, IAgentTurnModelCallUsage>();
++	latestUsage: UsageInfo | undefined;
+ 
+ 	/**
+ 	 * Whole-turn token consumption keyed by model id. Every model call in the
+@@ -2885,8 +2887,14 @@ export class CopilotAgentSession extends
+ 			this._logService.error(`[Copilot:${this.sessionId}] ${action.type} emitted after cancellation; dropping`);
+ 			return;
+ 		}
+-		if (action.type === ActionType.ChatUsage && !parentToolCallId && this._launchPlan.localModelProvider) {
+-			this._lastRootUsage = { turnId: action.turnId, usage: action.usage };
++		if (action.type === ActionType.ChatUsage && !parentToolCallId) {
++			const turn = this._currentTurn.value;
++			if (turn?.id === action.turnId) {
++				turn.latestUsage = action.usage;
++			}
++			if (this._launchPlan.localModelProvider) {
++				this._lastRootUsage = { turnId: action.turnId, usage: action.usage };
++			}
+ 		}
+ 		if (action.type === ActionType.ChatDelta) {
+ 			const timingTurnId = parentToolCallId ? this._subagents.getRootTurnId(parentToolCallId) ?? action.turnId : action.turnId;
+@@ -2898,6 +2906,18 @@ export class CopilotAgentSession extends
+ 			const timingTurnId = parentToolCallId ? this._subagents.getRootTurnId(parentToolCallId) ?? action.turnId : action.turnId;
+ 			this._reasoningTiming.toolCall(timingTurnId, action.toolCallId, parentToolCallId);
+ 		} else if (action.type === ActionType.ChatTurnComplete || action.type === ActionType.ChatTurnCancelled || action.type === ActionType.ChatError) {
++			const turn = this._currentTurn.value;
++			// 结束前一次性保存明细, 避免在每个用量事件中重复传输整轮调用.
++			if (!parentToolCallId && turn?.id === action.turnId && turn.modelCalls.size > 0) {
++				this._emitAction({
++					type: ActionType.ChatUsage,
++					turnId: turn.id,
++					usage: {
++						...turn.latestUsage,
++						_meta: { ...turn.latestUsage?._meta, turnModelCalls: [...turn.modelCalls.values()] },
++					},
++				}, undefined, trustedRootTurn);
++			}
+ 			this._reasoningTiming.finish(parentToolCallId);
+ 			this._reasoningTiming.clear(parentToolCallId);
+ 		}
+@@ -13442,6 +13462,18 @@ export class CopilotAgentSession extends
+ 					},
+ 				},
+ 			});
++			const isChildUsage = e.data.interactionType === 'conversation-subagent' || e.data.initiator === 'sub-agent';
++			if (turn && e.data.interactionType !== 'conversation-compaction') {
++				const callId = e.data.apiCallId ?? e.id;
++				const previous = turn.modelCalls.get(callId);
++				turn.modelCalls.set(callId, {
++					model: eventContext.model ?? previous?.model,
++					inputTokens: eventContext.inputTokens ?? previous?.inputTokens,
++					cacheReadTokens: eventContext.cacheReadTokens ?? previous?.cacheReadTokens,
++					durationMs: modelCall?.durationMs ?? previous?.durationMs,
++					kind: e.agentId || parentToolCallId || isChildUsage ? 'subagent' : previous?.kind,
++				});
++			}
+ 
+ 			// Record the parent agent's own context usage so subagent events
+ 			// don't overwrite the model/context tokens shown for the parent turn.
+@@ -13464,7 +13496,6 @@ export class CopilotAgentSession extends
+ 			}
+ 			const directUsage = isUnmappedSubagent ? undefined : this._directUsageFor(parentToolCallId, true);
+ 			directUsage?.add(eventContext.model, eventContext, copilotUsage?.totalNanoAiu);
+-			const isChildUsage = e.data.interactionType === 'conversation-subagent' || e.data.initiator === 'sub-agent';
+ 			// Compaction is counted from compaction_complete only; assistant.usage can report the same work.
+ 			if (!isUnmappedSubagent && (!isChildUsage || parentToolCallId) && e.data.interactionType !== 'conversation-compaction') {
+ 				this._observeTokenUsage(parentToolCallId, e.id, eventContext.model, 'direct-model', eventContext, e.data.reasoningEffort, e.data.apiCallId);
+@@ -13640,6 +13671,15 @@ export class CopilotAgentSession extends
+ 			const observeUsage = () => {
+ 				const observedParentToolCallId = this._parentToolCallIdForSubagentEvent(e);
+ 				if ((!e.agentId || observedParentToolCallId) && !this._dropLateRootTurnEvents) {
++					const tokens = e.data.compactionTokensUsed;
++					if (tokens || e.data.success !== false) {
++						this._owningRootTurn(observedParentToolCallId)?.modelCalls.set(e.id, {
++							model: tokens?.model,
++							inputTokens: tokens?.inputTokens,
++							cacheReadTokens: tokens?.cacheReadTokens,
++							kind: 'compaction',
++						});
++					}
+ 					this._observeTokenUsage(observedParentToolCallId, e.id, e.data.compactionTokensUsed?.model, 'compaction', {
+ 						inputTokens: e.data.compactionTokensUsed?.inputTokens,
+ 						outputTokens: e.data.compactionTokensUsed?.outputTokens,
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSessionHandler.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSessionHandler.ts
+@@ -4711,6 +4711,8 @@ export class AgentHostSessionHandler ext
+ 					// A subagent's call leaves the parent's own token counts unchanged, so
+ 					// without comparing the whole-turn totals its contribution never lands.
+ 					&& equals(lastUsage.modelTotals, usage.modelTotals)
++					&& equals(lastUsage.turnModelCalls, usage.turnModelCalls)
++					&& lastUsage.turnModelCallsIncomplete === usage.turnModelCallsIncomplete
+ 					&& equals(lastUsage.latestModelCall, usage.latestModelCall)
+ 					&& equals(lastUsage.contextUsage, usage.contextUsage)) {
+ 					return;
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/stateToProgressAdapter.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/stateToProgressAdapter.ts
+@@ -1155,6 +1155,13 @@ export function usageInfoToChatUsage(usa
+ 			...total,
+ 			model: modelDisplayNameResolver?.(total.model) ?? total.model,
+ 		})),
++		...(metadata.turnModelCalls ? {
++			turnModelCalls: metadata.turnModelCalls.map(call => ({
++				...call,
++				model: call.model ? modelDisplayNameResolver?.(call.model) ?? call.model : undefined,
++			})),
++			turnModelCallsIncomplete: metadata.turnModelCallsIncomplete,
++		} : {}),
+ 		...(latestModelCall ? { latestModelCall } : {}),
+ 		...(contextUsage ? { contextUsage: { currentTokens: contextUsage.currentTokens, tokenLimit: contextUsage.tokenLimit } } : {}),
+ 	};
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/chatContextUsageDetails.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/chatContextUsageDetails.ts
+@@ -6,6 +6,7 @@
+ import './media/chatContextUsageDetails.css';
+ import * as dom from '../../../../../../base/browser/dom.js';
+ import { toAction, type IAction } from '../../../../../../base/common/actions.js';
++import { getDurationString } from '../../../../../../base/common/date.js';
+ import { Disposable } from '../../../../../../base/common/lifecycle.js';
+ import { autorun, type IObservable } from '../../../../../../base/common/observable.js';
+ import { localize } from '../../../../../../nls.js';
+@@ -14,7 +15,8 @@ import { IInstantiationService } from '.
+ import { WorkbenchButtonBar } from '../../../../../../platform/actions/browser/buttonbar.js';
+ import { IContextKeyService } from '../../../../../../platform/contextkey/common/contextkey.js';
+ import { getActionBarActions } from '../../../../../../platform/actions/browser/menuEntryActionViewItem.js';
+-import { formatCopilotCreditsLabel } from '../../../common/chatService/chatService.js';
++import { formatCopilotCreditsLabel, type IChatUsage } from '../../../common/chatService/chatService.js';
++import { getTurnPromptCacheUsage } from '../../../common/chatUsage.js';
+ import type { IChatWidget } from '../../chat.js';
+ 
+ const $ = dom.$;
+@@ -28,13 +30,15 @@ export interface IChatContextUsagePrompt
+ }
+ 
+ export interface IChatContextUsageData {
+-	usedTokens: number;
+-	completionTokens: number;
+-	totalContextWindow: number;
+-	percentage: number;
++	usedTokens?: number;
++	completionTokens?: number;
++	totalContextWindow?: number;
++	percentage?: number;
+ 	outputBufferPercentage?: number;
+ 	promptTokenDetails?: readonly IChatContextUsagePromptTokenDetail[];
+ 	sessionCost?: number;
++	turnModelCalls?: IChatUsage['turnModelCalls'];
++	turnModelCallsIncomplete?: IChatUsage['turnModelCallsIncomplete'];
+ }
+ 
+ /**
+@@ -47,6 +51,12 @@ export class ChatContextUsageDetails ext
+ 
+ 	private readonly sessionCostSection: HTMLElement;
+ 	private readonly sessionCostValue: HTMLElement;
++	private readonly turnUsageSection: HTMLElement;
++	private readonly cacheRateValue: HTMLElement;
++	private readonly modelCallsSummary: HTMLElement;
++	private readonly modelCallsList: HTMLElement;
++	private renderedModelCalls: IChatUsage['turnModelCalls'];
++	private readonly contextWindowHeader: HTMLElement;
+ 	private readonly quotaItem: HTMLElement;
+ 	private readonly percentageLabel: HTMLElement;
+ 	private readonly tokenCountLabel: HTMLElement;
+@@ -80,12 +90,21 @@ export class ChatContextUsageDetails ext
+ 		sessionCostLabel.textContent = localize('sessionCost', "Session Cost");
+ 		this.sessionCostValue = sessionCostRow.appendChild($('span.session-cost-value'));
+ 
++		this.turnUsageSection = this.domNode.appendChild($('.turn-usage-section'));
++		this.turnUsageSection.style.display = 'none';
++		const cacheRateRow = this.turnUsageSection.appendChild($('.session-cost-row'));
++		cacheRateRow.appendChild($('span.session-cost-label')).textContent = localize('turnCacheRate', "Last Turn Cache Hit Rate");
++		this.cacheRateValue = cacheRateRow.appendChild($('span.session-cost-value'));
++		const modelCalls = this.turnUsageSection.appendChild($('details.model-calls'));
++		this.modelCallsSummary = modelCalls.appendChild($('summary'));
++		this.modelCallsList = modelCalls.appendChild($('ol.model-call-list'));
++
+ 		// Quota indicator — using same structure as ChatStatusDashboard
+ 		this.quotaItem = this.domNode.appendChild($('.quota-indicator'));
+ 
+ 		// Context Window header
+-		const header = this.domNode.insertBefore($('div.header'), this.quotaItem);
+-		header.textContent = localize('contextWindow', "Context Window");
++		this.contextWindowHeader = this.domNode.insertBefore($('div.header'), this.quotaItem);
++		this.contextWindowHeader.textContent = localize('contextWindow', "Context Window");
+ 
+ 		// Quota label row with token count + percentage
+ 		const quotaLabel = this.quotaItem.appendChild($('.quota-label'));
+@@ -133,9 +152,12 @@ export class ChatContextUsageDetails ext
+ 
+ 		this._register(autorun(reader => {
+ 			const data = this._dataObservable.read(reader);
+-			// Re-render when the usage data changes; keep the last-rendered DOM when data becomes undefined.
+ 			if (data) {
++				this.domNode.style.display = '';
+ 				this._render(data);
++			} else {
++				this.domNode.style.display = 'none';
++				this.renderTurnUsage(undefined, undefined);
+ 			}
+ 		}));
+ 	}
+@@ -172,6 +194,16 @@ export class ChatContextUsageDetails ext
+ 		} else {
+ 			this.sessionCostSection.style.display = 'none';
+ 		}
++		this.renderTurnUsage(data.turnModelCalls, data.turnModelCallsIncomplete);
++
++		const hasContextUsage = percentage !== undefined && usedTokens !== undefined && totalContextWindow !== undefined;
++		this.contextWindowHeader.style.display = hasContextUsage ? '' : 'none';
++		this.quotaItem.style.display = hasContextUsage ? '' : 'none';
++		if (!hasContextUsage) {
++			dom.clearNode(this.tokenDetailsContainer);
++			this.warningMessage.style.display = 'none';
++			return;
++		}
+ 
+ 		// Update token count and percentage — reflects actual usage only
+ 		this.tokenCountLabel.textContent = localize(
+@@ -212,6 +244,41 @@ export class ChatContextUsageDetails ext
+ 		this.warningMessage.style.display = percentage >= 75 ? '' : 'none';
+ 	}
+ 
++	private renderTurnUsage(calls: IChatUsage['turnModelCalls'], isIncomplete: IChatUsage['turnModelCallsIncomplete']): void {
++		this.turnUsageSection.style.display = calls?.length ? '' : 'none';
++		if (!calls?.length) {
++			this.renderedModelCalls = undefined;
++			dom.clearNode(this.modelCallsList);
++			return;
++		}
++		const cache = isIncomplete ? undefined : getTurnPromptCacheUsage(calls);
++		this.cacheRateValue.textContent = cache
++			? localize('turnCacheRateValue', "{0}% ({1} / {2})", (cache.cachedTokens * 100 / cache.inputTokens).toFixed(1), this.formatTokenCount(cache.cachedTokens, 1), this.formatTokenCount(cache.inputTokens, 1))
++			: localize('turnCacheRateUnavailable', "Incomplete data");
++
++		if (calls === this.renderedModelCalls) {
++			return;
++		}
++		this.renderedModelCalls = calls;
++		this.modelCallsSummary.textContent = localize('turnModelCalls', "Reported Model Calls ({0})", calls.length);
++		dom.clearNode(this.modelCallsList);
++
++		const unavailable = localize('modelCallMeasurementUnavailable', "Unavailable");
++		for (const call of calls) {
++			const item = this.modelCallsList.appendChild($('li'));
++			const model = call.model ?? localize('unknownCallModel', "Unknown model");
++			item.appendChild($('div')).textContent = call.kind === 'subagent'
++				? localize('subagentCallModel', "{0} (subagent)", model)
++				: call.kind === 'compaction' ? localize('compactionCallModel', "{0} (compaction)", model) : model;
++			item.appendChild($('div.model-call-measurements')).textContent = localize(
++				'modelCallMeasurements', "Input {0} · Cached {1} · {2}",
++				call.inputTokens === undefined ? unavailable : this.formatTokenCount(call.inputTokens, 1),
++				call.cacheReadTokens === undefined ? unavailable : this.formatTokenCount(call.cacheReadTokens, 1),
++				call.durationMs === undefined ? unavailable : getDurationString(call.durationMs),
++			);
++		}
++	}
++
+ 	private formatTokenCount(count: number, decimals: number): string {
+ 		// Use M when count is >= 1M, or when K representation would round to 1000K
+ 		const mThreshold = 1000000 - 500 * Math.pow(10, -decimals);
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/chatContextUsageWidget.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/chatContextUsageWidget.ts
+@@ -63,6 +63,8 @@ export function isSameContextUsageData(a
+ 		&& a.percentage === b.percentage
+ 		&& a.outputBufferPercentage === b.outputBufferPercentage
+ 		&& a.sessionCost === b.sessionCost
++		&& a.turnModelCalls === b.turnModelCalls
++		&& a.turnModelCallsIncomplete === b.turnModelCallsIncomplete
+ 		&& equals(a.promptTokenDetails, b.promptTokenDetails, (x, y) =>
+ 			x.category === y.category && x.label === y.label && x.percentageOfPrompt === y.percentageOfPrompt);
+ }
+@@ -141,6 +143,7 @@ export class ChatContextUsageWidget exte
+ 	private readonly _lastRequestDisposable = this._register(new MutableDisposable());
+ 	private readonly _modelConfigurationListener = this._register(new MutableDisposable());
+ 	private _currentResponse: IChatResponseModel | undefined;
++	private _currentSession: IChatRequestModel['session'] | undefined;
+ 	private _currentModelId: string | undefined;
+ 	/**
+ 	 * The model the user currently has selected in the picker. When set it
+@@ -299,6 +302,11 @@ export class ChatContextUsageWidget exte
+ 		this._lastRequestDisposable.clear();
+ 		this._currentResponse = undefined;
+ 		this._currentModelId = undefined;
++		if (lastRequest?.session !== this._currentSession) {
++			this._currentSession = lastRequest?.session;
++			this._currentData.set(undefined, undefined);
++			this.hide();
++		}
+ 
+ 		if (!lastRequest) {
+ 			// New/empty chat session clear everything
+@@ -307,7 +315,7 @@ export class ChatContextUsageWidget exte
+ 			return;
+ 		}
+ 
+-		if (!lastRequest.response || !lastRequest.modelId) {
++		if (!lastRequest.response) {
+ 			// Pending request keep old data visible if available
+ 			if (!this._currentData.get()) {
+ 				this.hide();
+@@ -354,7 +362,7 @@ export class ChatContextUsageWidget exte
+ 		this._modelConfigurationResolver = resolver;
+ 		this._modelConfigurationListener.value = onDidChange(modelIds => {
+ 			const affectsDisplayedModel = modelIds.some(modelId => this._currentModelId === modelId || this._selectedModelId === modelId);
+-			if (this._currentResponse && this._currentModelId && affectsDisplayedModel) {
++			if (this._currentResponse && affectsDisplayedModel) {
+ 				this.updateFromResponse(this._currentResponse, this._currentModelId);
+ 			}
+ 		});
+@@ -371,7 +379,7 @@ export class ChatContextUsageWidget exte
+ 			return;
+ 		}
+ 		this._selectedModelId = modelId;
+-		if (this._currentResponse && this._currentModelId) {
++		if (this._currentResponse) {
+ 			this.updateFromResponse(this._currentResponse, this._currentModelId);
+ 		}
+ 	}
+@@ -401,8 +409,15 @@ export class ChatContextUsageWidget exte
+ 		return { maxOutputTokens, totalContextWindow };
+ 	}
+ 
+-	private updateFromResponse(response: IChatResponseModel, modelId: string): void {
++	private updateFromResponse(response: IChatResponseModel, modelId: string | undefined): void {
+ 		const usage = response.usage;
++		const completedUsage = response.isComplete === false
++			? response.session.getRequests().findLast(request => request.response?.isComplete)?.response?.usage
++			: usage;
++		const turnUsage = {
++			turnModelCalls: completedUsage?.turnModelCalls,
++			turnModelCallsIncomplete: completedUsage?.turnModelCallsIncomplete,
++		};
+ 
+ 		// When a meta-model (e.g. "auto") routes to a concrete model, the
+ 		// usage reports the actual model that served the request.
+@@ -417,7 +432,15 @@ export class ChatContextUsageWidget exte
+ 			&& Number.isFinite(usage.contextUsage.tokenLimit) && usage.contextUsage.tokenLimit > 0
+ 			? usage.contextUsage : undefined;
+ 		if (!usage || (!contextWindow && !reportedContext)) {
+-			if (!this._currentData.get()) {
++			const currentData = this._currentData.get();
++			if (turnUsage.turnModelCalls?.length) {
++				// 历史模型可能已从清单移除. 逐次用量不依赖上下文窗口大小.
++				this.render({ ...turnUsage, sessionCost: response.session.sessionCost });
++				this.show();
++			} else if (currentData?.percentage !== undefined) {
++				this.render({ ...currentData, ...turnUsage });
++			} else {
++				this._currentData.set(undefined, undefined);
+ 				this.hide();
+ 			}
+ 			return;
+@@ -446,6 +469,7 @@ export class ChatContextUsageWidget exte
+ 			usedTokens, completionTokens, totalContextWindow,
+ 			percentage, outputBufferPercentage,
+ 			promptTokenDetails, sessionCost: response.session.sessionCost,
++			...(turnUsage.turnModelCalls?.length ? turnUsage : {}),
+ 		});
+ 		this.show();
+ 	}
+@@ -456,8 +480,14 @@ export class ChatContextUsageWidget exte
+ 		}
+ 		this._currentData.set(data, undefined);
+ 
+-		// Pie chart shows actual usage percentage only
+-		this.progressIndicator.setProgress(data.percentage);
++		this.progressIndicator.setProgress(data.percentage ?? 0);
++		this.domNode.classList.remove('warning', 'error');
++		if (data.percentage === undefined) {
++			const label = localize('modelUsageLabel', "Model Usage");
++			this.percentageLabel.textContent = label;
++			this.domNode.setAttribute('aria-label', label);
++			return;
++		}
+ 
+ 		// Update percentage label and aria-label (clamp display to 100)
+ 		const roundedPercentage = Math.min(100, Math.round(data.percentage));
+@@ -465,7 +495,6 @@ export class ChatContextUsageWidget exte
+ 		this.domNode.setAttribute('aria-label', localize('contextUsagePercentageLabel', "Context window usage: {0}%", roundedPercentage));
+ 
+ 		// Color based on actual usage percentage
+-		this.domNode.classList.remove('warning', 'error');
+ 		if (data.percentage >= 90) {
+ 			this.domNode.classList.add('error');
+ 		} else if (data.percentage >= 75) {
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/media/chatContextUsageDetails.css
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/media/chatContextUsageDetails.css
+@@ -34,7 +34,8 @@
+ }
+ 
+ /* Session cost section */
+-.chat-context-usage-details .session-cost-section {
++.chat-context-usage-details .session-cost-section,
++.chat-context-usage-details .turn-usage-section {
+ 	margin-bottom: 8px;
+ }
+ 
+@@ -53,6 +54,31 @@
+ 	font-weight: 600;
+ }
+ 
++.chat-context-usage-details .model-calls {
++	margin-top: 4px;
++}
++
++.chat-context-usage-details .model-calls summary {
++	cursor: pointer;
++}
++
++.chat-context-usage-details .model-call-list {
++	max-height: 160px;
++	overflow: auto;
++	margin: 4px 0;
++	padding-inline-start: 22px;
++}
++
++.chat-context-usage-details .model-call-list li {
++	padding-bottom: 4px;
++	overflow-wrap: anywhere;
++}
++
++.chat-context-usage-details .model-call-measurements {
++	color: var(--vscode-descriptionForeground);
++	font-size: 11px;
++}
++
+ /* Quota indicator — matching ChatStatusDashboard */
+ .chat-context-usage-details .quota-indicator .quota-label {
+ 	display: flex;
+--- a/lib/vscode/src/vs/workbench/contrib/chat/common/chatService/chatService.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/common/chatService/chatService.ts
+@@ -42,7 +42,7 @@ import { ConfirmationOptionKind, type Mc
+ import { AgentFusionPhaseStatus } from '../../../../../platform/agentHost/common/meta/agentToolCallMeta.js';
+ import type { IAgentRuntimeModelConfiguration } from '../../../../../platform/agentHost/common/meta/agentModelConfigurationMeta.js';
+ import type { IImageGenerationToolMetadata } from '../../../../../platform/agentHost/common/meta/agentImageGenerationMeta.js';
+-import type { AiCreditsStatus } from '../../../../../platform/agentHost/common/meta/agentUsageMeta.js';
++import type { AiCreditsStatus, IAgentTurnModelCallUsage } from '../../../../../platform/agentHost/common/meta/agentUsageMeta.js';
+ 
+ export enum ChatErrorLevel {
+ 	Info = 0,
+@@ -204,6 +204,8 @@ export interface IChatUsage {
+ 	 * Only agent host sessions supply this today.
+ 	 */
+ 	modelTotals?: readonly IChatUsageModelTotal[];
++	turnModelCalls?: readonly IAgentTurnModelCallUsage[];
++	turnModelCallsIncomplete?: true;
+ 	/**
+ 	 * The whole session's Copilot credit cost as reported by the backend, rather
+ 	 * than summed from the individual turns. Unlike {@link copilotCredits} this
+--- a/lib/vscode/src/vs/workbench/contrib/chat/common/chatUsage.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/common/chatUsage.ts
+@@ -68,6 +68,20 @@ export function aggregateChatUsage(usage
+ 	} : undefined;
+ }
+ 
++export function getTurnPromptCacheUsage(calls: NonNullable<IChatUsage['turnModelCalls']>): { inputTokens: number; cachedTokens: number } | undefined {
++	let inputTokens = 0;
++	let cachedTokens = 0;
++	for (const call of calls) {
++		if (call.inputTokens === undefined || call.cacheReadTokens === undefined
++			|| !isTokenCount(call.inputTokens) || !isTokenCount(call.cacheReadTokens) || call.cacheReadTokens > call.inputTokens) {
++			return undefined;
++		}
++		inputTokens += call.inputTokens;
++		cachedTokens += call.cacheReadTokens;
++	}
++	return inputTokens > 0 ? { inputTokens, cachedTokens } : undefined;
++}
++
+ /** Output tokens per second of the latest model call, or `undefined` when the provider did not time it. */
+ export function getLatestModelCallTokensPerSecond(usage: IChatUsage | undefined): number | undefined {
+ 	const durationMs = usage?.latestModelCall?.duration;
+--- a/lib/vscode/src/vs/workbench/contrib/chat/common/model/chatModel.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/common/model/chatModel.ts
+@@ -1954,6 +1954,8 @@ export class ChatResponseModel extends D
+ 			&& equals(currentUsage.promptTokenDetails, usage.promptTokenDetails)
+ 			&& equals(currentUsage.contextUsage, usage.contextUsage)
+ 			&& equals(currentUsage.latestModelCall, usage.latestModelCall)
++			&& equals(currentUsage.turnModelCalls, usage.turnModelCalls)
++			&& currentUsage.turnModelCallsIncomplete === usage.turnModelCallsIncomplete
+ 			&& equals(currentUsage.modelTotals, usage.modelTotals);
+ 	}
+ 
+@@ -2108,6 +2110,8 @@ export class ChatResponseModel extends D
+ 			...(this.usage?.contextUsage ? { contextUsage: this.usage.contextUsage } : {}),
+ 			copilotCredits: this.usage?.copilotCredits,
+ 			modelTotals: this.usage?.modelTotals,
++			turnModelCalls: this.usage?.turnModelCalls,
++			turnModelCallsIncomplete: this.usage?.turnModelCallsIncomplete,
+ 			sessionCopilotCredits: this.usage?.sessionCopilotCredits,
+ 			sessionCopilotCreditsStatus: this.usage?.sessionCopilotCreditsStatus,
+ 			elapsedMs: this.elapsedMs ?? (this.completionTimestamp ? Math.max(0, this.completionTimestamp - this.confirmationAdjustedTimestamp.get()) : undefined),
+@@ -2240,6 +2244,8 @@ interface ISerializableChatResponseData
+ 	contextUsage?: IChatUsage['contextUsage'];
+ 	copilotCredits?: number;
+ 	modelTotals?: readonly IChatUsageModelTotal[];
++	turnModelCalls?: IChatUsage['turnModelCalls'];
++	turnModelCallsIncomplete?: IChatUsage['turnModelCallsIncomplete'];
+ 	sessionCopilotCredits?: number;
+ 	sessionCopilotCreditsStatus?: IChatUsage['sessionCopilotCreditsStatus'];
+ 	elapsedMs?: number;
+@@ -3535,6 +3541,8 @@ export class ChatModel extends Disposabl
+ 					contextUsage: raw.contextUsage,
+ 					copilotCredits: raw.copilotCredits,
+ 					modelTotals: raw.modelTotals,
++					turnModelCalls: raw.turnModelCalls,
++					turnModelCallsIncomplete: raw.turnModelCallsIncomplete,
+ 					sessionCopilotCredits: raw.sessionCopilotCredits,
+ 					sessionCopilotCreditsStatus: raw.sessionCopilotCreditsStatus,
+ 				}, raw.completionTokens, raw.lastCallCompletionTokens !== undefined);
+--- a/lib/vscode/src/vs/workbench/contrib/chat/common/model/chatSessionOperationLog.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/common/model/chatSessionOperationLog.ts
+@@ -172,6 +172,8 @@ const requestSchema = Adapt.object<IChat
+ 	contextUsage: Adapt.v(m => m.response?.usage?.contextUsage, objectsEqual),
+ 	copilotCredits: Adapt.v(m => m.response?.usage?.copilotCredits),
+ 	modelTotals: Adapt.v(m => m.response?.usage?.modelTotals, objectsEqual),
++	turnModelCalls: Adapt.v(m => m.response?.usage?.turnModelCalls, objectsEqual),
++	turnModelCallsIncomplete: Adapt.v(m => m.response?.usage?.turnModelCallsIncomplete),
+ 	sessionCopilotCredits: Adapt.v(m => m.response?.usage?.sessionCopilotCredits),
+ 	sessionCopilotCreditsStatus: Adapt.v(m => m.response?.usage?.sessionCopilotCreditsStatus),
+ 	elapsedMs: Adapt.v(m => m.response?.elapsedMs ?? (m.response?.completionTimestamp ? Math.max(0, m.response.completionTimestamp - m.response.confirmationAdjustedTimestamp.get()) : undefined)),
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/common/chatUsage.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/common/chatUsage.test.ts
+@@ -6,7 +6,7 @@
+ import assert from 'assert';
+ import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../base/test/common/utils.js';
+ import { IChatUsage } from '../../common/chatService/chatService.js';
+-import { aggregateChatUsage, getLatestModelCallTokensPerSecond } from '../../common/chatUsage.js';
++import { aggregateChatUsage, getLatestModelCallTokensPerSecond, getTurnPromptCacheUsage } from '../../common/chatUsage.js';
+ 
+ suite('Chat usage aggregation', () => {
+ 	ensureNoDisposablesAreLeakedInTestSuite();
+@@ -88,6 +88,20 @@ suite('Chat usage aggregation', () => {
+ 		];
+ 		assert.deepStrictEqual(usages.map(getLatestModelCallTokensPerSecond), [60, 60, undefined, undefined, undefined, undefined]);
+ 	});
++
++	test('weights cache usage by input tokens across calls, including reported zero hits', () => {
++		assert.deepStrictEqual(getTurnPromptCacheUsage([
++			{ inputTokens: 10_000, cacheReadTokens: 0 },
++			{ inputTokens: 15_000, cacheReadTokens: 12_000 },
++			{ inputTokens: 25_000, cacheReadTokens: 18_000 },
++		]), { inputTokens: 50_000, cachedTokens: 30_000 });
++		assert.deepStrictEqual(getTurnPromptCacheUsage([{ inputTokens: 1, cacheReadTokens: 0 }]), { inputTokens: 1, cachedTokens: 0 });
++	});
++
++	test('leaves a turn with unreported or inconsistent cache usage without a rate', () => {
++		assert.strictEqual(getTurnPromptCacheUsage([{ inputTokens: 100, cacheReadTokens: 80 }, { inputTokens: 200 }]), undefined);
++		assert.strictEqual(getTurnPromptCacheUsage([{ inputTokens: 10, cacheReadTokens: 11 }]), undefined);
++	});
+ });
+ 
+ function usage(modelTotals: NonNullable<IChatUsage['modelTotals']>): IChatUsage {
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widgetHosts/viewPane/chatContextUsageWidget.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widgetHosts/viewPane/chatContextUsageWidget.test.ts
+@@ -225,6 +225,16 @@ suite('ChatContextUsageWidget', () => {
+ 		assert.deepStrictEqual({ visible: widget.isVisible.get(), detailsShown: widget.showDetails() }, { visible: false, detailsShown: false });
+ 	});
+ 
++	test('shows recorded model calls when the past model is no longer in the catalogue', () => {
++		const { widget, getData } = createWidgetWithData();
++		const calls = [{ model: 'removed-model', inputTokens: 200, cacheReadTokens: 120 }];
++		widget.update(createRequest('removed-model', { ...usage(), turnModelCalls: calls }));
++
++		assert.strictEqual(widget.showDetails(), true);
++		assert.deepStrictEqual(getData()?.turnModelCalls, calls);
++		assert.strictEqual(getData()?.percentage, undefined);
++	});
++
+ 	test('uses reported Copilot context usage instead of cumulative turn consumption', () => {
+ 		const { widget, getData } = createWidgetWithData();
+ 		const reported = usageInfoToChatUsage({ inputTokens: 70_000, outputTokens: 10_000 }, undefined, { currentTokens: 25_000, tokenLimit: 100_000, messagesLength: 3 });
