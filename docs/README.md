@@ -54,9 +54,7 @@ VS Code 已支持手选会话目录和记住上次选择。定制版创建草稿
 
 编辑器和 Agents 中的新 Copilot 会话默认使用一个项目目录。需要跨项目时，可在 Agents 新建聊天中通过 `Add Context` → `Folder...` 添加服务器上的目录。Agents 的工作区分组按项目根目录归并两个入口创建的 Copilot 会话，包含旧编辑器会话及同一项目的 worktree。Files 默认打开当前聊天的实际主工作目录，多根会话的其余目录可手动展开。
 
-普通聊天侧栏记住每个会话中最后选中且成功显示的普通文件。Diff、聊天编辑器和打开失败的文件会保留上次记录。新 Copilot 会话首发时，如果已经显示所选目录内的普通文件，就把它记到正式会话。选择新 worktree 时，从实际打开的文件开始记录。切回会话时，记录的文件读取完成后才激活标签。再次切换会话或手动选择编辑器时，旧读取结果会被丢弃。没有记录的会话保留当前编辑器，成功选中文件后建立记录。开启 `--enable-remote-storage` 后，记录保存在 code-server 端，重启后也可以恢复。[聊天会话活动文件补丁](../patches/my_cloud_studio/copilot-session-editor-tabs-1.149.0.diff)
-
-会话也会记住 Markdown 编辑器和预览。切回会话时，优先激活对应的已打开标签。独立预览已关闭或已跟随其他文件时，会用原文件重新打开 Markdown 预览。[会话 Markdown 恢复补丁](../patches/my_cloud_studio/copilot-session-markdown-1.149.0.diff)
+普通聊天侧栏用 VS Code 原生的编辑器恢复接口记住每个会话最后成功显示的编辑器。切回会话时，可以重新打开原来的 Diff、Markdown 预览或其他支持恢复的编辑器，同时保留其余标签。没有编辑器或导航记录的会话会保留当前编辑器。选中聊天编辑器、打开失败的标签或暂时无法保存的视图时，会保留上次记录。新 Copilot 会话首发时，可以继承所选项目内当前显示的编辑器。选择新 worktree 时，从该会话实际打开的编辑器开始记录。已有的文件和 Markdown 记录继续可读。开启 `--enable-remote-storage` 后，记录保存在 code-server 端，重启后也可以恢复。[会话活动编辑器补丁](../patches/my_cloud_studio/copilot-session-active-editor-1.149.0.diff)
 
 在默认导航范围下，普通工作台的可见聊天和 Agents 的当前聊天各自保存代码跳转历史。比如 A 在同一个文件从第 20 行跳到第 80 行，再后退到第 20 行。切到 B 浏览后切回 A，恢复 A 的文件和光标位置，仍可前进到第 80 行。Agents 沿用工作集恢复标签，并把保存的行列应用到已打开的代码标签。记录保存在工作区存储，刷新后可以继续使用。[会话导航补丁](../patches/my_cloud_studio/copilot-session-navigation-1.149.0.diff)
 
