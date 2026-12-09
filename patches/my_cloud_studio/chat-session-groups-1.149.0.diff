@@ -1,0 +1,1672 @@
+--- a/lib/vscode/src/vs/sessions/browser/parts/mobile/mobileTitlebarPart.ts
++++ b/lib/vscode/src/vs/sessions/browser/parts/mobile/mobileTitlebarPart.ts
+@@ -24,6 +24,7 @@ import { ACCOUNTS_AVATAR_SETTING, IAuthe
+ import { getMainWindowHost, ISessionHost, ISessionHostService } from '../../../../workbench/services/sessions/browser/sessionHost.js';
+ import { ISessionFileChange } from '../../../../workbench/services/sessions/common/session.js';
+ import { IsNewChatSessionContext } from '../../../../workbench/contrib/sessions/common/contextkeys.js';
++import { CloudStudioSessionGroupsEnabled, NEW_CLOUD_STUDIO_GROUP_COMMAND_ID } from '../../../../workbench/contrib/sessions/browser/cloudStudioSessionGroups.js';
+ import { SideBarVisibleContext } from '../../../../workbench/common/contextkeys.js';
+ import { AgentsWindowMenus } from '../../agentsWindowMenus.js';
+ import { ChatEntitlement, ChatEntitlementService, IChatEntitlementService } from '../../../../workbench/services/chat/common/chatEntitlementService.js';
+@@ -183,6 +184,9 @@ export class MobileTitlebarPart extends
+ 
+ 		// New session button (+) — shown when in a chat, hidden on welcome.
+ 		// Always rightmost when in a chat.
++		const newGroupButton = append(this.element, $('button.mobile-top-bar-button', { type: 'button', 'aria-label': localize('mobileTopBar.newGroup', "New Group") }));
++		append(newGroupButton, $('span')).classList.add(...ThemeIcon.asClassNameArray(Codicon.newFolder));
++		this._register(addDisposableListener(newGroupButton, EventType.CLICK, () => this.commandService.executeCommand(NEW_CLOUD_STUDIO_GROUP_COMMAND_ID)));
+ 		const newSessionButton = append(this.element, $('button.mobile-top-bar-button.mobile-new-session-button'));
+ 		newSessionButton.setAttribute('aria-label', localize('mobileTopBar.newSessionAria', "New session"));
+ 		const newSessionIcon = append(newSessionButton, $('span'));
+@@ -268,7 +272,7 @@ export class MobileTitlebarPart extends
+ 		// show. The latter is important because on desktop/electron or
+ 		// when no agent hosts are configured the toolbar can be empty —
+ 		// in that case we keep the title visible.
+-		const newChatKeySet = new Set([IsNewChatSessionContext.key]);
++		const newChatKeySet = new Set([IsNewChatSessionContext.key, CloudStudioSessionGroupsEnabled.key]);
+ 		const updateCenterMode = () => {
+ 			const isNewChat = !!IsNewChatSessionContext.getValue(contextKeyService);
+ 			const hasActions = toolbar.getItemsLength() > 0;
+@@ -276,6 +280,7 @@ export class MobileTitlebarPart extends
+ 
+ 			// Right slot: swap between [+] (in-chat) and [account] (welcome)
+ 			newSessionButton.style.display = isNewChat ? 'none' : '';
++			newGroupButton.style.display = !isNewChat && CloudStudioSessionGroupsEnabled.getValue(contextKeyService) ? '' : 'none';
+ 			this.accountButton.style.display = isNewChat ? '' : 'none';
+ 
+ 			// Changes pill follows the in-chat state — hidden on welcome.
+--- a/lib/vscode/src/vs/sessions/contrib/sessions/browser/views/sessionsViewActions.ts
++++ b/lib/vscode/src/vs/sessions/contrib/sessions/browser/views/sessionsViewActions.ts
+@@ -21,11 +21,12 @@ import { IViewsService } from '../../../
+ import { CLOSE_MOBILE_SIDEBAR_DRAWER_COMMAND_ID } from '../../../../browser/workbench.js';
+ import { EditorsVisibleContext, EditorAreaFocusContext, IsSessionsWindowContext } from '../../../../../workbench/common/contextkeys.js';
+ import { SessionsCategories } from '../../../../../workbench/contrib/sessions/common/categories.js';
+-import { IsNewChatSessionContext, IsPhoneLayoutContext, SessionItemIsMultiSelectionContext } from '../../../../../workbench/contrib/sessions/common/contextkeys.js';
+-import { canStartNewSessionLike, getNewSessionSources } from '../../../../../workbench/contrib/sessions/browser/views/sessionsListHelpers.js';
++import { IsNewChatSessionContext, IsPhoneLayoutContext, SessionItemIsMultiSelectionContext, SessionsListRearrangeContext } from '../../../../../workbench/contrib/sessions/common/contextkeys.js';
++import { canStartNewSessionLike, getNewSessionSources, getSessionsRootFolder } from '../../../../../workbench/contrib/sessions/browser/views/sessionsListHelpers.js';
+ import { SessionSectionToolbarMenuId, SessionGroupToolbarMenuId, SessionSectionTypeContext, SessionSectionHasNonCloudRepositoryContext, SessionSectionHasSessionsContext, SessionGroupIsComparisonContext, ISessionSection, ISessionGroupItem, NEW_SESSION_FOR_WORKSPACE_ACTION_ID, NEW_SESSION_IN_ENVIRONMENT_ACTION_ID } from '../../../../../workbench/contrib/sessions/browser/views/sessionsListCommon.js';
+ import { ISession } from '../../../../../workbench/services/sessions/common/session.js';
+ import { ISessionGroupsService } from '../../../../../workbench/contrib/sessions/browser/sessionGroupsService.js';
++import { CloudStudioSessionGroupsEnabled, getCloudStudioProjectPath, ICloudStudioSessionGroups, NEW_CLOUD_STUDIO_GROUP_COMMAND_ID } from '../../../../../workbench/contrib/sessions/browser/cloudStudioSessionGroups.js';
+ import { ISessionsProvidersService } from '../../../../../workbench/contrib/sessions/browser/sessionsProvidersService.js';
+ import { SessionsViewId, SessionsView } from '../../../../../workbench/contrib/sessions/browser/views/sessionsView.js';
+ import { Menus } from '../../../../../workbench/contrib/sessions/browser/menus.js';
+@@ -33,6 +34,7 @@ import { AgentsWindowMenus } from '../..
+ import { inheritableSessionTarget, ISessionsManagementService } from '../../../../../workbench/contrib/sessions/common/sessionsManagement.js';
+ import { ChatContextKeys } from '../../../../../workbench/contrib/chat/common/actions/chatContextKeys.js';
+ import { AGENT_HOST_ENABLED_CONTEXT_KEY } from '../../../../../platform/agentHost/common/agentHostEnablementService.js';
++import { LOCAL_AGENT_HOST_PROVIDER_ID } from '../../../../../platform/agentHost/common/agentHostConnectionsService.js';
+ import { ISessionsPartService } from '../../../../../workbench/services/sessions/browser/sessionsPartService.js';
+ import { ISessionsService } from '../../../../../workbench/contrib/sessions/browser/sessionsService.js';
+ import { getMainWindowHost, ISessionHostService } from '../../../../../workbench/services/sessions/browser/sessionHost.js';
+@@ -394,6 +396,29 @@ registerAction2(class NewQuickChatAction
+ 	}
+ });
+ 
++registerAction2(class NewCloudStudioSessionGroupAction extends Action2 {
++	constructor() {
++		const when = ContextKeyExpr.and(CloudStudioSessionGroupsEnabled, ChatContextKeys.enabled);
++		super({
++			id: NEW_CLOUD_STUDIO_GROUP_COMMAND_ID,
++			title: localize2('cloudStudio.newGroup', "New Group"),
++			icon: Codicon.newFolder,
++			precondition: when,
++			menu: [
++				{ id: Menus.SidebarSessionsHeader, group: 'navigation', order: 1, when: ContextKeyExpr.and(when, SessionsListRearrangeContext.negate()) },
++				{ id: Menus.MobileSessionsDrawerHeader, group: 'navigation', order: 1, when },
++			],
++		});
++	}
++
++	async run(accessor: ServicesAccessor): Promise<void> {
++		const groups = accessor.get(ICloudStudioSessionGroups);
++		const session = getMainWindowHost(accessor.get(ISessionHostService)).session.get();
++		const folder = session && session.providerId === LOCAL_AGENT_HOST_PROVIDER_ID ? getSessionsRootFolder([session]) : undefined;
++		await groups.createGroup(getCloudStudioProjectPath(folder));
++	}
++});
++
+ registerAction2(class NewSessionInGroupAction extends Action2 {
+ 	constructor() {
+ 		super({
+@@ -408,17 +433,29 @@ registerAction2(class NewSessionInGroupA
+ 			}))
+ 		});
+ 	}
+-	run(accessor: ServicesAccessor, context?: ISessionGroupItem): void {
++	async run(accessor: ServicesAccessor, context?: ISessionGroupItem): Promise<void> {
+ 		if (!context || context.comparison) {
+ 			return;
+ 		}
+ 		const sessionsService = accessor.get(ISessionsService);
+-		const sessionGroupsService = accessor.get(ISessionGroupsService);
+ 		const commandService = accessor.get(ICommandService);
+ 
+ 		accessor.get(INewSessionComposerService).notifyUserNavigation();
+-		sessionsService.openNewSession();
+-		sessionGroupsService.setPendingNewSessionGroup(context.group.id);
++		if (context.cloudStudioProjectPath) {
++			const groups = accessor.get(ICloudStudioSessionGroups);
++			const folderUri = groups.folderUri(context.cloudStudioProjectPath);
++			const result = await sessionsService.openNewSession({ folderUri, providerId: LOCAL_AGENT_HOST_PROVIDER_ID });
++			if (!result.created || !result.session) {
++				if (!result.trustDeclined) {
++					throw new Error(localize('cloudStudio.openGroupFailed', "Could not start a session in the group's project folder."));
++				}
++				return;
++			}
++			groups.setDraft(result.session.resource, context.group.id);
++		} else {
++			sessionsService.openNewSession();
++			accessor.get(ISessionGroupsService).setPendingNewSessionGroup(context.group.id);
++		}
+ 
+ 		// On mobile web, the sidebar drawer covers the viewport; close it so
+ 		// the new session view becomes visible after creation.
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostNewSessionFolderService.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostNewSessionFolderService.ts
+@@ -233,8 +233,9 @@ export interface IAgentHostNewSessionFol
+ 	 * {@link onDidChangeFolder} when the value actually changes. The choice also
+ 	 * becomes the window's default for new chats unless `updateDefault` is
+ 	 * `false`, as for a folder chosen on the user's behalf.
++	 * `outsideWorkspace` allows a trusted project folder chosen for this draft.
+ 	 */
+-	setFolder(sessionResource: URI, folder: URI, options?: { readonly updateDefault?: boolean }): void;
++	setFolder(sessionResource: URI, folder: URI, options?: { readonly updateDefault?: boolean; readonly outsideWorkspace?: boolean }): void;
+ 
+ 	/** Select a draft folder from the workbench context, preserving explicit choices. */
+ 	setContextFolder(sessionResource: URI, folder: URI): void;
+@@ -280,9 +281,8 @@ export interface IAgentHostNewSessionFol
+ 	 * else the first current workspace folder, else `undefined` (no folders).
+ 	 *
+ 	 * Used to reselect a draft's primary when the folder it pointed at is removed
+-	 * from the workspace. Every candidate is validated against the *current*
+-	 * workspace folders, so the removed folder is never returned regardless of the
+-	 * order in which workspace-change listeners run.
++	 * from the workspace. Regular choices are validated against the *current*
++	 * workspace folders. An explicit project choice can point outside them.
+ 	 */
+ 	resolveNewSessionPrimary(sessionResource: URI): URI | undefined;
+ }
+@@ -292,6 +292,7 @@ export class AgentHostNewSessionFolderSe
+ 
+ 	private readonly _folders = new ResourceMap<URI>();
+ 	private readonly _explicitFolders = new ResourceSet();
++	private readonly _outsideWorkspace = new ResourceSet();
+ 	private readonly _newWorktree = new ResourceSet();
+ 	private readonly _isolationChosen = new ResourceSet();
+ 
+@@ -348,8 +349,13 @@ export class AgentHostNewSessionFolderSe
+ 		return this._folders.get(sessionResource);
+ 	}
+ 
+-	setFolder(sessionResource: URI, folder: URI, options?: { readonly updateDefault?: boolean }): void {
++	setFolder(sessionResource: URI, folder: URI, options?: { readonly updateDefault?: boolean; readonly outsideWorkspace?: boolean }): void {
+ 		this._explicitFolders.add(sessionResource);
++		if (options?.outsideWorkspace) {
++			this._outsideWorkspace.add(sessionResource);
++		} else {
++			this._outsideWorkspace.delete(sessionResource);
++		}
+ 		if (options?.updateDefault !== false) {
+ 			this._defaultFolder = folder;
+ 		}
+@@ -393,6 +399,7 @@ export class AgentHostNewSessionFolderSe
+ 		const hadNewWorktree = this._newWorktree.delete(sessionResource);
+ 		this._isolationChosen.delete(sessionResource);
+ 		this._explicitFolders.delete(sessionResource);
++		this._outsideWorkspace.delete(sessionResource);
+ 		const hadFolder = this._folders.delete(sessionResource);
+ 		if (hadFolder || hadNewWorktree) {
+ 			this._onDidChangeFolder.fire(sessionResource);
+@@ -412,7 +419,7 @@ export class AgentHostNewSessionFolderSe
+ 		// Skip a folder whose containing workspace root was removed, even before
+ 		// the workspace-change listener clears it.
+ 		const selected = this._folders.get(sessionResource);
+-		if (selected && folders.some(folder => this._uriIdentityService.extUri.isEqualOrParent(selected, folder.uri))) {
++		if (selected && (this._outsideWorkspace.has(sessionResource) || folders.some(folder => this._uriIdentityService.extUri.isEqualOrParent(selected, folder.uri)))) {
+ 			return selected;
+ 		}
+ 		return this.getDefaultFolder() ?? folders[0]?.uri;
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsControl.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsControl.ts
+@@ -45,6 +45,7 @@ import { IAccessibilityService } from '.
+ import { IConfigurationService } from '../../../../../platform/configuration/common/configuration.js';
+ import { LayoutSettings } from '../../../../services/layout/browser/layoutService.js';
+ import { isEqual } from '../../../../../base/common/resources.js';
++import type { CloudStudioSessionGroups, ICloudStudioSessionGroup } from '../../../sessions/browser/cloudStudioSessionGroups.js';
+ 
+ export interface IAgentSessionsControlOptions {
+ 	readonly initiallyVisible?: boolean;
+@@ -57,8 +58,10 @@ export interface IAgentSessionsControlOp
+ 	readonly hideSectionCount?: boolean;
+ 	readonly hideSessionBadge?: boolean;
+ 	readonly compactShowMore?: boolean;
++	readonly cloudStudioGroups?: CloudStudioSessionGroups;
+ 
+ 	createNewChat(): void;
++	openGroupSession?(group: ICloudStudioSessionGroup): Promise<void>;
+ 	getHoverPosition(): HoverPosition;
+ 	trackActiveEditorSession(): boolean;
+ 	collapseOlderSections?(): boolean;
+@@ -323,7 +326,7 @@ export class AgentSessionsControl extend
+ 				}
+ 			}
+ 
+-			if (isAgentSession(element) && element.children?.length) {
++			if (isAgentSession(element)) {
+ 				return this.collapsedSessionResources.has(element.resource.toString());
+ 			}
+ 
+@@ -336,7 +339,7 @@ export class AgentSessionsControl extend
+ 		const getChatPosition = (session: ITreeNode<IAgentSession, FuzzyScore>) => {
+ 			const list = this.sessionsList;
+ 			if (!list?.hasNode(session.element)) {
+-				return { isLast: false, depth: 0, inProject: false, continuationOffsets: [] };
++				return { isLast: false, depth: 0, inProject: false, groupDepth: 0, continuationOffsets: [] };
+ 			}
+ 			let child: ITreeNode<IAgentSessionsModel | AgentSessionListItem, FuzzyScore> = session;
+ 			let parent = list.getParentElement(session.element);
+@@ -359,16 +362,16 @@ export class AgentSessionsControl extend
+ 				depth += 1;
+ 				parent = list.getParentElement(parent);
+ 			}
+-			const inProject = isAgentSessionSection(parent) && parent.section === AgentSessionSection.Project;
+-			if (inProject) {
+-				const hasNextSession = child.visibleChildIndex < list.getNode(parent).visibleChildrenCount - 1;
++			const project = parent && isAgentSessionSection(parent) && parent.section === AgentSessionSection.Project ? parent : undefined;
++			if (project) {
++				const hasNextSession = child.visibleChildIndex < list.getNode(project).visibleChildrenCount - 1;
+ 				if (child === session) {
+ 					isLast = !hasNextSession;
+ 				} else if (hasNextSession) {
+ 					continuationOffsets.push(depth + 1);
+ 				}
+ 			}
+-			return { isLast, depth, inProject, continuationOffsets };
++			return { isLast, depth, inProject: !!project, groupDepth: project?.groupDepth ?? 0, continuationOffsets };
+ 		};
+ 		const sessionRenderer = this.sessionRenderer = this._register(this.instantiationService.createInstance(AgentSessionRenderer, {
+ 			...this.options,
+@@ -379,7 +382,8 @@ export class AgentSessionsControl extend
+ 		}, approvalModel, activeSessionResource));
+ 		const chatRenderer = this.instantiationService.createInstance(AgentSessionChatRenderer, sessionRenderer, getChatPosition);
+ 		const compact = this.options.compactShowMore;
+-		const sessionDataSource = this.sessionsDataSource = this._register(new AgentSessionsDataSource(this.options.filter, sorter, this.options.repositoryGroupLimit, () => this.chatSessionsService.archivedSessionItems.get().available));
++		const groups = this.options.cloudStudioGroups;
++		const sessionDataSource = this.sessionsDataSource = this._register(new AgentSessionsDataSource(this.options.filter, sorter, this.options.repositoryGroupLimit, () => this.chatSessionsService.archivedSessionItems.get().available, groups));
+ 		const listDelegate = new AgentSessionsListDelegate(
+ 			approvalModel,
+ 			this.options.compactShowMore,
+@@ -401,7 +405,7 @@ export class AgentSessionsControl extend
+ 			sessionDataSource,
+ 			{
+ 				accessibilityProvider: new AgentSessionsAccessibilityProvider(),
+-				dnd: this.instantiationService.createInstance(AgentSessionsDragAndDrop),
++				dnd: this.instantiationService.createInstance(AgentSessionsDragAndDrop, groups, () => sessionDataSource.organizedRows),
+ 				identityProvider: new AgentSessionsIdentityProvider(),
+ 				horizontalScrolling: false,
+ 				multipleSelectionSupport: true,
+@@ -413,7 +417,7 @@ export class AgentSessionsControl extend
+ 					if (isAgentSessionSection(element) && element.section === AgentSessionSection.Project) {
+ 						return 'agent-session-project-twistie';
+ 					}
+-					return isAgentSession(element) && element.children?.length ? 'agent-session-chat-twistie' : 'force-no-twistie';
++					return isAgentSession(element) && sessionDataSource.hasChildren(element) ? 'agent-session-chat-twistie' : 'force-no-twistie';
+ 				},
+ 				collapseByDefault: (element: unknown) => collapseByDefault(element),
+ 				expandOnlyOnTwistieClick: (element: unknown) => isAgentSession(element),
+@@ -652,7 +656,7 @@ export class AgentSessionsControl extend
+ 		}
+ 
+ 		this._register(sessionDataSource.onDidGetChildren(count => {
+-			this.updateEmpty(count === 0);
++			this.updateEmpty(count === 0 && !groups?.groups.length);
+ 		}));
+ 
+ 		this._register(sessionDataSource.onDidExpandRepositoryGroup(() => {
+@@ -673,6 +677,13 @@ export class AgentSessionsControl extend
+ 				this.update();
+ 			}
+ 		}));
++		if (groups) {
++			this._register(groups.onDidChange(() => {
++				if (this.visible) {
++					groups.run(this.update().then(() => undefined));
++				}
++			}));
++		}
+ 
+ 		this.computeRecentRepositoryLabels();
+ 		list.setInput(model);
+@@ -725,7 +736,7 @@ export class AgentSessionsControl extend
+ 			const element = e.node.element?.element;
+ 			if (element && isAgentSessionSection(element)) {
+ 				this.saveSectionCollapseState(element, e.node.collapsed);
+-			} else if (element && isAgentSession(element) && element.children?.length) {
++			} else if (element && isAgentSession(element) && e.node.collapsible) {
+ 				this.saveSessionCollapseState(element, e.node.collapsed);
+ 			}
+ 		}));
+@@ -817,6 +828,13 @@ export class AgentSessionsControl extend
+ 	}
+ 
+ 	private async showAgentSessionSectionContextMenu(section: IAgentSessionSection, anchor: HTMLElement | IMouseEvent): Promise<void> {
++		if (section.cloudStudioGroup && this.options.cloudStudioGroups && this.options.openGroupSession) {
++			const group = section.cloudStudioGroup;
++			const open = this.options.openGroupSession;
++			const actions = this.options.cloudStudioGroups.groupActions(group, () => open(group));
++			this.contextMenuService.showContextMenu({ getActions: () => actions, getAnchor: () => anchor });
++			return;
++		}
+ 		const contextOverlay: Array<[string, boolean | string]> = [];
+ 		contextOverlay.push([ChatContextKeys.agentSessionSection.key, section.section]);
+ 
+@@ -852,9 +870,12 @@ export class AgentSessionsControl extend
+ 			showAutomationRuns: !this.options.filter.getExcludes().automation,
+ 			$mid: MarshalledId.AgentSessionContext
+ 		};
++		const groups = this.options.cloudStudioGroups;
++		const id = groups?.conversationId(session.resource);
++		const move = !session.isArchived() && id ? groups?.moveAction(() => this.sessionsDataSource?.organizedRows ?? [], id) : undefined;
+ 
+ 		this.contextMenuService.showContextMenu({
+-			getActions: () => Separator.join(...menu.getActions({ arg: marshalledContext, shouldForwardArgs: true }).map(([, actions]) => actions)),
++			getActions: () => Separator.join(...menu.getActions({ arg: marshalledContext, shouldForwardArgs: true }).map(([, actions]) => actions), move ? [move] : []),
+ 			getAnchor: () => anchor,
+ 			getActionsContext: () => marshalledContext,
+ 		});
+@@ -1076,9 +1097,16 @@ export class AgentSessionsControl extend
+ 			}
+ 			this._isProgrammaticCollapseChange = true;
+ 			try {
++				const expandGroup = async (section: IAgentSessionSection): Promise<void> => {
++					await list.expand(section);
++					const nested = section.subgroups?.find(group => group.subtreeSessions?.some(session => isEqual(session.resource, resource)));
++					if (nested && !token.isCancellationRequested && this.sessionReveal.value === release) {
++						await expandGroup(nested);
++					}
++				};
+ 				for (const child of list.getNode(this.agentSessionsService.model).children) {
+-					if (isAgentSessionSection(child.element) && child.element.sessions.some(session => isEqual(session.resource, resource))) {
+-						await list.expand(child.element);
++					if (isAgentSessionSection(child.element) && (child.element.subtreeSessions ?? child.element.sessions).some(session => isEqual(session.resource, resource))) {
++						await expandGroup(child.element);
+ 					}
+ 				}
+ 			} finally { this._isProgrammaticCollapseChange = false; }
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsModel.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsModel.ts
+@@ -24,6 +24,7 @@ import { IProductService } from '../../.
+ import { Registry } from '../../../../../platform/registry/common/platform.js';
+ import { IStorageService, StorageScope, StorageTarget } from '../../../../../platform/storage/common/storage.js';
+ import { IWorkspaceContextService } from '../../../../../platform/workspace/common/workspace.js';
++import type { ICloudStudioSessionGroup } from '../../../sessions/browser/cloudStudioSessionGroups.js';
+ import { IWorkspaceTrustManagementService } from '../../../../../platform/workspace/common/workspaceTrust.js';
+ import { IChatEntitlementService } from '../../../../services/chat/common/chatEntitlementService.js';
+ import { ILifecycleService } from '../../../../services/lifecycle/common/lifecycle.js';
+@@ -280,6 +281,10 @@ export const enum AgentSessionSection {
+ export interface IAgentSessionSection {
+ 	readonly section: AgentSessionSection;
+ 	readonly projectKey?: string;
++	readonly cloudStudioGroup?: ICloudStudioSessionGroup;
++	readonly groupDepth?: number;
++	readonly subgroups?: readonly IAgentSessionSection[];
++	readonly subtreeSessions?: readonly IAgentSession[];
+ 	readonly label: string;
+ 	readonly sessions: IAgentSession[];
+ }
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsViewer.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsViewer.ts
+@@ -6,7 +6,7 @@
+ import './media/agentsessionsviewer.css';
+ import { addDisposableListener, clearNode, h, isHTMLElement } from '../../../../../base/browser/dom.js';
+ import { localize } from '../../../../../nls.js';
+-import { IIdentityProvider, IListVirtualDelegate, NotSelectableGroupId, NotSelectableGroupIdType } from '../../../../../base/browser/ui/list/list.js';
++import { IIdentityProvider, IListVirtualDelegate, ListDragOverEffectPosition, ListDragOverEffectType, NotSelectableGroupId, NotSelectableGroupIdType } from '../../../../../base/browser/ui/list/list.js';
+ import { AriaRole } from '../../../../../base/browser/ui/aria/aria.js';
+ import { IListAccessibilityProvider } from '../../../../../base/browser/ui/list/listWidget.js';
+ import { ITreeCompressionDelegate } from '../../../../../base/browser/ui/tree/asyncDataTree.js';
+@@ -25,7 +25,7 @@ import { IMarkdownRendererService } from
+ import { allowedChatMarkdownHtmlTags } from '../widget/chatContentMarkdownRenderer.js';
+ import { IProductService } from '../../../../../platform/product/common/productService.js';
+ import { IDragAndDropData } from '../../../../../base/browser/dnd.js';
+-import { ListViewTargetSector } from '../../../../../base/browser/ui/list/listView.js';
++import { ElementsDragAndDropData, ListViewTargetSector } from '../../../../../base/browser/ui/list/listView.js';
+ import { coalesce } from '../../../../../base/common/arrays.js';
+ import { IInstantiationService } from '../../../../../platform/instantiation/common/instantiation.js';
+ import { fillEditorsDragData } from '../../../../browser/dnd.js';
+@@ -50,6 +50,7 @@ import { basename, extUri } from '../../
+ import { URI } from '../../../../../base/common/uri.js';
+ import { parseRemoteAgentHostHarness, parseRemoteAgentHostSessionTypeAuthority } from '../../../../../platform/agentHost/common/agentHostSessionType.js';
+ import { getRepositoryRootFromWorktree } from '../../../../../platform/agentHost/common/worktreePaths.js';
++import { CloudStudioSessionGroups, getCloudStudioProjectPath, ICloudStudioConversation } from '../../../sessions/browser/cloudStudioSessionGroups.js';
+ import { Button } from '../../../../../base/browser/ui/button/button.js';
+ import { defaultButtonStyles } from '../../../../../platform/theme/browser/defaultStyles.js';
+ import { AgentSessionApprovalModel } from './agentSessionApprovalModel.js';
+@@ -218,7 +219,7 @@ export function getAgentSessionStatusIco
+ 	return { ...Codicon.circleSmallFilled, color: themeColorFromId('agentSessionReadIndicator.foreground') };
+ }
+ 
+-type AgentSessionTreePosition = { isLast: boolean; depth: number; inProject: boolean; continuationOffsets: readonly number[] };
++type AgentSessionTreePosition = { isLast: boolean; depth: number; inProject: boolean; groupDepth: number; continuationOffsets: readonly number[] };
+ 
+ export interface IAgentSessionRendererOptions {
+ 	readonly disableHover?: boolean;
+@@ -375,10 +376,11 @@ export class AgentSessionRenderer extend
+ 		template.badge.textContent = '';
+ 		template.description.textContent = '';
+ 		const hasChatChildren = session.visibleChildrenCount > 0;
+-		const row = template.element.closest('.monaco-list-row');
++		const row = template.element.closest<HTMLElement>('.monaco-list-row');
+ 		const position = this.options.getChatPosition?.(session);
+ 		row?.classList.toggle('has-chat-children', hasChatChildren);
+ 		row?.classList.toggle('agent-session-in-project', position?.inProject === true);
++		row?.style.setProperty('--agent-session-group-depth', String(position?.groupDepth ?? 0));
+ 		template.element.classList.toggle('last-project-session', position?.isLast === true);
+ 
+ 		// Archived
+@@ -876,10 +878,11 @@ export class AgentSessionChatRenderer im
+ 		ChatContextKeys.isArchivedAgentSession.bindTo(template.contextKeyService).set(session.element.isArchived());
+ 		template.titleToolbar.context = session.element;
+ 		template.element.classList.toggle('archived', session.element.isArchived());
+-		const { isLast, depth, inProject, continuationOffsets } = this.getChatPosition(session);
++		const { isLast, depth, inProject, groupDepth, continuationOffsets } = this.getChatPosition(session);
+ 		template.element.classList.toggle('last-chat', isLast);
+ 		const row = template.element.closest<HTMLElement>('.monaco-list-row');
+ 		row?.style.setProperty('--agent-session-chat-depth', String(depth));
++		row?.style.setProperty('--agent-session-group-depth', String(groupDepth));
+ 		row?.classList.toggle('agent-session-in-project', inProject);
+ 		row?.classList.toggle('has-chat-children', session.visibleChildrenCount > 0);
+ 		template.guides.replaceChildren(...continuationOffsets.map(offset => {
+@@ -954,7 +957,7 @@ export interface IAgentSessionSectionRen
+ 	readonly hideSectionCount?: boolean;
+ }
+ 
+-function getProjectStatus(sessions: readonly IAgentSession[]): IAgentSession | undefined {
++function getProjectStatus(sessions: readonly IAgentSession[], includeChildren: boolean): IAgentSession | undefined {
+ 	const remaining = [...sessions];
+ 	let pending: IAgentSession | undefined;
+ 	let failed: IAgentSession | undefined;
+@@ -964,7 +967,7 @@ function getProjectStatus(sessions: read
+ 		if (session.isArchived()) {
+ 			continue;
+ 		}
+-		if (session.children?.length) {
++		if (includeChildren && session.children?.length) {
+ 			remaining.push(...session.children);
+ 		}
+ 		if (session.statusKnown !== false) {
+@@ -1049,10 +1052,14 @@ export class AgentSessionSectionRenderer
+ 		// Label
+ 		const isProject = element.element.section === AgentSessionSection.Project;
+ 		template.container.classList.toggle('agent-session-project-section', isProject);
++		const row = template.container.closest<HTMLElement>('.monaco-list-row');
++		row?.classList.toggle('agent-session-subgroup-row', !!element.element.groupDepth);
++		row?.style.setProperty('--agent-session-group-depth', String(element.element.groupDepth ?? 0));
+ 		template.icon.hidden = element.element.projectKey === undefined;
+ 		template.label.textContent = element.element.label;
+ 
+-		const status = isProject ? getProjectStatus(element.element.sessions) : undefined;
++		const sessions = element.element.subtreeSessions ?? element.element.sessions;
++		const status = isProject ? getProjectStatus(sessions, !element.element.subtreeSessions) : undefined;
+ 		template.statusSlot.hidden = !isProject;
+ 		template.idle.hidden = !!status;
+ 		template.status.hidden = !status;
+@@ -1355,6 +1362,12 @@ export interface IAgentSessionsFilter {
+ 	reset(): void;
+ }
+ 
++export function getCloudStudioAgentSessionProjectPath(session: IAgentSession | undefined): string | undefined {
++	const metadata = session?.metadata;
++	const path = metadata?.projectPath ?? metadata?.repositoryPath ?? metadata?.worktreePath ?? metadata?.workingDirectoryPath;
++	return typeof path === 'string' && path ? getCloudStudioProjectPath(URI.file(path)) : undefined;
++}
++
+ export class AgentSessionsDataSource extends Disposable implements IAsyncDataSource<IAgentSessionsModel, AgentSessionListItem> {
+ 
+ 	private static readonly CAPPED_SESSIONS_LIMIT = 3;
+@@ -1367,6 +1380,8 @@ export class AgentSessionsDataSource ext
+ 
+ 	private readonly expandedRepositoryGroups = new Set<string>();
+ 	private revealedSession: URI | undefined;
++	private organizedChildren = new Map<IAgentSession, readonly IAgentSession[]>();
++	organizedRows: readonly ICloudStudioConversation<IAgentSession>[] = [];
+ 
+ 	/** Temporarily includes an explicitly revealed session without changing saved filters or caps. */
+ 	setRevealedSession(resource: URI | undefined): void {
+@@ -1378,6 +1393,7 @@ export class AgentSessionsDataSource ext
+ 		private readonly sorter: ITreeSorter<IAgentSession>,
+ 		private readonly repositoryGroupLimit?: number,
+ 		private readonly archivesAvailable?: () => boolean,
++		private readonly cloudStudioGroups?: CloudStudioSessionGroups,
+ 	) {
+ 		super();
+ 
+@@ -1413,7 +1429,7 @@ export class AgentSessionsDataSource ext
+ 
+ 		// Sessions	section
+ 		else if (isAgentSessionSection(element)) {
+-			return element.sessions.length > 0 || element.section === AgentSessionSection.Archived && this.hasLoadableArchiveSection;
++			return !!element.subgroups?.length || element.sessions.length > 0 || element.section === AgentSessionSection.Archived && this.hasLoadableArchiveSection;
+ 		}
+ 
+ 		return isAgentSession(element) && this.getSessionChildren(element).length > 0;
+@@ -1445,7 +1461,7 @@ export class AgentSessionsDataSource ext
+ 
+ 			// Group sessions into sections if enabled
+ 			if (this.filter?.groupResults?.()) {
+-				const sections = this.groupSessionsIntoSections(filteredSessions);
++				const sections = this.groupSessionsIntoSections(filteredSessions, sessions);
+ 				if (this.hasLoadableArchiveSection) {
+ 					const existing = sections.find((section): section is IAgentSessionSection => isAgentSessionSection(section) && section.section === AgentSessionSection.Archived);
+ 					const section: IAgentSessionSection = {
+@@ -1480,7 +1496,7 @@ export class AgentSessionsDataSource ext
+ 					return [...element.sessions, { showLess: true as const, sectionLabel: element.label }];
+ 				}
+ 			}
+-			return element.sessions;
++			return element.subgroups ? [...element.subgroups, ...element.sessions] : element.sessions;
+ 		}
+ 
+ 		if (isAgentSession(element)) {
+@@ -1491,10 +1507,14 @@ export class AgentSessionsDataSource ext
+ 	}
+ 
+ 	private getSessionChildren(session: IAgentSession): readonly IAgentSession[] {
++		return this.organizedChildren.get(session) ?? this.getSourceChildren(session);
++	}
++
++	private getSourceChildren(session: IAgentSession): readonly IAgentSession[] {
+ 		return session.children?.filter(child => !child.isArchived() || !this.filter?.getExcludes().archived || session.isArchived()) ?? [];
+ 	}
+ 
+-	private groupSessionsIntoSections(sessions: IAgentSession[]): AgentSessionListItem[] {
++	private groupSessionsIntoSections(sessions: IAgentSession[], inventory: readonly IAgentSession[]): AgentSessionListItem[] {
+ 		const isCapped = this.filter?.groupResults?.() === AgentSessionsGrouping.Capped;
+ 
+ 		const sorter = this.sorter;
+@@ -1509,7 +1529,7 @@ export class AgentSessionsDataSource ext
+ 
+ 			return this.groupSessionsCapped(sortedSessions);
+ 		} else if (this.filter?.groupResults?.() === AgentSessionsGrouping.Project) {
+-			return this.groupSessionsByProject(sortedSessions);
++			return this.groupSessionsByProject(sortedSessions, inventory);
+ 		} else if (this.filter?.groupResults?.() === AgentSessionsGrouping.Repository) {
+ 			return this.groupSessionsByRepository(sortedSessions);
+ 		} else {
+@@ -1565,7 +1585,66 @@ export class AgentSessionsDataSource ext
+ 		return result;
+ 	}
+ 
+-	private groupSessionsByProject(sortedSessions: IAgentSession[]): IAgentSessionSection[] {
++	private groupSessionsByProject(sortedSessions: IAgentSession[], inventory: readonly IAgentSession[]): IAgentSessionSection[] {
++		const sharedSections: IAgentSessionSection[] = [];
++		const groups = this.cloudStudioGroups;
++		if (groups) {
++			const collect = (sessions: readonly IAgentSession[], visible: boolean): ICloudStudioConversation<IAgentSession>[] => {
++				const rows: ICloudStudioConversation<IAgentSession>[] = [];
++				const add = (session: IAgentSession, projectPath: string, sourceParent?: string) => {
++					const id = groups.conversationId(session.resource);
++					if (id) {
++						rows.push({ id, sourceParent, projectPath, label: session.label, value: session });
++						for (const child of visible ? this.getSourceChildren(session) : session.children ?? []) {
++							add(child, projectPath, id);
++						}
++					}
++				};
++				for (const session of sessions) {
++					const projectPath = getCloudStudioAgentSessionProjectPath(session);
++					if (projectPath && !session.isArchived()) {
++						add(session, projectPath);
++					}
++				}
++				return rows;
++			};
++			this.organizedRows = collect(inventory, false);
++			groups.ensureDefaults(this.organizedRows);
++			const rows = collect(sortedSessions, true);
++			const { placements, roots, children } = groups.project(rows, this.organizedRows);
++			this.organizedChildren = new Map(rows.filter(row => placements.has(row.id)).map(row =>
++				[row.value, children.get(row.id)?.map(child => child.value) ?? []]));
++			sortedSessions = sortedSessions.filter(session => !this.organizedChildren.has(session));
++			const sessionsByGroup = new Map<string, IAgentSession[]>();
++			for (const row of rows) {
++				const placement = placements.get(row.id);
++				if (placement) {
++					const sessions = sessionsByGroup.get(placement.groupId);
++					if (sessions) {
++						sessions.push(row.value);
++					} else {
++						sessionsByGroup.set(placement.groupId, [row.value]);
++					}
++				}
++			}
++			const build = (parentId: string | undefined, depth: number): IAgentSessionSection[] => groups.groups
++				.filter(group => group.parentId === parentId)
++				.sort((a, b) => a.name.localeCompare(b.name))
++				.map(group => {
++					const subgroups = build(group.id, depth + 1);
++					return {
++						section: AgentSessionSection.Project,
++						projectKey: group.id,
++						cloudStudioGroup: group,
++						groupDepth: depth,
++						label: group.name,
++						sessions: roots.get(group.id)?.map(row => row.value) ?? [],
++						subgroups,
++						subtreeSessions: [...(sessionsByGroup.get(group.id) ?? []), ...subgroups.flatMap(subgroup => subgroup.subtreeSessions ?? [])],
++					};
++				});
++			sharedSections.push(...build(undefined, 0));
++		}
+ 		const projects = new Map<string, { root: URI; label: string; sessions: IAgentSession[] }>();
+ 		const unassigned: IAgentSession[] = [];
+ 		const archived: IAgentSession[] = [];
+@@ -1603,12 +1682,12 @@ export class AgentSessionsDataSource ext
+ 		for (const { label } of projects.values()) {
+ 			labelCounts.set(label, (labelCounts.get(label) ?? 0) + 1);
+ 		}
+-		const result: IAgentSessionSection[] = [...projects].map(([projectKey, { root, label, sessions }]) => ({
++		const result: IAgentSessionSection[] = [...sharedSections, ...[...projects].map(([projectKey, { root, label, sessions }]) => ({
+ 			section: AgentSessionSection.Project,
+ 			projectKey,
+ 			label: labelCounts.get(label) === 1 ? label : `${label} (${root.path})`,
+ 			sessions,
+-		}));
++		}))];
+ 		result.sort((a, b) => compareIgnoreCase(a.label, b.label));
+ 		if (unassigned.length > 0) {
+ 			result.push({ section: AgentSessionSection.Project, label: AgentSessionSectionLabels[AgentSessionSection.Project], sessions: unassigned });
+@@ -2056,6 +2135,8 @@ export class AgentSessionsKeyboardNaviga
+ export class AgentSessionsDragAndDrop extends Disposable implements ITreeDragAndDrop<AgentSessionListItem> {
+ 
+ 	constructor(
++		private readonly groups: CloudStudioSessionGroups | undefined,
++		private readonly organizedRows: () => readonly ICloudStudioConversation<IAgentSession>[],
+ 		@IInstantiationService private readonly instantiationService: IInstantiationService
+ 	) {
+ 		super();
+@@ -2085,8 +2166,31 @@ export class AgentSessionsDragAndDrop ex
+ 	}
+ 
+ 	onDragOver(data: IDragAndDropData, targetElement: AgentSessionListItem | undefined, targetIndex: number | undefined, targetSector: ListViewTargetSector | undefined, originalEvent: DragEvent): boolean | ITreeDragOverReaction {
+-		return false;
++		return this.groupDrop(data, targetElement)
++			? { accept: true, effect: { type: ListDragOverEffectType.Move, position: ListDragOverEffectPosition.Over } }
++			: false;
+ 	}
+ 
+-	drop(data: IDragAndDropData, targetElement: AgentSessionListItem | undefined, targetIndex: number | undefined, targetSector: ListViewTargetSector | undefined, originalEvent: DragEvent): void { }
++	drop(data: IDragAndDropData, targetElement: AgentSessionListItem | undefined, targetIndex: number | undefined, targetSector: ListViewTargetSector | undefined, originalEvent: DragEvent): void {
++		const target = this.groupDrop(data, targetElement);
++		if (target && this.groups) {
++			this.groups.run(this.groups.requestMove(this.organizedRows, target.id, target.groupId, { x: originalEvent.clientX, y: originalEvent.clientY }));
++		}
++	}
++
++	private groupDrop(data: IDragAndDropData, target: AgentSessionListItem | undefined): { id: string; groupId: string } | undefined {
++		const group = target && isAgentSessionSection(target) ? target.cloudStudioGroup : undefined;
++		if (!this.groups || !group || !(data instanceof ElementsDragAndDropData)) {
++			return undefined;
++		}
++		const elements: unknown[] = data.getData();
++		const source = elements[0];
++		if (elements.length === 1 && isAgentSession(source)) {
++			const id = this.groups.conversationId(source.resource);
++			if (id && this.groups.canMove(this.organizedRows(), id, group.id)) {
++				return { id, groupId: group.id };
++			}
++		}
++		return undefined;
++	}
+ }
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/media/agentsessionsviewer.css
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/media/agentsessionsviewer.css
+@@ -82,12 +82,24 @@
+ 	}
+ 
+ 	.monaco-list-row.agent-session-in-project {
+-		--agent-session-project-offset: var(--agent-session-chat-indent);
++		--agent-session-project-offset: calc((var(--agent-session-group-depth, 0) + 1) * var(--agent-session-chat-indent));
+ 
+ 		.monaco-tl-contents {
+ 			padding-left: var(--agent-session-project-offset);
+ 		}
+ 
++		.monaco-list-row.agent-session-subgroup-row {
++			--agent-session-group-offset: calc(var(--agent-session-group-depth, 0) * var(--agent-session-chat-indent));
++
++			.monaco-tl-contents {
++				padding-left: var(--agent-session-group-offset);
++			}
++
++			.agent-session-project-twistie {
++				margin-left: var(--agent-session-group-offset);
++			}
++		}
++
+ 		.agent-session-chat-twistie {
+ 			margin-left: var(--agent-session-project-offset);
+ 		}
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/chatViewPane.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/chatViewPane.ts
+@@ -12,6 +12,7 @@ import { IDropdownMenuActionViewItemOpti
+ import { Orientation, Sash } from '../../../../../../base/browser/ui/sash/sash.js';
+ import { DomScrollableElement } from '../../../../../../base/browser/ui/scrollbar/scrollableElement.js';
+ import { IAction } from '../../../../../../base/common/actions.js';
++import { Codicon } from '../../../../../../base/common/codicons.js';
+ import { cancelOnDispose, CancellationToken, CancellationTokenSource } from '../../../../../../base/common/cancellation.js';
+ import { isCancellationError, onUnexpectedError } from '../../../../../../base/common/errors.js';
+ import { Emitter, Event } from '../../../../../../base/common/event.js';
+@@ -92,11 +93,13 @@ import { IChatViewSessionsListControl }
+ import { IProgressService } from '../../../../../../platform/progress/common/progress.js';
+ import { CHAT_WIDGET_VIEW_STATE_CACHE_LIMIT, ChatViewId, IChatSessionActiveFile, IChatWidgetService, IChatWidgetViewModelChangeEvent, IChatWidgetViewState, setModelPreservingInputTypedWhileLoading } from '../../chat.js';
+ import { IChatViewHostNewChatOptions, IChatViewHostService, IChatViewHostShownSession, IChatViewNewChatTarget } from '../../chatViewHost.js';
++import { getCloudStudioProjectPath, ICloudStudioSessionGroup, ICloudStudioSessionGroups, supportsCloudStudioSessionGroups } from '../../../../sessions/browser/cloudStudioSessionGroups.js';
++import { IWorkspaceTrustRequestService } from '../../../../../../platform/workspace/common/workspaceTrust.js';
+ import { IActivityService, ProgressBadge } from '../../../../../services/activity/common/activity.js';
+ import { DeferredPromise, disposableTimeout, raceCancellation, RunOnceScheduler, SequencerByKey } from '../../../../../../base/common/async.js';
+ import { AgentSessionsFilter, AgentSessionsGrouping } from '../../agentSessions/agentSessionsFilter.js';
+ import { AgentSessionsWorktreeOpener } from '../../agentSessions/agentSessionsWorktreeOpener.js';
+-import { AgentSessionsListDelegate } from '../../agentSessions/agentSessionsViewer.js';
++import { AgentSessionsListDelegate, getCloudStudioAgentSessionProjectPath } from '../../agentSessions/agentSessionsViewer.js';
+ import { IAgentSessionsService } from '../../agentSessions/agentSessionsService.js';
+ import { IAgentHostEnablementService } from '../../../../../../platform/agentHost/common/agentHostEnablementService.js';
+ import { requiresCopilotAgentHost, IManagedSettingsService } from '../../../../../../platform/policy/common/copilotManagedSettings.js';
+@@ -994,6 +997,10 @@ export class ChatViewPane extends ViewPa
+ 		// Sessions Filter, which opens a session of the worktree folder the user picks
+ 		const worktreeOpener = this._register(this.instantiationService.createInstance(AgentSessionsWorktreeOpener));
+ 		const groupByProject = isWeb && !!this.workbenchEnvironmentService.remoteAuthority && !this.workbenchEnvironmentService.isSessionsWindow;
++		const groupService = groupByProject && supportsCloudStudioSessionGroups(this.storageService)
++			? this.instantiationService.invokeFunction(accessor => accessor.get(ICloudStudioSessionGroups))
++			: undefined;
++		const groups = groupService?.enabled ? groupService : undefined;
+ 		const sessionsFilter = this._register(this.instantiationService.createInstance(AgentSessionsFilter, {
+ 			filterMenuId: MenuId.AgentSessionsViewerFilterSubMenu,
+ 			onDidPickWorktree: worktree => worktreeOpener.open(worktree).catch(onUnexpectedError),
+@@ -1010,6 +1017,48 @@ export class ChatViewPane extends ViewPa
+ 		newSessionButton.label = localize('newSession', "New Session");
+ 		const createNewChat = () => this.commandService.executeCommand(ACTION_ID_NEW_CHAT, this.getActionsContext());
+ 		this._register(newSessionButton.onDidClick(createNewChat));
++		const openGroupSession = async (group: ICloudStudioSessionGroup) => {
++			if (!groups) {
++				return;
++			}
++			const folder = groups.folderUri(group.projectPath);
++			const outsideWorkspace = !this.workspaceContextService.getWorkspaceFolder(folder);
++			if (outsideWorkspace) {
++				const trust = this.instantiationService.invokeFunction(accessor => accessor.get(IWorkspaceTrustRequestService));
++				if (!await trust.requestResourcesTrust({ uri: folder, message: localize('cloudStudio.trustProject', "An agent session will be able to read files, run commands, and make changes in this folder.") })) {
++					return;
++				}
++			}
++			const previous = this._widget?.viewModel?.sessionResource;
++			await createNewChat();
++			const draft = this._widget?.viewModel?.sessionResource;
++			if (draft && !isEqual(draft, previous) && isUntitledChatSession(draft)) {
++				this.newSessionFolderService.setFolder(draft, folder, { updateDefault: false, outsideWorkspace });
++				groups.setDraft(draft, group.id);
++			}
++		};
++		if (groups) {
++			newSessionButtonContainer.classList.add('cloud-studio-session-group-buttons');
++			const label = localize('cloudStudio.newGroup', "New Group");
++			const newGroupButton = this._register(new Button(newSessionButtonContainer, { ...defaultButtonStyles, secondary: true, title: label }));
++			newGroupButton.element.setAttribute('aria-label', label);
++			newGroupButton.icon = Codicon.newFolder;
++			this._register(newGroupButton.onDidClick(() => {
++				const folder = this.instantiationService.invokeFunction(accessor => getNewSessionContextFolder(accessor))
++					?? this.newSessionFolderService.getDefaultFolder()
++					?? this.workspaceContextService.getWorkspace().folders[0]?.uri;
++				groups.run(groups.createGroup(getCloudStudioProjectPath(folder)));
++			}));
++			this._register(this.chatSessionsService.onDidCommitSession(({ original, committed }) => {
++				const session = this.agentSessionsService.model.getSession(committed);
++				groups.commitDraft(original, committed, getCloudStudioAgentSessionProjectPath(session));
++			}));
++			this._register(this.chatService.onDidDisposeSession(({ sessionResources }) => {
++				for (const resource of sessionResources) {
++					groups.discardDraft(resource);
++				}
++			}));
++		}
+ 
+ 		// Sessions Control: the list a provider gives, such as the shared sessions list of editor windows, or else its own. As
+ 		// the provider changes, such as a feature that provides it turning on or off, the Chat view shows the other one
+@@ -1034,6 +1083,8 @@ export class ChatViewPane extends ViewPa
+ 				filter: sessionsFilter,
+ 				overrideStyles: this.getLocationBasedColors().listOverrideStyles,
+ 				createNewChat,
++				cloudStudioGroups: groups,
++				openGroupSession,
+ 				getHoverPosition: () => this.getSessionHoverPosition(),
+ 				trackActiveEditorSession: () => {
+ 					return !this._widget || this._widget.isEmpty(); // only track and reveal if chat widget is empty
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/media/chatViewPane.css
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/media/chatViewPane.css
+@@ -169,6 +169,15 @@
+ 
+ 	.agent-sessions-new-button-container {
+ 		padding: 8px;
++
++		&.cloud-studio-session-group-buttons {
++			display: flex;
++			gap: 4px;
++
++			> :last-child {
++				width: auto;
++			}
++		}
+ 	}
+ }
+ 
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/sessions/browser/cloudStudioSessionGroups.ts
+@@ -0,0 +1,517 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import { IAction, toAction } from '../../../../base/common/actions.js';
++import { Sequencer } from '../../../../base/common/async.js';
++import { Emitter } from '../../../../base/common/event.js';
++import { Disposable } from '../../../../base/common/lifecycle.js';
++import { Schemas } from '../../../../base/common/network.js';
++import { isWeb } from '../../../../base/common/platform.js';
++import { basename, extUri, normalizePath } from '../../../../base/common/resources.js';
++import { isObject } from '../../../../base/common/types.js';
++import { URI } from '../../../../base/common/uri.js';
++import { generateUuid } from '../../../../base/common/uuid.js';
++import { localize } from '../../../../nls.js';
++import { AMBIENT_AGENT_HOST_AUTHORITY, IAgentHostConnectionsService } from '../../../../platform/agentHost/common/agentHostConnectionsService.js';
++import { getRepositoryRootFromWorktree } from '../../../../platform/agentHost/common/worktreePaths.js';
++import { IContextKeyService, RawContextKey } from '../../../../platform/contextkey/common/contextkey.js';
++import { IContextMenuService } from '../../../../platform/contextview/browser/contextView.js';
++import { IFileDialogService } from '../../../../platform/dialogs/common/dialogs.js';
++import { InstantiationType, registerSingleton } from '../../../../platform/instantiation/common/extensions.js';
++import { createDecorator } from '../../../../platform/instantiation/common/instantiation.js';
++import { INotificationService } from '../../../../platform/notification/common/notification.js';
++import { IQuickInputService } from '../../../../platform/quickinput/common/quickInput.js';
++import { IStorageService, StorageScope } from '../../../../platform/storage/common/storage.js';
++import { IWorkbenchEnvironmentService } from '../../../services/environment/common/environmentService.js';
++import { RemoteWorkbenchStorageService } from '../../../services/storage/common/remoteStorageService.js';
++import type { ISessionGroup } from './sessionGroupsService.js';
++
++const GROUPS_KEY = 'cloudStudio.sessionGroups.v1';
++export const CloudStudioSessionGroupsEnabled = new RawContextKey<boolean>('cloudStudio.sessionGroupsEnabled', false);
++export const NEW_CLOUD_STUDIO_GROUP_COMMAND_ID = 'cloudStudio.newSessionGroup';
++
++export function supportsCloudStudioSessionGroups(storage: IStorageService): boolean {
++	return isWeb && storage instanceof RemoteWorkbenchStorageService;
++}
++
++export interface ICloudStudioSessionGroup extends ISessionGroup {
++	readonly projectPath: string;
++}
++
++export interface ICloudStudioConversation<T> {
++	readonly id: string;
++	readonly sourceParent?: string;
++	readonly projectPath: string;
++	readonly label: string;
++	readonly value: T;
++}
++
++interface IConversationPlacement {
++	readonly groupId: string;
++	readonly parentId: string | null;
++}
++
++export interface ICloudStudioGroupLayout<T> {
++	readonly placements: ReadonlyMap<string, IConversationPlacement>;
++	readonly roots: ReadonlyMap<string, readonly ICloudStudioConversation<T>[]>;
++	readonly children: ReadonlyMap<string, readonly ICloudStudioConversation<T>[]>;
++}
++
++interface IGroupsState {
++	readonly groups: readonly ICloudStudioSessionGroup[];
++	readonly placements: ReadonlyMap<string, IConversationPlacement>;
++}
++
++type GroupAnchor = ReturnType<Parameters<IContextMenuService['showContextMenu']>[0]['getAnchor']>;
++
++const emptyState: IGroupsState = { groups: [], placements: new Map() };
++
++function isRecord(value: unknown): value is Record<string, unknown> {
++	return isObject(value);
++}
++
++function isStoredGroup(value: unknown): value is ICloudStudioSessionGroup {
++	return isRecord(value) && typeof value.id === 'string' && typeof value.name === 'string'
++		&& typeof value.createdAt === 'number' && typeof value.projectPath === 'string'
++		&& (value.parentId === undefined || typeof value.parentId === 'string');
++}
++
++function isStoredPlacement(value: unknown): value is IConversationPlacement {
++	return isRecord(value) && typeof value.groupId === 'string' && (value.parentId === null || typeof value.parentId === 'string');
++}
++
++function readState(raw: string | undefined): IGroupsState {
++	if (raw === undefined) {
++		return emptyState;
++	}
++	const value: unknown = JSON.parse(raw);
++	if (!isRecord(value) || !Array.isArray(value.groups) || !value.groups.every(isStoredGroup) || !isRecord(value.placements)) {
++		throw new Error(localize('cloudStudio.invalidGroups', "The saved session groups could not be read."));
++	}
++	const placements = new Map<string, IConversationPlacement>();
++	for (const [id, placement] of Object.entries(value.placements)) {
++		if (!isStoredPlacement(placement)) {
++			throw new Error(localize('cloudStudio.invalidPlacements', "The saved session positions could not be read."));
++		}
++		placements.set(id, placement);
++	}
++	return { groups: value.groups, placements };
++}
++
++export function getCloudStudioProjectPath(folder: URI | undefined): string | undefined {
++	if (!folder || (folder.scheme !== Schemas.file && folder.scheme !== Schemas.vscodeRemote)) {
++		return undefined;
++	}
++	const localFolder = normalizePath(URI.file(folder.path));
++	return extUri.removeTrailingPathSeparator(getRepositoryRootFromWorktree(localFolder) ?? localFolder).path;
++}
++
++function projectName(path: string): string {
++	return basename(URI.file(path)) || path;
++}
++
++function sameName(a: string, b: string): boolean {
++	return a.toLowerCase() === b.toLowerCase();
++}
++
++function groupWithName(groups: readonly ICloudStudioSessionGroup[], name: string, parentId?: string): ICloudStudioSessionGroup | undefined {
++	return groups.find(group => group.parentId === parentId && sameName(group.name, name));
++}
++
++function appendDefaultGroup(groups: ICloudStudioSessionGroup[], projectPath: string): string {
++	const name = projectName(projectPath);
++	const qualifiedName = `${name} (${projectPath})`;
++	let candidate = name;
++	for (let suffix = 1; ; suffix += 1) {
++		const existing = groupWithName(groups, candidate);
++		if (!existing) {
++			const id = generateUuid();
++			groups.push({ id, name: candidate, projectPath, createdAt: Date.now() });
++			return id;
++		}
++		if (existing.projectPath === projectPath) {
++			return existing.id;
++		}
++		candidate = suffix === 1 ? qualifiedName : `${qualifiedName} ${suffix}`;
++	}
++}
++
++function getPlacements<T>(rows: readonly ICloudStudioConversation<T>[], state: IGroupsState): Map<string, IConversationPlacement> {
++	const byId = new Map(rows.map(row => [row.id, row]));
++	const groups = new Set(state.groups.map(group => group.id));
++	const resolved = new Map<string, IConversationPlacement>();
++	const visiting = new Set<string>();
++	const resolve = (id: string): IConversationPlacement | undefined => {
++		const previous = resolved.get(id);
++		const row = byId.get(id);
++		if (previous || !row || visiting.has(id)) {
++			return previous;
++		}
++		visiting.add(id);
++		const saved = state.placements.get(id);
++		const parentId = saved ? saved.parentId : row.sourceParent;
++		const parent = parentId ? resolve(parentId) : undefined;
++		visiting.delete(id);
++		const placement = parent && parentId
++			? { groupId: parent.groupId, parentId }
++			: saved && groups.has(saved.groupId) ? { groupId: saved.groupId, parentId: null } : undefined;
++		if (placement) {
++			resolved.set(id, placement);
++		}
++		return placement;
++	};
++	for (const { id } of rows) {
++		resolve(id);
++	}
++	return resolved;
++}
++
++export const ICloudStudioSessionGroups = createDecorator<CloudStudioSessionGroups>('cloudStudioSessionGroups');
++
++export class CloudStudioSessionGroups extends Disposable {
++	declare readonly _serviceBrand: undefined;
++
++	private readonly onDidChangeEmitter = this._register(new Emitter<void>());
++	readonly onDidChange = this.onDidChangeEmitter.event;
++	private readonly writes = new Sequencer();
++	private readonly drafts = new Map<string, string>();
++	private readonly committing = new Set<string>();
++	private state = emptyState;
++	private raw: string | undefined;
++	readonly enabled: boolean;
++
++	constructor(
++		@IStorageService private readonly storage: IStorageService,
++		@IAgentHostConnectionsService private readonly connections: IAgentHostConnectionsService,
++		@IWorkbenchEnvironmentService private readonly environment: IWorkbenchEnvironmentService,
++		@IContextKeyService contextKeys: IContextKeyService,
++		@INotificationService private readonly notifications: INotificationService,
++		@IQuickInputService private readonly input: IQuickInputService,
++		@IFileDialogService private readonly dialogs: IFileDialogService,
++		@IContextMenuService private readonly contextMenu: IContextMenuService,
++	) {
++		super();
++		this.enabled = !!environment.remoteAuthority && supportsCloudStudioSessionGroups(storage);
++		CloudStudioSessionGroupsEnabled.bindTo(contextKeys).set(this.enabled);
++		if (this.enabled) {
++			this.read(this.storage.get(GROUPS_KEY, StorageScope.APPLICATION_SHARED));
++			this._register(this.storage.onDidChangeValue(StorageScope.APPLICATION_SHARED, GROUPS_KEY, this._store)(() => {
++				this.run(this.writes.queue(async () => this.read(await this.storage.readApplicationSharedValue(GROUPS_KEY))));
++			}));
++		}
++	}
++
++	get groups(): readonly ICloudStudioSessionGroup[] { return this.state.groups; }
++
++	getGroup(id: string): ICloudStudioSessionGroup | undefined {
++		return this.state.groups.find(group => group.id === id);
++	}
++
++	conversationId(resource: URI): string | undefined {
++		const identity = this.connections.resolveSessionResourceIdentity(resource.with({ fragment: '' }));
++		return identity?.connectionAuthority === AMBIENT_AGENT_HOST_AUTHORITY
++			? identity.backendSession.with({ fragment: resource.fragment }).toString()
++			: undefined;
++	}
++
++	folderUri(projectPath: string): URI {
++		return URI.from({ scheme: Schemas.vscodeRemote, authority: this.environment.remoteAuthority, path: projectPath });
++	}
++
++	project<T>(rows: readonly ICloudStudioConversation<T>[], inventory: readonly ICloudStudioConversation<unknown>[] = rows): ICloudStudioGroupLayout<T> {
++		const savedPlacements = getPlacements(inventory, this.state);
++		const visibleIds = new Set(rows.map(row => row.id));
++		const placements = new Map<string, IConversationPlacement>();
++		const roots = new Map<string, ICloudStudioConversation<T>[]>();
++		const children = new Map<string, ICloudStudioConversation<T>[]>();
++		for (const row of rows) {
++			const placement = savedPlacements.get(row.id);
++			if (placement) {
++				// 当前筛选隐藏父节点时, 仍在原分组显示这条会话.
++				let parentId = placement.parentId;
++				while (parentId && !visibleIds.has(parentId)) {
++					parentId = savedPlacements.get(parentId)?.parentId ?? null;
++				}
++				placements.set(row.id, { groupId: placement.groupId, parentId });
++				const items = parentId ? children : roots;
++				const key = parentId ?? placement.groupId;
++				const siblings = items.get(key);
++				if (siblings) {
++					siblings.push(row);
++				} else {
++					items.set(key, [row]);
++				}
++			}
++		}
++		return { placements, roots, children };
++	}
++
++	ensureDefaults(rows: readonly ICloudStudioConversation<unknown>[]): void {
++		const awaiting = this.pendingGroupAssignments();
++		const missing = rows.filter(row => row.sourceParent === undefined && !this.state.placements.has(row.id) && !awaiting.has(row.id));
++		if (!missing.length) {
++			return;
++		}
++		this.run(this.update(state => {
++			const groups = [...state.groups];
++			const placements = new Map(state.placements);
++			const awaiting = this.pendingGroupAssignments();
++			for (const row of missing) {
++				if (!placements.has(row.id) && !awaiting.has(row.id)) {
++					placements.set(row.id, { groupId: appendDefaultGroup(groups, row.projectPath), parentId: null });
++				}
++			}
++			return placements.size === state.placements.size ? state : { groups, placements };
++		}));
++	}
++
++	setDraft(resource: URI, groupId: string): void {
++		this.drafts.set(resource.toString(), groupId);
++	}
++
++	replaceDraft(from: URI, to: URI): void {
++		const id = this.drafts.get(from.toString());
++		if (id) {
++			this.discardDraft(from);
++			this.setDraft(to, id);
++		}
++	}
++
++	discardDraft(resource: URI): void {
++		this.drafts.delete(resource.toString());
++	}
++
++	commitDraft(from: URI, to: URI, projectPath: string | undefined): void {
++		const groupId = this.drafts.get(from.toString());
++		this.discardDraft(from);
++		const id = this.conversationId(to);
++		if (!id || (!groupId && !projectPath)) {
++			return;
++		}
++		this.committing.add(id);
++		this.run(this.update(state => {
++			if (!groupId && state.placements.has(id)) {
++				return state;
++			}
++			const groups = [...state.groups];
++			const target = groupId ?? (projectPath && appendDefaultGroup(groups, projectPath));
++			if (!target) {
++				return state;
++			}
++			const placements = new Map(state.placements);
++			placements.set(id, { groupId: target, parentId: null });
++			return { groups, placements };
++		}).finally(() => this.committing.delete(id)));
++	}
++
++	private pendingGroupAssignments(): Set<string> {
++		const ids = new Set(this.committing);
++		for (const resource of this.drafts.keys()) {
++			const id = this.conversationId(URI.parse(resource));
++			if (id) {
++				ids.add(id);
++			}
++		}
++		return ids;
++	}
++
++	async createGroup(projectPath: string | undefined, parent?: ICloudStudioSessionGroup): Promise<void> {
++		if (parent) {
++			projectPath = parent.projectPath;
++		} else if (!projectPath) {
++			const choice = await this.dialogs.showOpenDialog({
++				title: localize('cloudStudio.selectProject', "Select Project Folder"),
++				availableFileSystems: [Schemas.vscodeRemote],
++				canSelectFolders: true, canSelectFiles: false,
++			});
++			if (!choice?.length) {
++				return;
++			}
++			projectPath = getCloudStudioProjectPath(choice[0]);
++		}
++		if (!projectPath) {
++			throw new Error(localize('cloudStudio.invalidProject', "Select a project folder on the connected server."));
++		}
++		const path = projectPath;
++		const name = await this.readName(parent?.id);
++		if (name !== undefined) {
++			await this.update(state => {
++				this.checkName(state, name, parent?.id);
++				return { ...state, groups: [...state.groups, { id: generateUuid(), name, projectPath: path, parentId: parent?.id, createdAt: Date.now() }] };
++			});
++		}
++	}
++
++	groupActions(group: ICloudStudioSessionGroup, open: () => void | Promise<void>): IAction[] {
++		return [
++			toAction({ id: 'cloudStudio.newSessionInGroup', label: localize('cloudStudio.newSessionInGroup', "New Session Here"), run: open }),
++			toAction({ id: 'cloudStudio.renameGroup', label: localize('cloudStudio.renameGroup', "Rename Group"), run: async () => {
++				const name = await this.readName(group.parentId, group);
++				if (name !== undefined && name !== group.name) {
++					await this.update(state => {
++						this.checkName(state, name, group.parentId, group.id);
++						return { ...state, groups: state.groups.map(item => item.id === group.id ? { ...item, name } : item) };
++					});
++				}
++			} }),
++			toAction({ id: 'cloudStudio.newSubgroup', label: localize('cloudStudio.newSubgroup', "New Subgroup"), run: () => this.createGroup(group.projectPath, group) }),
++		];
++	}
++
++	canMove(rows: readonly ICloudStudioConversation<unknown>[], id: string, groupId: string): boolean {
++		const placement = getPlacements(rows, this.state).get(id);
++		return !!placement && !!this.getGroup(groupId) && (placement.parentId !== null || placement.groupId !== groupId);
++	}
++
++	moveAction(rows: () => readonly ICloudStudioConversation<unknown>[], id: string): IAction | undefined {
++		const current = getPlacements(rows(), this.state).get(id);
++		if (!current || !this.groups.some(group => current.parentId !== null || group.id !== current.groupId)) {
++			return undefined;
++		}
++		return toAction({
++			id: 'cloudStudio.moveToGroup',
++			label: localize('cloudStudio.moveToGroup', "Move to Group…"),
++			run: async () => {
++				const placements = getPlacements(rows(), this.state);
++				const current = placements.get(id);
++				if (!current) {
++					return;
++				}
++				const candidates = this.groups.filter(group => current.parentId !== null || group.id !== current.groupId);
++				const target = await this.input.pick(candidates.map(group => ({ group, label: this.groupPath(group), description: group.projectPath })), {
++					placeHolder: localize('cloudStudio.moveTarget', "Select a destination group"),
++				});
++				if (target) {
++					await this.requestMove(rows, id, target.group.id);
++				}
++			},
++		});
++	}
++
++	async requestMove(rows: () => readonly ICloudStudioConversation<unknown>[], id: string, groupId: string, anchor?: GroupAnchor): Promise<void> {
++		const inventory = rows();
++		const layout = this.project(inventory);
++		const from = layout.placements.get(id);
++		if (!from || !this.getGroup(groupId) || (from.parentId === null && from.groupId === groupId)) {
++			return;
++		}
++		const hadChildren = !!layout.children.get(id)?.length;
++		const move = (withChildren: boolean) => this.update(state => {
++			const current = getPlacements(rows(), state);
++			const source = current.get(id);
++			if (!source || !state.groups.some(group => group.id === groupId)) {
++				throw new Error(localize('cloudStudio.moveUnavailable', "The session or destination group is no longer available."));
++			}
++			if (source.parentId !== from.parentId || source.groupId !== from.groupId
++				|| !hadChildren && [...current.values()].some(placement => placement.parentId === id)) {
++				throw new Error(localize('cloudStudio.moveChanged', "The session position changed. Start the move again."));
++			}
++			const placements = new Map(state.placements);
++			placements.set(id, { groupId, parentId: null });
++			if (!withChildren) {
++				for (const [child, placement] of current) {
++					if (placement.parentId === id) {
++						placements.set(child, source);
++					}
++				}
++			}
++			return { ...state, placements };
++		});
++		if (!hadChildren) {
++			await move(true);
++			return;
++		}
++		const parent = inventory.find(row => row.id === from.parentId);
++		const branch = localize('cloudStudio.moveBranch', "Move Entire Branch");
++		const only = localize('cloudStudio.moveOne', "Move Only This Session");
++		const consequence = parent
++			? localize('cloudStudio.moveChildrenToParent', "Direct children move up under {0}.", parent.label)
++			: localize('cloudStudio.moveChildrenToGroup', "Direct children move up to the original group.");
++		if (anchor) {
++			this.contextMenu.showContextMenu({
++				getAnchor: () => anchor,
++				getActions: () => [
++					toAction({ id: 'cloudStudio.moveBranch', label: branch, run: () => move(true) }),
++					toAction({ id: 'cloudStudio.moveOne', label: `${only} (${consequence})`, run: () => move(false) }),
++				],
++			});
++		} else {
++			const choice = await this.input.pick([{ label: branch, withChildren: true }, { label: only, detail: consequence, withChildren: false }], {
++				placeHolder: localize('cloudStudio.moveScope', "Choose what to move"),
++			});
++			if (choice) {
++				await move(choice.withChildren);
++			}
++		}
++	}
++
++	run(work: Promise<void>): void {
++		void work.catch(error => this.notifications.error(error));
++	}
++
++	private groupPath(group: ICloudStudioSessionGroup): string {
++		const parent = group.parentId ? this.getGroup(group.parentId) : undefined;
++		return parent ? `${this.groupPath(parent)} › ${group.name}` : group.name;
++	}
++
++	private async readName(parentId: string | undefined, group?: ICloudStudioSessionGroup): Promise<string | undefined> {
++		return (await this.input.input({
++			title: group ? localize('cloudStudio.renameGroup', "Rename Group") : localize('cloudStudio.newGroup', "New Group"),
++			value: group?.name,
++			validateInput: async value => this.nameError(this.state, value.trim(), parentId, group?.id),
++		}))?.trim();
++	}
++
++	private nameError(state: IGroupsState, name: string, parentId?: string, id?: string): string | undefined {
++		if (!name) {
++			return localize('cloudStudio.emptyGroupName', "Enter a group name.");
++		}
++		const existing = groupWithName(state.groups, name, parentId);
++		return existing && existing.id !== id ? localize('cloudStudio.duplicateGroupName', "There is already a group with this name here.") : undefined;
++	}
++
++	private checkName(state: IGroupsState, name: string, parentId?: string, id?: string): void {
++		const error = this.nameError(state, name, parentId, id);
++		if (error) {
++			throw new Error(error);
++		}
++	}
++
++	private read(raw: string | undefined): void {
++		if (raw !== this.raw) {
++			try {
++				this.state = readState(raw);
++				this.raw = raw;
++				this.onDidChangeEmitter.fire();
++			} catch (error) {
++				this.notifications.error(error);
++			}
++		}
++	}
++
++	private update(change: (state: IGroupsState) => IGroupsState): Promise<void> {
++		return this.writes.queue(async () => {
++			let raw = await this.storage.readApplicationSharedValue(GROUPS_KEY);
++			for (let attempt = 0; attempt < 5; attempt += 1) {
++				const current = readState(raw);
++				const next = change(current);
++				if (next === current) {
++					this.read(raw);
++					return;
++				}
++				const serialized = JSON.stringify({ groups: next.groups, placements: Object.fromEntries(next.placements) });
++				const result = await this.storage.compareAndSwapApplicationSharedValue(GROUPS_KEY, raw, serialized);
++				if (result.swapped) {
++					this.read(serialized);
++					return;
++				}
++				raw = result.currentValue;
++			}
++			throw new Error(localize('cloudStudio.groupsConflict', "Session groups changed in another window. Try again."));
++		});
++	}
++}
++
++registerSingleton(ICloudStudioSessionGroups, CloudStudioSessionGroups, InstantiationType.Delayed);
+--- a/lib/vscode/src/vs/workbench/contrib/sessions/browser/views/sessionsList.ts
++++ b/lib/vscode/src/vs/workbench/contrib/sessions/browser/views/sessionsList.ts
+@@ -59,7 +59,7 @@ import { ISessionsListPresentation } fro
+ import { ISideChatPlacementService } from '../sideChatPlacement.js';
+ import { ILabelService } from '../../../../../platform/label/common/label.js';
+ import { ChatSessionArchiveActionWordingSettingId, getChatSessionArchivedSectionLabel, getChatSessionArchiveActionWording } from '../../../../../platform/chat/common/sessionArchiveActions.js';
+-import { ChatOriginKind, getChatCapabilities, getGitHubPullRequestRefs, getGitHubRepositoryOfUrl, GITHUB_REMOTE_FILE_SCHEME, IChat, isActiveSessionStatus, ISession, SessionArtifactKind, SessionStatus } from '../../../../services/sessions/common/session.js';
++import { ChatOriginKind, getChatCapabilities, getGitHubPullRequestRefs, getGitHubRepositoryOfUrl, GITHUB_REMOTE_FILE_SCHEME, IChat, isActiveSessionStatus, isSessionCreated, ISession, SessionArtifactKind, SessionStatus } from '../../../../services/sessions/common/session.js';
+ import { AgentSessionApprovalModel } from '../../../chat/browser/agentSessions/agentSessionApprovalModel.js';
+ import { IVoicePlaybackService } from '../../../chat/common/voicePlaybackService.js';
+ import { ChatContextKeys } from '../../../chat/common/actions/chatContextKeys.js';
+@@ -78,6 +78,7 @@ import { getSessionComparisonChat, getSe
+ import { ISessionsNavigationService } from '../sessionsNavigationService.js';
+ import { ISessionListModelChangeEvent, ISessionsListModelService, SessionListModelChangeKind, SessionSortEntry, SessionSortMode } from '../sessionsListModelService.js';
+ import { getSessionGroupIdOfSection, getSessionGroupSectionId, ISessionGroup, ISessionGroupAppearance, ISessionGroupsService } from '../sessionGroupsService.js';
++import { CloudStudioSessionGroups, getCloudStudioProjectPath, ICloudStudioConversation, ICloudStudioGroupLayout, ICloudStudioSessionGroups, supportsCloudStudioSessionGroups } from '../cloudStudioSessionGroups.js';
+ import { IRecentSessionWorkspace, ISessionWorkspacesService } from '../../common/sessionWorkspaces.js';
+ import { EDIT_SESSION_GROUP_COMMAND_ID, EDIT_SESSION_WORKSPACE_COMMAND_ID, SESSION_WORKSPACE_EDITOR_WHEN } from '../workspaceEditor/sessionWorkspaceEditorCommands.js';
+ import { ISessionSectionOrderService } from '../../../../services/sessions/browser/sessionSectionOrderService.js';
+@@ -806,6 +807,8 @@ export class SessionsList extends Dispos
+ 	/** The chat the main window shows, which its row reflects as the open one. */
+ 	private readonly _mainWindowShown: IObservable<IShownChat | undefined>;
+ 	private readonly _workspacesEnabled: IObservable<boolean>;
++	private readonly cloudStudioGroups: CloudStudioSessionGroups | undefined;
++	private cloudStudioRows: readonly ICloudStudioConversation<{ session: ISession; chat?: IChat }>[] = [];
+ 
+ 	constructor(
+ 		container: HTMLElement,
+@@ -853,6 +856,18 @@ export class SessionsList extends Dispos
+ 		@ISessionWorkspacesService private readonly workspacesService: ISessionWorkspacesService,
+ 	) {
+ 		super();
++		const groupService = supportsCloudStudioSessionGroups(storageService) ? instantiationService.invokeFunction(accessor => accessor.get(ICloudStudioSessionGroups)) : undefined;
++		this.cloudStudioGroups = groupService?.enabled ? groupService : undefined;
++		const groups = this.cloudStudioGroups;
++		if (groups) {
++			this._register(groups.onDidChange(() => this.scheduleListUpdate()));
++			this._register(_sessionsManagementService.onDidReplaceNewDraftSession(({ from, to }) => groups.replaceDraft(from.resource, to.resource)));
++			this._register(_sessionsManagementService.onDidReplaceSession(({ from, to }) => groups.replaceDraft(from.resource, to.resource)));
++			this._register(_sessionsManagementService.onDidDiscardNewSession(session => groups.discardDraft(session.resource)));
++			this._register(_sessionsManagementService.onDidStartSession(session => {
++				groups.commitDraft(session.resource, session.resource, getCloudStudioProjectPath(getSessionsRootFolder([session])));
++			}));
++		}
+ 		this._hideSideChats = sideChatPlacementService.inSidePane;
+ 		const mainWindowHost = getMainWindowHost(sessionHostService);
+ 		this._mainWindowShown = derived(this, reader => shownChatOf(mainWindowHost, reader));
+@@ -1289,6 +1304,17 @@ export class SessionsList extends Dispos
+ 					getSearchHint,
+ 				}),
+ 				dnd: this._register(new SessionsListDragAndDrop({
++					canMoveToCloudStudioGroup: (source, groupId) => {
++						const id = this.getCloudStudioRowId(source);
++						return !!id && !!this.cloudStudioGroups?.canMove(this.cloudStudioRows, id, groupId);
++					},
++					moveToCloudStudioGroup: (source, groupId, event) => {
++						const groups = this.cloudStudioGroups;
++						const id = this.getCloudStudioRowId(source);
++						if (groups && id) {
++							groups.run(groups.requestMove(() => this.cloudStudioRows, id, groupId, event && { x: event.clientX, y: event.clientY }));
++						}
++					},
+ 					getRowPlacement: session => this.getRowPlacement(session),
+ 					getVisibleChatRows: session => this.getVisibleChatRows(session),
+ 					getDateSections: () => this.getDateSections(),
+@@ -2083,6 +2109,14 @@ export class SessionsList extends Dispos
+ 			});
+ 		}
+ 		const sortKeyForGrouping = (s: ISession, srt: SessionsSorting) => this._sessionsListModelService.getSortKey(s, sortingToMode(srt));
++		const cloudGroups = inbox ? undefined : this.cloudStudioGroups;
++		this.cloudStudioRows = cloudGroups ? this.collectCloudStudioRows(this.sessions, true) : [];
++		cloudGroups?.ensureDefaults(this.cloudStudioRows);
++		const cloudRows = cloudGroups
++			? this.collectCloudStudioRows(sortSessions(filtered.filter(session => !this.isSessionPinned(session)), sorting, sortKeyForGrouping), false)
++			: [];
++		const cloudLayout = cloudGroups?.project(cloudRows, this.cloudStudioRows);
++		const organizedSessionIds = new Set(cloudRows.filter(row => !row.value.chat && cloudLayout?.placements.has(row.id)).map(row => row.value.session.sessionId));
+ 
+ 		// Pull regular (non-pinned, non-archived) grouped sessions out of the
+ 		// normal date/workspace sectioning so they render under their group.
+@@ -2092,6 +2126,9 @@ export class SessionsList extends Dispos
+ 		const groupedMembers = new Map<string, ISession[]>();
+ 		const groupedRegularIds = new Set<string>();
+ 		for (const s of filtered) {
++			if (organizedSessionIds.has(s.sessionId)) {
++				continue;
++			}
+ 			const group = this.getRenderedSessionGroup(s);
+ 			if (group) {
+ 				let members = groupedMembers.get(group.id);
+@@ -2103,7 +2140,9 @@ export class SessionsList extends Dispos
+ 				groupedRegularIds.add(s.sessionId);
+ 			}
+ 		}
+-		const forSections = groupedRegularIds.size > 0 ? filtered.filter(s => !groupedRegularIds.has(s.sessionId)) : filtered;
++		const forSections = groupedRegularIds.size || organizedSessionIds.size
++			? filtered.filter(s => !groupedRegularIds.has(s.sessionId) && !organizedSessionIds.has(s.sessionId))
++			: filtered;
+ 		if (forSections.some(session => session.isExternal?.get() && !session.isArchived.get() && !this.isSessionPinned(session))) {
+ 			logSettingExperimentTrigger(this.telemetryService, SESSIONS_LIST_GROUP_EXTERNAL_SESSIONS_SETTING);
+ 		}
+@@ -2858,6 +2897,9 @@ export class SessionsList extends Dispos
+ 		if (externalSection) {
+ 			children.push(renderSection(externalSection));
+ 		}
++		if (cloudGroups && cloudLayout) {
++			children.push(...this.renderCloudStudioGroups(cloudGroups, cloudLayout, resolveCollapsed));
++		}
+ 		const archivedSection = sections.find(s => s.id === 'archived');
+ 		if (archivedSection) {
+ 			children.push(renderSection(archivedSection));
+@@ -2990,6 +3032,97 @@ export class SessionsList extends Dispos
+ 		return this.pendingSessionMoves.size > 0 ? this.withPendingMovedChats(session, chats) : chats;
+ 	}
+ 
++	private getCloudStudioRowId(element: SessionListItem): string | undefined {
++		const session = isSessionItem(element) ? element : isSessionChatItem(element) ? element.session : undefined;
++		if (!session || this.isSessionPinned(session)) {
++			return undefined;
++		}
++		const resource = isSessionChatItem(element) ? (element.standalone || element.movingFrom ? undefined : element.chat.resource) : session.resource;
++		return resource && this.cloudStudioGroups?.conversationId(resource);
++	}
++
++	private collectCloudStudioRows(sessions: readonly ISession[], inventory: boolean): ICloudStudioConversation<{ session: ISession; chat?: IChat }>[] {
++		const rows: ICloudStudioConversation<{ session: ISession; chat?: IChat }>[] = [];
++		const groups = this.cloudStudioGroups;
++		if (!groups) {
++			return rows;
++		}
++		for (const session of sessions) {
++			if (!isSessionCreated(session) || session.isArchived.get() || this.sessionComparisonService.getComparisonForSession(session.resource)) {
++				continue;
++			}
++			const id = groups.conversationId(session.resource);
++			const projectPath = getCloudStudioProjectPath(getSessionsRootFolder([session]));
++			if (!id || !projectPath) {
++				continue;
++			}
++			rows.push({ id, projectPath, label: session.title.get(), value: { session } });
++			const chats = sortSessionListChats(getSessionListChats(session, undefined, inventory, !inventory && this._hideSideChats.get()), this.options.sorting());
++			const byResource = new ResourceMap<{ id: string; chat: IChat }>(uri => this.uriIdentityService.extUri.getComparisonKey(uri));
++			for (const chat of chats) {
++				const chatId = groups.conversationId(chat.resource);
++				if (chatId && chatId !== id) {
++					byResource.set(chat.resource, { id: chatId, chat });
++				}
++			}
++			const parents = session.forkListParents?.get();
++			for (const { id: chatId, chat } of byResource.values()) {
++				const source = chat.origin?.kind === ChatOriginKind.Fork ? parents?.[chat.resource.toString()] ?? chat.origin.parentChat : undefined;
++				const parent = source && byResource.get(source);
++				const sourceParent = parent && parent.id !== chatId && !parent.chat.isArchived.get() && !chat.isArchived.get() ? parent.id : id;
++				rows.push({ id: chatId, sourceParent, projectPath, label: getChatTitle(chat), value: { session, chat } });
++			}
++		}
++		return rows;
++	}
++
++	private renderCloudStudioGroups(
++		groups: CloudStudioSessionGroups,
++		layout: ICloudStudioGroupLayout<{ session: ISession; chat?: IChat }>,
++		resolveCollapsed: (item: SessionListItem, state: boolean | ObjectTreeElementCollapseState) => boolean | ObjectTreeElementCollapseState,
++	): IObjectTreeElement<SessionListItem>[] {
++		const buildRow = (row: ICloudStudioConversation<{ session: ISession; chat?: IChat }>, sessions: Set<ISession>, depth: number, isLast: boolean): IObjectTreeElement<SessionListItem> => {
++			const { session, chat } = row.value;
++			sessions.add(session);
++			const element = chat ? new SessionChatItem(session, chat, isLast, undefined, undefined, depth) : session;
++			const branches = layout.children.get(row.id) ?? [];
++			if (!branches.length) {
++				return { element, collapsible: false, collapsed: false };
++			}
++			return {
++				element,
++				collapsible: true,
++				collapsed: resolveCollapsed(element, this.collapsedSessionResources.has((chat ?? session).resource.toString())
++					? ObjectTreeElementCollapseState.PreserveOrCollapsed : ObjectTreeElementCollapseState.PreserveOrExpanded),
++				children: branches.map((branch, index) => buildRow(branch, sessions, chat ? depth + 1 : depth, index === branches.length - 1)),
++			};
++		};
++		const buildGroups = (parentId: string | undefined, depth: number): (IObjectTreeElement<SessionListItem> & { readonly element: ISessionGroupItem })[] => groups.groups
++			.filter(group => group.parentId === parentId)
++			.sort((a, b) => a.name.localeCompare(b.name))
++			.map(group => {
++				const subgroups = buildGroups(group.id, depth + 1);
++				const rows = layout.roots.get(group.id) ?? [];
++				const sessions = new Set<ISession>();
++				const children: IObjectTreeElement<SessionListItem>[] = [...subgroups, ...rows.map((row, index) => buildRow(row, sessions, 0, index === rows.length - 1))];
++				const sectionId = getSessionGroupSectionId(group.id);
++				const element: ISessionGroupItem = {
++					group: { ...group, icon: 'folder' },
++					cloudStudioProjectPath: group.projectPath,
++					depth,
++					sessions: [...sessions],
++					subtreeSessions: [...new Set([...sessions, ...subgroups.flatMap(subgroup => subgroup.element.subtreeSessions)])],
++					isEmpty: rows.length === 0 && subgroups.length === 0,
++					editing: false,
++				};
++				if (!children.length) {
++					children.push({ element: { placeholder: true, sectionId, label: localize('noSessionInGroup', "No sessions") } });
++				}
++				return { element, collapsible: true, collapsed: resolveCollapsed(element, this.getSavedCollapseState(sectionId) ?? ObjectTreeElementCollapseState.PreserveOrExpanded), children };
++			});
++		return buildGroups(undefined, 0);
++	}
++
+ 	private buildChatBranches(session: ISession, chats: readonly IChat[], resolveCollapsed: (item: SessionListItem, state: ObjectTreeElementCollapseState) => boolean | ObjectTreeElementCollapseState): IObjectTreeElement<SessionListItem>[] {
+ 		const byResource = new ResourceMap<IChat>(uri => this.uriIdentityService.extUri.getComparisonKey(uri));
+ 		for (const chat of chats) {
+@@ -5648,7 +5781,9 @@ export class SessionsList extends Dispos
+ 				run: () => this.beginRenameChat(element),
+ 			})
+ 			: action;
+-		const actions = Separator.join(...menu.getActions({ arg: element, shouldForwardArgs: true }).map(([, groupActions]) => groupActions.map(wrapAction)));
++		const id = this.getCloudStudioRowId(element);
++		const move = id ? this.cloudStudioGroups?.moveAction(() => this.cloudStudioRows, id) : undefined;
++		const actions = Separator.join(...menu.getActions({ arg: element, shouldForwardArgs: true }).map(([, groupActions]) => groupActions.map(wrapAction)), move ? [move] : []);
+ 		if (actions.length === 0) {
+ 			menu.dispose();
+ 			return;
+@@ -5668,6 +5803,12 @@ export class SessionsList extends Dispos
+ 	 * Group" when applicable.
+ 	 */
+ 	private getGroupSessionActions(selected: ISession[]): IAction[] {
++		const id = selected.length === 1 ? this.getCloudStudioRowId(selected[0]) : undefined;
++		const groups = this.cloudStudioGroups;
++		if (id && groups?.project(this.cloudStudioRows).placements.has(id)) {
++			const action = groups.moveAction(() => this.cloudStudioRows, id);
++			return action ? [action] : [];
++		}
+ 		const actions: IAction[] = [];
+ 		if (selected.some(session => session.isArchived.get() || this.isActiveComparisonSession(session))) {
+ 			return actions;
+@@ -5864,6 +6005,15 @@ export class SessionsList extends Dispos
+ 	}
+ 
+ 	private showGroupContextMenu(groupItem: ISessionGroupItem, anchor: ITreeContextMenuEvent<SessionListItem>['anchor']): void {
++		const cloudGroups = this.cloudStudioGroups;
++		const group = groupItem.cloudStudioProjectPath && cloudGroups?.getGroup(groupItem.group.id);
++		if (group && cloudGroups) {
++			const actions = cloudGroups.groupActions(group, async () => {
++				await this.commandService.executeCommand('sessionsView.newSessionInGroup', groupItem);
++			});
++			this.contextMenuService.showContextMenu({ getActions: () => actions, getAnchor: () => anchor });
++			return;
++		}
+ 		const comparison = groupItem.comparison;
+ 		const contextKeyService = this.contextKeyService.createOverlay([
+ 			[SessionGroupHasVisibleSessionsContext.key, groupItem.subtreeSessions.length > 0 && comparison?.launching !== true],
+--- a/lib/vscode/src/vs/workbench/contrib/sessions/browser/views/sessionsListCommon.ts
++++ b/lib/vscode/src/vs/workbench/contrib/sessions/browser/views/sessionsListCommon.ts
+@@ -153,6 +153,7 @@ export interface ISessionRepository {
+  */
+ export interface ISessionGroupItem {
+ 	readonly group: ISessionGroup;
++	readonly cloudStudioProjectPath?: string;
+ 	/** How many groups the group is nested in: 0 for a top-level group. */
+ 	readonly depth: number;
+ 	/** The group's own visible sessions, not those of its subgroups. */
+--- a/lib/vscode/src/vs/workbench/contrib/sessions/browser/views/sessionsListDragAndDrop.ts
++++ b/lib/vscode/src/vs/workbench/contrib/sessions/browser/views/sessionsListDragAndDrop.ts
+@@ -129,6 +129,8 @@ export type SessionDropEffect = 'move' |
+  * may go there and applies the change.
+  */
+ interface ISessionsListDndDelegate {
++	canMoveToCloudStudioGroup?(source: SessionListItem, groupId: string): boolean;
++	moveToCloudStudioGroup?(source: SessionListItem, groupId: string, event?: DragEvent): void;
+ 	/** The placement of the section or group a rendered session row belongs to. */
+ 	getRowPlacement(session: ISession): SessionListPlacement | undefined;
+ 	/** The visible nested chat rows of a rendered session, in display order. */
+@@ -235,7 +237,7 @@ export class SessionsListDragAndDrop ext
+ 			return null;
+ 		}
+ 		if (isSessionGroupItem(element)) {
+-			return `sessionGroup:${element.group.id}`;
++			return element.cloudStudioProjectPath ? null : `sessionGroup:${element.group.id}`;
+ 		}
+ 		if (isSessionSection(element)) {
+ 			// Only grouping sections are reorderable; Pinned, Done
+@@ -339,14 +341,14 @@ export class SessionsListDragAndDrop ext
+ 		this.delegate.setDropTargetHeader(undefined);
+ 		this.delegate.setMoveDropFeedback('none');
+ 		this.delegate.setHeaderInsertionDepth(undefined);
+-		this.resolveDrop(data, targetElement, targetIndex, getRowSector(originalEvent, listTargetSector))?.run();
++		this.resolveDrop(data, targetElement, targetIndex, getRowSector(originalEvent, listTargetSector), originalEvent)?.run();
+ 	}
+ 
+ 	/**
+ 	 * Resolve dropping the current drag on a target, the same way on drag over and on drop. Each kind of dragged item
+ 	 * has its own resolver; moves through the sessions provider take precedence over the list's own placement.
+ 	 */
+-	private resolveDrop(data: IDragAndDropData, target: SessionListItem | undefined, targetIndex: number | undefined, sector: ListViewTargetSector | undefined): ISessionsListDropOperation | undefined {
++	private resolveDrop(data: IDragAndDropData, target: SessionListItem | undefined, targetIndex: number | undefined, sector: ListViewTargetSector | undefined, event?: DragEvent): ISessionsListDropOperation | undefined {
+ 		if (target && (isPendingSessionItem(target) || isSessionSection(target) && target.pendingItems)) {
+ 			return undefined;
+ 		}
+@@ -355,6 +357,18 @@ export class SessionsListDragAndDrop ext
+ 			return undefined;
+ 		}
+ 		const elements = this.draggedElements(data);
++		if (target && isSessionGroupItem(target) && target.cloudStudioProjectPath) {
++			const groupId = target.group.id;
++			const source = elements[0];
++			if (elements.length === 1 && this.delegate.canMoveToCloudStudioGroup?.(source, groupId)) {
++				return {
++					header: { kind: 'group', id: groupId },
++					reaction: { accept: true, effect: { type: ListDragOverEffectType.Move, position: ListDragOverEffectPosition.Over } },
++					run: () => this.delegate.moveToCloudStudioGroup?.(source, groupId, event),
++				};
++			}
++			return undefined;
++		}
+ 		const header = this.draggedHeader(elements);
+ 		if (header) {
+ 			return this.resolveHeaderDrop(header, target, targetIndex, sector);
+--- a/lib/vscode/src/vs/workbench/contrib/sessions/browser/views/sessionsListRenderers.ts
++++ b/lib/vscode/src/vs/workbench/contrib/sessions/browser/views/sessionsListRenderers.ts
+@@ -2984,8 +2984,8 @@ export class SessionGroupRenderer implem
+ 			}
+ 			template.elementDisposables.add(Gesture.ignoreTarget(template.chevron));
+ 		}
+-		SessionGroupHasVisibleSessionsContext.bindTo(template.contextKeyService).set(element.subtreeSessions.length > 0 && comparison?.launching !== true);
+-		SessionGroupIsEmptyContext.bindTo(template.contextKeyService).set(element.isEmpty);
++		SessionGroupHasVisibleSessionsContext.bindTo(template.contextKeyService).set(!element.cloudStudioProjectPath && element.subtreeSessions.length > 0 && comparison?.launching !== true);
++		SessionGroupIsEmptyContext.bindTo(template.contextKeyService).set(!element.cloudStudioProjectPath && element.isEmpty);
+ 		SessionGroupIsComparisonContext.bindTo(template.contextKeyService).set(isComparison);
+ 
+ 		template.container.classList.toggle('session-group-editing', element.editing);
