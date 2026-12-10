@@ -86,6 +86,8 @@ Agents 复用官方会话列表模型处理 Inbox、比较组及原生分组。�
 
 电脑上可以将单条会话拖到目标共享分组的标题上，手机上可以从会话菜单选「移动到分组」。会话有下级时，选择「移动整个分支」或「仅移动此会话」。仅移动此会话时，直接下级接到它原来的列表父节点。如果它原本直接在分组下，下级就提升到原分组顶层。关闭选择菜单时取消移动。移动保存的是列表位置，会话的工作目录和聊天历史继续由 Agent Host 管理。[共享会话分组补丁](../patches/my_cloud_studio/chat-session-groups-1.150.0.diff)
 
+普通工作台按当前分组层级连接派生会话的树线。界面切换到简体中文后，「新建分组」「移动整个分支」和「仅移动此会话」随界面显示中文。[分组树线与翻译补丁](../patches/my_cloud_studio/chat-session-group-rendering-1.150.0.diff)
+
 Web 普通工作台和 Agents 通过远程 Agent Host 打开聊天时自动使用 VS Code 原生历史分页，首屏请求最近 10 轮已完成的对话，每页目标大小约 4 MiB。向上滚动或搜索历史时按需加载更早的对话，断线恢复沿用原生分页恢复机制。单轮超出目标大小时仍可能返回更大的页面。[聊天历史分页补丁](../patches/my_cloud_studio/chat-history-pagination-1.150.0.diff)
 
 当聊天停留在底部或没有可见视图时，已加载历史超过 10 轮且约一分钟没有新历史变化，浏览器会尝试刷新到最近一页。达到 30 轮时会提前尝试。翻看旧消息、查找、生成回复、等待已排队的请求或处理检查点和未审阅编辑时会暂缓回收。每次回收会重新请求最近一页并换用新的分页游标，完整记录仍保存在服务端，旧消息可以再次上翻加载。[聊天历史回收补丁](../patches/my_cloud_studio/chat-history-window-1.150.0.diff)
@@ -125,6 +127,8 @@ KEEP_MODULES=1 VSCODE_TARGET=linux-x64 pnpm run release
 ```
 
 Cloud Studio 的 Debian 安装包统一使用 xz 6 级压缩。用 `dpkg-deb` 打包时传入 `-Zxz -z6`。
+
+本机生成的 code-server 安装包及其他最终构建产物统一放在 `/root/files/`。
 
 ## Highlights
 

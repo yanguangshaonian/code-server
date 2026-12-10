@@ -1,0 +1,286 @@
+--- a/lib/vscode/src/vs/sessions/browser/parts/mobile/mobileTitlebarPart.ts
++++ b/lib/vscode/src/vs/sessions/browser/parts/mobile/mobileTitlebarPart.ts
+@@ -24,7 +24,7 @@ import { ACCOUNTS_AVATAR_SETTING, IAuthe
+ import { getMainWindowHost, ISessionHost, ISessionHostService } from '../../../../workbench/services/sessions/browser/sessionHost.js';
+ import { ISessionFileChange } from '../../../../workbench/services/sessions/common/session.js';
+ import { IsNewChatSessionContext } from '../../../../workbench/contrib/sessions/common/contextkeys.js';
+-import { CloudStudioSessionGroupsEnabled, NEW_CLOUD_STUDIO_GROUP_COMMAND_ID } from '../../../../workbench/contrib/sessions/browser/cloudStudioSessionGroups.js';
++import { CloudStudioSessionGroupsEnabled, getCloudStudioNewGroupLabel, NEW_CLOUD_STUDIO_GROUP_COMMAND_ID } from '../../../../workbench/contrib/sessions/browser/cloudStudioSessionGroups.js';
+ import { SideBarVisibleContext } from '../../../../workbench/common/contextkeys.js';
+ import { AgentsWindowMenus } from '../../agentsWindowMenus.js';
+ import { ChatEntitlement, ChatEntitlementService, IChatEntitlementService } from '../../../../workbench/services/chat/common/chatEntitlementService.js';
+@@ -184,7 +184,7 @@ export class MobileTitlebarPart extends
+ 
+ 		// New session button (+) — shown when in a chat, hidden on welcome.
+ 		// Always rightmost when in a chat.
+-		const newGroupButton = append(this.element, $('button.mobile-top-bar-button', { type: 'button', 'aria-label': localize('mobileTopBar.newGroup', "New Group") }));
++		const newGroupButton = append(this.element, $('button.mobile-top-bar-button', { type: 'button', 'aria-label': getCloudStudioNewGroupLabel().value }));
+ 		append(newGroupButton, $('span')).classList.add(...ThemeIcon.asClassNameArray(Codicon.newFolder));
+ 		this._register(addDisposableListener(newGroupButton, EventType.CLICK, () => this.commandService.executeCommand(NEW_CLOUD_STUDIO_GROUP_COMMAND_ID)));
+ 		const newSessionButton = append(this.element, $('button.mobile-top-bar-button.mobile-new-session-button'));
+--- a/lib/vscode/src/vs/sessions/contrib/sessions/browser/views/sessionsViewActions.ts
++++ b/lib/vscode/src/vs/sessions/contrib/sessions/browser/views/sessionsViewActions.ts
+@@ -22,7 +22,7 @@ import { getSessionsRootFolder } from '.
+ import { ISession } from '../../../../../workbench/services/sessions/common/session.js';
+ import { ISessionGroupsService } from '../../../../../workbench/contrib/sessions/browser/sessionGroupsService.js';
+ import { SessionsViewId, SessionsView, getActiveSessionsView, SessionsViewFocusedContext } from '../../../../../workbench/contrib/sessions/browser/views/sessionsView.js';
+-import { CloudStudioSessionGroupsEnabled, getCloudStudioProjectPath, ICloudStudioSessionGroups, NEW_CLOUD_STUDIO_GROUP_COMMAND_ID } from '../../../../../workbench/contrib/sessions/browser/cloudStudioSessionGroups.js';
++import { CloudStudioSessionGroupsEnabled, getCloudStudioNewGroupLabel, getCloudStudioProjectPath, ICloudStudioSessionGroups, NEW_CLOUD_STUDIO_GROUP_COMMAND_ID } from '../../../../../workbench/contrib/sessions/browser/cloudStudioSessionGroups.js';
+ import { Menus } from '../../../../../workbench/contrib/sessions/browser/menus.js';
+ import { AgentsWindowMenus } from '../../../../browser/agentsWindowMenus.js';
+ import { ISessionsManagementService } from '../../../../../workbench/contrib/sessions/common/sessionsManagement.js';
+@@ -256,7 +256,7 @@ registerAction2(class NewCloudStudioSess
+ 		const when = ContextKeyExpr.and(CloudStudioSessionGroupsEnabled, ChatContextKeys.enabled);
+ 		super({
+ 			id: NEW_CLOUD_STUDIO_GROUP_COMMAND_ID,
+-			title: localize2('cloudStudio.newGroup', "New Group"),
++			title: getCloudStudioNewGroupLabel(),
+ 			icon: Codicon.newFolder,
+ 			precondition: when,
+ 			menu: [
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsControl.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsControl.ts
+@@ -357,23 +357,21 @@ export class AgentSessionsControl extend
+ 					continuationOffsets.push(depth);
+ 				}
+ 				child = parentNode;
+-				if (!isAgentSessionChild(parent)) {
+-					parent = list.getParentElement(parent);
+-					break;
+-				}
+ 				depth += 1;
+ 				parent = list.getParentElement(parent);
+ 			}
+ 			const project = parent && isAgentSessionSection(parent) && parent.section === AgentSessionSection.Project ? parent : undefined;
+ 			if (project) {
+ 				const hasNextSession = child.visibleChildIndex < list.getNode(project).visibleChildrenCount - 1;
+-				if (child === session) {
++				if (depth === 0) {
+ 					isLast = !hasNextSession;
+ 				} else if (hasNextSession) {
+-					continuationOffsets.push(depth + 1);
++					continuationOffsets.push(depth);
+ 				}
+ 			}
+-			return { isLast, depth, inProject: !!project, groupDepth: project?.groupDepth ?? 0, continuationOffsets };
++			// 项目缩进已占一层, 直接放在项目下的派生会话需退回这一层.
++			const chatDepth = project ? depth - 1 : Math.max(0, depth - 1);
++			return { isLast, depth: chatDepth, inProject: !!project, groupDepth: project?.groupDepth ?? 0, continuationOffsets };
+ 		};
+ 		const sessionRenderer = this.sessionRenderer = this._register(this.instantiationService.createInstance(AgentSessionRenderer, {
+ 			...this.options,
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/media/agentsessionsviewer.css
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/media/agentsessionsviewer.css
+@@ -26,6 +26,7 @@
+ 	}
+ 
+ 	.monaco-list-row {
++		--agent-session-group-offset: calc(var(--agent-session-group-depth, 0) * var(--agent-session-chat-indent));
+ 		border-radius: 6px;
+ 	}
+ 
+@@ -83,26 +84,24 @@
+ 	}
+ 
+ 	.monaco-list-row.agent-session-in-project {
+-		--agent-session-project-offset: calc((var(--agent-session-group-depth, 0) + 1) * var(--agent-session-chat-indent));
++		--agent-session-project-offset: calc(var(--agent-session-group-offset) + var(--agent-session-chat-indent));
+ 
+ 		.monaco-tl-contents {
+ 			padding-left: var(--agent-session-project-offset);
+ 		}
+ 
+-		.monaco-list-row.agent-session-subgroup-row {
+-			--agent-session-group-offset: calc(var(--agent-session-group-depth, 0) * var(--agent-session-chat-indent));
+-
+-			.monaco-tl-contents {
+-				padding-left: var(--agent-session-group-offset);
+-			}
++		.agent-session-chat-twistie {
++			margin-left: var(--agent-session-project-offset);
++		}
++	}
+ 
+-			.agent-session-project-twistie {
+-				margin-left: var(--agent-session-group-offset);
+-			}
++	.monaco-list-row.agent-session-subgroup-row {
++		.monaco-tl-contents {
++			padding-left: var(--agent-session-group-offset);
+ 		}
+ 
+-		.agent-session-chat-twistie {
+-			margin-left: var(--agent-session-project-offset);
++		.agent-session-project-twistie {
++			margin-left: var(--agent-session-group-offset);
+ 		}
+ 	}
+ 
+@@ -113,6 +112,7 @@
+ 	.monaco-list-row.agent-session-chat-row {
+ 		--agent-session-chat-offset: calc(var(--agent-session-chat-depth, 0) * var(--agent-session-chat-indent));
+ 		--agent-session-children-guide-left: calc(var(--vscode-spacing-size280) + var(--vscode-spacing-size80) + var(--agent-session-chat-offset));
++		--agent-session-children-guide-top: calc(var(--vscode-spacing-size280) / 2 + var(--vscode-spacing-size60));
+ 
+ 		.agent-session-chat-twistie {
+ 			left: calc(var(--vscode-spacing-size280) + var(--agent-session-chat-offset));
+@@ -452,7 +452,7 @@
+ 	.monaco-list-row[aria-expanded="true"].has-chat-children::after {
+ 		content: '';
+ 		position: absolute;
+-		top: var(--vscode-spacing-size280);
++		top: var(--agent-session-children-guide-top, var(--vscode-spacing-size280));
+ 		bottom: 0;
+ 		left: calc(var(--agent-session-project-offset, 0px) + var(--agent-session-children-guide-left, var(--agent-session-chat-guide-left)));
+ 		border-left: var(--vscode-strokeThickness) solid var(--vscode-tree-inactiveIndentGuidesStroke);
+@@ -464,7 +464,7 @@
+ 		position: absolute;
+ 		top: calc(50% + var(--vscode-spacing-size60));
+ 		bottom: 0;
+-		left: var(--agent-session-chat-guide-left);
++		left: calc(var(--agent-session-group-offset) + var(--agent-session-chat-guide-left));
+ 		border-left: var(--vscode-strokeThickness) solid var(--vscode-tree-inactiveIndentGuidesStroke);
+ 		pointer-events: none;
+ 	}
+@@ -480,13 +480,13 @@
+ 		&::before {
+ 			top: 0;
+ 			bottom: calc(-1 * var(--vscode-spacing-size20));
+-			left: var(--agent-session-chat-guide-left);
++			left: calc(var(--agent-session-group-offset) + var(--agent-session-chat-guide-left));
+ 			border-left: var(--vscode-strokeThickness) solid var(--vscode-tree-inactiveIndentGuidesStroke);
+ 		}
+ 
+ 		.agent-session-item::after {
+ 			top: var(--vscode-spacing-size160);
+-			left: calc(var(--agent-session-chat-guide-left) - var(--agent-session-project-offset));
++			left: calc(var(--agent-session-chat-guide-left) - var(--agent-session-chat-indent));
+ 			width: var(--vscode-spacing-size100);
+ 			border-top: var(--vscode-strokeThickness) solid var(--vscode-tree-inactiveIndentGuidesStroke);
+ 		}
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/chatViewPane.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/chatViewPane.ts
+@@ -97,7 +97,7 @@ import { IProgressService } from '../../
+ import { CHAT_WIDGET_VIEW_STATE_CACHE_LIMIT, ChatViewId, IChatWidgetService, IChatWidgetViewModelChangeEvent, IChatWidgetViewState, setModelPreservingInputTypedWhileLoading } from '../../chat.js';
+ import { ChatEditorInput } from '../editor/chatEditorInput.js';
+ import { IChatViewHostNewChatOptions, IChatViewHostService, IChatViewHostShownSession, IChatViewNewChatTarget } from '../../chatViewHost.js';
+-import { getCloudStudioProjectPath, ICloudStudioSessionGroup, ICloudStudioSessionGroups, supportsCloudStudioSessionGroups } from '../../../../sessions/browser/cloudStudioSessionGroups.js';
++import { getCloudStudioNewGroupLabel, getCloudStudioProjectPath, ICloudStudioSessionGroup, ICloudStudioSessionGroups, supportsCloudStudioSessionGroups } from '../../../../sessions/browser/cloudStudioSessionGroups.js';
+ import { IWorkspaceTrustRequestService } from '../../../../../../platform/workspace/common/workspaceTrust.js';
+ import { IActivityService, ProgressBadge } from '../../../../../services/activity/common/activity.js';
+ import { DeferredPromise, disposableTimeout, raceCancellation, RunOnceScheduler, SequencerByKey } from '../../../../../../base/common/async.js';
+@@ -1047,7 +1047,7 @@ export class ChatViewPane extends ViewPa
+ 		if (groups) {
+ 			newSessionButtonContainer.classList.add('cloud-studio-session-group-buttons');
+ 			const newGroupButton = this._register(new Button(newSessionButtonContainer, { ...defaultButtonStyles, secondary: true, title: true }));
+-			newGroupButton.label = localize('cloudStudio.newGroup', "New Group");
++			newGroupButton.label = getCloudStudioNewGroupLabel().value;
+ 			this._register(newGroupButton.onDidClick(() => {
+ 				const folder = this.instantiationService.invokeFunction(accessor => getNewSessionContextFolder(accessor))
+ 					?? this.newSessionFolderService.getDefaultFolder()
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentSessionsControl.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentSessionsControl.test.ts
+@@ -641,4 +641,56 @@ suite('AgentSessionsControl', () => {
+ 		control.dispose();
+ 		await timeout(350);
+ 	});
++
++	test('connects a fork moved to the project root and its descendants', async () => {
++		const resource = URI.parse('test:/source');
++		const parentSession = { resource, label: 'Original session' };
++		const descendant = { ...createSession(resource.with({ fragment: 'descendant' }), 'Descendant'), parentSession };
++		const projectPath = '/destination';
++		const fork = {
++			...createSession(resource.with({ fragment: 'fork' }), 'Moved fork', [descendant]),
++			metadata: { projectPath }, parentSession,
++			timing: { created: 2, lastRequestStarted: undefined, lastRequestEnded: undefined },
++		};
++		const sibling = { ...createSession(URI.parse('test:/sibling'), 'Next session'), metadata: { projectPath } };
++		const model: IAgentSessionsModel = {
++			sessions: [fork, sibling], resolved: true,
++			getSession: candidate => [fork, descendant, sibling].find(session => session.resource.toString() === candidate.toString()),
++			observeSession: () => { throw new Error('Not implemented'); },
++			onWillResolve: Event.None, onDidResolve: Event.None, onDidChangeSessions: Event.None, onDidChangeSessionArchivedState: Event.None,
++			resolve: async () => { },
++		};
++		const instantiationService = workbenchInstantiationService(undefined, store);
++		instantiationService.stub(IChatSessionsService, new class extends MockChatSessionsService {
++			override getChatSessionContribution() { return undefined; }
++			override resolveChatSessionItem = async () => undefined;
++		});
++		instantiationService.stub(IVoicePlaybackService, new class extends mock<IVoicePlaybackService>() {
++			override readonly pendingResponseVersion = observableValue(this, 0);
++			override hasPendingResponse = () => false;
++		});
++		instantiationService.stub(IAgentSessionsService, new class extends mock<IAgentSessionsService>() {
++			override readonly model = model;
++			override readonly onDidChangeSessionArchivedState = Event.None;
++		});
++		const container = document.createElement('div');
++		const control = store.add(instantiationService.createInstance(AgentSessionsControl, container, {
++			overrideStyles: {}, source: 'test',
++			filter: { ...createFilter(), groupResults: () => AgentSessionsGrouping.Project },
++			createNewChat: () => { }, getHoverPosition: () => HoverPosition.BELOW, trackActiveEditorSession: () => false,
++		}));
++		control.layout(500, 500);
++		await control.update();
++
++		const rows = container.querySelectorAll<HTMLElement>('.agent-session-chat-row');
++		assert.deepStrictEqual(Array.from(rows, row => ({
++			label: row.querySelector('.agent-session-chat-title')?.textContent,
++			depth: row.style.getPropertyValue('--agent-session-chat-depth'),
++			last: row.querySelector('.agent-session-chat-item')?.classList.contains('last-chat'),
++			guides: Array.from(row.querySelectorAll<HTMLElement>('.agent-session-chat-guides > span'), guide => guide.style.getPropertyValue('--agent-session-guide-offset')),
++		})), [
++			{ label: 'Moved fork', depth: '-1', last: false, guides: [] },
++			{ label: 'Descendant', depth: '0', last: true, guides: ['1'] },
++		]);
++	});
+ });
+--- a/lib/vscode/src/vs/workbench/contrib/sessions/browser/cloudStudioSessionGroups.ts
++++ b/lib/vscode/src/vs/workbench/contrib/sessions/browser/cloudStudioSessionGroups.ts
+@@ -17,7 +17,7 @@ import { compareIgnoreCase } from '../..
+ import { isObject } from '../../../../base/common/types.js';
+ import { URI } from '../../../../base/common/uri.js';
+ import { generateUuid } from '../../../../base/common/uuid.js';
+-import { localize } from '../../../../nls.js';
++import { getNLSLanguage, localize, localize2 } from '../../../../nls.js';
+ import { AMBIENT_AGENT_HOST_AUTHORITY, IAgentHostConnectionsService } from '../../../../platform/agentHost/common/agentHostConnectionsService.js';
+ import { getRepositoryRootFromWorktree } from '../../../../platform/agentHost/common/worktreePaths.js';
+ import { IContextKeyService, RawContextKey } from '../../../../platform/contextkey/common/contextkey.js';
+@@ -36,6 +36,12 @@ const GROUPS_KEY = 'cloudStudio.sessionG
+ export const CloudStudioSessionGroupsEnabled = new RawContextKey<boolean>('cloudStudio.sessionGroupsEnabled', false);
+ export const NEW_CLOUD_STUDIO_GROUP_COMMAND_ID = 'cloudStudio.newSessionGroup';
+ 
++/** 官方语言包不含此定制文案, 跟随已加载的界面语言提供简体中文. */
++export function getCloudStudioNewGroupLabel() {
++	const label = localize2('cloudStudio.newGroup', "New Group");
++	return getNLSLanguage() === 'zh-cn' ? { ...label, value: "新建分组" } : label;
++}
++
+ export function supportsCloudStudioSessionGroups(storage: IStorageService): boolean {
+ 	return isWeb && storage instanceof RemoteWorkbenchStorageService;
+ }
+@@ -519,9 +525,10 @@ export class CloudStudioSessionGroups ex
+ 			return;
+ 		}
+ 		const parent = inventory.find(row => row.id === from.parentId);
+-		const branch = localize('cloudStudio.moveBranch', "Move Entire Branch");
+-		const only = localize('cloudStudio.moveOne', "Move Only This Session");
+-		const consequence = parent
++		const isSimplifiedChinese = getNLSLanguage() === 'zh-cn';
++		const branch = isSimplifiedChinese ? "移动整个分支" : localize('cloudStudio.moveBranch', "Move Entire Branch");
++		const only = isSimplifiedChinese ? "仅移动此会话" : localize('cloudStudio.moveOne', "Move Only This Session");
++		const consequence = isSimplifiedChinese ? "直接下级上提一级" : parent
+ 			? localize('cloudStudio.moveChildrenToParent', "Direct children move up under {0}.", parent.label)
+ 			: localize('cloudStudio.moveChildrenToGroup', "Direct children move up to the original group.");
+ 		if (anchor) {
+@@ -553,7 +560,7 @@ export class CloudStudioSessionGroups ex
+ 
+ 	private async readName(parentId: string | undefined, group?: ICloudStudioSessionGroup): Promise<string | undefined> {
+ 		return (await this.input.input({
+-			title: group ? localize('cloudStudio.renameGroup', "Rename Group") : localize('cloudStudio.newGroup', "New Group"),
++			title: group ? localize('cloudStudio.renameGroup', "Rename Group") : getCloudStudioNewGroupLabel().value,
+ 			value: group?.name,
+ 			validateInput: async value => this.nameError(this.state, value.trim(), parentId, group?.id),
+ 		}))?.trim();
