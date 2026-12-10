@@ -1,0 +1,632 @@
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSessionListController.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSessionListController.ts
+@@ -360,10 +360,29 @@
+ 			chat.interactivity !== ChatInteractivity.Hidden &&
+ 			chat.origin?.kind !== ChatOriginKind.Tool
+ 		);
+-		return this._makeItem(resource, {
+-			...base,
+-			title: this._useSessionTitleForDefaultChat ? summary.title : defaultChat?.title || summary.title,
+-			children: peerChats.length ? peerChats.map(chat => this._makeItem(resource, {
++		// Keep archived chats at the session level so filtering them cannot hide their active descendants.
++		const unarchivedPeers = new Set(peerChats.filter(chat => !((chat.status ?? 0) & SessionStatus.IsArchived)).map(chat => chat.resource));
++		const roots: SessionChatSummary[] = [];
++		const branches = new Map<string, SessionChatSummary[]>();
++		for (const chat of peerChats) {
++			const parent = chat.origin?.kind === ChatOriginKind.Fork ? chat.origin.chat : undefined;
++			if (!parent || parent === chat.resource || !unarchivedPeers.has(parent) || !unarchivedPeers.has(chat.resource)) {
++				roots.push(chat);
++				continue;
++			}
++			const children = branches.get(parent);
++			if (children) {
++				children.push(chat);
++			} else {
++				branches.set(parent, [chat]);
++			}
++		}
++
++		const rendered = new Set<string>();
++		const makeChatItem = (chat: SessionChatSummary): IChatSessionItem => {
++			rendered.add(chat.resource);
++			const children = branches.get(chat.resource)?.filter(child => !rendered.has(child.resource)).map(makeChatItem);
++			return this._makeItem(resource, {
+ 				title: chat.title || summary.title,
+ 				status: chat.status,
+ 				workingDirectory: base.workingDirectory,
+@@ -372,7 +391,20 @@
+ 				createdAt: base.createdAt,
+ 				modifiedAt: base.modifiedAt,
+ 				chat,
+-			})) : undefined,
++				children: children?.length ? children : undefined,
++			});
++		};
++		const children = roots.map(makeChatItem);
++		// A cycle in saved origins has no root. Keep its chats reachable from the session.
++		for (const chat of peerChats) {
++			if (!rendered.has(chat.resource)) {
++				children.push(makeChatItem(chat));
++			}
++		}
++		return this._makeItem(resource, {
++			...base,
++			title: this._useSessionTitleForDefaultChat ? summary.title : defaultChat?.title || summary.title,
++			children: children.length ? children : undefined,
+ 		});
+ 	}
+ 
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsControl.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsControl.ts
+@@ -177,7 +177,7 @@
+ 			return;
+ 		}
+ 
+-		const matchingSession = this.getSessionListItem(resource);
++		const matchingSession = this.agentSessionsService.model.getSession(resource);
+ 		if (matchingSession && this.sessionsList?.hasNode(matchingSession)) {
+ 			if (this.sessionsList.getRelativeTop(matchingSession) === null) {
+ 				this.sessionsList.reveal(matchingSession, 0.5); // only reveal when not already visible
+@@ -325,7 +325,7 @@
+ 				}
+ 			}
+ 
+-			if (isAgentSession(element) && !isAgentSessionChild(element) && element.children?.length) {
++			if (isAgentSession(element) && element.children?.length) {
+ 				return this.collapsedSessionResources.has(element.resource.toString());
+ 			}
+ 
+@@ -335,19 +335,51 @@
+ 		const sorter = new AgentSessionsSorter(() => this.options.filter.sortResults?.() ?? AgentSessionsSorting.Created);
+ 		const approvalModel = this.options.enableApprovalRow ? this._register(this.instantiationService.createInstance(AgentSessionApprovalModel)) : undefined;
+ 		const activeSessionResource = observableValue<URI | undefined>(this, undefined);
++		const getChatPosition = (session: ITreeNode<IAgentSession, FuzzyScore>) => {
++			const list = this.sessionsList;
++			if (!list?.hasNode(session.element)) {
++				return { isLast: false, depth: 0, inProject: false, continuationOffsets: [] };
++			}
++			let child: ITreeNode<IAgentSessionsModel | AgentSessionListItem, FuzzyScore> = session;
++			let parent = list.getParentElement(session.element);
++			let isLast = false;
++			let depth = 0;
++			const continuationOffsets: number[] = [];
++			while (isAgentSession(parent)) {
++				const parentNode = list.getNode(parent);
++				const hasNextSibling = child.visibleChildIndex < parentNode.visibleChildrenCount - 1;
++				if (depth === 0) {
++					isLast = !hasNextSibling;
++				} else if (hasNextSibling) {
++					continuationOffsets.push(depth);
++				}
++				child = parentNode;
++				if (!isAgentSessionChild(parent)) {
++					parent = list.getParentElement(parent);
++					break;
++				}
++				depth += 1;
++				parent = list.getParentElement(parent);
++			}
++			const inProject = isAgentSessionSection(parent) && parent.section === AgentSessionSection.Project;
++			if (inProject) {
++				const hasNextSession = child.visibleChildIndex < list.getNode(parent).visibleChildrenCount - 1;
++				if (child === session) {
++					isLast = !hasNextSession;
++				} else if (hasNextSession) {
++					continuationOffsets.push(depth + 1);
++				}
++			}
++			return { isLast, depth, inProject, continuationOffsets };
++		};
+ 		const sessionRenderer = this.sessionRenderer = this._register(this.instantiationService.createInstance(AgentSessionRenderer, {
+ 			...this.options,
+ 			isGroupedByRepository: () => this.options.filter.groupResults?.() === AgentSessionsGrouping.Repository,
+ 			isSortedByUpdated: () => this.options.filter.sortResults?.() === AgentSessionsSorting.Updated,
+ 			pauseSessionUpdates: () => this.pauseUpdates(),
++			getChatPosition,
+ 		}, approvalModel, activeSessionResource));
+-		const chatRenderer = this.instantiationService.createInstance(AgentSessionChatRenderer, sessionRenderer, (session: ITreeNode<IAgentSession, FuzzyScore>) => {
+-			const parent = this.agentSessionsService.model.getSession(session.element.parentSession!.resource);
+-			if (!parent || !this.sessionsList?.hasNode(parent)) {
+-				return false;
+-			}
+-			return session.visibleChildIndex === this.sessionsList.getNode(parent).visibleChildrenCount - 1;
+-		});
++		const chatRenderer = this.instantiationService.createInstance(AgentSessionChatRenderer, sessionRenderer, getChatPosition);
+ 		const compact = this.options.compactShowMore;
+ 		const sessionDataSource = this.sessionsDataSource = this._register(new AgentSessionsDataSource(this.options.filter, sorter, this.options.repositoryGroupLimit, () => this.chatSessionsService.archivedSessionItems.get().available));
+ 		const listDelegate = new AgentSessionsListDelegate(
+@@ -381,7 +413,7 @@
+ 				overrideStyles: this.options.overrideStyles,
+ 				twistieAdditionalCssClass: (element: unknown) => {
+ 					if (isAgentSessionSection(element) && element.section === AgentSessionSection.Project) {
+-						return undefined;
++						return 'agent-session-project-twistie';
+ 					}
+ 					return isAgentSession(element) && element.children?.length ? 'agent-session-chat-twistie' : 'force-no-twistie';
+ 				},
+@@ -695,7 +727,7 @@
+ 			const element = e.node.element?.element;
+ 			if (element && isAgentSessionSection(element)) {
+ 				this.saveSectionCollapseState(element, e.node.collapsed);
+-			} else if (element && isAgentSession(element) && !isAgentSessionChild(element) && element.children?.length) {
++			} else if (element && isAgentSession(element) && element.children?.length) {
+ 				this.saveSessionCollapseState(element, e.node.collapsed);
+ 			}
+ 		}));
+@@ -1075,7 +1107,7 @@
+ 			return false;
+ 		}
+ 
+-		const session = this.getSessionListItem(sessionResource);
++		const session = this.agentSessionsService.model.getSession(sessionResource);
+ 		if (!session || !this.sessionsList.hasNode(session)) {
+ 			return false;
+ 		}
+@@ -1094,12 +1126,4 @@
+ 
+ 		return true;
+ 	}
+-
+-	private getSessionListItem(resource: URI): IAgentSession | undefined {
+-		const session = this.agentSessionsService.model.getSession(resource);
+-		if (!session?.children?.length) {
+-			return session;
+-		}
+-		return session.children.find(child => isEqual(child.resource, resource)) ?? session;
+-	}
+ }
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsModel.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsModel.ts
+@@ -647,8 +647,17 @@
+ 			return session;
+ 		}
+ 
++		const findChild = (parent: IAgentSession): IAgentSession | undefined => {
++			for (const child of parent.children ?? []) {
++				const match = isEqual(child.resource, resource) ? child : findChild(child);
++				if (match) {
++					return match;
++				}
++			}
++			return undefined;
++		};
+ 		for (const parent of this._sessions.values()) {
+-			const child = parent.children?.find(child => isEqual(child.resource, resource));
++			const child = findChild(parent);
+ 			if (child) {
+ 				return child;
+ 			}
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsViewer.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsViewer.ts
+@@ -218,6 +218,8 @@
+ 	return { ...Codicon.circleSmallFilled, color: themeColorFromId('agentSessionReadIndicator.foreground') };
+ }
+ 
++type AgentSessionTreePosition = { isLast: boolean; depth: number; inProject: boolean; continuationOffsets: readonly number[] };
++
+ export interface IAgentSessionRendererOptions {
+ 	readonly disableHover?: boolean;
+ 	readonly hideSessionBadge?: boolean;
+@@ -225,6 +227,7 @@
+ 
+ 	isGroupedByRepository?(): boolean;
+ 	isSortedByUpdated?(): boolean;
++	getChatPosition?(session: ITreeNode<IAgentSession, FuzzyScore>): AgentSessionTreePosition;
+ 
+ 	/**
+ 	 * Called when a session hover is shown so the host can pause updates that
+@@ -372,7 +375,11 @@
+ 		template.badge.textContent = '';
+ 		template.description.textContent = '';
+ 		const hasChatChildren = session.visibleChildrenCount > 0;
+-		template.element.closest('.monaco-list-row')?.classList.toggle('has-chat-children', hasChatChildren);
++		const row = template.element.closest('.monaco-list-row');
++		const position = this.options.getChatPosition?.(session);
++		row?.classList.toggle('has-chat-children', hasChatChildren);
++		row?.classList.toggle('agent-session-in-project', position?.inProject === true);
++		template.element.classList.toggle('last-project-session', position?.isLast === true);
+ 
+ 		// Archived
+ 		template.element.classList.toggle('archived', session.element.isArchived());
+@@ -791,6 +798,7 @@
+ 
+ interface IAgentSessionChatItemTemplate extends IAgentSessionApprovalTemplate {
+ 	readonly element: HTMLElement;
++	readonly guides: HTMLElement;
+ 	readonly statusIcon: AgentSessionStatusIcon;
+ 	readonly title: IconLabel;
+ 	readonly titleToolbar: MenuWorkbenchToolBar;
+@@ -806,7 +814,7 @@
+ 
+ 	constructor(
+ 		private readonly sessionRenderer: AgentSessionRenderer,
+-		private readonly isLastVisibleChat: (session: ITreeNode<IAgentSession, FuzzyScore>) => boolean,
++		private readonly getChatPosition: (session: ITreeNode<IAgentSession, FuzzyScore>) => AgentSessionTreePosition,
+ 		@IAccessibilityService private readonly accessibilityService: IAccessibilityService,
+ 		@IInstantiationService private readonly instantiationService: IInstantiationService,
+ 		@IContextKeyService private readonly contextKeyService: IContextKeyService,
+@@ -820,6 +828,7 @@
+ 		const elements = h(
+ 			'div.agent-session-chat-item@item',
+ 			[
++				h('div.agent-session-chat-guides@guides', { 'aria-hidden': 'true' }),
+ 				h('span.agent-session-attention-indicator', { 'aria-hidden': 'true' }),
+ 				h('div.agent-session-chat-title-row', [
+ 					h('div.agent-session-chat-icon@icon', { 'aria-hidden': 'true' }),
+@@ -844,6 +853,7 @@
+ 
+ 		return {
+ 			element: elements.item,
++			guides: elements.guides,
+ 			statusIcon: disposables.add(new AgentSessionStatusIcon(elements.icon, getAgentSessionStatusIcon, this.accessibilityService, 'agent-session-chat-icon')),
+ 			title: disposables.add(new IconLabel(elements.title, { supportHighlights: true, supportIcons: true })),
+ 			titleToolbar,
+@@ -866,7 +876,17 @@
+ 		ChatContextKeys.isArchivedAgentSession.bindTo(template.contextKeyService).set(session.element.isArchived());
+ 		template.titleToolbar.context = session.element;
+ 		template.element.classList.toggle('archived', session.element.isArchived());
+-		template.element.classList.toggle('last-chat', this.isLastVisibleChat(session));
++		const { isLast, depth, inProject, continuationOffsets } = this.getChatPosition(session);
++		template.element.classList.toggle('last-chat', isLast);
++		const row = template.element.closest<HTMLElement>('.monaco-list-row');
++		row?.style.setProperty('--agent-session-chat-depth', String(depth));
++		row?.classList.toggle('agent-session-in-project', inProject);
++		row?.classList.toggle('has-chat-children', session.visibleChildrenCount > 0);
++		template.guides.replaceChildren(...continuationOffsets.map(offset => {
++			const guide = h('span').root;
++			guide.style.setProperty('--agent-session-guide-offset', String(offset));
++			return guide;
++		}));
+ 		template.element.classList.toggle('needs-input', session.element.statusKnown !== false && session.element.status === AgentSessionStatus.NeedsInput);
+ 		template.statusIcon.setStatus(session.element);
+ 
+@@ -918,6 +938,11 @@
+ 
+ interface IAgentSessionSectionTemplate {
+ 	readonly container: HTMLElement;
++	readonly icon: HTMLElement;
++	readonly statusSlot: HTMLElement;
++	readonly idle: HTMLElement;
++	readonly status: HTMLElement;
++	readonly statusIcon: AgentSessionStatusIcon;
+ 	readonly label: HTMLSpanElement;
+ 	readonly count: HTMLSpanElement;
+ 	readonly toolbar: MenuWorkbenchToolBar;
+@@ -929,6 +954,40 @@
+ 	readonly hideSectionCount?: boolean;
+ }
+ 
++function getProjectStatus(sessions: readonly IAgentSession[]): IAgentSession | undefined {
++	const remaining = [...sessions];
++	let pending: IAgentSession | undefined;
++	let failed: IAgentSession | undefined;
++	let completed: IAgentSession | undefined;
++	while (remaining.length) {
++		const session = remaining.pop()!;
++		if (session.isArchived()) {
++			continue;
++		}
++		if (session.children?.length) {
++			remaining.push(...session.children);
++		}
++		if (session.statusKnown !== false) {
++			switch (session.status) {
++				case AgentSessionStatus.InProgress:
++					return session;
++				case AgentSessionStatus.NeedsInput:
++					pending ??= session;
++					break;
++				case AgentSessionStatus.Failed:
++					failed ??= session;
++					break;
++				case AgentSessionStatus.Completed:
++					if (!completed || completed.isRead() && !session.isRead()) {
++						completed = session;
++					}
++					break;
++			}
++		}
++	}
++	return pending ?? failed ?? completed;
++}
++
+ export class AgentSessionSectionRenderer implements ICompressibleTreeRenderer<IAgentSessionSection, FuzzyScore, IAgentSessionSectionTemplate> {
+ 
+ 	static readonly TEMPLATE_ID = 'agent-session-section';
+@@ -937,6 +996,7 @@
+ 
+ 	constructor(
+ 		private readonly sectionOptions: IAgentSessionSectionRendererOptions,
++		@IAccessibilityService private readonly accessibilityService: IAccessibilityService,
+ 		@IInstantiationService private readonly instantiationService: IInstantiationService,
+ 		@IContextKeyService private readonly contextKeyService: IContextKeyService,
+ 	) { }
+@@ -948,6 +1008,11 @@
+ 		const elements = h(
+ 			'div.agent-session-section@container',
+ 			[
++				h('span.agent-session-project-status-slot@statusSlot', [
++					h('span.agent-session-project-idle@idle', { 'aria-hidden': 'true' }),
++					h('span.agent-session-project-status@status', { role: 'img' }),
++				]),
++				h('span.agent-session-project-icon@icon', { 'aria-hidden': 'true' }),
+ 				h('span.agent-session-section-label@label'),
+ 				h('span.agent-session-section-count@count'),
+ 				h('div.agent-session-section-toolbar@toolbar')
+@@ -961,9 +1026,16 @@
+ 		}));
+ 
+ 		container.appendChild(elements.container);
++		elements.icon.classList.add(...ThemeIcon.asClassNameArray(Codicon.folder));
++		elements.idle.classList.add(...ThemeIcon.asClassNameArray(Codicon.circleSmallFilled));
+ 
+ 		return {
+ 			container: elements.container,
++			icon: elements.icon,
++			statusSlot: elements.statusSlot,
++			idle: elements.idle,
++			status: elements.status,
++			statusIcon: disposables.add(new AgentSessionStatusIcon(elements.status, getAgentSessionStatusIcon, this.accessibilityService, 'agent-session-project-status')),
+ 			label: elements.label,
+ 			count: elements.count,
+ 			toolbar,
+@@ -975,11 +1047,27 @@
+ 	renderElement(element: ITreeNode<IAgentSessionSection, FuzzyScore>, index: number, template: IAgentSessionSectionTemplate, details?: ITreeElementRenderDetails): void {
+ 
+ 		// Label
+-		template.container.classList.toggle('agent-session-project-section', element.element.section === AgentSessionSection.Project);
++		const isProject = element.element.section === AgentSessionSection.Project;
++		template.container.classList.toggle('agent-session-project-section', isProject);
++		template.icon.hidden = element.element.projectKey === undefined;
+ 		template.label.textContent = element.element.label;
+ 
++		const status = isProject ? getProjectStatus(element.element.sessions) : undefined;
++		template.statusSlot.hidden = !isProject;
++		template.idle.hidden = !!status;
++		template.status.hidden = !status;
++		if (status) {
++			const label = toStatusLabel(status.status);
++			template.status.title = label;
++			template.status.setAttribute('aria-label', label);
++			template.statusIcon.setStatus(status);
++		} else {
++			template.statusIcon.reset();
++		}
++
+ 		// Count
+-		if (this.sectionOptions.hideSectionCount) {
++		template.count.hidden = isProject || !!this.sectionOptions.hideSectionCount;
++		if (template.count.hidden) {
+ 			template.count.textContent = '';
+ 		} else {
+ 			template.count.textContent = String(element.element.sessions.length);
+@@ -995,7 +1083,7 @@
+ 	}
+ 
+ 	disposeElement(element: ITreeNode<IAgentSessionSection, FuzzyScore>, index: number, template: IAgentSessionSectionTemplate, details?: ITreeElementRenderDetails): void {
+-		// noop
++		template.statusIcon.reset();
+ 	}
+ 
+ 	disposeTemplate(templateData: IAgentSessionSectionTemplate): void {
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/media/agentsessionsviewer.css
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/media/agentsessionsviewer.css
+@@ -4,6 +4,8 @@
+  *--------------------------------------------------------------------------------------------*/
+ 
+ .agent-sessions-viewer {
++	--agent-session-chat-indent: calc(var(--vscode-spacing-size160) + var(--vscode-spacing-size60));
++	--agent-session-chat-guide-left: calc(var(--vscode-spacing-size60) + var(--vscode-spacing-size80));
+ 
+ 	flex: 1 1 auto;
+ 	height: 100%;
+@@ -55,7 +57,7 @@
+ 		display: none !important;
+ 	}
+ 
+-	.monaco-list-row .agent-session-chat-twistie {
++	.monaco-list-row :is(.agent-session-chat-twistie, .agent-session-project-twistie) {
+ 		position: absolute;
+ 		top: var(--vscode-spacing-size80);
+ 		left: var(--vscode-spacing-size60);
+@@ -69,9 +71,44 @@
+ 		z-index: 1;
+ 	}
+ 
+-	.monaco-list-row:hover .agent-session-chat-twistie.collapsible {
++	.monaco-list-row:hover :is(.agent-session-chat-twistie, .agent-session-project-twistie).collapsible {
+ 		opacity: 1;
+ 		pointer-events: auto;
++	}
++
++	.monaco-list-row .agent-session-project-twistie {
++		top: 50%;
++		transform: translateY(-50%);
++	}
++
++	.monaco-list-row.agent-session-in-project {
++		--agent-session-project-offset: var(--agent-session-chat-indent);
++
++		.monaco-tl-contents {
++			padding-left: var(--agent-session-project-offset);
++		}
++
++		.agent-session-chat-twistie {
++			margin-left: var(--agent-session-project-offset);
++		}
++	}
++
++	.monaco-list-row:hover[aria-expanded] .agent-session-project-status-slot {
++		visibility: hidden;
++	}
++
++	.monaco-list-row.agent-session-chat-row {
++		--agent-session-chat-offset: calc(var(--agent-session-chat-depth, 0) * var(--agent-session-chat-indent));
++		--agent-session-children-guide-left: calc(var(--vscode-spacing-size280) + var(--vscode-spacing-size80) + var(--agent-session-chat-offset));
++
++		.agent-session-chat-twistie {
++			left: calc(var(--vscode-spacing-size280) + var(--agent-session-chat-offset));
++			top: var(--vscode-spacing-size60);
++		}
++
++		&:hover[aria-expanded] .agent-session-chat-icon {
++			visibility: hidden;
++		}
+ 	}
+ 
+ 	.monaco-list-row:hover[aria-expanded] .agent-session-item .agent-session-icon {
+@@ -404,9 +441,55 @@
+ 		position: absolute;
+ 		top: var(--vscode-spacing-size280);
+ 		bottom: 0;
+-		left: calc(var(--vscode-spacing-size60) + var(--vscode-spacing-size80));
++		left: calc(var(--agent-session-project-offset, 0px) + var(--agent-session-children-guide-left, var(--agent-session-chat-guide-left)));
+ 		border-left: var(--vscode-strokeThickness) solid var(--vscode-tree-inactiveIndentGuidesStroke);
+ 		pointer-events: none;
++	}
++
++	.monaco-list-row[aria-expanded="true"]:has(.agent-session-project-section)::after {
++		content: '';
++		position: absolute;
++		top: calc(50% + var(--vscode-spacing-size60));
++		bottom: 0;
++		left: var(--agent-session-chat-guide-left);
++		border-left: var(--vscode-strokeThickness) solid var(--vscode-tree-inactiveIndentGuidesStroke);
++		pointer-events: none;
++	}
++
++	.monaco-list-row.agent-session-item-row.agent-session-in-project {
++		&::before,
++		.agent-session-item::after {
++			content: '';
++			position: absolute;
++			pointer-events: none;
++		}
++
++		&::before {
++			top: 0;
++			bottom: calc(-1 * var(--vscode-spacing-size20));
++			left: var(--agent-session-chat-guide-left);
++			border-left: var(--vscode-strokeThickness) solid var(--vscode-tree-inactiveIndentGuidesStroke);
++		}
++
++		.agent-session-item::after {
++			top: var(--vscode-spacing-size160);
++			left: calc(var(--agent-session-chat-guide-left) - var(--agent-session-project-offset));
++			width: var(--vscode-spacing-size100);
++			border-top: var(--vscode-strokeThickness) solid var(--vscode-tree-inactiveIndentGuidesStroke);
++		}
++
++		&:has(.last-project-session) {
++			&::before {
++				bottom: calc(100% - var(--vscode-spacing-size160));
++				width: var(--vscode-spacing-size100);
++				border-bottom: var(--vscode-strokeThickness) solid var(--vscode-tree-inactiveIndentGuidesStroke);
++				border-bottom-left-radius: var(--vscode-cornerRadius-small);
++			}
++
++			.agent-session-item::after {
++				display: none;
++			}
++		}
+ 	}
+ 
+ 	.agent-session-chat-item {
+@@ -417,6 +500,7 @@
+ 		min-width: 0;
+ 		overflow: visible;
+ 		padding: 0 var(--vscode-spacing-size60) 0 var(--vscode-spacing-size280);
++		margin-left: var(--agent-session-chat-offset, 0px);
+ 		color: var(--vscode-foreground);
+ 		font-size: var(--vscode-fontSize-body1);
+ 		font-weight: var(--vscode-fontWeight-regular);
+@@ -426,7 +510,7 @@
+ 			position: absolute;
+ 			top: 0;
+ 			bottom: calc(-1 * var(--vscode-spacing-size20));
+-			left: calc(var(--vscode-spacing-size60) + var(--vscode-spacing-size80));
++			left: var(--agent-session-chat-guide-left);
+ 			border-left: var(--vscode-strokeThickness) solid var(--vscode-tree-inactiveIndentGuidesStroke);
+ 		}
+ 
+@@ -434,9 +518,18 @@
+ 			content: '';
+ 			position: absolute;
+ 			top: calc(var(--vscode-spacing-size280) / 2);
+-			left: calc(var(--vscode-spacing-size60) + var(--vscode-spacing-size80));
++			left: var(--agent-session-chat-guide-left);
+ 			width: var(--vscode-spacing-size100);
+ 			border-top: var(--vscode-strokeThickness) solid var(--vscode-tree-inactiveIndentGuidesStroke);
++		}
++
++		.agent-session-chat-guides > span {
++			position: absolute;
++			top: 0;
++			bottom: calc(-1 * var(--vscode-spacing-size20));
++			left: calc(var(--agent-session-chat-guide-left) - var(--agent-session-guide-offset) * var(--agent-session-chat-indent));
++			border-left: var(--vscode-strokeThickness) solid var(--vscode-tree-inactiveIndentGuidesStroke);
++			pointer-events: none;
+ 		}
+ 
+ 		&.last-chat {
+@@ -528,6 +621,8 @@
+ 		padding: 0 6px;
+ 
+ 		&.agent-session-project-section {
++			box-sizing: border-box;
++			height: 100%;
+ 			text-transform: none;
+ 		}
+ 
+@@ -539,6 +634,40 @@
+ 			white-space: nowrap;
+ 		}
+ 
++		.agent-session-project-icon,
++		.agent-session-project-status-slot {
++			flex-shrink: 0;
++			margin-right: var(--vscode-spacing-size60);
++		}
++
++		.agent-session-project-status-slot {
++			margin-right: var(--vscode-spacing-size20);
++		}
++
++		.agent-session-project-icon[hidden],
++		.agent-session-project-status-slot[hidden],
++		.agent-session-project-idle[hidden] {
++			display: none;
++		}
++
++		.agent-session-project-idle {
++			color: var(--vscode-agentSessionReadIndicator-foreground);
++		}
++
++		.agent-session-project-status-slot:not([hidden]),
++		.agent-session-project-status:not([hidden]) {
++			display: flex;
++			align-items: center;
++			justify-content: center;
++			width: var(--vscode-spacing-size160);
++			height: var(--vscode-spacing-size160);
++		}
++
++		.agent-session-project-status > .monaco-pixel-spinner {
++			width: var(--vscode-spacing-size120);
++			height: var(--vscode-spacing-size120);
++		}
++
+ 		.agent-session-section-count {
+ 			opacity: 0.7;
+ 			margin-right: 4px;
+@@ -558,6 +687,10 @@
+ 		}
+ 	}
+ 
++	.chat-viewpane.has-sessions-control & .monaco-list-row .agent-session-section.agent-session-project-section {
++		padding-left: var(--vscode-spacing-size60);
++	}
++
+ 	.monaco-list-row:hover .agent-session-section .agent-session-section-count {
+ 		display: none;
+ 	}

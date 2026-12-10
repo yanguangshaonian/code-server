@@ -1,0 +1,367 @@
+--- a/lib/vscode/build/next/index.ts
++++ b/lib/vscode/build/next/index.ts
+@@ -125,6 +125,7 @@
+ 
+ // Additional web-only entry points (CDN build only, not in server-web)
+ const sessionsWebEntryPoint = 'vs/sessions/sessions.web.main.internal';
++const serverAgentsWebEntryPoint = 'vs/code/browser/workbench/agents';
+ const webOnlyEntryPoints = [
+ 	sessionsWebEntryPoint,
+ ];
+@@ -165,6 +166,7 @@
+ 				...serverEntryPoints,
+ 				...workerEntryPoints,
+ 				'vs/code/browser/workbench/workbench', // Includes workbench.web.main.internal.
++				serverAgentsWebEntryPoint,
+ 				...keyboardMapEntryPoints,
+ 			];
+ 		case 'web':
+@@ -202,6 +204,7 @@
+ 		case 'server-web':
+ 			return new Set([
+ 				'vs/code/browser/workbench/workbench',
++				serverAgentsWebEntryPoint,
+ 			]);
+ 		case 'web':
+ 			return new Set([
+@@ -754,7 +757,7 @@
+ 		});
+ 	}
+ 
+-	if (allEntryPoints.includes(sessionsWebEntryPoint) || mobile) {
++	if (allEntryPoints.includes(sessionsWebEntryPoint) || allEntryPoints.includes(serverAgentsWebEntryPoint) || mobile) {
+ 		await bundleDevTunnelsWeb({
+ 			minify: doMinify,
+ 			outDir: path.join(outDir, devTunnelsWebOutDir),
+--- /dev/null
++++ b/lib/vscode/src/vs/code/browser/workbench/agents.ts
+@@ -0,0 +1,15 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import { create } from '../../../sessions/sessions.web.main.internal.js';
++import { OpenInVSCodeAction } from '../../../sessions/browser/actions/vscodeActions.js';
++import { openInVSCodeAction } from '../../../sessions/browser/sessions.web.contribution.js';
++import '../../../sessions/contrib/providers/agentHost/browser/codeServerAgentHost.contribution.js';
++import { registerAgentsWindowActions } from './agentsWindowActions.js';
++import { startWebWorkbench } from './workbenchOptions.js';
++
++openInVSCodeAction.dispose();
++registerAgentsWindowActions(OpenInVSCodeAction.ID);
++startWebWorkbench(create, true);
+--- /dev/null
++++ b/lib/vscode/src/vs/code/browser/workbench/agentsWindowActions.ts
+@@ -0,0 +1,258 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import { addDisposableListener } from '../../../base/browser/dom.js';
++import { mainWindow } from '../../../base/browser/window.js';
++import { raceTimeout } from '../../../base/common/async.js';
++import { CancellationTokenSource } from '../../../base/common/cancellation.js';
++import { Codicon } from '../../../base/common/codicons.js';
++import { onUnexpectedError } from '../../../base/common/errors.js';
++import { Event as WorkbenchEvent } from '../../../base/common/event.js';
++import { Disposable, toDisposable } from '../../../base/common/lifecycle.js';
++import { URI } from '../../../base/common/uri.js';
++import { localize, localize2 } from '../../../nls.js';
++import { Action2, MenuId, registerAction2 } from '../../../platform/actions/common/actions.js';
++import { ContextKeyExpr } from '../../../platform/contextkey/common/contextkey.js';
++import { ServicesAccessor } from '../../../platform/instantiation/common/instantiation.js';
++import { ILayoutService } from '../../../platform/layout/browser/layoutService.js';
++import { INotificationService } from '../../../platform/notification/common/notification.js';
++import { IProgressService, ProgressLocation } from '../../../platform/progress/common/progress.js';
++import { registerWorkbenchContribution2, WorkbenchPhase } from '../../../workbench/common/contributions.js';
++import { ChatViewId, IChatWidgetService } from '../../../workbench/contrib/chat/browser/chat.js';
++import { ChatContextKeys } from '../../../workbench/contrib/chat/common/actions/chatContextKeys.js';
++import { isChatViewTitleActionContext } from '../../../workbench/contrib/chat/common/actions/chatActions.js';
++import { OPEN_AGENTS_WINDOW_COMMAND_ID } from '../../../workbench/contrib/chat/common/constants.js';
++import { isUntitledChatSession } from '../../../workbench/contrib/chat/common/model/chatUri.js';
++import { SessionType } from '../../../workbench/contrib/chat/common/chatSessionsService.js';
++import { waitForSession, SESSION_OPEN_WAIT_TIMEOUT } from '../../../workbench/contrib/sessions/browser/sessionOpen.js';
++import { ISessionsProvidersService } from '../../../workbench/contrib/sessions/browser/sessionsProvidersService.js';
++import { ISessionsService } from '../../../workbench/contrib/sessions/browser/sessionsService.js';
++import { ISessionsManagementService } from '../../../workbench/contrib/sessions/common/sessionsManagement.js';
++import { IChat } from '../../../workbench/services/sessions/common/session.js';
++
++const sessionHashKey = 'agents-session';
++const agentsFrameId = 'code-server-embedded-agents';
++const agentsReadyEvent = 'code-server-agents-ready';
++const returnToEditorEvent = 'code-server-return-to-editor';
++const agentsStartupTimeoutMs = 30_000;
++
++let agentsFrame: Promise<HTMLIFrameElement | undefined> | undefined;
++
++function isSavedCopilotSession(resource: URI | undefined): resource is URI {
++	return resource?.scheme === SessionType.AgentHostCopilot && !isUntitledChatSession(resource);
++}
++
++function consumeSessionHandoff(notificationService: INotificationService): URI | undefined {
++	const url = new URL(mainWindow.location.href);
++	const hash = new URLSearchParams(url.hash.slice(1));
++	const session = hash.get(sessionHashKey);
++	if (!session) {
++		return undefined;
++	}
++	hash.delete(sessionHashKey);
++	url.hash = hash.toString();
++	mainWindow.history.replaceState(mainWindow.history.state, '', url);
++
++	const resource = URI.parse(session);
++	if (!isSavedCopilotSession(resource)) {
++		notificationService.warn(localize('codeServer.invalidSessionLink', "This link does not identify a saved Copilot session."));
++		return undefined;
++	}
++	return resource;
++}
++
++function getEmbeddedAgentsFrame(): Element | undefined {
++	const frame = mainWindow.frameElement;
++	return frame?.id === agentsFrameId ? frame : undefined;
++}
++
++function loadAgentsFrame(accessor: ServicesAccessor, layoutService: ILayoutService): Promise<HTMLIFrameElement | undefined> {
++	const chatWidgetService = accessor.get(IChatWidgetService);
++	const notificationService = accessor.get(INotificationService);
++	const progressService = accessor.get(IProgressService);
++	const url = new URL(mainWindow.location.href);
++	url.searchParams.set('view', 'agents');
++	url.hash = '';
++
++	// Keep the frame attached at full size so both workbenches retain their layout and state.
++	const frame = mainWindow.document.createElement('iframe');
++	frame.id = agentsFrameId;
++	frame.title = localize('codeServer.agentsView', "Agents");
++	frame.style.cssText = 'position: fixed; inset: 0; width: 100%; height: 100%; border: 0; z-index: 10000; visibility: hidden;';
++	frame.addEventListener(returnToEditorEvent, event => {
++		frame.style.visibility = 'hidden';
++		layoutService.mainContainer.inert = false;
++		layoutService.focus();
++		if ('detail' in event && URI.isUri(event.detail)) {
++			void chatWidgetService.openSession(event.detail).catch(onUnexpectedError);
++		}
++	});
++
++	// Leave the editor active until the Agents workbench can display its return action.
++	const ready = WorkbenchEvent.toPromise(WorkbenchEvent.fromDOMEventEmitter(frame, agentsReadyEvent));
++	frame.src = url.href;
++	mainWindow.document.body.appendChild(frame);
++	return progressService.withProgress({ location: ProgressLocation.Window, title: localize('codeServer.loadingAgents', "Loading Agents…") }, async () => {
++		if (!await raceTimeout(ready, agentsStartupTimeoutMs, () => ready.cancel())) {
++			frame.remove();
++			agentsFrame = undefined;
++			notificationService.error(localize('codeServer.agentsLoadFailed', "Agents did not finish loading. Try opening it again."));
++			return undefined;
++		}
++		return frame;
++	});
++}
++
++async function openAgentsView(accessor: ServicesAccessor, session?: URI): Promise<void> {
++	const layoutService = accessor.get(ILayoutService);
++	const frame = await (agentsFrame ??= loadAgentsFrame(accessor, layoutService));
++	if (!frame?.contentWindow) {
++		return;
++	}
++	if (session) {
++		const frameLocation = frame.contentWindow.location;
++		const url = new URL(frameLocation.href);
++		url.hash = new URLSearchParams({ [sessionHashKey]: session.toString() }).toString();
++		frameLocation.replace(url.href);
++	}
++	layoutService.mainContainer.inert = true;
++	frame.style.visibility = 'visible';
++	frame.contentWindow.focus();
++}
++
++export function registerEditorWindowActions(): void {
++	registerWorkbenchContribution2('codeServer.editorWindowHandoff', EditorWindowHandoff, WorkbenchPhase.AfterRestored);
++	registerAction2(class extends Action2 {
++		constructor() {
++			super({
++				id: OPEN_AGENTS_WINDOW_COMMAND_ID,
++				title: localize2('codeServer.openAgents', "Open Agents"),
++				icon: Codicon.agent,
++				f1: true,
++				menu: { id: MenuId.TitleBarAdjacentCenter, group: 'navigation', order: 1 },
++			});
++		}
++		run(accessor: ServicesAccessor): Promise<void> {
++			return openAgentsView(accessor);
++		}
++	});
++	registerAction2(class extends Action2 {
++		constructor() {
++			super({
++				id: 'workbench.action.chat.openSessionInAgentsWindow',
++				title: localize2('codeServer.openSessionInAgents', "Open in Agents"),
++				f1: true,
++				precondition: ChatContextKeys.chatSessionType.isEqualTo(SessionType.AgentHostCopilot),
++				menu: {
++					id: MenuId.ViewTitle,
++					group: '1_open',
++					when: ContextKeyExpr.and(
++						ContextKeyExpr.equals('view', ChatViewId),
++						ChatContextKeys.chatSessionType.isEqualTo(SessionType.AgentHostCopilot),
++					),
++				},
++			});
++		}
++		async run(accessor: ServicesAccessor, context?: unknown): Promise<void> {
++			const session = isChatViewTitleActionContext(context) ? context.sessionResource
++				: accessor.get(IChatWidgetService).lastFocusedWidget?.viewModel?.sessionResource;
++			const notificationService = accessor.get(INotificationService);
++			if (!isSavedCopilotSession(session)) {
++				notificationService.info(localize('codeServer.openSavedSession', "Start a Copilot session before opening it in Agents."));
++				return;
++			}
++			await openAgentsView(accessor, session);
++		}
++	});
++}
++
++export function registerAgentsWindowActions(openInEditorCommandId: string): void {
++	registerAction2(class extends Action2 {
++		constructor() {
++			super({
++				id: openInEditorCommandId,
++				title: localize2('codeServer.backToEditor', "Back to Editor"),
++				icon: Codicon.window,
++				f1: true,
++				menu: { id: MenuId.AgentsTitleBar, group: 'navigation' },
++			});
++		}
++		run(accessor: ServicesAccessor, context?: { readonly chat: IChat }): void {
++			const session = context?.chat?.resource;
++			if (session && !isSavedCopilotSession(session)) {
++				accessor.get(INotificationService).info(localize('codeServer.sessionNotAvailableInEditor', "This session is not available in the code-server editor."));
++				return;
++			}
++			const frame = getEmbeddedAgentsFrame();
++			if (frame) {
++				frame.dispatchEvent(new CustomEvent(returnToEditorEvent, { detail: session }));
++				return;
++			}
++			const url = new URL(mainWindow.location.href);
++			url.searchParams.delete('view');
++			url.hash = session ? new URLSearchParams({ [sessionHashKey]: session.toString() }).toString() : '';
++			mainWindow.location.href = url.href;
++		}
++	});
++	registerWorkbenchContribution2('codeServer.agentsWindowHandoff', AgentsWindowHandoff, WorkbenchPhase.AfterRestored);
++}
++
++class EditorWindowHandoff {
++	constructor(
++		@IChatWidgetService chatWidgetService: IChatWidgetService,
++		@INotificationService notificationService: INotificationService,
++	) {
++		const resource = consumeSessionHandoff(notificationService);
++		if (resource) {
++			void chatWidgetService.openSession(resource).catch(onUnexpectedError);
++		}
++	}
++}
++
++class AgentsWindowHandoff extends Disposable {
++	private pending: CancellationTokenSource | undefined;
++
++	constructor(
++		@ISessionsManagementService private readonly sessionsManagementService: ISessionsManagementService,
++		@ISessionsProvidersService private readonly sessionsProvidersService: ISessionsProvidersService,
++		@ISessionsService private readonly sessionsService: ISessionsService,
++		@INotificationService private readonly notificationService: INotificationService,
++	) {
++		super();
++		const reveal = () => this.revealSession().catch(onUnexpectedError);
++		this._register(addDisposableListener(mainWindow, 'hashchange', reveal));
++		this._register(toDisposable(() => this.pending?.dispose(true)));
++		void reveal();
++		getEmbeddedAgentsFrame()?.dispatchEvent(new Event(agentsReadyEvent));
++	}
++
++	private async revealSession(): Promise<void> {
++		const resource = consumeSessionHandoff(this.notificationService);
++		if (!resource) {
++			return;
++		}
++
++		// The provider may still be listing sessions when a new window starts.
++		this.pending?.dispose(true);
++		const pending = this.pending = new CancellationTokenSource();
++		try {
++			const session = await waitForSession(this.sessionsManagementService, this.sessionsProvidersService, resource.with({ fragment: '' }), pending.token, SESSION_OPEN_WAIT_TIMEOUT);
++			if (pending.token.isCancellationRequested) {
++				return;
++			}
++			if (!session) {
++				this.notificationService.warn(localize('codeServer.sessionNotFound', "This Copilot session could not be found on the Agent Host."));
++				return;
++			}
++			const chat = resource.fragment ? session.resource.with({ fragment: resource.fragment }) : session.mainChat.get().resource;
++			await this.sessionsService.openChat(session, chat, { source: 'link' });
++		} finally {
++			if (this.pending === pending) {
++				this.pending = undefined;
++			}
++			pending.dispose();
++		}
++	}
++}
+--- a/lib/vscode/src/vs/code/browser/workbench/workbench.html
++++ b/lib/vscode/src/vs/code/browser/workbench/workbench.html
+@@ -93,9 +93,11 @@
+ 		const userAgent = navigator.userAgent;
+ 		const isPhone = navigator.userAgentData?.mobile || /iPhone|iPod|Android.*Mobile/i.test(userAgent)
+ 			|| (navigator.maxTouchPoints > 0 && matchMedia('(max-width: 640px) and (pointer: coarse)').matches);
+-		const useMobile = mobile.dataset.available === 'true' && isPhone;
++		const useAgents = new URL(window.location.href).searchParams.get('view') === 'agents';
++		const useMobile = !useAgents && mobile.dataset.available === 'true' && isPhone;
+ 		const output = baseUrl + (useMobile ? '/out-mobile/out/' : '/out/');
+-		const entrypoint = useMobile ? 'vs/sessions/agents.web.mobile.main.internal' : 'vs/code/browser/workbench/workbench';
++		const entrypoint = useMobile ? 'vs/sessions/agents.web.mobile.main.internal'
++			: useAgents ? 'vs/code/browser/workbench/agents' : 'vs/code/browser/workbench/workbench';
+ 
+ 		// Workers, styles, and localization must resolve against the same bundle.
+ 		globalThis._VSCODE_FILE_ROOT = output;
+--- a/lib/vscode/src/vs/code/browser/workbench/workbench.ts
++++ b/lib/vscode/src/vs/code/browser/workbench/workbench.ts
+@@ -4,6 +4,8 @@
+  *--------------------------------------------------------------------------------------------*/
+ 
+ import { create } from '../../../workbench/workbench.web.main.internal.js';
++import { registerEditorWindowActions } from './agentsWindowActions.js';
+ import { startWebWorkbench } from './workbenchOptions.js';
+ 
++registerEditorWindowActions();
+ startWebWorkbench(create);
+--- a/lib/vscode/src/vs/sessions/browser/sessions.web.contribution.ts
++++ b/lib/vscode/src/vs/sessions/browser/sessions.web.contribution.ts
+@@ -7,10 +7,7 @@
+ import { registerWorkbenchContribution2, WorkbenchPhase } from '../../workbench/common/contributions.js';
+ import { OpenInVSCodeAction, OpenInVSCodeWidgetContribution } from './actions/vscodeActions.js';
+ 
+-// Actions
+-(function registerActions(): void {
+-	registerAction2(OpenInVSCodeAction);
+-})();
++export const openInVSCodeAction = registerAction2(OpenInVSCodeAction);
+ 
+ (function registerWorkbenchContributions(): void {
+ 	registerWorkbenchContribution2(OpenInVSCodeWidgetContribution.ID, OpenInVSCodeWidgetContribution, WorkbenchPhase.BlockRestore);
+--- a/lib/vscode/src/vs/workbench/contrib/remote/common/remote.contribution.ts
++++ b/lib/vscode/src/vs/workbench/contrib/remote/common/remote.contribution.ts
+@@ -103,7 +103,8 @@
+ 		// it. As such, we need to check on that after startup and guide
+ 		// the user to a valid workspace.
+ 		// (see https://github.com/microsoft/vscode/issues/133872)
+-		if (this.environmentService.remoteAuthority) {
++		// The Agents workbench uses a synthetic workspace without a backing file.
++		if (this.environmentService.remoteAuthority && !this.environmentService.isSessionsWindow) {
+ 			remoteAgentService.getEnvironment().then(remoteEnv => {
+ 				if (remoteEnv) {
+ 					// we use the presence of `remoteEnv` to figure out

@@ -1,0 +1,76 @@
+--- a/lib/vscode/src/vs/platform/actionWidget/browser/actionList.ts
++++ b/lib/vscode/src/vs/platform/actionWidget/browser/actionList.ts
+@@ -812,6 +812,9 @@
+ 	 * list is laid out with a fixed content height.
+ 	 */
+ 	readonly maxVisibleItems?: number;
++
++	/** Minimum content height in action lines, subject to available popup space. */
++	readonly minVisibleLines?: number;
+ 
+ 	/**
+ 	 * Optional handler for markdown links activated in item descriptions or hovers.
+@@ -3617,6 +3620,7 @@
+ 	private readonly _anchorPosition: AnchorPosition | undefined;
+ 	private readonly _preferredAnchorPosition: AnchorPosition | undefined;
+ 	private readonly _useFullHeight: boolean;
++	private readonly _minVisibleLines: number;
+ 	private readonly _wrapDetails: boolean;
+ 	private readonly _getPopupChromeHeight: ((listElement: HTMLElement) => number) | undefined;
+ 	private readonly _widgetClassName: string | undefined;
+@@ -3681,6 +3685,7 @@
+ 		this._preferredAnchorPosition = options?.preferredAnchorPosition;
+ 		this._wrapDetails = options?.wrapDetails === true;
+ 		this._useFullHeight = options?.useFullHeight ?? false;
++		this._minVisibleLines = options?.minVisibleLines ?? 0;
+ 		this._getPopupChromeHeight = options?.getPopupChromeHeight;
+ 		this._widgetClassName = options?.widgetClassName;
+ 
+@@ -3790,8 +3795,10 @@
+ 	}
+ 
+ 	private computeHeight(): number {
++		const actionLineHeight = this._widget.lineHeight;
++		const minListHeight = this._minVisibleLines * actionLineHeight;
+ 		const maxVisibleItemsHeight = this._widget.computeMaxVisibleItemsHeight();
+-		const listHeight = this._fixedContentHeight ?? Math.min(this._widget.computeListHeight(), maxVisibleItemsHeight);
++		const listHeight = Math.max(minListHeight, this._fixedContentHeight ?? Math.min(this._widget.computeListHeight(), maxVisibleItemsHeight));
+ 
+ 		const filterHeight = this._widget.filterContainer ? 36 : 0;
+ 		const footerHeight = this._widget.footerContainer ? this._widget.footerContainer.offsetHeight || 32 : 0;
+@@ -3815,7 +3822,7 @@
+ 			// Keep the resolved direction stable when filtering changes the visible item count.
+ 			if (this._showAbove === undefined) {
+ 				// A pinned height decides the direction too, so a later tab cannot flip it.
+-				const fullHeight = this._fixedContentHeight ?? this._widget.computeMaxFullHeight();
++				const fullHeight = Math.max(minListHeight, this._fixedContentHeight ?? this._widget.computeMaxFullHeight());
+ 				if (this._anchorPosition !== undefined) {
+ 					this._showAbove = this._anchorPosition === AnchorPosition.ABOVE;
+ 				} else if (this._preferredAnchorPosition !== undefined) {
+@@ -3844,7 +3851,6 @@
+ 		}
+ 
+ 		const viewportMaxHeight = this._useFullHeight ? targetWindow.innerHeight : Math.floor(targetWindow.innerHeight * 0.6);
+-		const actionLineHeight = this._widget.lineHeight;
+ 		if (this._anchorPosition !== undefined || this._preferredAnchorPosition !== undefined) {
+ 			// ContextView measures integer offsetHeight. Rounding up a fractional fit
+ 			// would make it overflow the anchor's space and fall back to its side.
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/input/modelPicker/modelPickerTabbedWidget.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/input/modelPicker/modelPickerTabbedWidget.ts
+@@ -64,6 +64,7 @@
+ const OTHER_MODELS_SECTION = 'other';
+ const PICKER_WIDTH = 320;
+ const COMPARISON_PICKER_WIDTH = 420;
++const PICKER_MIN_VISIBLE_LINES = 10;
+ const PRICING_EXPANDED_STORAGE_KEY = 'chat.modelPicker.pricingExpanded';
+ const OTHER_MODELS_EXPANDED_STORAGE_KEY = 'chat.modelPicker.otherModelsExpanded';
+ const MODEL_DETAILS_ACTION_ID = 'chat.modelPicker.details';
+@@ -530,6 +531,8 @@
+ 					stopToolbarPointerPropagation: true,
+ 					tabThroughItemActions: true,
+ 					detailItemHeight: 64,
++					minVisibleLines: step ? undefined : PICKER_MIN_VISIBLE_LINES,
++					useFullHeight: !step,
+ 					showFilter: searching,
+ 					filterPlaceholder: localize('chat.modelPicker.search', "Search models"),
+ 					focusFilterOnOpen: searching,

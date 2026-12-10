@@ -48,7 +48,7 @@ main() {
   # not update when only our patch files change, and that will cause caching
   # issues where the browser keeps using outdated code.
   export BUILD_SOURCEVERSION
-  BUILD_SOURCEVERSION=$(git rev-parse HEAD)
+  BUILD_SOURCEVERSION=${BUILD_SOURCEVERSION:-$(git rev-parse HEAD)}
 
   pushd lib/vscode
 
@@ -119,10 +119,12 @@ EOF
   ) > product.json
 
 
-  VSCODE_QUALITY=stable pnpm run gulp compile-copilot-extension-build
+  VSCODE_QUALITY=stable pnpm run gulp "vscode-reh-web-$VSCODE_TARGET${MINIFY:+-min}"
 
-  pnpm run gulp core-ci
-  pnpm run gulp "vscode-reh-web-$VSCODE_TARGET${MINIFY:+-min}-ci"
+  if [[ ${VSCODE_BUILD_WEB_MOBILE-} == true ]]; then
+    VSCODE_QUALITY=stable pnpm run bundle-mobile
+    rsync -a out-mobile/ "../vscode-reh-web-$VSCODE_TARGET/out-mobile/"
+  fi
 
   # Reset so if you develop after building you will not be stuck with the wrong
   # commit (the dev client will use `oss-dev` but the dev server will still use

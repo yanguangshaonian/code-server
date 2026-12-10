@@ -1,0 +1,160 @@
+--- a/lib/vscode/src/vs/sessions/sessions.common.main.ts
++++ b/lib/vscode/src/vs/sessions/sessions.common.main.ts
+@@ -486,6 +486,7 @@
+ import './services/activity/common/sessionActivityBarActivityService.registration.js';
+ import './browser/parts/menubar.contribution.js';
+ import './browser/layoutActions.js';
++import '../workbench/contrib/sessions/browser/sidebarActivityBarVisibilityActions.js';
+ 
+ import './contrib/accountMenu/browser/account.contribution.js';
+ import './contrib/aiCustomizationTreeView/browser/aiCustomizationTreeView.contribution.js';
+--- a/lib/vscode/src/vs/workbench/browser/parts/sidebar/sidebarPart.ts
++++ b/lib/vscode/src/vs/workbench/browser/parts/sidebar/sidebarPart.ts
+@@ -5,7 +5,7 @@
+ 
+ import './media/sidebarpart.css';
+ import './sidebarActions.js';
+-import { ActivityBarPosition, IWorkbenchLayoutService, LayoutSettings, Parts, Position as SideBarPosition } from '../../../services/layout/browser/layoutService.js';
++import { ActivityBarPosition, getRememberedActivityBarVisiblePosition, IWorkbenchLayoutService, LayoutSettings, Parts, Position as SideBarPosition } from '../../../services/layout/browser/layoutService.js';
+ import { SidebarFocusContext, ActiveViewletContext } from '../../../common/contextkeys.js';
+ import { IStorageService, StorageScope, StorageTarget } from '../../../../platform/storage/common/storage.js';
+ import { IContextMenuService } from '../../../../platform/contextview/browser/contextView.js';
+@@ -292,15 +292,6 @@
+ 		}
+ 	}
+ 
+-	private getRememberedActivityBarVisiblePosition(): ActivityBarPosition {
+-		const activityBarPosition = this.storageService.get(LayoutSettings.ACTIVITY_BAR_LOCATION, StorageScope.PROFILE);
+-		switch (activityBarPosition) {
+-			case ActivityBarPosition.TOP: return ActivityBarPosition.TOP;
+-			case ActivityBarPosition.BOTTOM: return ActivityBarPosition.BOTTOM;
+-			default: return ActivityBarPosition.DEFAULT;
+-		}
+-	}
+-
+ 	override getPinnedPaneCompositeIds(): string[] {
+ 		return this.shouldShowCompositeBar() ? super.getPinnedPaneCompositeIds() : this.activityBarPart.getPinnedPaneCompositeIds();
+ 	}
+@@ -315,7 +306,7 @@
+ 
+ 	async focusActivityBar(): Promise<void> {
+ 		if (this.configurationService.getValue(LayoutSettings.ACTIVITY_BAR_LOCATION) === ActivityBarPosition.HIDDEN) {
+-			await this.configurationService.updateValue(LayoutSettings.ACTIVITY_BAR_LOCATION, this.getRememberedActivityBarVisiblePosition());
++			await this.configurationService.updateValue(LayoutSettings.ACTIVITY_BAR_LOCATION, getRememberedActivityBarVisiblePosition(this.storageService));
+ 
+ 			this.onDidChangeActivityBarLocation();
+ 		}
+@@ -341,7 +332,7 @@
+ 				});
+ 			}
+ 			run(): Promise<void> {
+-				const value = that.configurationService.getValue(LayoutSettings.ACTIVITY_BAR_LOCATION) === ActivityBarPosition.HIDDEN ? that.getRememberedActivityBarVisiblePosition() : ActivityBarPosition.HIDDEN;
++				const value = that.configurationService.getValue(LayoutSettings.ACTIVITY_BAR_LOCATION) === ActivityBarPosition.HIDDEN ? getRememberedActivityBarVisiblePosition(that.storageService) : ActivityBarPosition.HIDDEN;
+ 				return that.configurationService.updateValue(LayoutSettings.ACTIVITY_BAR_LOCATION, value);
+ 			}
+ 		}));
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/sessions/browser/sidebarActivityBarVisibilityActions.ts
+@@ -0,0 +1,66 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import { Sequencer } from '../../../../base/common/async.js';
++import { localize2 } from '../../../../nls.js';
++import { Categories } from '../../../../platform/action/common/actionCommonCategories.js';
++import { Action2, registerAction2 } from '../../../../platform/actions/common/actions.js';
++import { IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
++import { ContextKeyExpr } from '../../../../platform/contextkey/common/contextkey.js';
++import { ServicesAccessor } from '../../../../platform/instantiation/common/instantiation.js';
++import { IStorageService } from '../../../../platform/storage/common/storage.js';
++import { InEditorZenModeContext, IsSessionsWindowContext, LayoutModeContext } from '../../../common/contextkeys.js';
++import { IWorkbenchEnvironmentService } from '../../../services/environment/common/environmentService.js';
++import { ActivityBarPosition, getRememberedActivityBarVisiblePosition, IWorkbenchLayoutService, LayoutSettings, Parts } from '../../../services/layout/browser/layoutService.js';
++import { DesktopLayoutContext } from '../common/contextkeys.js';
++import { SESSION_ACTIVITY_BAR_SETTING } from '../common/sessionConfig.js';
++
++registerAction2(class extends Action2 {
++	private readonly visibilityChanges = new Sequencer();
++
++	constructor() {
++		super({
++			id: 'workbench.action.toggleSidebarAndActivityBar',
++			title: localize2('toggleSidebarAndActivityBar', "Toggle Primary Side Bar and Activity Bar"),
++			category: Categories.View,
++			f1: true,
++			precondition: ContextKeyExpr.and(
++				LayoutModeContext.negate(),
++				InEditorZenModeContext.negate(),
++				ContextKeyExpr.or(IsSessionsWindowContext.negate(), DesktopLayoutContext),
++			),
++		});
++	}
++
++	override run(accessor: ServicesAccessor): Promise<void> {
++		const configurationService = accessor.get(IConfigurationService);
++		const layoutService = accessor.get(IWorkbenchLayoutService);
++		const storageService = accessor.get(IStorageService);
++		const isSessionsWindow = accessor.get(IWorkbenchEnvironmentService).isSessionsWindow;
++
++		// 等上一条命令的设置写入并加载后再读取当前状态, 避免连按时读到旧值.
++		return this.visibilityChanges.queue(async () => {
++			const setting = isSessionsWindow ? SESSION_ACTIVITY_BAR_SETTING : LayoutSettings.ACTIVITY_BAR_LOCATION;
++			const show = isSessionsWindow
++				? !configurationService.getValue<boolean>(SESSION_ACTIVITY_BAR_SETTING)
++				: configurationService.getValue<ActivityBarPosition>(LayoutSettings.ACTIVITY_BAR_LOCATION) === ActivityBarPosition.HIDDEN;
++
++			let value: boolean | ActivityBarPosition = show;
++			if (!isSessionsWindow) {
++				value = show ? getRememberedActivityBarVisiblePosition(storageService) : ActivityBarPosition.HIDDEN;
++			}
++
++			await configurationService.updateValue(setting, value);
++			// 设置服务已提示写入错误时, 保留原来的侧栏状态.
++			if (configurationService.getValue(setting) !== value) {
++				return;
++			}
++
++			if (layoutService.isVisible(Parts.SIDEBAR_PART) !== show) {
++				layoutService.setPartHidden(!show, Parts.SIDEBAR_PART);
++			}
++		});
++	}
++});
+--- a/lib/vscode/src/vs/workbench/services/layout/browser/layoutService.ts
++++ b/lib/vscode/src/vs/workbench/services/layout/browser/layoutService.ts
+@@ -14,6 +14,7 @@
+ import { CustomTitleBarVisibility, TitleBarSetting, getMenuBarVisibility, hasCustomTitlebar, hasNativeMenu, hasNativeTitlebar } from '../../../../platform/window/common/window.js';
+ import { isFullscreen, isWCOEnabled } from '../../../../base/browser/browser.js';
+ import { IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
++import { IStorageService, StorageScope } from '../../../../platform/storage/common/storage.js';
+ import { IDisposable } from '../../../../base/common/lifecycle.js';
+ 
+ export const IWorkbenchLayoutService = refineServiceDecorator<ILayoutService, IWorkbenchLayoutService>(ILayoutService);
+@@ -108,6 +109,15 @@
+ 	TOP = 'top',
+ 	BOTTOM = 'bottom',
+ 	HIDDEN = 'hidden'
++}
++
++export function getRememberedActivityBarVisiblePosition(storageService: IStorageService): ActivityBarPosition {
++	const position = storageService.get(LayoutSettings.ACTIVITY_BAR_LOCATION, StorageScope.PROFILE);
++	switch (position) {
++		case ActivityBarPosition.TOP: return ActivityBarPosition.TOP;
++		case ActivityBarPosition.BOTTOM: return ActivityBarPosition.BOTTOM;
++		default: return ActivityBarPosition.DEFAULT;
++	}
+ }
+ 
+ /**
+--- a/lib/vscode/src/vs/workbench/workbench.common.main.ts
++++ b/lib/vscode/src/vs/workbench/workbench.common.main.ts
+@@ -242,6 +242,7 @@
+ import './contrib/mcp/browser/mcp.view.contribution.js';
+ import './contrib/chat/browser/chatSessions/chatSessions.contribution.js';
+ import './contrib/sessions/browser/editorWindow/editorWindowSessions.contribution.js';
++import './contrib/sessions/browser/sidebarActivityBarVisibilityActions.js';
+ import './contrib/sessionChanges/browser/sessionChanges.contribution.js';
+ import './contrib/sessions/browser/sessionInputBanners/sessionWorktreeCleanup.contribution.js';
+ import './contrib/sessions/browser/chatView/chatViewOpenInChatPart.contribution.js';

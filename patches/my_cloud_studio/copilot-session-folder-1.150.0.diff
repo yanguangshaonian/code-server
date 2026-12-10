@@ -1,0 +1,978 @@
+--- a/lib/vscode/src/vs/sessions/contrib/files/browser/filesView.ts
++++ b/lib/vscode/src/vs/sessions/contrib/files/browser/filesView.ts
+@@ -5,6 +5,7 @@
+ 
+ import './media/filesView.css';
+ import * as dom from '../../../../base/browser/dom.js';
++import { isWeb } from '../../../../base/common/platform.js';
+ import { IContextMenuService } from '../../../../platform/contextview/browser/contextView.js';
+ import { IKeybindingService } from '../../../../platform/keybinding/common/keybinding.js';
+ import { IViewPaneLocationColors, IViewPaneOptions, ViewPane } from '../../../../workbench/browser/parts/views/viewPane.js';
+@@ -28,6 +29,10 @@
+ export const SESSIONS_FILES_EMPTY_VIEW_ID = 'sessions.files.explorer.empty';
+ 
+ export class SessionsExplorerView extends ExplorerView {
++	protected override get expandOnlyPrimaryRoot(): boolean {
++		return isWeb;
++	}
++
+ 	protected override renderBody(container: HTMLElement): void {
+ 		super.renderBody(container);
+ 		this.setSizeToContent(this.isSizeToContent);
+--- a/lib/vscode/src/vs/sessions/contrib/sessions/test/browser/sessionsList.test.ts
++++ b/lib/vscode/src/vs/sessions/contrib/sessions/test/browser/sessionsList.test.ts
+@@ -4334,6 +4334,30 @@
+ 			});
+ 		});
+ 
++		test('legacy editor sessions and worktrees group by project URI', () => {
++			const project = URI.parse('vscode-remote://server/work/alpha');
++			const otherProject = project.with({ path: '/other/alpha' });
++			const worktree = project.with({ path: '/work/alpha.worktrees/feature' });
++			const workspaceFile = project.with({ path: '/.cloud-studio.code-workspace' });
++			const byProject = (session: ISession, workingDirectory?: URI): ISession => {
++				const workspace = session.workspace.get()!;
++				const folders = workingDirectory ? [{ ...workspace.folders[0], workingDirectory }] : workspace.folders;
++				return { ...session, workspace: constObservable({ ...workspace, folders, groupByPrimaryFolder: true }) };
++			};
++			const legacy = byProject(createTestSession('legacy editor', { workspaceLabel: 'alpha', workspaceResource: project, folders: [project, otherProject], workspaceFile, recordedWorkspaceName: '.cloud-studio' }).session);
++			const agents = byProject(createTestSession('Agents worktree', { workspaceLabel: 'alpha', workspaceResource: project, folders: [project] }).session, worktree);
++			const unrelated = byProject(createTestSession('other alpha', { workspaceLabel: 'alpha', workspaceResource: otherProject, folders: [otherProject] }).session);
++
++			assert.deepStrictEqual(groupByWorkspace([legacy, agents, unrelated]).map(group => ({
++				id: group.id,
++				label: group.label,
++				titles: group.sessions.map(session => session.title.get()),
++			})), [
++				{ id: `workspace:${project.toString()}`, label: 'alpha', titles: ['legacy editor', 'Agents worktree'] },
++				{ id: `workspace:${otherProject.toString()}`, label: 'alpha', titles: ['other alpha'] },
++			]);
++		});
++
+ 		test('groups are sorted alphabetically regardless of insertion order', () => {
+ 			const sessions = [
+ 				createSession('1', { workspaceLabel: 'Zebra' }),
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostChatInputPicker.contribution.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostChatInputPicker.contribution.ts
+@@ -35,7 +35,7 @@
+  *   0.9  OpenAgentHostPermissionModePickerAction (NEW — Claude Approvals)
+  *   0.9  OpenAgentHostCodexApprovalsPickerAction (NEW — Codex Approvals)
+  *   1    OpenPermissionPickerAction           (Manual permissions)
+- *   1.1  OpenAgentHostFolderPickerAction      (NEW — Folder, multi-root only;
++ *   1.1  OpenAgentHostFolderPickerAction      (NEW — Folder;
+  *                                              ordered last to match the
+  *                                              extension-host Copilot CLI)
+  */
+@@ -56,27 +56,19 @@
+ 				id: MenuId.ChatInputSecondary,
+ 				group: 'navigation',
+ 				order: 1.1,
+-				// Only relevant when there is more than one root folder to choose
+-				// from and we are in a regular editor window (the agent sessions
+-				// window has its own workspace picker). Ordered last in the chip
+-				// row to match the extension-host Copilot CLI layout.
+ 				when: ContextKeyExpr.and(
+ 					ChatContextKeyExprs.isAgentHostSession,
+-					WorkspaceFolderCountContext.greater(1),
+ 					IsSessionsWindowContext.negate(),
+-					// Equal-peer providers add every workspace folder automatically, so they do not need a primary picker.
+-					ChatContextKeys.chatAgentHostHasImmutablePrimaryWorkingDirectory,
+-					// Hidden by default; the harness decision reveals the picker (e.g. when several folders carry hooks),
+-					// so the chip never flashes visible-then-hidden while the decision is resolving.
+-					ChatContextKeys.chatAgentHostFolderPickerVisible,
++					ContextKeyExpr.or(
++						ContextKeyExpr.and(ChatContextKeys.lockedCodingAgentId.isEqualTo(SessionType.AgentHostCopilot), WorkspaceFolderCountContext.greater(0)),
++						ContextKeyExpr.and(
++							ChatContextKeys.chatAgentHostFolderPickerVisible,
++							ChatContextKeys.chatAgentHostHasImmutablePrimaryWorkingDirectory,
++							WorkspaceFolderCountContext.greater(1),
++						),
++						ContextKeyExpr.and(agentHostWorktreeChoicesWhen, ChatAgentHostFolderChipVisible),
++					),
+ 				),
+-			}, {
+-				id: MenuId.ChatInputSecondary,
+-				group: 'navigation',
+-				order: 1.1,
+-				// With worktree support, a window with a single local folder offers New Worktree, the folder and its
+-				// worktrees; only while that is more than the folder, and not where a New Worktree checkbox stands in for it
+-				when: ContextKeyExpr.and(agentHostWorktreeChoicesWhen, ChatAgentHostFolderChipVisible),
+ 			}],
+ 		});
+ 	}
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostNewSessionFolderService.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostNewSessionFolderService.ts
+@@ -6,17 +6,49 @@
+ import { Emitter, Event } from '../../../../../../base/common/event.js';
+ import { Disposable } from '../../../../../../base/common/lifecycle.js';
+ import { ResourceMap, ResourceSet } from '../../../../../../base/common/map.js';
++import { Schemas } from '../../../../../../base/common/network.js';
++import { isWeb } from '../../../../../../base/common/platform.js';
+ import { extUriBiasedIgnorePathCase, isEqual, type IExtUri } from '../../../../../../base/common/resources.js';
+ import { URI } from '../../../../../../base/common/uri.js';
+-import { createDecorator } from '../../../../../../platform/instantiation/common/instantiation.js';
++import { COPILOT_CLI_AGENT_PROVIDER_ID } from '../../../../../../platform/agentHost/common/agent.js';
++import { createDecorator, ServicesAccessor } from '../../../../../../platform/instantiation/common/instantiation.js';
+ import { InstantiationType, registerSingleton } from '../../../../../../platform/instantiation/common/extensions.js';
+ import { IUriIdentityService } from '../../../../../../platform/uriIdentity/common/uriIdentity.js';
+ import { IWorkspaceContextService } from '../../../../../../platform/workspace/common/workspace.js';
+ import { RootState, type ISessionFolderPickerDecision } from '../../../../../../platform/agentHost/common/state/sessionState.js';
++import { EditorResourceAccessor, SideBySideEditor } from '../../../../../common/editor.js';
++import { IEditorService } from '../../../../../services/editor/common/editorService.js';
++import { IWorkbenchEnvironmentService } from '../../../../../services/environment/common/environmentService.js';
++import { IExplorerService } from '../../../../files/browser/files.js';
+ import { IChatService } from '../../../common/chatService/chatService.js';
+ import { IAgentsModeService } from '../../../../../services/agentsMode/common/agentsMode.js';
+ 
+ export const IAgentHostNewSessionFolderService = createDecorator<IAgentHostNewSessionFolderService>('agentHostNewSessionFolderService');
++
++export function usesCopilotProjectScope(provider: string | undefined, environment: IWorkbenchEnvironmentService): boolean {
++	return isWeb && !!environment.remoteAuthority && provider === COPILOT_CLI_AGENT_PROVIDER_ID;
++}
++
++/** Capture the editor context before a new chat can take focus. */
++export function getNewSessionContextFolder(accessor: ServicesAccessor, options?: { readonly editorOnly?: boolean }): URI | undefined {
++	if (accessor.get(IWorkbenchEnvironmentService).isSessionsWindow) {
++		return undefined;
++	}
++	const workspace = accessor.get(IWorkspaceContextService);
++	const editor = accessor.get(IEditorService).activeEditor;
++	const resource = EditorResourceAccessor.getOriginalUri(editor, {
++		supportSideBySide: SideBySideEditor.PRIMARY,
++		filterByScheme: [Schemas.file, Schemas.vscodeRemote],
++	});
++	if (resource) {
++		return workspace.getWorkspaceFolder(resource)?.uri;
++	}
++	if (options?.editorOnly) {
++		return undefined;
++	}
++	return accessor.get(IExplorerService).getContext(false)
++		.find(item => item.isDirectory && workspace.isInsideWorkspace(item.resource))?.resource;
++}
+ 
+ /**
+  * Computes the ordered working-directory set for a new agent-host session:
+@@ -174,11 +206,11 @@
+ }
+ 
+ /**
+- * Per-window store of the working directory a user picked for a not-yet-started
++ * Per-window store of the working directory chosen for a not-yet-started
+  * agent-host session, keyed by the chat session resource it was picked against
+  * (including the untitled compose resource). An agent-host session's working
+  * directory is an argument to session creation and is immutable afterwards, so
+- * in a multi-root window the Folder picker chip records the choice here and the
++ * the Folder picker chip records the choice here and the
+  * working-directory resolution sites consult it before falling back to the
+  * first workspace folder. Keying by the compose resource lets the choice
+  * survive the untitled-to-real rebind that happens when the session is created.
+@@ -192,8 +224,8 @@
+ 	readonly onDidChangeFolder: Event<URI>;
+ 
+ 	/**
+-	 * The folder chosen for the given session resource, or `undefined` if the
+-	 * user has not made an explicit choice.
++	 * The folder recorded for the given session resource, if one was chosen
++	 * by the user or preselected when opening the draft.
+ 	 */
+ 	getFolder(sessionResource: URI): URI | undefined;
+ 
+@@ -204,6 +236,9 @@
+ 	 * `false`, as for a folder chosen on the user's behalf.
+ 	 */
+ 	setFolder(sessionResource: URI, folder: URI, options?: { readonly updateDefault?: boolean }): void;
++
++	/** Select a draft folder from the workbench context, preserving explicit choices. */
++	setContextFolder(sessionResource: URI, folder: URI): void;
+ 
+ 	/**
+ 	 * Whether the given session resource, not yet shown, is to start in a new worktree of its folder, which its initial
+@@ -241,8 +276,8 @@
+ 
+ 	/**
+ 	 * The folder a *new* (not-yet-started) session should use, resolved with the
+-	 * same precedence a freshly created chat would apply: a still-valid explicit
+-	 * per-session choice, else the still-valid sticky {@link getDefaultFolder},
++	 * same precedence a freshly created chat would apply: a recorded per-session
++	 * folder within the workspace, else the still-valid sticky {@link getDefaultFolder},
+ 	 * else the first current workspace folder, else `undefined` (no folders).
+ 	 *
+ 	 * Used to reselect a draft's primary when the folder it pointed at is removed
+@@ -257,6 +292,7 @@
+ 	declare readonly _serviceBrand: undefined;
+ 
+ 	private readonly _folders = new ResourceMap<URI>();
++	private readonly _explicitFolders = new ResourceSet();
+ 	private readonly _newWorktree = new ResourceSet();
+ 	private readonly _isolationChosen = new ResourceSet();
+ 
+@@ -298,8 +334,8 @@
+ 			const currentFolders = this._workspaceContextService.getWorkspace().folders;
+ 			const staleSessions: URI[] = [];
+ 			for (const [sessionResource, folder] of this._folders) {
+-				const wasRemoved = e.removed.some(removed => extUri.isEqual(removed.uri, folder));
+-				const stillPresent = currentFolders.some(current => extUri.isEqual(current.uri, folder));
++				const wasRemoved = e.removed.some(removed => extUri.isEqualOrParent(folder, removed.uri));
++				const stillPresent = currentFolders.some(current => extUri.isEqualOrParent(folder, current.uri));
+ 				if (wasRemoved && !stillPresent) {
+ 					staleSessions.push(sessionResource);
+ 				}
+@@ -315,11 +351,23 @@
+ 	}
+ 
+ 	setFolder(sessionResource: URI, folder: URI, options?: { readonly updateDefault?: boolean }): void {
++		this._explicitFolders.add(sessionResource);
+ 		if (options?.updateDefault !== false) {
+ 			this._defaultFolder = folder;
+ 		}
++		this._newWorktree.delete(sessionResource);
++		this._setFolder(sessionResource, folder);
++	}
++
++	setContextFolder(sessionResource: URI, folder: URI): void {
++		if (this._explicitFolders.has(sessionResource) || this.isNewWorktree(sessionResource) || this.isIsolationChosen(sessionResource)) {
++			return;
++		}
++		this._setFolder(sessionResource, folder);
++	}
++
++	private _setFolder(sessionResource: URI, folder: URI): void {
+ 		const existing = this._folders.get(sessionResource);
+-		this._newWorktree.delete(sessionResource);
+ 		if (existing?.toString() === folder.toString()) {
+ 			return;
+ 		}
+@@ -346,6 +394,7 @@
+ 	clear(sessionResource: URI): void {
+ 		const hadNewWorktree = this._newWorktree.delete(sessionResource);
+ 		this._isolationChosen.delete(sessionResource);
++		this._explicitFolders.delete(sessionResource);
+ 		const hadFolder = this._folders.delete(sessionResource);
+ 		if (hadFolder || hadNewWorktree) {
+ 			this._onDidChangeFolder.fire(sessionResource);
+@@ -362,14 +411,11 @@
+ 
+ 	resolveNewSessionPrimary(sessionResource: URI): URI | undefined {
+ 		const folders = this._workspaceContextService.getWorkspace().folders;
+-		// An explicit choice is honored only while it is still a workspace folder;
+-		// the chip records only workspace folders, so a removed one is skipped here
+-		// even before the workspace-change listener clears it (order-independent).
+-		// Uses the same provider-aware comparator as removal detection so both
+-		// checks agree on case-sensitive remotes.
+-		const explicit = this._folders.get(sessionResource);
+-		if (explicit && folders.some(folder => this._uriIdentityService.extUri.isEqual(folder.uri, explicit))) {
+-			return explicit;
++		// Skip a folder whose containing workspace root was removed, even before
++		// the workspace-change listener clears it.
++		const selected = this._folders.get(sessionResource);
++		if (selected && folders.some(folder => this._uriIdentityService.extUri.isEqualOrParent(selected, folder.uri))) {
++			return selected;
+ 		}
+ 		// In Agents mode the window shows the session's folders, not its own: a new session can still be made to work in the
+ 		// window's own folder, which the window then shows
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSessionHandler.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSessionHandler.ts
+@@ -174,7 +174,8 @@
+ import { IAgentHostSessionCreation, IAgentHostSessionWorkingDirectoryResolver, RequestedWorkingDirectory } from './agentHostSessionWorkingDirectoryResolver.js';
+ import { IAgentHostSessionWorkingDirectorySynchronizer } from './agentHostSessionWorkingDirectorySynchronizer.js';
+ import { IAgentHostShellInitSynchronizer } from './agentHostShellInitSynchronizer.js';
+-import { IAgentHostNewSessionFolderService, computeWorkingDirectories } from './agentHostNewSessionFolderService.js';
++import { IAgentHostNewSessionFolderService, computeWorkingDirectories, usesCopilotProjectScope } from './agentHostNewSessionFolderService.js';
++import { getLocalAgentHostSessionProvider } from './agentHostSessionUri.js';
+ import { AgentHostEditReview } from './agentHostEditReview.js';
+ import { ITextFileService } from '../../../../../services/textfile/common/textfiles.js';
+ import { observableConfigValue } from '../../../../../../platform/observable/common/platformObservableUtils.js';
+@@ -8346,6 +8347,9 @@
+ 		if (primary && creation && creation.workingDirectories.length > 1 && isEqual(creation.workingDirectories[0], primary)) {
+ 			return this._hostAddressableWorkingDirectories(creation.workingDirectories);
+ 		}
++		if (primary && usesCopilotProjectScope(getLocalAgentHostSessionProvider(sessionResource), this._environmentService)) {
++			return this._hostAddressableWorkingDirectories([primary]);
++		}
+ 		return this._hostAddressableWorkingDirectories(
+ 			computeWorkingDirectories(primary, this._workspaceContextService.getWorkspace().folders.map(folder => folder.uri), this._getRootState(), this._config.provider)
+ 		);
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostUntitledProvisionalSessionService.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostUntitledProvisionalSessionService.ts
+@@ -60,7 +60,7 @@
+ import { URI } from '../../../../../../base/common/uri.js';
+ import { generateUuid } from '../../../../../../base/common/uuid.js';
+ import { newAgentHostSessionUri } from '../../../../../../platform/agentHost/common/agentHostSessionIdentity.js';
+-import { AgentHostPrewarmSessionsSettingId, IAgentHostService, isLocalAgentHostProviderDisabledByPolicy } from '../../../../../../platform/agentHost/common/agentService.js';
++import { AgentHostPrewarmSessionsSettingId, COPILOT_CLI_AGENT_PROVIDER_ID, IAgentHostService, isLocalAgentHostProviderDisabledByPolicy } from '../../../../../../platform/agentHost/common/agentService.js';
+ import { IAgentHostConnectionsService, IAgentHostSessionResolution } from '../../../../../../platform/agentHost/common/agentHostConnectionsService.js';
+ import { KNOWN_MODE_VALUES, SessionConfigKey } from '../../../../../../platform/agentHost/common/sessionConfigKeys.js';
+ import { migrateLegacyAutopilotConfig } from '../../../../../../platform/agentHost/common/agentHostSchema.js';
+@@ -86,7 +86,7 @@
+ import { ChatMode } from '../../../common/chatModes.js';
+ import { ChatModeKind } from '../../../common/constants.js';
+ import type { IChatModel, IChatModelInputState, IInputModel } from '../../../common/model/chatModel.js';
+-import { IAgentHostNewSessionFolderService, computeDesiredWorkingDirectories, computeWorkingDirectories, hasImmutablePrimaryWorkingDirectory, supportsMultipleWorkingDirectories } from './agentHostNewSessionFolderService.js';
++import { IAgentHostNewSessionFolderService, computeDesiredWorkingDirectories, computeWorkingDirectories, hasImmutablePrimaryWorkingDirectory, supportsMultipleWorkingDirectories, usesCopilotProjectScope } from './agentHostNewSessionFolderService.js';
+ import { IAgentCustomizationScope, IAgentHostActiveClientService } from './agentHostActiveClientService.js';
+ import { type IAgentHostImportConversation, IAgentHostImportConversationStore } from './agentHostImportConversationStore.js';
+ import { getLocalAgentHostSessionProvider } from './agentHostSessionUri.js';
+@@ -128,8 +128,8 @@
+ 	 */
+ 	getInitialSessionConfig(): Record<string, unknown> | undefined;
+ 
+-	/** Resolves a trusted new editor chat's initial picker configuration before its widget is shown. */
+-	prepareSessionConfig(sessionResource: URI, token?: CancellationToken): Promise<void>;
++	/** Preselects a new Copilot draft's folder from the opening context and resolves trusted picker configuration. */
++	prepareSessionConfig(sessionResource: URI, token?: CancellationToken, contextFolder?: URI): Promise<void>;
+ 
+ 	/** Initial presentation only; hydrated host state and explicit draft edits take precedence. */
+ 	getPreparedSessionConfig(sessionResource: URI): ResolveSessionConfigResult | undefined;
+@@ -595,6 +595,9 @@
+ 	}
+ 
+ 	private _computeWorkingDirectories(primary: URI | undefined, provider: string): readonly URI[] | undefined {
++		if (usesCopilotProjectScope(provider, this._environmentService)) {
++			return primary ? [primary] : undefined;
++		}
+ 		return computeWorkingDirectories(primary, this._workspaceContextService.getWorkspace().folders.map(folder => folder.uri), this._agentHostService.rootState.value, provider);
+ 	}
+ 
+@@ -660,7 +663,10 @@
+ 
+ 	getInitialSessionMetadata(sessionResource?: URI): Record<string, unknown> | undefined {
+ 		const workspace = this._workspaceContextService.getWorkspace();
++		const provider = sessionResource && getLocalAgentHostSessionProvider(sessionResource);
++		// Recording the editor workspace would let the synchronizer add its other roots after creation.
+ 		const workspaceMetadata = this._environmentService.isSessionsWindow
++			|| usesCopilotProjectScope(provider, this._environmentService)
+ 			|| this._workspaceContextService.getWorkbenchState() !== WorkbenchState.WORKSPACE
+ 			|| !URI.isUri(workspace.configuration)
+ 			? undefined
+@@ -686,12 +692,21 @@
+ 		return this._getInitialConfig();
+ 	}
+ 
+-	async prepareSessionConfig(sessionResource: URI, token = CancellationToken.None): Promise<void> {
++	async prepareSessionConfig(sessionResource: URI, token = CancellationToken.None, contextFolder?: URI): Promise<void> {
+ 		const provider = getLocalAgentHostSessionProvider(sessionResource);
+ 		if (token.isCancellationRequested || this._store.isDisposed || this._environmentService.isSessionsWindow || !provider || !isUntitledChatSession(sessionResource)
+ 			|| isLocalAgentHostProviderDisabledByPolicy(provider, this._configurationService)
+ 			|| this.get(sessionResource) || this.getResolvedConfig(sessionResource) || this.getPreparedSessionConfig(sessionResource)) {
+ 			return;
++		}
++		// Prime the pickers with a tentative folder. The first send can refresh it from the active editor.
++		if (provider === COPILOT_CLI_AGENT_PROVIDER_ID && !this._newSessionFolderService.getFolder(sessionResource) && !this._newSessionFolderService.isNewWorktree(sessionResource)) {
++			const initialFolder = contextFolder && this._workspaceContextService.isInsideWorkspace(contextFolder)
++				? contextFolder
++				: this._newSessionFolderService.resolveNewSessionPrimary(sessionResource);
++			if (initialFolder) {
++				this._newSessionFolderService.setContextFolder(sessionResource, initialFolder);
++			}
+ 		}
+ 		const seq = ++this._resolvedConfigRequestSequence;
+ 		const generation = this._preparedConfigGeneration;
+@@ -891,10 +906,7 @@
+ 
+ 	/**
+ 	 * Whether a draft's primary working directory was just removed from the
+-	 * workspace. Only folders present in `e.removed` and no longer among the
+-	 * current workspace folders qualify, so a standalone folder outside the
+-	 * workspace (never a member) is preserved, and a folder removed and re-added
+-	 * in the same event is not treated as gone.
++	 * workspace. A primary can be a workspace root or a directory inside one.
+ 	 */
+ 	private _primaryWasRemoved(entry: IEntry, e: IWorkspaceFoldersChangeEvent): boolean {
+ 		const primary = entry.workingDirectory;
+@@ -904,8 +916,8 @@
+ 		// Provider-aware comparator so a case-distinct sibling on a case-sensitive
+ 		// remote isn't mistaken for the removed primary (matches the folder service).
+ 		const extUri = this._uriIdentityService.extUri;
+-		const stillPresent = this._workspaceContextService.getWorkspace().folders.some(folder => extUri.isEqual(folder.uri, primary));
+-		return !stillPresent && e.removed.some(removed => extUri.isEqual(removed.uri, primary));
++		const stillPresent = this._workspaceContextService.getWorkspace().folders.some(folder => extUri.isEqualOrParent(primary, folder.uri));
++		return !stillPresent && e.removed.some(removed => extUri.isEqualOrParent(primary, removed.uri));
+ 	}
+ 
+ 	/** Provider-agnostic: only an agent advertising `immutablePrimary` pins index 0. */
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostWorktreeFolderChoices.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostWorktreeFolderChoices.ts
+@@ -279,11 +279,13 @@
+ 	/** The chip's choices, `selected` checked, unless the session is to work in a new worktree. */
+ 	getActions(action: MenuItemAction, selected: URI | undefined, onDidPick: () => void): IActionWidgetDropdownAction[] {
+ 		const newWorktreeSelected = this.isNewWorktreeSelected();
++		const choices = this._choices();
+ 		// The folder and a new worktree of it first, each with what it does below its name; then the worktrees
+ 		const workspaceGroup = { label: '', order: 0 };
+ 		const worktreesGroup = { label: localize('agentHost.folderPicker.worktrees', "Worktrees"), order: 1, showHeader: true };
+ 		let newWorktree: IActionWidgetDropdownAction | undefined;
+-		if (this._isolation()?.worktree) {
++		// The checkbox already offers New Worktree when there are no existing worktrees.
++		if (this._isolation()?.worktree && choices.some(choice => choice.kind === 'worktree')) {
+ 			newWorktree = {
+ 				...action,
+ 				id: 'agentHostFolder.newWorktree',
+@@ -303,7 +305,7 @@
+ 		const folders: IActionWidgetDropdownAction[] = [];
+ 		const worktrees: IActionWidgetDropdownAction[] = [];
+ 		let choiceIndex = 0;
+-		for (const section of groupFolderLocations(this._choices().map(choice => ({ item: choice, kind: choice.kind, current: choice.current })))) {
++		for (const section of groupFolderLocations(choices.map(choice => ({ item: choice, kind: choice.kind, current: choice.current })))) {
+ 			for (const choice of section.items) {
+ 				(section.kind === 'worktree' ? worktrees : folders).push({
+ 					...action,
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/chat.shared.contribution.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/chat.shared.contribution.ts
+@@ -44,6 +44,7 @@
+ import { SyncDescriptor } from '../../../../platform/instantiation/common/descriptors.js';
+ import { InstantiationType, registerSingleton } from '../../../../platform/instantiation/common/extensions.js';
+ import { IInstantiationService, ServicesAccessor } from '../../../../platform/instantiation/common/instantiation.js';
++import { IEditorService } from '../../../services/editor/common/editorService.js';
+ import { IJSONContributionRegistry, Extensions as JSONExtensions } from '../../../../platform/jsonschemas/common/jsonContributionRegistry.js';
+ import { DEFAULT_LOCAL_TRANSCRIPTION_MODEL } from '../../../../platform/localTranscription/common/localTranscription.js';
+ import { McpAccessValue, McpAutoStartValue, mcpAccessConfig, mcpAllowedServersConfig, mcpAppsEnabledConfig, mcpAutoStartConfig, mcpDeniedServersConfig, mcpGalleryServiceEnablementConfig, mcpGalleryServiceUrlConfig } from '../../../../platform/mcp/common/mcpManagement.js';
+@@ -74,7 +75,9 @@
+ import { ChatRequestOriginService, IChatRequestOriginService } from '../common/chatRequestOrigin.js';
+ import { ChatService } from '../common/chatService/chatServiceImpl.js';
+ import { chatNetworkDomainConfigurationMigrations, chatNetworkDomainConfigurationProperties } from './chatNetworkConfiguration.js';
+-import { IChatSessionsService } from '../common/chatSessionsService.js';
++import { IChatSessionsService, SessionType } from '../common/chatSessionsService.js';
++import { isUntitledChatSession } from '../common/model/chatUri.js';
++import { getNewSessionContextFolder } from './agentSessions/agentHost/agentHostNewSessionFolderService.js';
+ import { ChatSideChatService, IChatSideChatService } from '../common/chatSideChatService.js';
+ import { AgentsWindowGraphicVariant, AgentsWindowSectionStyle, BYOKUtilityModelDefault, ChatAIDisabledSettingId, ChatAgentLocation, ChatConfiguration, ChatClosedPromoNotification, ChatDefaultPermissionLevel, ChatNotificationMode, ChatPermissionLevel, WelcomePageCardSurface, WelcomeSignInStyle } from '../common/constants.js';
+ import { agentsWindowHandoffConfigurationProperties } from './agentSessionsConfiguration.js';
+@@ -2981,8 +2984,17 @@
+ 		@IChatSessionsService chatSessionsService: IChatSessionsService,
+ 		@IEditorResolverService private readonly editorResolverService: IEditorResolverService,
+ 		@IInstantiationService private readonly instantiationService: IInstantiationService,
++		@IEditorService editorService: IEditorService,
+ 	) {
+ 		super();
++
++		this._register(editorService.onWillOpenEditor(({ editor }) => {
++			if (editor instanceof ChatEditorInput && !editor.hasResolvedModel
++				&& (editor.resource.scheme === Schemas.vscodeChatEditor
++					|| (editor.resource.scheme === SessionType.AgentHostCopilot && isUntitledChatSession(editor.resource)))) {
++				editor.newSessionContextFolder = this.instantiationService.invokeFunction(getNewSessionContextFolder);
++			}
++		}));
+ 
+ 		this._registerEditor(Schemas.vscodeChatEditor);
+ 		this._registerEditor(Schemas.vscodeLocalChatSession);
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/chatWidget.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/chatWidget.ts
+@@ -75,7 +75,7 @@
+ import { ChatWidgetPasteTarget } from '../attachments/chatWidgetPasteTarget.js';
+ import { ChatRequestQueueKind, ChatSendResult, ChatSendResultSent, IChatLocationData, IChatSendRequestOptions, IChatService, isChatFollowup } from '../../common/chatService/chatService.js';
+ import { getChatSessionTelemetryContext } from '../../common/chatService/chatServiceTelemetry.js';
+-import { getAgentHostProviderForTelemetry, IChatSessionsService, isAgentHostTarget, localChatSessionType } from '../../common/chatSessionsService.js';
++import { getAgentHostProviderForTelemetry, IChatSessionsService, isAgentHostTarget, localChatSessionType, SessionType } from '../../common/chatSessionsService.js';
+ import { IChatSessionHistoryStatus } from '../../../../../platform/chat/common/chatSessionHistory.js';
+ import { ChatSessionArchiveActionWording, ChatSessionArchiveActionWordingSettingId, getChatSessionArchiveActionWording } from '../../../../../platform/chat/common/sessionArchiveActions.js';
+ import { IAgentHostPolicyContinuationService } from '../agentSessions/agentHost/agentHostPolicyContinuation.js';
+@@ -115,7 +115,7 @@
+ import { ChatViewWelcomePart, IChatViewWelcomeContent } from '../viewsWelcome/chatViewWelcomeController.js';
+ import { chatWelcomeContentRegistry } from '../viewsWelcome/chatWelcomeContent.js';
+ import { ChatCustomizationMigrationNotice, IChatCustomizationMigrationNoticeContext } from '../aiCustomization/chatCustomizationMigrationNotice.js';
+-import { hasImmutablePrimaryWorkingDirectory, resolveFolderPickerDecisionUpdate, IAgentHostNewSessionFolderService } from '../agentSessions/agentHost/agentHostNewSessionFolderService.js';
++import { getNewSessionContextFolder, hasImmutablePrimaryWorkingDirectory, resolveFolderPickerDecisionUpdate, IAgentHostNewSessionFolderService } from '../agentSessions/agentHost/agentHostNewSessionFolderService.js';
+ import { IAgentHostCustomizationService } from '../agentSessions/agentHost/agentHostCustomizationService.js';
+ import { IChatTipService } from '../chatTipService.js';
+ import { ChatInputTipPresenter } from './input/chatInputTipPresenter.js';
+@@ -125,7 +125,7 @@
+ import { IAgentSessionsService } from '../agentSessions/agentSessionsService.js';
+ import { isAgentSessionChild } from '../agentSessions/agentSessionsModel.js';
+ import { IChatDebugService } from '../../common/chatDebugService.js';
+-import { getChatSessionType } from '../../common/model/chatUri.js';
++import { getChatSessionType, isUntitledChatSession } from '../../common/model/chatUri.js';
+ import { ICustomizationHarnessService } from '../../common/customizationHarnessService.js';
+ import { CHAT_READ_ONLY_BANNER_HEIGHT, ChatReadOnlyBanner, getArchivedChatReadOnlyBannerContent, IChatReadOnlyBannerContent } from './chatReadOnlyBanner.js';
+ import { ChatSubmitRequestOutcome, IChatSubmitRequestHandlerService, IChatSubmitRequestResult } from '../chatSubmitRequestHandlerService.js';
+@@ -1065,7 +1065,9 @@
+ 	private _updateFolderPickerDecision(): void {
+ 		const sessionResource = this.viewModel?.sessionResource;
+ 		const agentHostProviderId = this._lockedAgent?.agentHostProviderId;
+-		const decision = sessionResource && agentHostProviderId
++		// Editor Copilot uses the draft's folder, even when the host would pin a hooks folder.
++		const isEditorCopilot = sessionResource?.scheme === SessionType.AgentHostCopilot && !this.viewOptions.isSessionsWindow;
++		const decision = sessionResource && agentHostProviderId && !isEditorCopilot
+ 			? this._agentHostCustomizationService.getFolderPickerDecision(sessionResource)
+ 			: undefined;
+ 		const update = resolveFolderPickerDecisionUpdate(
+@@ -1086,7 +1088,7 @@
+ 		// `setFolder` deliberately overrides any prior selection, since a hidden
+ 		// picker leaves the user no way to choose.
+ 		if (update.selectPrimary && sessionResource) {
+-			this._agentHostNewSessionFolderService.setFolder(sessionResource, update.selectPrimary);
++			this._agentHostNewSessionFolderService.setFolder(sessionResource, update.selectPrimary, { updateDefault: false });
+ 		}
+ 	}
+ 
+@@ -4355,6 +4357,14 @@
+ 		if (this.isSubmissionBlockedByManagedSettingsRefresh()) {
+ 			return;
+ 		}
++		// 首发时按活动文件确认目录. 草稿转为正式会话前会等预热目录更新完成.
++		const sessionResource = this.viewModel.sessionResource;
++		if (!this.viewOptions.isSessionsWindow && sessionResource.scheme === SessionType.AgentHostCopilot && isUntitledChatSession(sessionResource)) {
++			const folder = this.instantiationService.invokeFunction(getNewSessionContextFolder, { editorOnly: true });
++			if (folder) {
++				this._agentHostNewSessionFolderService.setContextFolder(sessionResource, folder);
++			}
++		}
+ 		// Immediate silent commands run before the ordinary request collection
+ 		// below. Capture the source composer's context while it still belongs to
+ 		// this input, so callbacks that create another session can retain it.
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/editor/chatEditor.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/editor/chatEditor.ts
+@@ -397,7 +397,7 @@
+ 			}
+ 
+ 			if (isUntitledChatSession(editorModel.model.sessionResource)) {
+-				await raceCancellationError(this.provisionalSessionService.prepareSessionConfig(editorModel.model.sessionResource, token), token);
++				await raceCancellationError(this.provisionalSessionService.prepareSessionConfig(editorModel.model.sessionResource, token, input.newSessionContextFolder), token);
+ 			}
+ 			const resolvedType = getChatSessionType(editorModel.model.sessionResource);
+ 			let isContributedChatSession = false;
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/editor/chatEditorInput.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/editor/chatEditorInput.ts
+@@ -50,6 +50,9 @@
+ 
+ 	private _sessionResource: URI | undefined;
+ 
++	/** Editor context captured before this draft takes focus. */
++	newSessionContextFolder: URI | undefined;
++
+ 	/**
+ 	 * Get the uri of the session this editor input is associated with.
+ 	 *
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/chatViewPane.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/chatViewPane.ts
+@@ -57,7 +57,8 @@
+ import { IChatModel, IChatModelInputState } from '../../../common/model/chatModel.js';
+ import { CHAT_PROVIDER_ID } from '../../../common/participants/chatParticipantContribTypes.js';
+ import { IChatModelReference, IChatService } from '../../../common/chatService/chatService.js';
+-import { IChatSessionsService, localChatSessionType, ResolvedChatSessionsExtensionPoint } from '../../../common/chatSessionsService.js';
++import { IChatSessionsService, localChatSessionType, ResolvedChatSessionsExtensionPoint, SessionType } from '../../../common/chatSessionsService.js';
++import { getNewSessionContextFolder } from '../../agentSessions/agentHost/agentHostNewSessionFolderService.js';
+ import { AICustomizationManagementCommands, IAICustomizationWorkspaceService } from '../../../common/aiCustomizationWorkspaceService.js';
+ import { IChatOpen, IChatOpenDiagnosticsService } from '../../../common/chatOpenDiagnosticsService.js';
+ import { LocalChatSessionUri, getChatSessionType, getNewChatSessionResource, isUntitledChatSession } from '../../../common/model/chatUri.js';
+@@ -1758,7 +1759,7 @@
+ 	}
+ 
+ 	/** @param showReason why it shows the chat ({@link shownSession}). */
+-	private async showModel(token: CancellationToken, modelRef?: IChatModelReference | undefined, startNewSession = true, ignoreTransferredSession = false, inputBeforeLoad?: string, localFallbackSelectionReason?: SessionTypeSelectionReason, showReason: IChatViewHostShownSession['reason'] = 'open'): Promise<IChatModel | undefined> {
++	private async showModel(token: CancellationToken, modelRef?: IChatModelReference | undefined, startNewSession = true, ignoreTransferredSession = false, inputBeforeLoad?: string, localFallbackSelectionReason?: SessionTypeSelectionReason, showReason: IChatViewHostShownSession['reason'] = 'open', contextFolder?: URI): Promise<IChatModel | undefined> {
+ 		if (token.isCancellationRequested || this._store.isDisposed) {
+ 			modelRef?.dispose();
+ 			return undefined;
+@@ -1771,6 +1772,8 @@
+ 		// opens its load window before calling us, so it passes its own baseline;
+ 		// otherwise this call's own await is the load window. See #325323.
+ 		const baselineInput = inputBeforeLoad ?? this._widget?.getInput() ?? '';
++		const initialFolder = contextFolder ?? (startNewSession && !modelRef
++			? this.instantiationService.invokeFunction(getNewSessionContextFolder) : undefined);
+ 
+ 		let ref: IChatModelReference | undefined;
+ 		if (startNewSession) {
+@@ -1802,7 +1805,7 @@
+ 		try {
+ 			const contribution = model ? await raceCancellation(this.resolveChatSessionContribution(getChatSessionType(model.sessionResource)), transitionToken) : undefined;
+ 			if (model && isUntitledChatSession(model.sessionResource) && !transitionToken.isCancellationRequested) {
+-				await raceCancellation(this.provisionalSessionService.prepareSessionConfig(model.sessionResource, transitionToken), transitionToken);
++				await raceCancellation(this.provisionalSessionService.prepareSessionConfig(model.sessionResource, transitionToken, initialFolder), transitionToken);
+ 			}
+ 
+ 			if (transitionToken.isCancellationRequested) {
+@@ -1914,6 +1917,9 @@
+ 	async loadSession(sessionResource: URI, sessionTypeSelectionReason?: SessionTypeSelectionReason, showReason: IChatViewHostShownSession['reason'] = 'open'): Promise<IChatModel | undefined> {
+ 		const t0 = Date.now();
+ 		this.logService.trace(`[ChatViewPane] loadSession start uri=${sessionResource.toString()}`);
++		const contextFolder = sessionResource.scheme === SessionType.AgentHostCopilot && isUntitledChatSession(sessionResource)
++			? this.instantiationService.invokeFunction(getNewSessionContextFolder)
++			: undefined;
+ 
+ 		// Opens while the workbench restores, and of new chats, are not user opens.
+ 		const alreadyShown = isEqual(this._widget?.viewModel?.sessionResource, sessionResource);
+@@ -1970,7 +1976,7 @@
+ 					}
+ 
+ 					const localFallbackSelectionReason = getLocalFallbackSessionTypeSelectionReason(getChatSessionType(sessionResource), !!newModelRef);
+-					const result = await this.showModel(token, newModelRef, true, false, inputBeforeLoad, localFallbackSelectionReason, showReason);
++					const result = await this.showModel(token, newModelRef, true, false, inputBeforeLoad, localFallbackSelectionReason, showReason, contextFolder);
+ 					this.logService.trace(`[ChatViewPane] loadSession done total=${Date.now() - t0}ms uri=${sessionResource.toString()}`);
+ 					return result;
+ 				} catch (err) {
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentHostChatContribution.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentHostChatContribution.test.ts
+@@ -131,7 +131,7 @@
+ import { ITextFileEditorModelManager, ITextFileService } from '../../../../../services/textfile/common/textfiles.js';
+ import { IChatResponseFileChangesService } from '../../../browser/chatResponseFileChangesService.js';
+ import { IMarkdownString, MarkdownString } from '../../../../../../base/common/htmlContent.js';
+-import { ChatSessionForkError, ChatSessionStatus, IChatSessionsService, type IChatInputCompletionItem, type IChatSession, type IChatSessionForkOptions, type IChatSessionHistoryItem, type IChatSessionContentProvider, type IChatSessionItem, type IChatSessionItemController, type IChatSessionRequestHistoryItem, type IChatSessionServerRequest, type IChatSessionsExtensionPoint } from '../../../common/chatSessionsService.js';
++import { ChatSessionForkError, ChatSessionStatus, IChatSessionsService, SessionType, type IChatInputCompletionItem, type IChatSession, type IChatSessionForkOptions, type IChatSessionHistoryItem, type IChatSessionContentProvider, type IChatSessionItem, type IChatSessionItemController, type IChatSessionRequestHistoryItem, type IChatSessionServerRequest, type IChatSessionsExtensionPoint } from '../../../common/chatSessionsService.js';
+ import { IChatSideChatOrigin } from '../../../common/chatSideChatService.js';
+ import { ILanguageModelsService, type ILanguageModelChatMetadata } from '../../../common/languageModels.js';
+ import { IProductService } from '../../../../../../platform/product/common/productService.js';
+@@ -8861,21 +8861,19 @@
+ 			}, { carried: '/workspace/b', windowDefault: '/workspace/a' });
+ 		}));
+ 
+-		test('with worktree support, the folder picker sits where the multi-root folder picker does, and stays shown, disabled, once the session starts', () => {
+-			const folderItems = MenuRegistry.getMenuItems(MenuId.ChatInputSecondary)
+-				.filter((i): i is IMenuItem => isIMenuItem(i) && i.group === 'navigation' && i.command.id === OpenAgentHostFolderPickerAction.ID);
+-			const worktree = folderItems.find(i => !!i.when?.keys().includes(`config.${ChatConfiguration.EditorWindowEnableWorktree}`));
+-			const multiRoot = folderItems.find(i => i !== worktree);
++		test('the folder picker stays shown, disabled, once the session starts', () => {
++			const folder = MenuRegistry.getMenuItems(MenuId.ChatInputSecondary)
++				.find((i): i is IMenuItem => isIMenuItem(i) && i.group === 'navigation' && i.command.id === OpenAgentHostFolderPickerAction.ID);
++			assert.ok(folder, 'folder picker menu item is registered');
+ 
+ 			assert.deepStrictEqual({
+-				order: worktree?.order,
+-				multiRootOrder: multiRoot?.order,
+-				hiddenOnceStarted: !!worktree?.when?.keys().includes(ChatContextKeys.chatSessionIsEmpty.key),
+-				disabledOnceStarted: !!worktree?.command.precondition?.keys().includes(ChatContextKeys.chatSessionIsEmpty.key),
+-			}, { order: 1.1, multiRootOrder: 1.1, hiddenOnceStarted: false, disabledOnceStarted: true });
+-		});
+-
+-		test('folder picker is visible only in multi-root agent-host editor windows when the provider pins an immutable primary directory', () => {
++				order: folder.order,
++				hiddenOnceStarted: !!folder.when?.keys().includes(ChatContextKeys.chatSessionIsEmpty.key),
++				disabledOnceStarted: !!folder.command.precondition?.keys().includes(ChatContextKeys.chatSessionIsEmpty.key),
++			}, { order: 1.1, hiddenOnceStarted: false, disabledOnceStarted: true });
++		});
++
++		test('editor Copilot always offers a folder picker when there are workspace folders', () => {
+ 			const item = MenuRegistry.getMenuItems(MenuId.ChatInputSecondary)
+ 				.find((i): i is IMenuItem => isIMenuItem(i) && i.command.id === OpenAgentHostFolderPickerAction.ID);
+ 			assert.ok(item, 'folder picker menu item is registered');
+@@ -8887,20 +8885,28 @@
+ 				[ChatContextKeys.lockedCodingAgentId.key]: 'agent-host-copilot',
+ 				[ChatContextKeys.chatIsAgentHostSession.key]: true,
+ 				[ChatContextKeys.chatAgentHostHasImmutablePrimaryWorkingDirectory.key]: true,
+-				// Hidden by default; the harness decision reveals the picker.
+ 				[ChatContextKeys.chatAgentHostFolderPickerVisible.key]: true,
++			};
++			const copilot = {
++				...agentHost,
++				[ChatContextKeys.lockedCodingAgentId.key]: SessionType.AgentHostCopilot,
++				[ChatContextKeys.chatAgentHostFolderPickerVisible.key]: false,
+ 			};
+ 
+ 			assert.deepStrictEqual({
+ 				multiRootEditor: evalWhen({ ...agentHost, workspaceFolderCount: 2, isSessionsWindow: false }),
+ 				singleFolder: evalWhen({ ...agentHost, workspaceFolderCount: 1, isSessionsWindow: false }),
+-				sessionsWindow: evalWhen({ ...agentHost, workspaceFolderCount: 2, isSessionsWindow: true }),
++				singleFolderCopilot: evalWhen({ ...copilot, workspaceFolderCount: 1, isSessionsWindow: false }),
++				noFoldersCopilot: evalWhen({ ...copilot, workspaceFolderCount: 0, isSessionsWindow: false }),
++				sessionsWindow: evalWhen({ ...copilot, workspaceFolderCount: 2, isSessionsWindow: true }),
+ 				nonAgentHost: evalWhen({ [ChatContextKeys.lockedCodingAgentId.key]: 'copilot', [ChatContextKeys.chatIsAgentHostSession.key]: false, workspaceFolderCount: 2, isSessionsWindow: false }),
+ 				noImmutablePrimary: evalWhen({ ...agentHost, [ChatContextKeys.chatAgentHostHasImmutablePrimaryWorkingDirectory.key]: false, workspaceFolderCount: 2, isSessionsWindow: false }),
+ 				notRevealed: evalWhen({ ...agentHost, [ChatContextKeys.chatAgentHostFolderPickerVisible.key]: false, workspaceFolderCount: 2, isSessionsWindow: false }),
+ 			}, {
+ 				multiRootEditor: true,
+ 				singleFolder: false,
++				singleFolderCopilot: true,
++				noFoldersCopilot: false,
+ 				sessionsWindow: false,
+ 				nonAgentHost: false,
+ 				noImmutablePrimary: false,
+--- a/lib/vscode/src/vs/workbench/contrib/files/browser/views/explorerView.ts
++++ b/lib/vscode/src/vs/workbench/contrib/files/browser/views/explorerView.ts
+@@ -6,6 +6,7 @@
+ import * as nls from '../../../../../nls.js';
+ import { URI } from '../../../../../base/common/uri.js';
+ import { Sequencer } from '../../../../../base/common/async.js';
++import { onUnexpectedError } from '../../../../../base/common/errors.js';
+ import * as perf from '../../../../../base/common/performance.js';
+ import { WorkbenchActionExecutedEvent, WorkbenchActionExecutedClassification } from '../../../../../base/common/actions.js';
+ import { memoize } from '../../../../../base/common/decorators.js';
+@@ -854,6 +855,10 @@
+ 		return this.setTreeInputSequencer.queue(() => this.doSetTreeInput());
+ 	}
+ 
++	protected get expandOnlyPrimaryRoot(): boolean {
++		return false;
++	}
++
+ 	private async doSetTreeInput(): Promise<void> {
+ 		if (!this.isBodyVisible()) {
+ 			return;
+@@ -881,8 +886,20 @@
+ 		}
+ 
+ 		const previousInput = this.tree.getInput();
++		const primary = Array.isArray(input) ? input[0] : undefined;
++		const previousPrimary = Array.isArray(previousInput) ? previousInput[0] : undefined;
++		const primaryToExpand = this.expandOnlyPrimaryRoot && primary
++			&& !this.uriIdentityService.extUri.isEqual(primary.resource, previousPrimary?.resource)
++			? primary : undefined;
++		if (primaryToExpand) {
++			// Reset expansion when the session moves to another primary folder.
++			this.tree.collapseAll();
++			viewState = undefined;
++		}
+ 		const promise = this.tree.setInput(input, viewState).then(async () => {
+-			if (Array.isArray(input)) {
++			if (primaryToExpand) {
++				await this.tree.expand(primaryToExpand).catch(onUnexpectedError);
++			} else if (!this.expandOnlyPrimaryRoot && Array.isArray(input)) {
+ 				if (!viewState || previousInput instanceof ExplorerItem) {
+ 					// There is no view state for this workspace (we transitioned from a folder workspace?), expand up to five roots.
+ 					// If there are many roots in a workspace, expanding them all would can cause performance issues #176226
+--- a/lib/vscode/src/vs/workbench/contrib/sessions/browser/chat/sessionWorkspacePicker.ts
++++ b/lib/vscode/src/vs/workbench/contrib/sessions/browser/chat/sessionWorkspacePicker.ts
+@@ -20,7 +20,7 @@
+ import { getOrSet, ResourceMap } from '../../../../../base/common/map.js';
+ import { Schemas } from '../../../../../base/common/network.js';
+ import { URI } from '../../../../../base/common/uri.js';
+-import { basename, dirname } from '../../../../../base/common/resources.js';
++import { basename, dirname, isEqualAuthority } from '../../../../../base/common/resources.js';
+ import { autorun, IObservable, IReader, observableValue, waitForState } from '../../../../../base/common/observable.js';
+ import { localize } from '../../../../../nls.js';
+ import { IActionWidgetService } from '../../../../../platform/actionWidget/browser/actionWidget.js';
+@@ -548,9 +548,11 @@
+ 	 * @returns whether it added any: the user picked folders the session does not work in yet, for the same selection.
+ 	 */
+ 	async promptForSessionFolders(): Promise<boolean> {
+-		if (!this.canAddSessionFolders) {
++		const primary = this._selectedFolderUri;
++		if (!primary || !this.canAddSessionFolders) {
+ 			return false;
+ 		}
++		const scheme = primary.scheme === Schemas.vscodeRemote ? Schemas.vscodeRemote : Schemas.file;
+ 		const generation = this._selectionGeneration;
+ 		const picked = await this.fileDialogService.showOpenDialog({
+ 			title: localize('workspacePicker.addSessionFolders.title', "Add Folders to Session"),
+@@ -558,10 +560,10 @@
+ 			canSelectFolders: true,
+ 			canSelectMany: true,
+ 			openLabel: mnemonicButtonLabel(localize({ key: 'workspacePicker.addSessionFolders.open', comment: ['&& denotes a mnemonic'] }, "&&Add")),
+-			// The session works on this computer, also in a window connected to a remote
+-			availableFileSystems: [Schemas.file],
++			availableFileSystems: [scheme],
+ 		});
+-		const folders = picked?.filter(folder => folder.scheme === Schemas.file);
++		const folders = picked?.filter(folder => folder.scheme === scheme
++			&& (scheme !== Schemas.vscodeRemote || isEqualAuthority(folder.authority, primary.authority)));
+ 		// Folders picked for a selection that changed while picking do not apply to it
+ 		if (!folders?.length || generation !== this._selectionGeneration) {
+ 			return false;
+--- a/lib/vscode/src/vs/workbench/contrib/sessions/browser/views/sessionsList.ts
++++ b/lib/vscode/src/vs/workbench/contrib/sessions/browser/views/sessionsList.ts
+@@ -11,7 +11,7 @@
+ import { findSearchWords, getSessionSearchHint, ISessionSearchDocument, ISessionSearchField, ISessionSearchHint, ISessionSearchMatch, ISessionsListSearchResults, matchSessionSearch, SessionsListFindController, SessionsListSearchQuery, SessionsListSearchTelemetry, SessionSearchFieldKind, toSearchFilterData } from './sessionsListSearch.js';
+ import { ISessionRowIndent, SessionRowIndent, SessionsListIndentGuides } from './sessionsListIndentGuides.js';
+ import { CANVASES_SECTION_ID, SessionItemContextMenuId, SessionItemOrganizeMenuGroup, NEW_SESSION_IN_ENVIRONMENT_ACTION_ID, SESSIONS_LIST_SHOW_EMPTY_DEFAULT_GROUPS_SETTING, SESSIONS_LIST_SHOW_UNREAD_IN_COLLAPSED_SECTIONS_SETTING, SESSIONS_LIST_SHOW_ARCHIVED_BY_DEFAULT_SETTING, SESSIONS_LIST_INDENT_ITEMS_SETTING, SESSIONS_LIST_CANVASES_SECTION_SETTING, IsSessionPinnedContext, SessionItemInboxStateContext, SessionItemCanAcknowledgeContext, SessionItemCanMergePullRequestContext, SessionItemHasUnreadNestedSessionsContext, SessionChatItemCanRenameContext, SessionChatItemCanArchiveContext, SessionChatItemCanDeleteContext, SessionChatItemCanMoveContext, SessionChatItemHasMoveDestinationContext, SessionItemHasMoveDestinationContext, SessionChatItemIsArchivedContext, SessionChatItemIsReadContext, SessionChatItemCanSetReadStateContext, SessionChatItemIsUntitledContext, SessionChatItemIsStandaloneContext, SessionChatItemCanMoveUpContext, SessionChatItemCanMoveDownContext, SessionsListFocusedChatItemContext, SessionItemInGroupContext, SessionItemInExternalSectionContext, SessionItemCanImportContext, SessionItemHasPinnedCanvasContext, SessionItemIsAutomationContext, SessionItemIsInSessionsListContext, SessionSectionTypeContext, SessionSectionHasNonCloudRepositoryContext, SessionSectionHasRootFolderContext, SessionSectionHasSessionsContext, SessionSectionWorkspaceKindContext, SessionSectionWorkspaceIsLocalContext, SessionSectionOpensLocallyContext, SessionGroupHasVisibleSessionsContext, SessionGroupIsEmptyContext, SessionGroupIsComparisonContext, SessionsGrouping, SessionsSorting, ISessionSection, ISessionGroupItem, ISessionShowMore, ISessionPlaceholder, ISessionChatItem, SessionListItem, isSessionChatItem, isSessionGroupItem, isSessionSection, isSessionShowMore, isSessionPlaceholder, isSessionItem, SessionsListSearchOpenContext, RENAME_SESSION_GROUP_ACTION_ID, NEW_SESSION_IN_GROUP_ACTION_ID, NEW_SESSION_IN_FOCUSED_GROUP_COMMAND_ID, RENAME_FOCUSED_SESSION_GROUP_COMMAND_ID, SessionsListFocusedGroupContext } from './sessionsListCommon.js';
+-import { NEW_SESSION_SECTION_ID, AUTOMATIONS_SECTION_ID, CUSTOMIZATIONS_SECTION_ID, PINNED_CANVAS_SECTION_PREFIX, EXTERNAL_SESSIONS_SECTION_ID, DATE_SECTION_IDS, getChatTitle, getSessionListChats, isShortcutSection, REPOSITORY_SECTION_PREFIX, ENVIRONMENT_SECTION_PREFIX, isSessionGroupingSection, getSessionSectionType, computeReorderSortChanges, QUICK_CHATS_SECTION_ID, isQuickChatSession, groupingHasQuickChatsSection, isAutomationSession, IInboxPlacement, inboxPlacementsEqual, sessionWorkspaceLabel, getListedSessionWorkspaceLabel, isGroupingSpecificCollapseStateId, getSessionRepository, getRepositorySectionId, getSessionGroupingSectionId, getNewSessionSources, partitionByDate, getComparisonGroupConfiguration, getSessionWorkspaceUri, ISessionLabelWorkspaces, ISessionListWorkspaces, GROUPS_SECTION_ID, WORKSPACES_SECTION_ID, getSessionInboxSectionLabel } from './sessionsListHelpers.js';
++import { NEW_SESSION_SECTION_ID, AUTOMATIONS_SECTION_ID, CUSTOMIZATIONS_SECTION_ID, PINNED_CANVAS_SECTION_PREFIX, EXTERNAL_SESSIONS_SECTION_ID, DATE_SECTION_IDS, getChatTitle, getSessionListChats, isShortcutSection, REPOSITORY_SECTION_PREFIX, ENVIRONMENT_SECTION_PREFIX, isSessionGroupingSection, getSessionSectionType, computeReorderSortChanges, QUICK_CHATS_SECTION_ID, isQuickChatSession, groupingHasQuickChatsSection, isAutomationSession, IInboxPlacement, inboxPlacementsEqual, getListedSessionWorkspaceLabel, isGroupingSpecificCollapseStateId, getSessionRepository, getRepositorySectionId, getSessionGroupingSectionId, getNewSessionSources, partitionByDate, getComparisonGroupConfiguration, getSessionWorkspaceUri, ISessionLabelWorkspaces, ISessionListWorkspaces, GROUPS_SECTION_ID, WORKSPACES_SECTION_ID, getSessionInboxSectionLabel } from './sessionsListHelpers.js';
+ import { buildSessionsListModel, computeInboxPlacements, EMPTY_SESSIONS_LIST_RENDER_SNAPSHOT, filterSessionsForList, getComparisonSessions, getComparisonSortEntry, getSessionListItemId, IHeaderAliases, IPrecomputedInboxFilter, ISessionsListModelInput, ISessionsListRenderSnapshot, ISessionsListSearchContext, SHOW_MORE_FOLDERS_LABEL, sortingToMode } from './sessionsListModel.js';
+ import { SESSION_SHORTCUT_SECTION_TEMPLATE_ID, SESSION_HEADER_GAP, SESSION_SHORTCUT_ROW_HEIGHT, EMPTY_GUIDE_SESSION_IDS, isOpenChat, getSessionRowStatus, INSET_ROW_GAP, DEFAULT_APPROVAL_ROW_MAX_LINES, ISessionRowConfig, SessionsTreeDelegate, withSessionsListHoverPresentation, getCreatorHoverData, SessionChatItemRenderer, SessionItemActionRunner, ISessionOnboardingTarget, SessionItemRenderer, getSessionArchiveOnboardingTargetId, getSessionOnboardingTargetId, getWorkspaceSectionOnboardingTargetId, logDefaultSettingExperimentTrigger, ISessionHeaderStatusTrigger, SessionSectionRenderer, SessionShortcutListDelegate, SessionShortcutListRenderer, SessionGroupRenderer, SessionShowMoreRenderer, SessionPlaceholderRenderer, SessionNotificationRenderer, SessionsAccessibilityProvider, getSessionSectionIcon } from './sessionsListRenderers.js';
+ import { SessionListPlacement, getPlacementState, getSectionPlacement, isSamePlacement, getPlacementHeader, ISessionDropAnchor, ISessionDropDestination, SessionDropEffect, ISessionDropTargetHeader, IDraggedHeader, SessionHeaderDrop, SessionsListDragAndDrop, isDateSectionPlacement, sectorToPosition, findLastVisible } from './sessionsListDragAndDrop.js';
+@@ -4514,8 +4514,8 @@
+ 		// Group by Workspace lists a session created in a workspace file under the workspace's name now, while workspaces are enabled
+ 		const labelWorkspaces = this._workspacesEnabled.get() ? this.workspacesService : undefined;
+ 		for (const session of this._sessionsManagementService.getSessions()) {
+-			ids.add(`workspace:${sessionWorkspaceLabel(session)}`);
+-			ids.add(`workspace:${sessionWorkspaceLabel(session, labelWorkspaces)}`);
++			ids.add(getSessionGroupingSectionId(session, SessionsGrouping.Workspace));
++			ids.add(getSessionGroupingSectionId(session, SessionsGrouping.Workspace, undefined, labelWorkspaces));
+ 			ids.add(`${ENVIRONMENT_SECTION_PREFIX}${session.environment}`);
+ 			const repository = getSessionRepository(session);
+ 			if (repository) {
+--- a/lib/vscode/src/vs/workbench/contrib/sessions/browser/views/sessionsListHelpers.ts
++++ b/lib/vscode/src/vs/workbench/contrib/sessions/browser/views/sessionsListHelpers.ts
+@@ -637,11 +637,11 @@
+ /**
+  * The workspace group label a session belongs to (matches {@link groupByWorkspace}): with `workspaces`, the name that the
+  * `.code-workspace` file it was created in has now, also after a rename; else the name it recorded of that file, else its
+- * workspace's label, which a provider can keep as its default folder's.
++ * workspace's label. A session grouped by its primary project uses that project's label.
+  */
+ export function sessionWorkspaceLabel(session: ISession, workspaces?: Pick<ISessionListWorkspaces, 'getWorkspace'>): string {
+ 	const workspace = session.workspace.get();
+-	const file = workspace?.workspaceConfig?.uri;
++	const file = workspace?.groupByPrimaryFolder ? undefined : workspace?.workspaceConfig?.uri;
+ 	return (file && workspaces?.getWorkspace(file)?.name) || sessionWorkspaceGroupLabel(workspace);
+ }
+ 
+@@ -657,7 +657,8 @@
+  * The workspace group label of a session's workspace (see {@link sessionWorkspaceLabel}).
+  */
+ export function sessionWorkspaceGroupLabel(workspace: ISessionWorkspace | undefined): string {
+-	return workspace?.workspaceConfig?.name || workspace?.label || localize('unknown', "Unknown");
++	const recordedName = workspace?.groupByPrimaryFolder ? undefined : workspace?.workspaceConfig?.name;
++	return recordedName || workspace?.label || localize('unknown', "Unknown");
+ }
+ 
+ /** A workspace that lists under its label even without sessions, as the user's own workspaces do. */
+@@ -672,21 +673,20 @@
+  * @param workspaces The workspaces whose sessions list under the name they have now (see {@link sessionWorkspaceLabel}).
+  */
+ export function groupByWorkspace(sessions: ISession[], listed: readonly IListedSessionWorkspace[] = [], workspaces?: Pick<ISessionListWorkspaces, 'getWorkspace'>): ISessionSection[] {
+-	const groups = new Map<string, ISession[]>(listed.map(workspace => [workspace.label, []]));
++	const groups = new Map<string, { label: string; sessions: ISession[] }>(
++		listed.map(({ label }) => [`workspace:${label}`, { label, sessions: [] }]));
+ 	for (const session of sessions) {
+-		const label = sessionWorkspaceLabel(session, workspaces);
+-		let group = groups.get(label);
+-		if (!group) {
+-			group = [];
+-			groups.set(label, group);
+-		}
+-		group.push(session);
++		const id = getSessionGroupingSectionId(session, SessionsGrouping.Workspace, undefined, workspaces);
++		const group = groups.get(id);
++		if (group) {
++			group.sessions.push(session);
++		} else {
++			groups.set(id, { label: sessionWorkspaceLabel(session, workspaces), sessions: [session] });
++		}
+ 	}
+ 
+ 	const unknownWorkspaceLabel = localize('unknown', "Unknown");
+-	const order = [...groups.keys()]
+-		.filter(k => k !== unknownWorkspaceLabel)
+-		.sort((a, b) => a.localeCompare(b));
++	const unknownWorkspaceId = `workspace:${unknownWorkspaceLabel}`;
+ 
+ 	const listedUris = new Map<string, URI[]>();
+ 	for (const workspace of listed) {
+@@ -696,22 +696,19 @@
+ 		const listedWorkspaces = sessions.length === 0 ? listedUris.get(label) : undefined;
+ 		return listedWorkspaces ? { listedWorkspaces } : {};
+ 	};
+-	const result: ISessionSection[] = order.map(label => {
+-		const sessions = groups.get(label)!;
+-		return {
+-			id: `workspace:${label}`,
++	const result: ISessionSection[] = [...groups]
++		.filter(([id]) => id !== unknownWorkspaceId)
++		.sort(([, a], [, b]) => a.label.localeCompare(b.label))
++		.map(([id, { label, sessions }]) => ({
++			id, label, sessions,
+ 			collapseStateId: workspaceCollapseStateId(sessions),
+-			label,
+-			sessions,
+ 			...getSessionsWorkspaceRoot(sessions),
+-			...listedWorkspacesOf(label, sessions),
+-		};
+-	});
+-
+-	// "Unknown Workspace" always at the bottom
+-	const unknownWorkspace = groups.get(unknownWorkspaceLabel);
++			...(id === `workspace:${label}` ? listedWorkspacesOf(label, sessions) : {}),
++		}));
++	const unknownWorkspace = groups.get(unknownWorkspaceId);
+ 	if (unknownWorkspace) {
+-		result.push({ id: `workspace:${unknownWorkspaceLabel}`, label: unknownWorkspaceLabel, sessions: unknownWorkspace, ...listedWorkspacesOf(unknownWorkspaceLabel, unknownWorkspace) });
++		const { label, sessions } = unknownWorkspace;
++		result.push({ id: unknownWorkspaceId, label, sessions, ...listedWorkspacesOf(label, sessions) });
+ 	}
+ 
+ 	return result;
+@@ -808,9 +805,12 @@
+ 	return Number(!a.workspace) - Number(!b.workspace) || a.label.localeCompare(b.label);
+ }
+ 
+-/** The workspace file a session was created in, else its default folder. */
++/** The workspace file or primary project under which the session is listed. */
+ export function getSessionWorkspaceUri(session: ISession): URI | undefined {
+ 	const workspace = session.workspace.get();
++	if (workspace?.groupByPrimaryFolder) {
++		return workspace.folders[0]?.root;
++	}
+ 	return workspace?.workspaceConfig?.uri ?? workspace?.folders[0]?.root;
+ }
+ 
+@@ -865,7 +865,12 @@
+ 		return `${ENVIRONMENT_SECTION_PREFIX}${session.environment}`;
+ 	}
+ 	const repository = grouping === SessionsGrouping.Repository ? getSessionRepository(session) : undefined;
+-	return repository ? getRepositorySectionId(repository) : `workspace:${sessionWorkspaceLabel(session, grouping === SessionsGrouping.Workspace ? labelWorkspaces : undefined)}`;
++	if (repository) {
++		return getRepositorySectionId(repository);
++	}
++	const workspace = session.workspace.get();
++	const project = workspace?.groupByPrimaryFolder ? workspace.folders[0]?.root : undefined;
++	return `workspace:${project?.toString() ?? sessionWorkspaceLabel(session, grouping === SessionsGrouping.Workspace ? labelWorkspaces : undefined)}`;
+ }
+ 
+ export function groupByEnvironment(sessions: ISession[], normalizedEnvironments: readonly ISessionEnvironment[] = getSessionEnvironments([])): ISessionSection[] {
+--- a/lib/vscode/src/vs/workbench/contrib/sessions/common/agentHostSessionWorkspace.ts
++++ b/lib/vscode/src/vs/workbench/contrib/sessions/common/agentHostSessionWorkspace.ts
+@@ -108,7 +108,7 @@
+ 	const config = workspace.workspaceConfig;
+ 	const configKey = config ? [extUri.getComparisonKey(config.uri), config.name, ...config.folders.map(folder => extUri.getComparisonKey(folder))].join('\u0001') : '';
+ 	// Working directories can arrive equal to a project the session had without them, which changes only whether it requires trust.
+-	return [workspace.label, String(workspace.requiresWorkspaceTrust), configKey, repositoryKeys ? `repositories:${repositoryKeys.join('\u0002')}` : '', ...folderKeys].join('\n');
++	return [workspace.label, String(workspace.requiresWorkspaceTrust), String(workspace.groupByPrimaryFolder ?? false), configKey, repositoryKeys ? `repositories:${repositoryKeys.join('\u0002')}` : '', ...folderKeys].join('\n');
+ }
+ 
+ /** Resolves the GitHub info a session folder reports, by working directory. */
+--- a/lib/vscode/src/vs/workbench/contrib/sessions/providers/agentHost/browser/baseAgentHostSessionsProvider.ts
++++ b/lib/vscode/src/vs/workbench/contrib/sessions/providers/agentHost/browser/baseAgentHostSessionsProvider.ts
+@@ -30,7 +30,8 @@
+ import { isNativeAgentHost } from '../../../../../../platform/agentHost/common/meta/agentHostSessionUrisMeta.js';
+ import { getSessionAnnotationsResource } from '../../../../../../platform/agentHost/common/agentHostProtocolTransition.js';
+ import { localize } from '../../../../../../nls.js';
+-import { AgentSession, type AgentProvider, AuthenticateParams, AuthenticateResult, CODEX_AGENT_PROVIDER_ID, type IAgentCreateChatWorkspace, type IAgentPluginInstallation, type IAgentSessionChatMetadata, IAgentSessionMetadata, protectedResourcesRequireGitHubCopilotSignIn, type IAgentCreateChatRequestOptions } from '../../../../../../platform/agentHost/common/agent.js';
++import { AgentSession, type AgentProvider, AuthenticateParams, AuthenticateResult, CODEX_AGENT_PROVIDER_ID, COPILOT_CLI_AGENT_PROVIDER_ID, type IAgentCreateChatWorkspace, type IAgentPluginInstallation, type IAgentSessionChatMetadata, IAgentSessionMetadata, protectedResourcesRequireGitHubCopilotSignIn, type IAgentCreateChatRequestOptions } from '../../../../../../platform/agentHost/common/agent.js';
++import { editorWindowAgentHostClientInfo } from '../../../../../../platform/agentHost/common/agentHostClientInfo.js';
+ import { AgentMergeSessionOverrides, AgentMergeSessionState, readAgentMergeFolderState, readAgentMergeFolderStates } from '../../../../../../platform/agentHost/common/agentMerge.js';
+ import { readAgentSdkSetupInfos } from '../../../../../../platform/agentHost/common/agentSdkSetup.js';
+ import { AgentHostPrewarmSessionsSettingId, type IAgentCanvasInfo, IAgentConnection } from '../../../../../../platform/agentHost/common/agentService.js';
+@@ -38,6 +39,7 @@
+ import { fromAgentHostUri, type AgentHostUriMapper } from '../../../../../../platform/agentHost/common/agentHostUri.js';
+ import type { IAgentHostManagedWorktree } from '../../../../../../platform/agentHost/common/agentHostWorktreeCleanup.js';
+ import { Schemas } from '../../../../../../base/common/network.js';
++import { isWeb } from '../../../../../../base/common/platform.js';
+ import { isCopilotAgentHostProvider } from '../../../../../../platform/agentHost/common/agentHostSessionType.js';
+ import type { RemoteAgentHostConnectionStatus } from '../../../../../../platform/agentHost/common/remoteAgentHostService.js';
+ import { AgentHostTransportFailureReason } from '../../../../../../platform/agentHost/common/state/sessionTransport.js';
+@@ -108,7 +110,7 @@
+ import { ILanguageModelsService } from '../../../../chat/common/languageModels.js';
+ import { getRegisteredLanguageModels, getVisibleLanguageModelsForTarget, resolveConfiguredModel, resolveModelIdentifier, resolveModelIdentifierFromLanguageModels } from '../../../../chat/common/modelSelection.js';
+ import { canInitializeCodexWithoutGitHub } from '../../../../../services/agentHost/browser/codexAccountService.js';
+-import { buildMutableConfigSchema, IAgentHostMcpServer, IAgentHostSessionsProvider, IAgentMergeClientState, resolvedConfigsEqual } from '../../../common/agentHostSessionsProvider.js';
++import { buildMutableConfigSchema, IAgentHostMcpServer, IAgentHostSessionsProvider, IAgentMergeClientState, LOCAL_AGENT_HOST_PROVIDER_ID, resolvedConfigsEqual } from '../../../common/agentHostSessionsProvider.js';
+ import { agentHostSessionWorkspaceKey, buildAgentHostChatWorkspaceWithScratchFolders, type IFolderGitHubInfoResolver, withoutScratchFolders } from '../../../common/agentHostSessionWorkspace.js';
+ import { USE_WORKTREE_SETTING, isSessionConfigComplete } from '../../../common/sessionConfig.js';
+ import { linkKey } from '../../../common/sessionLinks.js';
+@@ -3203,8 +3205,17 @@
+ 		const toHost = (uri: URI) => this._options.mapWorkingDirectoryToHost?.(uri) ?? uri;
+ 		const toClient = (uri: URI) => this._mapWorkingDirectory(uri);
+ 		const workspace = withSessionFolderState(built, this._meta, toHost, toClient, this._uriIdentityService.extUri);
++		if (!workspace) {
++			return undefined;
++		}
+ 		// A configuration without folders takes the session's: its default folder (the repository a worktree belongs to), then the others
+-		const workspaceConfig = workspace && readSessionWorkspaceConfig(this._meta, toClient, workspace.folders.map((folder, index) => index === 0 ? folder.root : folder.workingDirectory));
++		const workspaceConfig = readSessionWorkspaceConfig(this._meta, toClient, workspace.folders.map((folder, index) => index === 0 ? folder.root : folder.workingDirectory));
++		// Retain the recorded editor workspace for legacy sessions while listing them by project.
++		if (isWeb && this.providerId === LOCAL_AGENT_HOST_PROVIDER_ID && this.sessionType === COPILOT_CLI_AGENT_PROVIDER_ID
++			&& workspace.folders[0]?.workingDirectory.scheme === Schemas.vscodeRemote
++			&& (!workspaceConfig || readSessionInitiator({ _meta: this._meta })?.name === editorWindowAgentHostClientInfo.name)) {
++			return { ...workspace, workspaceConfig, groupByPrimaryFolder: true };
++		}
+ 		return workspaceConfig ? { ...workspace, workspaceConfig } : workspace;
+ 	}
+ 
+--- a/lib/vscode/src/vs/workbench/services/sessions/common/session.ts
++++ b/lib/vscode/src/vs/workbench/services/sessions/common/session.ts
+@@ -349,6 +349,8 @@
+ 	 * `undefined` for a session created for folders alone. Providers that do not record workspaces omit it.
+ 	 */
+ 	readonly workspaceConfig?: ISessionWorkspaceConfig;
++	/** Use the primary project as the session list group even when a workspace file was recorded. */
++	readonly groupByPrimaryFolder?: boolean;
+ 	/** Whether the session requires workspace trust to operate. */
+ 	readonly requiresWorkspaceTrust: boolean;
+ 	/**
+@@ -1538,6 +1540,7 @@
+ 		|| a.requiresWorkspaceTrust !== b.requiresWorkspaceTrust
+ 		|| a.isVirtualWorkspace !== b.isVirtualWorkspace
+ 		|| !sessionWorkspaceConfigEqual(a.workspaceConfig, b.workspaceConfig)
++		|| a.groupByPrimaryFolder !== b.groupByPrimaryFolder
+ 		|| a.folders.length !== b.folders.length) {
+ 		return false;
+ 	}

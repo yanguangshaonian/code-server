@@ -12,6 +12,118 @@ access it in the browser.
 ![Screenshot](./assets/screenshot-1.png)
 ![Screenshot](./assets/screenshot-2.png)
 
+## 自用补丁维护
+
+当前基于 Coder `v4.150.0` 和微软 VS Code `1.150.0`。更新 VS Code 时，先对照目标版本的实现和测试，再迁移官方尚未覆盖的差异。
+
+本定制版只在浏览器中使用，覆盖电脑浏览器、浏览器安装的 PWA 和手机浏览器。补丁取舍以 code-server 的 Web 行为为准，发布目标为 `server-web` 和手机版的 `bundle-mobile`，功能验收以相关浏览器入口为准。排查构建依赖时，区分上游全量安装需要的编译依赖与 Web 发布包的运行依赖。
+
+VS Code 1.150.0 支持通过原生 Model Source 向独立远程 Agent Host 注册符合条件的公网 HTTPS 模型。code-server 自带的远程 Copilot Agent Host 继续使用原来的模型 ID，兼容的模型仍由服务器直连，浏览器断开后配置保留在宿主内存中，宿主重启后重新同步。在这条连接上由原有桥接统一公布模型，避免同一个模型被注册两次。其他模型继续走浏览器桥接，云沙箱沿用官方限制。[远程 BYOK 补丁](../patches/my_cloud_studio/remote-byok-1.150.0.diff)
+
+普通工作台和 Agents 发送消息时，若所选的 BYOK 模型还在同步，会等待宿主公布该模型，最多等待 10 秒。超时后原消息留在对话中，点击 `Retry` 会用原请求的模型和配置重试。[BYOK 发送恢复补丁](../patches/my_cloud_studio/byok-send-recovery-1.150.0.diff)
+
+### 离线 BYOK
+
+在 code-server 服务的环境变量中设 `CODE_SERVER_BYOK_CONFIG=/绝对路径/byok.json`。Copilot Agent Host 启动时读取该文件，只提供其中的模型。只要服务器能访问配置的推理端点，就可以在 GitHub 不可达、未登录 GitHub 的情况下打开聊天和发送消息。修改文件后重启 code-server。
+
+文件沿用 `chatLanguageModels.json` 中 `customendpoint` 组的 `vendor`、`name` 和 `models` 结构。迁移时保留原来的组名和模型 `id`，以便匹配历史会话。直连支持 `responses`、`chat-completions` 和 `messages`。服务器配置使用组级 `apiKey`，不解析 VS Code 的 `${input:…}` 凭据引用。将文件放在项目外，由运行 code-server 的账户读取，建议权限为 `0600`。
+
+```json
+[
+  {
+    "vendor": "customendpoint",
+    "name": "newapi",
+    "apiKey": "YOUR_API_KEY",
+    "models": [
+      {
+        "id": "my-model",
+        "name": "My model",
+        "url": "https://models.example.org/v1/responses",
+        "apiType": "responses",
+        "maxInputTokens": 64000,
+        "maxOutputTokens": 8192
+      }
+    ]
+  }
+]
+```
+
+移除模型后，原聊天仍可打开历史。选择仍在清单里的模型后可在同一条对话继续发送。清单为空时只能查看已有历史。[离线 BYOK 补丁](../patches/my_cloud_studio/byok-offline-resume-1.150.0.diff)
+
+### 工作台定制
+
+VS Code 已支持手选会话目录和记住上次选择，Agents 继续使用新版的工作区分组。定制版创建草稿时预选活动文件所在的工作区根目录。没有活动文件时，使用资源管理器选中的工作区内目录，支持子目录。没有可用的上下文目录时，沿用本窗口上次手选且仍在工作区列表中的目录，否则使用列表第一项。发送首条消息时按当时的活动文件确认目录，优先保留手动选择。会话启动后主工作目录固定。[Copilot 新会话目录补丁](../patches/my_cloud_studio/copilot-session-folder-1.150.0.diff)
+
+编辑器和 Agents 中的新 Copilot 会话默认使用一个项目目录。需要跨项目时，可在 Agents 新建聊天中通过 `Add Context` → `Folder...` 添加服务器上的目录。Agents 的工作区分组按项目根目录归并两个入口创建的 Copilot 会话，包含旧编辑器会话及同一项目的 worktree。Files 默认打开当前聊天的实际主工作目录，多根会话的其余目录可手动展开。
+
+普通聊天侧栏用 VS Code 原生的编辑器恢复接口记住每个会话最后成功显示的编辑器。切回会话时，可以重新打开原来的 Diff、Markdown 预览或其他支持恢复的编辑器，同时保留其余标签。没有编辑器或导航记录的会话会保留当前编辑器。选中聊天编辑器、打开失败的标签或暂时无法保存的视图时，会保留上次记录。新 Copilot 会话首发时，可以继承所选项目内当前显示的编辑器。选择新 worktree 时，从该会话实际打开的编辑器开始记录。已有的文件和 Markdown 记录继续可读。开启 `--enable-remote-storage` 后，记录保存在 code-server 端，重启后也可以恢复。[会话活动编辑器补丁](../patches/my_cloud_studio/copilot-session-active-editor-1.150.0.diff)
+
+在默认导航范围下，普通工作台的可见聊天和 Agents 的当前聊天各自保存代码跳转历史。比如 A 在同一个文件从第 20 行跳到第 80 行，再后退到第 20 行。切到 B 浏览后切回 A，恢复 A 的文件和光标位置，仍可前进到第 80 行。Agents 沿用工作集恢复标签，并把保存的行列应用到已打开的代码标签。记录保存在工作区存储，刷新后可以继续使用。[会话导航补丁](../patches/my_cloud_studio/copilot-session-navigation-1.150.0.diff)
+
+桌面聊天侧栏中的 Copilot 会话在首发确认工作目录后，会从该目录创建一个专属终端。首发创建可以在后台完成，同一个项目里的不同会话各有自己的终端。切回会话时，工作台先等终端重连，再选中已有的终端并沿用 shell 当前的目录。终端关闭后，再次进入会话会从会话工作目录补建。切走会话或收起侧栏会取消本次进入触发的终端恢复和补建等待。终端面板收起时也会切换选中的标签。[聊天会话专属终端补丁](../patches/my_cloud_studio/copilot-session-terminal-1.150.0.diff)
+
+点击聊天输入区的「会话信息」，可以查看上下文窗口和最近结束一轮的缓存命中率。窗口数据暂缺时保留当前会话最近一次可用的统计。点击 `Reported Model Calls` 会在独立的浮层中显示模型调用，主面板保持原位。命中率按该轮已上报的缓存读取 token 总数除以输入 token 总数计算。比如三次调用共输入 50,000 token，其中 30,000 来自缓存，命中率就是 60%。计数缺失时显示「数据不完整」。列表显示已上报的模型、输入、缓存读取量和耗时，包含上报了用量的子代理调用。网关内部未上报的调用无法从会话信息看到。[回合用量补丁](../patches/my_cloud_studio/chat-turn-model-usage-1.150.0.diff) · [会话信息弹窗补丁](../patches/my_cloud_studio/chat-session-info-1.150.0.diff)
+
+多根工作区的挂钩设置页会合并同一用户配置在各项目中的副本，每条挂钩单独列出。[用户挂钩去重补丁](../patches/my_cloud_studio/copilot-user-hook-dedup-1.150.0.diff)
+
+聊天时间线展开后的历史列表支持鼠标滚轮和触控板双指上下滑动。[聊天时间线滚动补丁](../patches/my_cloud_studio/chat-timeline-scroll-1.150.0.diff)
+
+普通 Web 工作台的聊天历史默认按项目文件夹分组。项目名旁显示文件夹图标，点击箭头可以单独展开或收起项目，列表会记住折叠状态。同一项目的 worktree 归入该项目，同名目录显示路径。无目录记录的对话集中在 `No project`，已归档的对话仍在 `Archived`。[项目分组补丁](../patches/my_cloud_studio/chat-project-groups-1.150.0.diff)
+
+项目行平时显示对话状态，悬停时在同一位置显示展开或收起箭头。状态沿用会话的圆点、点阵动画和待处理等图标，优先显示运行中，其次是待处理、失败和已完成。项目下的主会话及其派生对话逐层缩进，沿用灰色连线。有子对话时可悬停点击箭头独立折叠。已归档的对话仍显示在主会话下。[项目状态与派生层级补丁](../patches/my_cloud_studio/chat-project-fork-branches-1.150.0.diff)
+
+聊天侧栏滚动时，置顶行的树线与下方列表保持对齐。[置顶行对齐补丁](../patches/my_cloud_studio/chat-session-sticky-scroll-alignment-1.150.0.diff)
+
+Agents 复用官方会话列表模型处理 Inbox、比较组及原生分组。派生对话接入该模型，显示在直接来源下方。有子对话的分支默认展开，可点左侧箭头单独收起，列表会记住手动选择。来源因归档等条件从当前列表滤除时，派生对话显示在主会话下。[派生对话树补丁](../patches/my_cloud_studio/chat-fork-tree-1.150.0.diff)
+
+在普通工作台或 Agents 删除一个中间派生对话时，它的子对话接到同一会话内最近仍存在的祖先下。重开后沿用这个层级。没有可用祖先时，子对话显示在主会话下。[派生对话删除补丁](../patches/my_cloud_studio/chat-fork-reparent-1.150.0.diff)
+
+开启 `--enable-remote-storage` 后，普通 Web 工作台与桌面、手机 Agents 共用服务器上的会话分组，适用于在该服务器运行且带项目目录的 Agent Host 会话。普通 Web 工作台侧栏的「新建会话」与「新建分组」按钮并排等宽。Agents 用文件夹图标新建分组。分组可以留空，也可以改名、建立子组和从组内新建会话。同一层级的共享分组名称唯一，会话标题可以重复。已有会话和从顶部新建并首发的会话按项目目录查找根层同名分组，找不到就创建。两个路径下的同名项目用路径区分默认分组。给分组改名时，已有成员仍在该组，下一次顶部新建会话重新按项目名查找。
+
+电脑上可以拖动共享分组。放到另一个分组标题的中间会移入该组，放到标题的上、下边缘会插到该组的前、后。拖到顶层分组的边缘可将子组移回顶层。手动顺序随分组保存并跨端同步，之后新增的分组按名称排在已排序的分组后面。[分组拖放补丁](../patches/my_cloud_studio/chat-session-group-drag-1.150.0.diff)
+
+电脑上可以将单条会话拖到目标共享分组的标题上，手机上可以从会话菜单选「移动到分组」。会话有下级时，选择「移动整个分支」或「仅移动此会话」。仅移动此会话时，直接下级接到它原来的列表父节点。如果它原本直接在分组下，下级就提升到原分组顶层。关闭选择菜单时取消移动。移动保存的是列表位置，会话的工作目录和聊天历史继续由 Agent Host 管理。[共享会话分组补丁](../patches/my_cloud_studio/chat-session-groups-1.150.0.diff)
+
+Web 普通工作台和 Agents 通过远程 Agent Host 打开聊天时自动使用 VS Code 原生历史分页，首屏请求最近 10 轮已完成的对话，每页目标大小约 4 MiB。向上滚动或搜索历史时按需加载更早的对话，断线恢复沿用原生分页恢复机制。单轮超出目标大小时仍可能返回更大的页面。[聊天历史分页补丁](../patches/my_cloud_studio/chat-history-pagination-1.150.0.diff)
+
+当聊天停留在底部或没有可见视图时，已加载历史超过 10 轮且约一分钟没有新历史变化，浏览器会尝试刷新到最近一页。达到 30 轮时会提前尝试。翻看旧消息、查找、生成回复、等待已排队的请求或处理检查点和未审阅编辑时会暂缓回收。每次回收会重新请求最近一页并换用新的分页游标，完整记录仍保存在服务端，旧消息可以再次上翻加载。[聊天历史回收补丁](../patches/my_cloud_studio/chat-history-window-1.150.0.diff)
+
+聊天行回收时会释放反馈问卷持有的旧回复。会话销毁时清除本地历史，最后一个聊天订阅引用释放时丢弃订阅快照。系统通知可通过会话地址重新打开聊天。[聊天销毁回收补丁](../patches/my_cloud_studio/chat-history-disposal-1.150.0.diff)
+
+普通工作台的左侧时间线显示已加载轮次，点击标题会跳到该轮。到达时间线顶部后可用向上箭头继续加载旧轮次。时间线打开或悬停展开时会暂缓回收，旧页回收后对应的预览也会释放。[时间线分页补丁](../patches/my_cloud_studio/chat-timeline-pagination-1.150.0.diff)
+
+流式回复的首批正文立即刷新，连续到达的正文按约 300 ms 合并刷新。工具交互和回复结束等状态变化立即刷新，并带上已收到的正文。[流式刷新补丁](../patches/my_cloud_studio/chat-stream-refresh-1.150.0.diff)
+
+普通工作台和 Agents 的聊天输入框会保护尚未同步的本地草稿，避免回复期间的模型状态更新覆盖刚输入的文字。停止回复前立即将草稿保存到本地输入模型，远端草稿同步仍使用原有的 500 ms 防抖。[草稿保护补丁](../patches/my_cloud_studio/chat-input-draft-1.150.0.diff)
+
+聊天模型选择器在空间足够时为列表保留至少 10 行高度。窗口空间不足时缩小弹窗，列表仍可滚动。[模型选择器高度补丁](../patches/my_cloud_studio/chat-model-picker-height-1.150.0.diff)
+
+Agents 手机版复用 VS Code 的 `bundle-mobile`，构建时设 `VSCODE_BUILD_WEB_MOBILE=true` 随包发布。手机打开原网址并登录后自动进入手机版，可以打开同一个 Agent Host 上的会话。新建会话时，点 `Select Repository` 并选中服务器上的项目文件夹，按钮会显示所选目录名。[Agents 手机版补丁](../patches/my_cloud_studio/agents-mobile-1.150.0.diff)
+
+VS Code 的桌面 Agents Web 入口用于 CDN 构建，定制版将桌面 Agents 随 `server-web` 构建发布。在电脑浏览器或 PWA 的普通工作台顶部点 `Open Agents`，从 Agents 顶部点 `Back to Editor` 回到原编辑器。第一次打开时加载 Agents，之后在同一页面内切换，保留编辑器和终端状态。可从已启动的 Copilot 会话菜单选 `Open in Agents`，在 Agents 中继续同一条对话。在 Agents 会话列表中选 `Open in` → `Editor Window`，可在原工作台打开所选的 Copilot 对话。`Automations` 使用服务器 Agent Host 的调度功能。[Agents 电脑版补丁](../patches/my_cloud_studio/agents-desktop-web-1.150.0.diff)
+
+切回普通工作台后，桌面 Agents 连续隐藏两小时就会移除浏览器里的 Agents iframe，下一次打开时重新加载。卸载前最多等待五秒保存视图状态，提前打开会取消本次卸载。已保存的会话和聊天历史仍由 Agent Host 管理，未持久化的草稿或界面状态可能丢失。[Agents 清退补丁](../patches/my_cloud_studio/agents-idle-unload-1.150.0.diff)
+
+在桌面 Agents 的用户设置 JSON 中填写 `"sessions.showTitleBar": false` 并刷新页面，可隐藏整条顶栏。改回 `true` 或删除该设置后刷新可恢复。隐藏顶栏后，可从命令面板运行 `Back to Editor`。[Agents 顶栏补丁](../patches/my_cloud_studio/agents-titlebar-visibility-1.150.0.diff)
+
+普通工作台和桌面 Agents 可以共用一条 `cmd+l` 绑定，执行 `workbench.action.toggleSidebarAndActivityBar`。活动栏开启时同时关闭主侧栏和活动栏，活动栏关闭时同时开启两栏。普通工作台显示时会恢复原活动栏位置，桌面 Agents 控制聊天旁边的 `Session Activity Bar`。快捷键的 `when` 可设为 `!layoutMode && !inZenMode && (!isSessionsWindow || agentSessionsDesktopLayout)`。[侧栏与活动栏快捷键补丁](../patches/my_cloud_studio/sidebar-activity-bar-visibility-1.150.0.diff)
+
+启用 `--enable-remote-storage` 后，可以在同一实例的电脑版通过 `Manage Language Models` 配置 BYOK，并在手机版使用。选好项目后，点输入框旁的模型名称，在 `Configure Session` 的 `Model` 中选好首条消息使用的模型。
+
+Linux x64 独立包复用微软的标准 `server-web` 构建和 Coder 的 pnpm 发布流程。使用 `.node-version` 所指定的 Node 版本：
+
+```bash
+corepack enable pnpm
+git submodule update --init
+quilt push -a
+ELECTRON_SKIP_BINARY_DOWNLOAD=1 PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 pnpm install --frozen-lockfile
+pnpm run build
+VERSION=4.150.0-byok VSCODE_TARGET=linux-x64 VSCODE_BUILD_WEB_MOBILE=true pnpm run build:vscode
+KEEP_MODULES=1 VSCODE_TARGET=linux-x64 pnpm run release
+```
+
+Cloud Studio 的 Debian 安装包统一使用 xz 6 级压缩。用 `dpkg-deb` 打包时传入 `-Zxz -z6`。
+
 ## Highlights
 
 - Code on any device with a consistent development environment

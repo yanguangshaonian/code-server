@@ -1,0 +1,282 @@
+--- a/lib/vscode/src/vs/platform/agentHost/common/state/agentSubscription.ts
++++ b/lib/vscode/src/vs/platform/agentHost/common/state/agentSubscription.ts
+@@ -647,6 +647,12 @@
+ 	clearPending(): void {
+ 		this._pendingActions.length = 0;
+ 		this._optimisticState = undefined;
++	}
++
++	override dispose(): void {
++		this._confirmedState = undefined;
++		this.clearPending();
++		super.dispose();
+ 	}
+ 
+ 	getPendingActions(): IPendingDispatchAction[] {
+@@ -1209,7 +1215,7 @@
+ 
+ 	private _disposeSubscriptionEntry(resource: URI, entry: ManagedSubscriptionEntry): void {
+ 		this._tryUnsubscribe(resource);
+-		if (entry.sub instanceof SessionStateSubscription || entry.sub instanceof ChatStateSubscription || entry.sub instanceof AnnotationsStateSubscription) {
++		if (entry.sub instanceof SessionStateSubscription || entry.sub instanceof AnnotationsStateSubscription) {
+ 			entry.sub.clearPending();
+ 		}
+ 		entry.sub.dispose();
+--- a/lib/vscode/src/vs/platform/agentHost/test/common/agentSubscription.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/common/agentSubscription.test.ts
+@@ -1249,6 +1249,23 @@
+ 		assert.ok(unsubscribedResources.includes(sessionUri));
+ 	});
+ 
++	test('keeps chat history until the last subscription reference is released', async () => {
++		const resource = URI.parse(chatUri);
++		const state = makeChatState(chatUri, makeSessionSummary(sessionUri), {
++			turns: [{ id: 'earlier-turn', message: { text: 'Earlier message', origin: { kind: MessageKind.User } }, responseParts: [], state: TurnState.Complete, usage: undefined }],
++		});
++		const mgr = createManager(async () => ({ resource: chatUri, state, fromSeq: 0 }));
++		const first = disposables.add(mgr.getSubscription<ChatState>(StateComponents.Chat, resource, 'first'));
++		const second = disposables.add(mgr.getSubscription<ChatState>(StateComponents.Chat, resource, 'second'));
++		await mgr.refreshSubscription(resource);
++
++		first.dispose();
++		assert.strictEqual(second.object.verifiedValue?.turns[0]?.id, 'earlier-turn');
++
++		second.dispose();
++		assert.strictEqual(second.object.verifiedValue, undefined);
++	});
++
+ 	test('a subscribe that resolves after its last ref was released is unsubscribed again, unless the resource is held again', async () => {
+ 		const hostSubscribed = new Set<string>();
+ 		const pending: { resource: string; resolve: () => void }[] = [];
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSessionHandler.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSessionHandler.ts
+@@ -1078,6 +1078,10 @@
+ 			// reuse it instead of loading the session's current state.
+ 			this.complete();
+ 			this._onWillDispose.fire();
++			// 销毁通知发出后, 解除会话对本地历史和订阅快照的引用.
++			this._history = [];
++			this._historyTurns = [];
++			this.setStateSubscriptions(undefined, undefined);
+ 		}
+ 		super.dispose();
+ 	}
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/chatWindowNotifier.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/chatWindowNotifier.ts
+@@ -14,7 +14,7 @@
+ import { IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
+ import { FocusMode } from '../../../../platform/native/common/native.js';
+ import { IWorkbenchContribution } from '../../../common/contributions.js';
+-import { IHostService } from '../../../services/host/browser/host.js';
++import { IHostService, IToastOptions } from '../../../services/host/browser/host.js';
+ import { IChatModel, IChatRequestNeedsInputInfo } from '../common/model/chatModel.js';
+ import { observeChatModelIsIdle } from '../common/model/chatModelIdle.js';
+ import { IChatService, IChatToolInvocation, ToolConfirmKind } from '../common/chatService/chatService.js';
+@@ -148,38 +148,15 @@
+ 
+ 		// Create OS notification
+ 		const notificationTitle = info.title ? localize('chatTitle', "Session: {0}", info.title) : localize('chat.untitledChat', "Untitled Session");
+-
+-		const cts = new CancellationTokenSource();
+-		this._activeNotifications.set(sessionResource, toDisposable(() => cts.dispose(true)));
+-
+-		// Determine if the pending input is for a question carousel
++		const notificationResource = getChatNotificationResource(model);
+ 		const isQuestionCarousel = this._isQuestionCarouselPending(sessionResource);
+-
+-		try {
+-			const actionLabel = isQuestionCarousel
+-				? localize('openChatAction', "Open Session")
+-				: localize('allowAction', "Allow");
+-
+-			const result = await this._hostService.showToast({
+-				title: this._sanitizeOSToastText(notificationTitle),
+-				body: this._getNotificationBody(sessionResource, info, isQuestionCarousel),
+-				actions: [actionLabel],
+-				dedupeKey: getChatNotificationDedupeKey(getChatNotificationResource(model), ChatNotificationKind.NeedsInput),
+-			}, cts.token);
+-
+-			if (result.actionIndex === 0 && !isQuestionCarousel && this._confirmAllow(sessionResource)) {
+-				return; // skip focusing/opening chat if we successfully confirmed the tool invocation from the toast action
+-			}
+-
+-			if (result.clicked || typeof result.actionIndex === 'number') {
+-				await this._hostService.focus(targetWindow, { mode: FocusMode.Force });
+-
+-				const widget = await this._chatWidgetService.openSession(getChatNotificationResource(model));
+-				widget?.focusInput();
+-			}
+-		} finally {
+-			this._clearNotification(sessionResource);
+-		}
++		const actionLabel = isQuestionCarousel ? localize('openChatAction', "Open Session") : localize('allowAction', "Allow");
++		return this._showNotification(sessionResource, notificationResource, targetWindow, {
++			title: this._sanitizeOSToastText(notificationTitle),
++			body: this._getNotificationBody(sessionResource, info, isQuestionCarousel),
++			actions: [actionLabel],
++			dedupeKey: getChatNotificationDedupeKey(notificationResource, ChatNotificationKind.NeedsInput),
++		}, !isQuestionCarousel);
+ 	}
+ 
+ 	private async _notifyIdleIfNeeded(model: IChatModel, isIdle: IObservable<boolean>, watchingSince: number): Promise<void> {
+@@ -200,27 +177,40 @@
+ 		if (mode !== ChatNotificationMode.Always && isFocused) {
+ 			return;
+ 		}
+-		this._clearNotification(model.sessionResource);
++		const sessionResource = model.sessionResource;
++		this._clearNotification(sessionResource);
+ 		if (!isFocused) {
+ 			await this._hostService.focus(targetWindow, { mode: FocusMode.Notify });
+ 		}
++		const notificationResource = getChatNotificationResource(model);
++		const title = model.title ? localize('chatTitle', "Session: {0}", model.title) : localize('chat.untitledChat', "Untitled Session");
++		return this._showNotification(sessionResource, notificationResource, targetWindow, {
++			title: this._sanitizeOSToastText(title),
++			body: localize('chat.idleNotificationDetail', "Session finished."),
++			actions: [localize('openChatAction', "Open Session")],
++			dedupeKey: getChatNotificationDedupeKey(notificationResource, ChatNotificationKind.Idle),
++		});
++	}
++
++	/** 等待系统通知结果时只持有会话地址和通知数据. */
++	private async _showNotification(sessionResource: URI, notificationResource: URI, targetWindow: Window, options: IToastOptions, allowConfirmation = false): Promise<void> {
+ 		const cts = new CancellationTokenSource();
+-		this._activeNotifications.set(model.sessionResource, toDisposable(() => cts.dispose(true)));
++		this._activeNotifications.set(sessionResource, toDisposable(() => cts.dispose(true)));
+ 		try {
+-			const title = model.title ? localize('chatTitle', "Session: {0}", model.title) : localize('chat.untitledChat', "Untitled Session");
+-			const result = await this._hostService.showToast({
+-				title: this._sanitizeOSToastText(title),
+-				body: localize('chat.idleNotificationDetail', "Session finished."),
+-				actions: [localize('openChatAction', "Open Session")],
+-				dedupeKey: getChatNotificationDedupeKey(getChatNotificationResource(model), ChatNotificationKind.Idle),
+-			}, cts.token);
++			const result = await this._hostService.showToast(options, cts.token);
++			if (result.actionIndex === 0 && allowConfirmation && this._confirmAllow(sessionResource)) {
++				return;
++			}
+ 			if (result.clicked || typeof result.actionIndex === 'number') {
+ 				await this._hostService.focus(targetWindow, { mode: FocusMode.Force });
+-				const openedWidget = await this._chatWidgetService.openSession(getChatNotificationResource(model));
+-				openedWidget?.focusInput();
++				const currentModel = this._chatService.getSession(sessionResource);
++				const widget = await this._chatWidgetService.openSession(currentModel ? getChatNotificationResource(currentModel) : notificationResource);
++				widget?.focusInput();
+ 			}
+ 		} finally {
+-			this._clearNotification(model.sessionResource);
++			if (!cts.token.isCancellationRequested) {
++				this._clearNotification(sessionResource);
++			}
+ 		}
+ 	}
+ 
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/feedbackSurvey/chatModelFeedbackSurveyWidget.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/feedbackSurvey/chatModelFeedbackSurveyWidget.ts
+@@ -119,7 +119,14 @@
+ 		}
+ 	}
+ 
+-	private doRender(response: IChatResponseViewModel | undefined): void {
++	/** 行回收时释放回复引用, 保留同一问卷的步骤焦点记录. */
++	clear(): void {
++		if (this.response) {
++			this.doRender(undefined, true);
++		}
++	}
++
++	private doRender(response: IChatResponseViewModel | undefined, isRecycling = false): void {
+ 		this.response = response;
+ 		this.renderDisposables.clear();
+ 		dom.clearNode(this.container);
+@@ -133,11 +140,13 @@
+ 		this.surveyOpenContextKey.set(isOpen);
+ 		this.container.classList.toggle('hidden', !isOpen);
+ 		if (!response || !state || !isOpen) {
+-			this.lastFocusedStep = undefined;
+-			// The focused control has just been removed, so hand focus back to the control that
+-			// opened the survey rather than letting it fall to the document body.
+-			if (wasOpen) {
+-				this.restoreFocus();
++			if (!isRecycling) {
++				this.lastFocusedStep = undefined;
++				// The focused control has just been removed, so hand focus back to the control that
++				// opened the survey rather than letting it fall to the document body.
++				if (wasOpen) {
++					this.restoreFocus();
++				}
+ 			}
+ 			return;
+ 		}
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/chatListRenderer.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/chatListRenderer.ts
+@@ -2080,6 +2080,7 @@
+ 		templateData.footerToolbar.context = undefined;
+ 		templateData.checkpointToolbar.context = undefined;
+ 		templateData.checkpointRestoreToolbar.context = undefined;
++		templateData.feedbackSurveyWidget.clear();
+ 		templateData.currentElement = undefined;
+ 		templateData.renderedReadOnly = undefined;
+ 		templateData.renderedInputRequests = undefined;
+@@ -6894,6 +6895,7 @@
+ 		// released here; a virtualized row would otherwise keep showing (and
+ 		// retaining) the previous element's token breakdown.
+ 		templateData.responseTokenStatsHover.clear();
++		templateData.feedbackSurveyWidget.clear();
+ 	}
+ 
+ 	private renderMcpServersInteractionRequired(content: IChatMcpServersStarting | IChatMcpServersStartingSerialized, context: IChatContentPartRenderContext, templateData: IChatListItemTemplate): IChatContentPart {
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentHostChatContribution.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentHostChatContribution.test.ts
+@@ -23306,6 +23306,9 @@
+ 				initial: { prompt: 'newest', fetches: 0 }, calls: [[chat, 'first cursor'], [chat, 'first cursor'], [chat, 'second cursor']],
+ 				cursors: ['first cursor', 'second cursor', undefined], afterRetry: 2, requests: ['oldest', 'older', 'newest'], retained: true,
+ 			});
++
++			session.dispose();
++			assert.deepStrictEqual(session.history, []);
+ 		});
+ 
+ 		test('reconciles reconnect windows before the next turn and never prepends a replacement transcript', async () => {
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/feedbackSurvey/chatModelFeedbackSurveyWidget.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/feedbackSurvey/chatModelFeedbackSurveyWidget.test.ts
+@@ -45,6 +45,7 @@
+ 		readonly focusRestores: number;
+ 		readonly state: { current: IChatModelFeedbackSurveyState };
+ 		rerender(): void;
++		clear(): void;
+ 	}
+ 
+ 	function createWidget(options?: {
+@@ -100,6 +101,7 @@
+ 			get dismissals() { return counts.dismissals; },
+ 			get focusRestores() { return counts.focusRestores; },
+ 			rerender: () => widget.render(response),
++			clear: () => widget.clear(),
+ 		};
+ 	}
+ 
+@@ -220,6 +222,22 @@
+ 			focusRestores: 1,
+ 			panels: 0,
+ 		});
++	});
++
++	test('recycling a row releases the survey response until the row is rendered again', () => {
++		const changeEmitter = store.add(new Emitter<IChatModelFeedbackSurveyChangeEvent>());
++		const harness = createWidget({ onDidChangeSurveyState: changeEmitter.event });
++		const change = { sessionResource: response.sessionResource, requestId: response.requestId };
++		const panel = '.chat-feedback-survey-container';
++
++		harness.clear();
++		changeEmitter.fire(change);
++		assert.strictEqual(harness.container.querySelector(panel), null);
++		assert.strictEqual(harness.focusRestores, 0);
++		assert.strictEqual(harness.dismissals, 0);
++
++		harness.rerender();
++		assert.ok(harness.container.querySelector(panel));
+ 	});
+ 
+ 	test('shows an acknowledgement instead of questions once answered', () => {

@@ -1,0 +1,448 @@
+--- a/lib/vscode/src/vs/platform/agentHost/common/agentService.ts
++++ b/lib/vscode/src/vs/platform/agentHost/common/agentService.ts
+@@ -1642,6 +1642,8 @@
+ 	requestAgentHostRestart?(): Promise<void>;
+ 	/** Refresh a held subscription through the standard subscribe request, preserving pending actions. */
+ 	refreshSubscription?(resource: URI): Promise<void>;
++	/** Whether Web chat subscriptions can be refreshed to a recent history page. */
++	readonly supportsChatHistoryRelease?: boolean;
+ 	createDetachedWorktree?(session: URI, prompt: string): Promise<{ handle: string; worktree: URI }>;
+ 	claimDetachedWorktree?(handle: string): Promise<void>;
+ 	setDetachedWorktreeArchived?(handle: string, archived: boolean): Promise<void>;
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSessionHandler.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSessionHandler.ts
+@@ -7,7 +7,7 @@
+ import { withoutAgentMessageDelegationMeta } from '../../../../../../platform/agentHost/common/meta/agentMessageDelegationMeta.js';
+ import { readUsageInfoMeta, readAgentContextUsage, readChatUsage } from '../../../../../../platform/agentHost/common/meta/agentUsageMeta.js';
+ import { status } from '../../../../../../base/browser/ui/aria/aria.js';
+-import { Delayer, disposableTimeout, raceCancellation, raceCancellationError } from '../../../../../../base/common/async.js';
++import { Delayer, disposableTimeout, raceCancellation, raceCancellationError, RunOnceScheduler } from '../../../../../../base/common/async.js';
+ import { decodeBase64, encodeBase64, VSBuffer } from '../../../../../../base/common/buffer.js';
+ import { CancellationToken, CancellationTokenSource } from '../../../../../../base/common/cancellation.js';
+ import { CancellationError, getErrorCode, getErrorMessage, isCancellationError } from '../../../../../../base/common/errors.js';
+@@ -19,6 +19,7 @@
+ import { LRUCache, ResourceMap, ResourceSet } from '../../../../../../base/common/map.js';
+ import { Schemas } from '../../../../../../base/common/network.js';
+ import { equals } from '../../../../../../base/common/objects.js';
++import { isWeb } from '../../../../../../base/common/platform.js';
+ import { autorun, autorunPerKeyedItem, constObservable, derived, derivedOpts, IObservable, IReader, ISettableObservable, observableFromEvent, observableSignal, observableSignalFromEvent, observableValue, transaction, waitForState } from '../../../../../../base/common/observable.js';
+ import { extUriBiasedIgnorePathCase, isEqual } from '../../../../../../base/common/resources.js';
+ import { StopWatch } from '../../../../../../base/common/stopwatch.js';
+@@ -148,7 +149,7 @@
+ import { CHAT_SUBAGENT_RESOURCE_QUERY_PARAM, ChatAgentLocation, ChatConfiguration, ChatModeKind, getAgentHostSessionResource } from '../../../common/constants.js';
+ import { readAgentCustomizationMeta } from '../../../../../../platform/agentHost/common/meta/agentCustomizationMeta.js';
+ import { normalizeAgentHostApprovalConfig } from '../../../common/agentHostConfigPolicy.js';
+-import { IChatEditingService } from '../../../common/editing/chatEditingService.js';
++import { IChatEditingService, ModifiedFileEntryState } from '../../../common/editing/chatEditingService.js';
+ import { IChatSessionReviewPreferencesService } from '../../../common/editing/chatSessionReviewPreferences.js';
+ import { HIDE_AUTO_EXPLAINABILITY_TREATMENT } from '../../../common/chatAutoModeExplainability.js';
+ import { isModelRouterModelId, modelRouterNameFromModelId } from '../../../../../../platform/agentHost/common/modelRouter.js';
+@@ -795,7 +796,11 @@
+ 
+ const emptyCanvasReferences: readonly CanvasReference[] = [];
+ 
+-type HistoryWindowChange = 'page' | 'window' | 'metadata';
++type HistoryWindowChange = 'page' | 'window' | 'metadata' | 'release';
++const historyIdleMs = 60_000;
++const historyRetryMs = 5_000;
++const historyHighWatermark = 30;
++const historyIdleWatermark = 10;
+ 
+ class AgentHostChatSession extends Disposable implements IChatSession {
+ 	readonly progressObs = observableValue<IChatProgress[]>('agentHostProgress', []);
+@@ -847,19 +852,33 @@
+ 	get history(): readonly IChatSessionHistoryItem[] { return this._history; }
+ 
+ 	private _loadingOlderHistory: Promise<void> | undefined;
++	private _refreshingHistoryWindow: Promise<void> | undefined;
++	get isLoadingOlderHistory(): boolean { return !!this._loadingOlderHistory; }
++	get historyTurnCount(): number { return this._historyTurns.length; }
+ 	readonly olderHistoryCursor = derived(this, reader =>
+ 		this._fetchTurns && !this._disposed.read(reader) ? this._chatState.read(reader).read(reader)?.turnsNextCursor : undefined);
+ 	readonly olderHistoryUnavailable = derived(this, reader =>
+ 		!this._fetchTurns && this._chatState.read(reader).read(reader)?.turnsNextCursor !== undefined);
+ 
+ 	async loadOlderHistory(): Promise<void> {
++		this._loadingOlderHistory ??= this._loadOlderHistory().finally(() => this._loadingOlderHistory = undefined);
++		await this._loadingOlderHistory;
++	}
++
++	private async _loadOlderHistory(): Promise<void> {
++		// A refreshed snapshot replaces the cursor. Read it only after the refresh settles.
++		if (this._refreshingHistoryWindow) {
++			await this._refreshingHistoryWindow;
++		}
+ 		const chat = this._chatState.get().get();
+-		if (!this._fetchTurns || !chat || chat.turnsNextCursor === undefined || this._store.isDisposed) {
+-			return;
+-		}
+-		this._loadingOlderHistory ??= this._fetchTurns(URI.parse(chat.resource), chat.turnsNextCursor)
+-			.finally(() => this._loadingOlderHistory = undefined);
+-		await this._loadingOlderHistory;
++		if (this._fetchTurns && chat?.turnsNextCursor !== undefined && !this._store.isDisposed) {
++			await this._fetchTurns(URI.parse(chat.resource), chat.turnsNextCursor);
++		}
++	}
++
++	async refreshHistoryWindow(refresh: () => Promise<void>): Promise<void> {
++		this._refreshingHistoryWindow = refresh().finally(() => this._refreshingHistoryWindow = undefined);
++		await this._refreshingHistoryWindow;
+ 	}
+ 
+ 	readonly ownsHistoryRequestIds = true;
+@@ -872,7 +891,7 @@
+ 		}
+ 		// Only the first turn of a partial window can vouch for a cached prefix before it.
+ 		const anchor = chat.turnsNextCursor !== undefined && window.length ? previous.findIndex(turn => turn.id === window[0].id) : -1;
+-		const prefix = previous.slice(0, Math.max(0, anchor));
++		const prefix = reason === 'release' ? [] : previous.slice(0, Math.max(0, anchor));
+ 		const windowIds = new Set(window.map(turn => turn.id));
+ 		const turns = prefix.length && !prefix.some(turn => windowIds.has(turn.id)) ? [...prefix, ...window] : window;
+ 		const added = turns.length - previous.length;
+@@ -886,6 +905,8 @@
+ 		const completed = this._history.slice(0, previous.length * 2);
+ 		if (reason === 'page' && added > 0 && older.length === added && previous.every((turn, i) => equals(turn, turns[i + added]))) {
+ 			history = [...project(older), ...completed, ...active];
++		} else if (reason === 'release' && anchor > 0 && window.length === previous.length - anchor && window.every((turn, i) => equals(turn, previous[anchor + i]))) {
++			history = [...completed.slice(anchor * 2), ...active];
+ 		} else if (reason !== 'metadata' && added >= 0 && previous.every((turn, i) => equals(turn, turns[i]))) {
+ 			history = [...completed, ...project(turns.slice(previous.length)), ...active];
+ 		} else {
+@@ -3123,9 +3144,10 @@
+ 			updateSessionCost();
+ 		}).catch(error => this._logService.error('[AgentHost] Failed to observe chat billing', error));
+ 		let lastWindow: readonly Turn[] | undefined;
++		let scheduleHistoryRelease: ((count: number) => void) | undefined;
+ 		const reconcileHistory = (reason: HistoryWindowChange) => {
+ 			const chat = chatSub.verifiedValue;
+-			if (!chat || (chat.turns === lastWindow && reason !== 'metadata')) {
++			if (!chat || (chat.turns === lastWindow && reason !== 'metadata' && reason !== 'release')) {
+ 				return;
+ 			}
+ 			const state = this._getSessionState(sessionStr, chatURI);
+@@ -3143,8 +3165,71 @@
+ 				this._managedPluginRetryTarget(backendSession, chatURI), this._showHookFailures), reason);
+ 			if (historyTurns) {
+ 				this._syncHistoryCheckpoints(sessionResource, historyTurns);
++				scheduleHistoryRelease?.(historyTurns.length);
+ 			}
+ 		};
++		const connection = this._config.connection;
++		const refreshSubscription = connection.refreshSubscription?.bind(connection);
++		if (isWeb && connection.supportsChatHistoryRelease && connection.fetchTurns && refreshSubscription && chatSub.onDidApplySnapshot) {
++			const resource = URI.parse(chatURI);
++			let refreshing = false;
++			const canRelease = () => {
++				const chat = chatSub.verifiedValue;
++				const session = this._activeSessions.get(sessionResource);
++				const model = this._chatService.getSession(sessionResource);
++				const controller = model?.editingSession;
++				if (connection.connectionAvailable?.get() === false || !chat || chat.activeTurn || chat.queuedMessages?.length || chatSub.hasPendingActions
++					|| !session || session.isLoadingOlderHistory || !model || model.hasActiveRequest.get() || model.getPendingRequests().length
++					|| (controller instanceof AgentHostSnapshotController && (controller.hasPendingCheckpointNavigation || controller.canRedo.get()
++						|| controller.entries.get().some(entry => entry.state.get() === ModifiedFileEntryState.Modified)))) {
++					return undefined;
++				}
++				return this._chatWidgetService.getAllWidgets().some(widget =>
++					widget.visible && widget.viewModel?.model === model && widget.canReleaseOlderHistory?.() !== true) ? undefined : session;
++			};
++			const release = disposables.add(new RunOnceScheduler(async () => {
++				const session = canRelease();
++				const historyCount = this._activeSessions.get(sessionResource)?.historyTurnCount ?? 0;
++				if (historyCount <= historyIdleWatermark) {
++					return;
++				}
++				if (!session) {
++					release.schedule(historyRetryMs);
++					return;
++				}
++				refreshing = true;
++				try {
++					await session.refreshHistoryWindow(() => refreshSubscription(resource));
++				} catch (error) {
++					this._logService.warn('[AgentHost] Failed to release older chat history', error);
++				} finally {
++					refreshing = false;
++					if (!disposables.isDisposed && session.historyTurnCount > historyIdleWatermark) {
++						release.schedule(historyIdleMs);
++					}
++				}
++			}, historyIdleMs));
++			let wasAboveHighWatermark = false;
++			scheduleHistoryRelease = count => {
++				const aboveHighWatermark = count >= historyHighWatermark;
++				if (refreshing) {
++					return;
++				}
++				if (count <= historyIdleWatermark) {
++					release.cancel();
++				} else if (!aboveHighWatermark || !wasAboveHighWatermark || !release.isScheduled()) {
++					release.schedule(aboveHighWatermark ? historyRetryMs : historyIdleMs);
++				}
++				wasAboveHighWatermark = aboveHighWatermark;
++			};
++			disposables.add(chatSub.onDidApplySnapshot(chat => {
++				// A reader or checkpoint operation may have started while the snapshot was in flight.
++				const session = refreshing && canRelease();
++				if (session && chat.turnsNextCursor !== undefined && chat.turns.length < session.historyTurnCount) {
++					reconcileHistory('release');
++				}
++			}));
++		}
+ 		let previousContextUsage = currentState ? readAgentContextUsage(currentState, currentState.turns.at(-1)?.usage) : undefined;
+ 		disposables.add(sessionSub.onDidChange(() => {
+ 			const state = this._getSessionState(sessionStr, chatURI);
+@@ -3161,6 +3246,7 @@
+ 		disposables.add(chatSub.onDidChange(() => reconcileHistory(applyingPage ? 'page' : 'window')));
+ 		disposables.add(chatSub.onDidApplyAction(() => applyingPage = false));
+ 		reconcileHistory('window');
++		scheduleHistoryRelease?.(this._activeSessions.get(sessionResource)?.historyTurnCount ?? 0);
+ 		// Conversation contents live on the chat, while its catalog title and
+ 		// other session-scoped fields live on the session. Re-evaluate on either.
+ 		const onChange = () => {
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSnapshotController.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSnapshotController.ts
+@@ -113,6 +113,8 @@
+ 	private readonly _checkpointOrderChanged = observableSignal(this);
+ 	private readonly _currentCheckpointIndex = observableValue<number>(this, -1);
+ 	private readonly _undoRedoSequencer = new Sequencer();
++	private _pendingCheckpointNavigation = 0;
++	get hasPendingCheckpointNavigation(): boolean { return this._pendingCheckpointNavigation > 0; }
+ 
+ 	/**
+ 	 * @param _connection The session's connection, whose `resourceUris` map checkpoint files into this window's
+@@ -290,8 +292,13 @@
+ 		return this._checkpoints.findIndex(cp => cp.requestId === requestId);
+ 	}
+ 
++	private _queueCheckpointNavigation(navigate: () => Promise<void>): Promise<void> {
++		this._pendingCheckpointNavigation += 1;
++		return this._undoRedoSequencer.queue(navigate).finally(() => this._pendingCheckpointNavigation -= 1);
++	}
++
+ 	async restoreSnapshot(requestId: string, _stopId: string | undefined): Promise<void> {
+-		return this._undoRedoSequencer.queue(async () => {
++		return this._queueCheckpointNavigation(async () => {
+ 			const cpIdx = this._findCheckpointIndex(requestId);
+ 			if (cpIdx < 0) {
+ 				this._logService.warn(`[AgentHostSnapshotController] No checkpoint found for requestId=${requestId}`);
+@@ -308,7 +315,7 @@
+ 	 * checkpoint. The "Undo" UI invokes this once per click.
+ 	 */
+ 	async undoInteraction(): Promise<void> {
+-		return this._undoRedoSequencer.queue(async () => {
++		return this._queueCheckpointNavigation(async () => {
+ 			const currentIdx = this._currentCheckpointIndex.get();
+ 			if (currentIdx < 0) {
+ 				return;
+@@ -326,7 +333,7 @@
+ 	 * forever and hang the window.
+ 	 */
+ 	async redoInteraction(): Promise<void> {
+-		return this._undoRedoSequencer.queue(async () => {
++		return this._queueCheckpointNavigation(async () => {
+ 			const currentIdx = this._currentCheckpointIndex.get();
+ 			if (currentIdx >= this._checkpoints.length - 1) {
+ 				return;
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/chat.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/chat.ts
+@@ -548,6 +548,7 @@
+ 	readonly domNode: HTMLElement;
+ 	/** DOM node of the scrollable transcript area, excluding the input part. */
+ 	readonly transcriptDomNode: HTMLElement;
++	canReleaseOlderHistory?(): boolean;
+ 	readonly visible: boolean;
+ 	readonly onDidChangeViewModel: Event<IChatWidgetViewModelChangeEvent>;
+ 	readonly onDidAcceptInput: Event<void>;
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/chatWidget.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/chatWidget.ts
+@@ -1239,6 +1239,14 @@
+ 		return this.listWidget.domNode;
+ 	}
+ 
++	canReleaseOlderHistory(): boolean {
++		const node = this.transcriptDomNode;
++		const selection = dom.getWindow(node).getSelection();
++		return this.listWidget.canReleaseOlderHistory && !this._findController?.visible && !this.viewModel?.editing
++			&& !node.contains(node.ownerDocument.activeElement)
++			&& !(selection && !selection.isCollapsed && (node.contains(selection.anchorNode) || node.contains(selection.focusNode)));
++	}
++
+ 	get scrollDownButtonDomNode(): HTMLElement {
+ 		return this.listWidget.scrollDownButtonDomNode;
+ 	}
+--- a/lib/vscode/src/vs/workbench/contrib/chat/common/chatService/remoteChatSessionRestorer.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/common/chatService/remoteChatSessionRestorer.ts
+@@ -17,7 +17,7 @@
+ import { CloudSandboxSessionTrace } from '../cloudSandboxSessionTrace.js';
+ import { ChatModeKind } from '../constants.js';
+ import { chatEditingSessionIsReady } from '../editing/chatEditingService.js';
+-import { ChatModel, ChatRequestModel, getRestoredChatRequestSource, IChatRequestModeInfo, IChatRequestVariableData } from '../model/chatModel.js';
++import { ChatModel, ChatRequestModel, ChatRequestRemovalReason, getRestoredChatRequestSource, IChatRequestModeInfo, IChatRequestVariableData } from '../model/chatModel.js';
+ import { IChatAgentData, IChatAgentService } from '../participants/chatAgents.js';
+ import { IParsedChatRequest } from '../requestParser/chatParserTypes.js';
+ import { IChatModelReference } from './chatService.js';
+@@ -488,6 +488,12 @@
+ 		}
+ 		const previousTurns = new Map(restoredTurns.map(turn => [turn.id, turn]));
+ 		const incomingIds = new Set(turns.map(turn => turn.id));
++		// A paged suffix omits local copies of earlier turns. Its provider still owns their usage.
++		const dropped = restoredTurns.length - turns.length;
++		const removalReason = this._session.ownsHistoryRequestIds && this._session.olderHistoryCursor?.get() !== undefined
++			&& dropped > 0 && turns.length > 0
++			&& turns.every((turn, index) => turn.id !== undefined && turn.id === restoredTurns[dropped + index].id)
++			? ChatRequestRemovalReason.HistoryEviction : ChatRequestRemovalReason.Removal;
+ 		for (const request of requests) {
+ 			if (!previousTurns.has(request.id)) {
+ 				this._localRequestIds.add(request.id);
+@@ -503,7 +509,7 @@
+ 			const providerOwned = this._session.ownsHistoryRequestIds && (previousTurns.has(request.id) || superseded.has(request.id));
+ 			if (!incomingIds.has(request.id) && (providerOwned || (previousTurns.has(request.id) && !this._localRequestIds.has(request.id)))) {
+ 				yield;
+-				this._model.removeRequest(request.id);
++				this._model.removeRequest(request.id, removalReason);
+ 				this._localRequestIds.delete(request.id);
+ 			}
+ 		}
+--- a/lib/vscode/src/vs/workbench/contrib/chat/common/model/chatModel.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/common/model/chatModel.ts
+@@ -2755,6 +2755,9 @@
+ 	 * newer one. The provider's billing is unchanged, so the session cost is kept.
+ 	 */
+ 	Replacement,
++
++	/** The provider still holds the turn and its billing after the local page is released. */
++	HistoryEviction,
+ }
+ 
+ export interface IChatRemoveRequestEvent {
+@@ -3820,7 +3823,7 @@
+ 
+ 		if (index !== -1) {
+ 			this._requests.splice(index, 1);
+-			if (reason !== ChatRequestRemovalReason.Replacement) {
++			if (reason !== ChatRequestRemovalReason.Replacement && reason !== ChatRequestRemovalReason.HistoryEviction) {
+ 				this._resetSessionCost();
+ 			}
+ 			this._onDidChange.fire({ kind: 'removeRequest', requestId: request.id, responseId: request.response?.id, reason });
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/common/chatService/chatService.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/common/chatService/chatService.test.ts
+@@ -6218,6 +6218,35 @@
+ 			});
+ 		});
+ 
++		test('releases a paged prefix without resetting billing and reloads it in order', async () => {
++			const changes = testDisposables.add(new Emitter<readonly IChatSessionHistoryItem[]>());
++			const recent = { id: 'recent', type: 'request', prompt: 'Recent', participant: remoteScheme } as const;
++			const early = { ...recent, id: 'early', prompt: 'Early' };
++			const cursor = observableValue<string | undefined>('cursor', undefined);
++			const { resource } = setupRemoteProvider({
++				history: [early, recent], onDidChangeHistory: changes.event, olderHistoryCursor: cursor, ownsHistoryRequestIds: true,
++				loadOlderHistory: async () => {
++					changes.fire([early, recent]);
++					cursor.set(undefined, undefined);
++				},
++			});
++			const service = createChatServiceWithFrozenHistoryClock();
++			const ref = await service.acquireOrLoadSession(resource, ChatAgentLocation.Chat, CancellationToken.None);
++			assert.ok(ref);
++			const model = testDisposables.add(ref).object as ChatModel;
++			const recentRequest = model.lastRequest;
++			model.setSessionCost({ credits: 7, status: 'complete' });
++			cursor.set('older', undefined);
++			changes.fire([recent]);
++			assert.deepStrictEqual(model.getRequests().map(request => request.id), ['recent']);
++			assert.strictEqual(model.sessionCost, 7);
++
++			await model.loadOlderHistory!();
++			assert.deepStrictEqual(model.getRequests().map(request => request.id), ['early', 'recent']);
++			assert.strictEqual(model.lastRequest, recentRequest);
++			assert.strictEqual(model.sessionCost, 7);
++		});
++
+ 		test('disposing the model cancels a page waiting for its replacement history', async () => {
+ 			const changes = testDisposables.add(new Emitter<readonly IChatSessionHistoryItem[]>());
+ 			const recent = { id: 'recent', type: 'request', prompt: 'Recent', participant: remoteScheme } as const;
+--- a/lib/vscode/src/vs/workbench/services/agentHost/browser/editorRemoteAgentHostServiceClient.ts
++++ b/lib/vscode/src/vs/workbench/services/agentHost/browser/editorRemoteAgentHostServiceClient.ts
+@@ -486,6 +486,8 @@
+ 		return this._requireClient().createChat(session, chat, options);
+ 	}
+ 
++	readonly supportsChatHistoryRelease = true;
++
+ 	refreshSubscription(resource: URI): Promise<void> {
+ 		return this._requireClient().refreshSubscription(resource);
+ 	}
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/chatListWidget.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/chatListWidget.ts
+@@ -799,7 +799,8 @@
+ 
+ 		// Handle content height changes (fires high-level event, internal scroll handling)
+ 		this._register(this._tree.onDidChangeContentHeight(() => {
+-			this.updateStickyProgress();
++			// 延后移动进度节点, 避免在 ResizeObserver 通知期间再次改变行高.
++			this._renderer.scheduleStickyProgressUpdate();
+ 			this._onDidChangeContentHeight.fire();
+ 		}));
+ 
+@@ -1436,6 +1437,10 @@
+ 		});
+ 	}
+ 
++	get canReleaseOlderHistory(): boolean {
++		return this.isScrolledToBottom && !this.isAutoScrollHeld && !this._historyNavigationFrame.value && !this._loadingHistoryFor;
++	}
++
+ 	/**
+ 	 * Whether the tree has a specific element.
+ 	 */
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widget/chatListWidget.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widget/chatListWidget.test.ts
+@@ -1705,10 +1705,12 @@
+ 		model.loadOlderHistory = () => { loads++; return page.p; };
+ 		const tree = container.querySelector<HTMLElement>('.monaco-list')!;
+ 		widget.scrollToEnd();
++		assert.strictEqual(widget.canReleaseOlderHistory, true);
+ 		tree.dispatchEvent(new WheelEvent('wheel', { deltaY: -1, bubbles: true }));
+ 		await nextFrame();
+ 		const awayFromTop = loads;
+ 		widget.scrollTop = widget.getElementTop(focused)! + 12;
++		assert.strictEqual(widget.canReleaseOlderHistory, false);
+ 		tree.dispatchEvent(new WheelEvent('wheel', { deltaY: -1, bubbles: true }));
+ 		await nextFrame();
+ 		// The user continues reading while the request is in flight.
+@@ -1849,8 +1851,8 @@
+ 			const short = await streamParagraphs(5);
+ 			const long = await streamParagraphs(100);
+ 			assert.deepStrictEqual({ short, long }, {
+-				short: { fullRefreshes: 0, diffedElements: 5, lastParagraphVisible: true, atBottom: true },
+-				long: { fullRefreshes: 0, diffedElements: 5, lastParagraphVisible: true, atBottom: true },
++				short: { fullRefreshes: 0, diffedElements: 1, lastParagraphVisible: true, atBottom: true },
++				long: { fullRefreshes: 0, diffedElements: 1, lastParagraphVisible: true, atBottom: true },
+ 			});
+ 		});
+ 
+@@ -4239,15 +4241,20 @@
+ 			});
+ 
+ 			test(`restores cached alignment when progress is replaced without resizing the row (incremental: ${incrementalRendering})`, async () => {
+-				const { disposables, model, container, widget, request, progress } = await createStreamingProgress(13, incrementalRendering);
++				const { disposables, model, viewModel, container, widget, request, response, progress } = await createStreamingProgress(13, incrementalRendering);
+ 				const row = progress.closest<HTMLElement>('.interactive-response');
+ 				assert.ok(row);
+ 				const height = row.getBoundingClientRect().height;
+ 				widget.updateRendererOptions({ readOnly: true });
++
++				const responseChanged = Event.toPromise(Event.filter(viewModel.onDidChange, event => event?.kind === 'changeResponse' && event.response === response));
++				model.acceptResponseProgress(request, { kind: 'markdownContent', content: new MarkdownString(' ') });
++				await responseChanged;
++				assert.strictEqual(container.querySelector('.chat-working-progress'), progress);
++
+ 				const measurement = sinon.spy(row, 'getBoundingClientRect');
+ 				disposables.add(toDisposable(() => measurement.restore()));
+ 
+-				model.acceptResponseProgress(request, { kind: 'markdownContent', content: new MarkdownString(' ') });
+ 				widget.refresh();
+ 
+ 				const synchronousMeasurements = measurement.callCount;

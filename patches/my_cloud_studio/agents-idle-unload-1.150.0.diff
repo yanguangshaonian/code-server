@@ -1,0 +1,151 @@
+--- a/lib/vscode/src/vs/code/browser/workbench/agentsWindowActions.ts
++++ b/lib/vscode/src/vs/code/browser/workbench/agentsWindowActions.ts
+@@ -5,7 +5,7 @@
+ 
+ import { addDisposableListener } from '../../../base/browser/dom.js';
+ import { mainWindow } from '../../../base/browser/window.js';
+-import { raceTimeout } from '../../../base/common/async.js';
++import { raceTimeout, RunOnceScheduler } from '../../../base/common/async.js';
+ import { CancellationTokenSource } from '../../../base/common/cancellation.js';
+ import { Codicon } from '../../../base/common/codicons.js';
+ import { onUnexpectedError } from '../../../base/common/errors.js';
+@@ -19,6 +19,7 @@
+ import { ILayoutService } from '../../../platform/layout/browser/layoutService.js';
+ import { INotificationService } from '../../../platform/notification/common/notification.js';
+ import { IProgressService, ProgressLocation } from '../../../platform/progress/common/progress.js';
++import { IStorageService, WillSaveStateReason } from '../../../platform/storage/common/storage.js';
+ import { registerWorkbenchContribution2, WorkbenchPhase } from '../../../workbench/common/contributions.js';
+ import { ChatViewId, IChatWidgetService } from '../../../workbench/contrib/chat/browser/chat.js';
+ import { ChatContextKeys } from '../../../workbench/contrib/chat/common/actions/chatContextKeys.js';
+@@ -36,9 +37,21 @@
+ const agentsFrameId = 'code-server-embedded-agents';
+ const agentsReadyEvent = 'code-server-agents-ready';
+ const returnToEditorEvent = 'code-server-return-to-editor';
++const prepareAgentsUnloadEvent = 'code-server-prepare-agents-unload';
+ const agentsStartupTimeoutMs = 30_000;
+-
+-let agentsFrame: Promise<HTMLIFrameElement | undefined> | undefined;
++const agentsHiddenTimeoutMs = 2 * 60 * 60 * 1000;
++const agentsSaveTimeoutMs = 5_000;
++
++interface IEmbeddedAgentsFrame {
++	readonly frame: HTMLIFrameElement;
++	cancelUnload(): void;
++}
++
++interface IPrepareAgentsUnload {
++	ready?: Promise<void>;
++}
++
++let agentsFrame: Promise<IEmbeddedAgentsFrame | undefined> | undefined;
+ 
+ function isSavedCopilotSession(resource: URI | undefined): resource is URI {
+ 	return resource?.scheme === SessionType.AgentHostCopilot && !isUntitledChatSession(resource);
+@@ -68,7 +81,7 @@
+ 	return frame?.id === agentsFrameId ? frame : undefined;
+ }
+ 
+-function loadAgentsFrame(accessor: ServicesAccessor, layoutService: ILayoutService): Promise<HTMLIFrameElement | undefined> {
++function loadAgentsFrame(accessor: ServicesAccessor, layoutService: ILayoutService): Promise<IEmbeddedAgentsFrame | undefined> {
+ 	const chatWidgetService = accessor.get(IChatWidgetService);
+ 	const notificationService = accessor.get(INotificationService);
+ 	const progressService = accessor.get(IProgressService);
+@@ -76,13 +89,45 @@
+ 	url.searchParams.set('view', 'agents');
+ 	url.hash = '';
+ 
+-	// Keep the frame attached at full size so both workbenches retain their layout and state.
++	// Keep the frame at full size while it is still available for a quick return.
+ 	const frame = mainWindow.document.createElement('iframe');
+ 	frame.id = agentsFrameId;
+ 	frame.title = localize('codeServer.agentsView', "Agents");
+ 	frame.style.cssText = 'position: fixed; inset: 0; width: 100%; height: 100%; border: 0; z-index: 10000; visibility: hidden;';
++	let hideGeneration = 0;
++	const unload = new RunOnceScheduler(() => {
++		void unloadHiddenFrame().catch(onUnexpectedError);
++	}, agentsHiddenTimeoutMs);
++	const cancelUnload = () => {
++		hideGeneration += 1;
++		unload.cancel();
++	};
++	async function unloadHiddenFrame(): Promise<void> {
++		const generation = hideGeneration;
++		const request: IPrepareAgentsUnload = {};
++		try {
++			frame.dispatchEvent(new CustomEvent(prepareAgentsUnloadEvent, { detail: request }));
++			if (!request.ready) {
++				throw new Error('The embedded Agents workbench did not respond to the unload request.');
++			}
++			await raceTimeout(request.ready, agentsSaveTimeoutMs, () => {
++				onUnexpectedError(new Error('Timed out saving the embedded Agents workbench state.'));
++			});
++		} finally {
++			// 保存期间可能已重新打开, 或进入了新一轮隐藏.
++			if (generation === hideGeneration && frame.isConnected) {
++				unload.dispose();
++				frame.remove();
++				agentsFrame = undefined;
++			}
++		}
++	}
+ 	frame.addEventListener(returnToEditorEvent, event => {
+-		frame.style.visibility = 'hidden';
++		if (frame.style.visibility === 'visible') {
++			hideGeneration += 1;
++			frame.style.visibility = 'hidden';
++			unload.schedule();
++		}
+ 		layoutService.mainContainer.inert = false;
+ 		layoutService.focus();
+ 		if ('detail' in event && URI.isUri(event.detail)) {
+@@ -96,21 +141,24 @@
+ 	mainWindow.document.body.appendChild(frame);
+ 	return progressService.withProgress({ location: ProgressLocation.Window, title: localize('codeServer.loadingAgents', "Loading Agents…") }, async () => {
+ 		if (!await raceTimeout(ready, agentsStartupTimeoutMs, () => ready.cancel())) {
++			unload.dispose();
+ 			frame.remove();
+ 			agentsFrame = undefined;
+ 			notificationService.error(localize('codeServer.agentsLoadFailed', "Agents did not finish loading. Try opening it again."));
+ 			return undefined;
+ 		}
+-		return frame;
++		return { frame, cancelUnload };
+ 	});
+ }
+ 
+ async function openAgentsView(accessor: ServicesAccessor, session?: URI): Promise<void> {
+ 	const layoutService = accessor.get(ILayoutService);
+-	const frame = await (agentsFrame ??= loadAgentsFrame(accessor, layoutService));
+-	if (!frame?.contentWindow) {
++	const embedded = await (agentsFrame ??= loadAgentsFrame(accessor, layoutService));
++	const frame = embedded?.frame;
++	if (!embedded || !frame?.contentWindow) {
+ 		return;
+ 	}
++	embedded.cancelUnload();
+ 	if (session) {
+ 		const frameLocation = frame.contentWindow.location;
+ 		const url = new URL(frameLocation.href);
+@@ -219,13 +267,21 @@
+ 		@ISessionsProvidersService private readonly sessionsProvidersService: ISessionsProvidersService,
+ 		@ISessionsService private readonly sessionsService: ISessionsService,
+ 		@INotificationService private readonly notificationService: INotificationService,
++		@IStorageService storageService: IStorageService,
+ 	) {
+ 		super();
+ 		const reveal = () => this.revealSession().catch(onUnexpectedError);
+ 		this._register(addDisposableListener(mainWindow, 'hashchange', reveal));
+ 		this._register(toDisposable(() => this.pending?.dispose(true)));
+ 		void reveal();
+-		getEmbeddedAgentsFrame()?.dispatchEvent(new Event(agentsReadyEvent));
++		const frame = getEmbeddedAgentsFrame();
++		if (frame) {
++			this._register(addDisposableListener(frame, prepareAgentsUnloadEvent, (event: Event) => {
++				const { detail } = event as CustomEvent<IPrepareAgentsUnload>;
++				detail.ready = storageService.flush(WillSaveStateReason.SHUTDOWN);
++			}));
++			frame.dispatchEvent(new Event(agentsReadyEvent));
++		}
+ 	}
+ 
+ 	private async revealSession(): Promise<void> {

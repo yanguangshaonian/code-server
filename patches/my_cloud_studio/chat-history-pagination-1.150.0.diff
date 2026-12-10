@@ -1,0 +1,276 @@
+--- a/lib/vscode/src/vs/platform/agentHost/browser/agentHostProtocolClient.ts
++++ b/lib/vscode/src/vs/platform/agentHost/browser/agentHostProtocolClient.ts
+@@ -161,7 +161,7 @@
+  */
+ const PING_INTERVAL_MS = 5_000;
+ 
+-const relayChatPageTurns = 10;
++const chatPageTurns = 10;
+ 
+ /**
+  * Total inbound silence (ping interval + this) before the watchdog force-closes
+@@ -278,6 +278,8 @@
+ 
+ /** Optional configuration for an {@link AgentHostProtocolClient}. */
+ export interface IAgentHostProtocolClientOptions {
++	/** Request paged chat history on browser-to-remote IPC connections. */
++	readonly pagedChatHistory?: boolean;
+ 	/** Maps client and host resource identities for non-local connections. */
+ 	readonly resourceUris?: IAgentHostResourceUriMapper;
+ 	/** Seals relay credentials only after independently authenticating the requested recipient key. */
+@@ -573,6 +575,7 @@
+ 	private readonly _relayKeepAliveTimer = this._register(new IntervalTimer());
+ 	private _relayKeepAlivePending: Promise<unknown> | undefined;
+ 	private readonly _clientInfo: Implementation | undefined;
++	private readonly _pagedChatHistory: boolean;
+ 	private readonly _reconnectPolicy: IRemoteAgentHostReconnectPolicy;
+ 	private readonly _prepareReconnect: (() => Promise<void>) | undefined;
+ 	private readonly _prepareAuthentication: (() => Promise<void>) | undefined;
+@@ -711,6 +714,7 @@
+ 			this._register(options.onDidResume(() => this._resumeReconnectDeadline()));
+ 		}
+ 		this._clientInfo = options?.clientInfo;
++		this._pagedChatHistory = options?.pagedChatHistory === true;
+ 		this._reconnectPolicy = options?.reconnectPolicy ?? DEFAULT_RECONNECT_POLICY;
+ 		this._prepareReconnect = options?.prepareReconnect;
+ 		this._prepareAuthentication = options?.prepareAuthentication;
+@@ -1315,7 +1319,7 @@
+ 			this._recordInboundTraffic();
+ 
+ 			const resources = this._subscriptionManager.currentSubscriptionUris();
+-			// An older host can return full snapshots. Never combine several relay chat histories in a handshake.
++			// An older host can return full snapshots. Never combine several paged chat histories in a handshake.
+ 			const chats = resources.filter(resource => this._usesPagedChatHistory(resource) && !this._subscriptionsAwaitingRestore.has(resource.toString())
+ 				&& this._subscriptionManager.getSubscriptionUnmanaged(resource)?.verifiedValue);
+ 			const resumeChat = chats.find(resource => this._subscriptionManager.getSubscriptionUnmanaged(resource)?.hasPendingActions) ?? chats[0];
+@@ -2317,21 +2321,23 @@
+ 	}
+ 
+ 	private _usesPagedChatHistory(resource: URI): boolean {
+-		return this._isWebPubSubRelay() && this._subscriptionManager.getSubscriptionKind(resource) === StateComponents.Chat;
++		return (this._isWebPubSubRelay() || this._pagedChatHistory) && this._subscriptionManager.getSubscriptionKind(resource) === StateComponents.Chat;
+ 	}
+ 
+ 	private async _requestSnapshot(resource: URI, bypassReconnectGate = false): Promise<IStateSnapshot> {
+ 		const channel = resource.toString();
+-		const receive = !isAhpRootChannel(channel) && !this._isWebPubSubRelay() ? agentHostStateReceiveLimits : undefined;
++		// 分页快照由现有的 subscribe 响应返回, 其他状态通道继续使用流控.
++		const paged = this._usesPagedChatHistory(resource);
++		const receive = !paged && !isAhpRootChannel(channel) && !this._isWebPubSubRelay() ? agentHostStateReceiveLimits : undefined;
+ 		let pending: Promise<IStateSnapshot> | undefined;
+ 		const result = await this._subscribeWindowedChannel(channel, receive, flowControl => {
+ 			pending = this._acceptStateChannel(channel, flowControl);
+-		}, { bypassReconnectGate, view: this._usesPagedChatHistory(resource) ? { turns: relayChatPageTurns } : undefined });
++		}, { bypassReconnectGate, view: paged ? { turns: chatPageTurns } : undefined });
+ 		const snapshot = pending ? await pending : result.snapshot;
+ 		if (!snapshot) {
+ 			throw new Error(`subscribe to ${channel} returned no snapshot`);
+ 		}
+-		if (pending || this._usesPagedChatHistory(resource)) {
++		if (pending || paged) {
+ 			this._serverSeq = Math.max(this._serverSeq, snapshot.fromSeq);
+ 		}
+ 		return this._withOlderHostSnapshot(snapshot);
+--- a/lib/vscode/src/vs/platform/agentHost/test/electron-browser/agentHostProtocolClient.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/electron-browser/agentHostProtocolClient.test.ts
+@@ -6622,7 +6622,7 @@
+ 		 * client plus a `transports` array recording each transport handed
+ 		 * out, so tests can drive handshake/reconnect interactions.
+ 		 */
+-		function createFactoryClient(permissionService = createPermissionService(), clientInfo?: Implementation, telemetryService: ITelemetryService = NullTelemetryService, reconnectPolicy?: IRemoteAgentHostReconnectPolicy, loadEstimator?: { hasHighLoad(): boolean }, prepareReconnect?: () => Promise<void>, authentication?: Pick<IAgentHostProtocolClientOptions, 'prepareAuthentication' | 'resolveInitialAuthentication' | 'resolveAdvertisedAuthentication' | 'sealAuthenticationToken'>, power?: { onDidSuspend: Event<void>; onDidResume: Event<void> }, connectionKind?: AgentHostClientConnectionKind): { client: AgentHostProtocolClient; transports: TestClientProtocolTransport[]; configurationService: TestConfigurationService } {
++		function createFactoryClient(permissionService = createPermissionService(), clientInfo?: Implementation, telemetryService: ITelemetryService = NullTelemetryService, reconnectPolicy?: IRemoteAgentHostReconnectPolicy, loadEstimator?: { hasHighLoad(): boolean }, prepareReconnect?: () => Promise<void>, authentication?: Pick<IAgentHostProtocolClientOptions, 'prepareAuthentication' | 'resolveInitialAuthentication' | 'resolveAdvertisedAuthentication' | 'sealAuthenticationToken'>, power?: { onDidSuspend: Event<void>; onDidResume: Event<void> }, connectionKind?: AgentHostClientConnectionKind, pagedChatHistory = false): { client: AgentHostProtocolClient; transports: TestClientProtocolTransport[]; configurationService: TestConfigurationService } {
+ 			const transports: TestClientProtocolTransport[] = [];
+ 			const factory = () => {
+ 				const t = disposables.add(new TestClientProtocolTransport(connectionKind));
+@@ -6633,7 +6633,7 @@
+ 			const workspaceTrust = createWorkspaceTrustServices();
+ 			const configurationService = new TestConfigurationService();
+ 			const client = disposables.add(new AgentHostProtocolClient(
+-				'test.example:1234', factory, clientInfo !== undefined || reconnectPolicy !== undefined || loadEstimator !== undefined || prepareReconnect !== undefined || authentication !== undefined || power !== undefined ? { clientInfo, reconnectPolicy, loadEstimator, prepareReconnect, ...authentication, ...power } : undefined, new NullLogService(), permissionService, configurationService, telemetryService, workspaceTrustEnablementService, workspaceTrust.management, workspaceTrust.request,
++				'test.example:1234', factory, clientInfo !== undefined || reconnectPolicy !== undefined || loadEstimator !== undefined || prepareReconnect !== undefined || authentication !== undefined || power !== undefined || pagedChatHistory ? { clientInfo, reconnectPolicy, loadEstimator, prepareReconnect, ...authentication, ...power, pagedChatHistory } : undefined, new NullLogService(), permissionService, configurationService, telemetryService, workspaceTrustEnablementService, workspaceTrust.management, workspaceTrust.request,
+ 			));
+ 			return { client, transports, configurationService };
+ 		}
+@@ -6651,11 +6651,11 @@
+ 			await connectPromise;
+ 		}
+ 
+-		for (const recovery of ['fresh', 'oversize', 'replayLostRequest', 'replayLostEcho', 'snapshotHiddenEcho', 'snapshotLostRequest'] as const) {
+-			test(`pages an opaque chat and reconciles its pending prompt on ${recovery}`, async () => {
++		for (const [recovery, remoteIpc] of (['fresh', 'oversize', 'replayLostRequest', 'replayLostEcho', 'snapshotHiddenEcho', 'snapshotLostRequest'] as const).flatMap(recovery => [[recovery, false] as const, [recovery, true] as const])) {
++			test(`pages an opaque chat and reconciles its pending prompt on ${recovery}${remoteIpc ? ' over remote IPC' : ''}`, async () => {
+ 				const fresh = recovery === 'fresh';
+-				const kind = fresh ? AgentHostClientConnectionKind.MissionControl : AgentHostClientConnectionKind.WebPubSub;
+-				const { client, transports } = createFactoryClient(undefined, undefined, undefined, { autoRestore: true, initialDelayMs: 1, maxDelayMs: 1, maxAttempts: 1 }, undefined, undefined, undefined, undefined, kind);
++				const kind = remoteIpc ? AgentHostClientConnectionKind.RemoteExtensionHost : fresh ? AgentHostClientConnectionKind.MissionControl : AgentHostClientConnectionKind.WebPubSub;
++				const { client, transports } = createFactoryClient(undefined, undefined, undefined, { autoRestore: true, initialDelayMs: 1, maxDelayMs: 1, maxAttempts: 1 }, undefined, undefined, undefined, undefined, kind, remoteIpc);
+ 				const connecting = client.connect();
+ 				await completeHandshake(transports[0], connecting);
+ 				const chat = URI.parse('store://other-host/conversations/not-a-local-id');
+@@ -6689,10 +6689,13 @@
+ 					const initialize = await waitForRequestAtWithin(transport, 'initialize', 0);
+ 					assert.deepStrictEqual((initialize.params as InitializeParams).initialSubscriptions, [ROOT_STATE_URI]);
+ 					transport.fireWireMessage({ jsonrpc: '2.0', id: initialize.id, result: { protocolVersion: PROTOCOL_VERSION, serverSeq: 6, snapshots: [] } });
+-					const root = await waitForRequestAtWithin(transport, 'subscribe', 0);
+-					assert.deepStrictEqual(root.params, { channel: ROOT_STATE_URI });
+-					transport.fireWireMessage({ jsonrpc: '2.0', id: root.id, result: { snapshot: { resource: ROOT_STATE_URI, fromSeq: 6, state: { agents: [] } } } });
+-					const restore = await waitForRequestAtWithin(transport, 'subscribe', 1);
++					// Relay clients refresh root after authentication; remote IPC restores only the chat.
++					if (!remoteIpc) {
++						const root = await waitForRequestAtWithin(transport, 'subscribe', 0);
++						assert.deepStrictEqual(root.params, { channel: ROOT_STATE_URI });
++						transport.fireWireMessage({ jsonrpc: '2.0', id: root.id, result: { snapshot: { resource: ROOT_STATE_URI, fromSeq: 6, state: { agents: [] } } } });
++					}
++					const restore = await waitForRequestAtWithin(transport, 'subscribe', remoteIpc ? 0 : 1);
+ 					assert.deepStrictEqual(restore.params, { channel, view: { turns: 10 } });
+ 					// A host that ignores the advisory view is also valid.
+ 					transport.fireWireMessage({ jsonrpc: '2.0', id: restore.id, result: { snapshot } });
+@@ -6721,7 +6724,7 @@
+ 				assert.ok(restored && !(restored instanceof Error));
+ 				assert.deepStrictEqual({
+ 					first: first.params, previous: page.params, handshake: (reconnect.params as ReconnectParams).subscriptions,
+-					retries: transport.sentMessages.filter(m => hasKey(m, { method: true }) && m.method === 'dispatchAction'),
++					retries: transport.sentMessages.filter(m => hasKey(m, { method: true, params: true }) && m.method === 'dispatchAction' && (m.params as { channel?: string } | undefined)?.channel === channel),
+ 					resource: restored.resource, cursor: restored.turnsNextCursor, turns: restored.turns.map(t => t.id),
+ 				}, {
+ 					first: { channel, view: { turns: 10 } }, previous: { channel, cursor: 'opaque previous page' }, handshake: [ROOT_STATE_URI, channel],
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/protocolServerHandler.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/protocolServerHandler.test.ts
+@@ -4652,6 +4652,51 @@
+ 			assert.strictEqual(stateManager.getChatState(channel), state);
+ 		});
+ 
++		test('keeps pages consistent across live turns, unsubscribe and reopen', async () => {
++			const turns = seed(Array.from({ length: 35 }, (_, i) => `message ${i}`));
++			const client = connectClient('live-page-switch');
++			const initial = await subscribe(client, 10);
++			assert.deepStrictEqual(initial.turns, turns.slice(-10));
++			assert.ok(initial.turnsNextCursor);
++			const append = (id: string) => {
++				stateManager.dispatchServerAction(channel, chatTurnStarted(id, id));
++				stateManager.dispatchServerAction(channel, chatTurnComplete(id, 1));
++			};
++			append('live');
++			await call(client, 'fetchTurns', { channel, cursor: initial.turnsNextCursor });
++			const page = actions(client).at(-1)!.action;
++			assert.ok(page.type === ActionType.ChatTurnsLoaded && page.turnsNextCursor);
++			assert.deepStrictEqual(page.turns, turns.slice(15, 25));
++			client.simulateMessage(notification('unsubscribe', { channel }));
++			const other = makeSessionSummary('copilot:/other-session');
++			stateManager.createSession(other);
++			const otherResponse = await call(client, 'subscribe', { channel: other.defaultChat, view: { turns: 10 } });
++			assert.ok(hasKey(otherResponse, { result: true }));
++			const otherState = (otherResponse.result as SubscribeResult).snapshot!.state as ChatState;
++			assert.deepStrictEqual(otherState.turns, []);
++			const actionCount = actions(client).length;
++			append('while-away');
++			assert.strictEqual(actions(client).length, actionCount);
++			client.simulateMessage(notification('unsubscribe', { channel: other.defaultChat }));
++			client.sent.length = 0;
++			const reopened = await subscribe(client, 10);
++			const all = stateManager.getChatState(channel)!.turns;
++			assert.deepStrictEqual(reopened.turns, all.slice(-10));
++			assert.ok(reopened.turnsNextCursor && reopened.turnsNextCursor !== page.turnsNextCursor);
++			const loaded = [...reopened.turns];
++			let cursor: string | undefined = reopened.turnsNextCursor;
++			for (let i = 0; i < 3; i += 1) {
++				assert.ok(cursor);
++				await call(client, 'fetchTurns', { channel, cursor });
++				const next = actions(client).at(-1)!.action;
++				assert.ok(next.type === ActionType.ChatTurnsLoaded);
++				loaded.unshift(...next.turns);
++				cursor = next.turnsNextCursor;
++			}
++			assert.strictEqual(cursor, undefined);
++			assert.deepStrictEqual(loaded, all);
++		});
++
+ 		test('rebases an undisplayed truncation and bounds a host history refresh', async () => {
+ 			const turns = seed(['a', 'b', 'c', 'd', 'e']);
+ 			const paged = connectClient('paged-truncate');
+--- a/lib/vscode/src/vs/workbench/services/agentHost/browser/editorRemoteAgentHostServiceClient.ts
++++ b/lib/vscode/src/vs/workbench/services/agentHost/browser/editorRemoteAgentHostServiceClient.ts
+@@ -15,6 +15,7 @@
+ import { Disposable, IReference, MutableDisposable } from '../../../../base/common/lifecycle.js';
+ import { autorun, IObservable, ISettableObservable, observableValue, constObservable } from '../../../../base/common/observable.js';
+ import { env } from '../../../../base/common/process.js';
++import { isWeb } from '../../../../base/common/platform.js';
+ import { URI } from '../../../../base/common/uri.js';
+ import { IInstantiationService } from '../../../../platform/instantiation/common/instantiation.js';
+ import { ILabelService } from '../../../../platform/label/common/label.js';
+@@ -163,6 +164,7 @@
+ 		const sharesClientNetwork = () => this._useHostProxy && ['wsl', 'dev-container', 'attached-container'].includes(getRemoteName(connection.remoteAuthority));
+ 		this._protocolClient = this._register(instantiationService.createInstance(AgentHostProtocolClient, address, createTransport, {
+ 			clientInfo,
++			pagedChatHistory: isWeb,
+ 			resourceUris: createEditorRemoteAgentHostResourceUriMapper(connection.remoteAuthority, agentHostAuthority(address)),
+ 			clientCertificates: {
+ 				isEnabled: () => sharesClientNetwork() && configurationService.getValue<boolean>('http.systemCertificates') === true,
+@@ -341,6 +343,10 @@
+ 		return this._protocolClient?.getSubscriptionUnmanaged<ComponentToState[T]>(kind, resource);
+ 	}
+ 
++	fetchTurns(chat: URI, cursor: string): Promise<void> {
++		return this._requireClient().fetchTurns(chat, cursor);
++	}
++
+ 	getInflightSessionCreate(resource: URI): Promise<unknown> | undefined {
+ 		return this._protocolClient?.getInflightSessionCreate(resource);
+ 	}
+--- a/lib/vscode/src/vs/workbench/services/agentHost/test/browser/editorRemoteAgentHostServiceClient.test.ts
++++ b/lib/vscode/src/vs/workbench/services/agentHost/test/browser/editorRemoteAgentHostServiceClient.test.ts
+@@ -123,6 +123,7 @@
+ 			onDidClose: Event.None,
+ 			onDidChangeConnectionState: Event.None,
+ 			dispose: () => { },
++			serveRemoteByok: () => { },
+ 			...protocolClient,
+ 		});
+ 		instantiationService.set(IInstantiationService, instantiationService);
+@@ -195,6 +196,7 @@
+ 			onDidClose: Event.None,
+ 			onDidChangeConnectionState: Event.None,
+ 			dispose: () => { },
++			serveRemoteByok: () => { },
+ 		});
+ 		instantiationService.set(IInstantiationService, instantiationService);
+ 		const createInstanceSpy = sinon.spy(instantiationService, 'createInstance');
+@@ -382,6 +384,7 @@
+ 			connectionAvailable,
+ 			clientId: 'test-client',
+ 			clientConnectionKind: AgentHostClientConnectionKind.RemoteExtensionHost,
++			serveRemoteByok: () => { },
+ 			connect: async () => {
+ 				connectCalls++;
+ 				throw new Error('Initial connection failed');
+@@ -532,6 +535,7 @@
+ 		instantiationService.stubInstance(AgentHostProtocolClient, {
+ 			onDidClose: Event.None,
+ 			onDidChangeConnectionState: Event.None,
++			serveRemoteByok: () => { },
+ 			collectDebugLogs: async (session, _kind, chat, progressToken) => {
+ 				calls.push({ session: session?.toString(), chat: chat?.toString(), progressToken });
+ 				return artifact;
+@@ -575,6 +579,7 @@
+ 		instantiationService.stubInstance(AgentHostProtocolClient, {
+ 			onDidClose: Event.None,
+ 			onDidChangeConnectionState: Event.None,
++			serveRemoteByok: () => { },
+ 			answerShellAuthentication: async (chat, requestId, answer) => {
+ 				calls.push({ chat: chat.toString(), requestId, answer });
+ 				return true;
+@@ -667,6 +672,14 @@
+ 		}
+ 	});
+ 
++	test('forwards older chat history requests through the remote bridge', async () => {
++		const chat = URI.parse('ahp-chat:/test');
++		const fetchTurns = sinon.stub<Parameters<AgentHostProtocolClient['fetchTurns']>>().resolves();
++		const service: IAgentHostService = createService({ fetchTurns, serveRemoteByok: () => { } }, 'ssh-remote+test');
++		await service.fetchTurns!(chat, 'opaque cursor');
++		assert.deepStrictEqual(fetchTurns.args, [[chat, 'opaque cursor']]);
++	});
++
+ 	suite('sandbox certificate delegation', () => {
+ 		const operations = [
+ 			['installSandboxCertificate', 'sandboxCertificateInstallationSupported'],

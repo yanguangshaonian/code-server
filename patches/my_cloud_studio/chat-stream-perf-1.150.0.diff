@@ -1,0 +1,219 @@
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostMcpAppToolsService.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostMcpAppToolsService.ts
+@@ -182,7 +182,12 @@
+ 				responses.clear();
+ 				for (const request of chatModel.getRequests()) {
+ 					if (request.response) {
+-						responses.add(request.response.onDidChange(reevaluate));
++						// 正文增量不影响保留判定, 跳过逐 token 重算; 工具状态变化仍需触发.
++						responses.add(request.response.onDidChange(change => {
++							if (change.reason !== 'markdown') {
++								reevaluate();
++							}
++						}));
+ 					}
+ 				}
+ 				reevaluate();
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionApprovalModel.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionApprovalModel.ts
+@@ -4,6 +4,7 @@
+  *--------------------------------------------------------------------------------------------*/
+ 
+ import { renderAsPlaintext } from '../../../../../base/browser/markdownRenderer.js';
++import { Event } from '../../../../../base/common/event.js';
+ import { Disposable, DisposableResourceMap, IDisposable } from '../../../../../base/common/lifecycle.js';
+ import { autorun, autorunIterableDelta, IObservable, ISettableObservable, observableFromEvent, observableSignalFromEvent, observableValue } from '../../../../../base/common/observable.js';
+ import { URI } from '../../../../../base/common/uri.js';
+@@ -124,7 +125,8 @@
+ 
+ 				let changed = responseChanges.get(response);
+ 				if (!changed) {
+-					changed = observableSignalFromEvent(this, response.onDidChange);
++					// 正文增量不会改变待确认状态, 不必逐 token 重算; 工具状态变化仍需触发.
++					changed = observableSignalFromEvent(this, Event.filter(response.onDidChange, change => change.reason !== 'markdown'));
+ 					responseChanges.set(response, changed);
+ 				}
+ 				changed.read(reader);
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/localAgentSessionsController.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/localAgentSessionsController.ts
+@@ -4,7 +4,7 @@
+  *--------------------------------------------------------------------------------------------*/
+ 
+ import { coalesce } from '../../../../../base/common/arrays.js';
+-import { raceCancellation, Throttler } from '../../../../../base/common/async.js';
++import { raceCancellation, RunOnceScheduler, Throttler } from '../../../../../base/common/async.js';
+ import { CancellationToken, CancellationTokenSource } from '../../../../../base/common/cancellation.js';
+ import { Codicon } from '../../../../../base/common/codicons.js';
+ import { onUnexpectedError } from '../../../../../base/common/errors.js';
+@@ -118,11 +118,22 @@
+ 
+ 			const requestChangeListener = model.lastRequestObs.map(last => last?.response && observableSignalFromEvent('chatSessions.modelRequestChangeListener', last.response.onDidChange));
+ 			const modelChangeListener = observableSignalFromEvent('chatSessions.modelChangeListener', model.onDidChange);
++			// 流式回复每个 token 都会触发信号, 合并到固定窗口, 避免每次都重算整条会话的统计.
++			const updateScheduler = modelListeners.add(new RunOnceScheduler(() => {
++				this.tryUpdateLiveSessionItem(model, modelListeners).catch(onUnexpectedError);
++			}, 500));
++			let isFirstRun = true;
+ 			modelListeners.add(autorun(reader => {
+ 				requestChangeListener.read(reader)?.read(reader);
+ 				modelChangeListener.read(reader);
+ 
+-				this.tryUpdateLiveSessionItem(model, modelListeners).catch(onUnexpectedError);
++				// 首次绑定立即刷新, 保持原有首屏行为.
++				if (isFirstRun) {
++					isFirstRun = false;
++					this.tryUpdateLiveSessionItem(model, modelListeners).catch(onUnexpectedError);
++					return;
++				}
++				updateScheduler.schedule();
+ 			}));
+ 		};
+ 
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/chatListRenderer.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/chatListRenderer.ts
+@@ -61,7 +61,7 @@
+ import { checkModeOption } from '../../common/chat.js';
+ import { IChatAgentMetadata } from '../../common/participants/chatAgents.js';
+ import { ChatContextKeys } from '../../common/actions/chatContextKeys.js';
+-import { IChatProgressResponseContent, IChatTextEditGroup } from '../../common/model/chatModel.js';
++import { IChatProgressResponseContent, IChatTextEditGroup, isBatchedResponseChange } from '../../common/model/chatModel.js';
+ import { chatSubcommandLeader, IParsedChatRequest } from '../../common/requestParser/chatParserTypes.js';
+ import { TerminalToolId } from '../../common/tools/terminalToolIds.js';
+ import { ChatAgentVoteDirection, ChatErrorLevel, ChatRequestQueueKind, ElicitationState, IChatConfirmation, IChatContentReference, IChatDisabledClaudeHooksPart, IChatElicitationRequest, IChatElicitationRequestSerialized, IChatExtensionsContent, IChatExternalEdit, IChatFollowup, IChatHookPart, IChatMarkdownContent, IChatMcpServersStarting, IChatMcpServersStartingSerialized, IChatMultiDiffData, IChatMultiDiffDataSerialized, IChatPlanReview, IChatPlanReviewResult, IChatPullRequestContent, IChatQuestionAnswerValue, IChatQuestionAnswers, IChatQuestionCarousel, IChatService, IChatTask, IChatTaskSerialized, IChatThinkingPart, IChatToolInvocation, IChatToolInvocationSerialized, IChatTreeData, IChatUndoStop, IChatUsageModelTotal, isChatFollowup } from '../../common/chatService/chatService.js';
+@@ -836,7 +836,13 @@
+ 	) {
+ 		super();
+ 		this.refresh(false);
+-		this._register(response.model.onDidChange(() => this.refresh(true)));
++		this._register(response.model.onDidChange(change => {
++			// 正文和进度增量不会新增工具调用, 跳过重扫.
++			if (isBatchedResponseChange(change)) {
++				return;
++			}
++			this.refresh(true);
++		}));
+ 	}
+ 
+ 	private refresh(notify: boolean): void {
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/chatContextUsageWidget.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/chatContextUsageWidget.ts
+@@ -20,7 +20,7 @@
+ import { IConfigurationService } from '../../../../../../platform/configuration/common/configuration.js';
+ import { ChatContextKeys } from '../../../common/actions/chatContextKeys.js';
+ import { ChatConfiguration } from '../../../common/constants.js';
+-import { IChatRequestModel, IChatResponseModel } from '../../../common/model/chatModel.js';
++import { IChatRequestModel, IChatResponseModel, isBatchedResponseChange } from '../../../common/model/chatModel.js';
+ import { getModelContextWindowTotal, ILanguageModelConfigurationSchema, ILanguageModelsService } from '../../../common/languageModels.js';
+ import { ChatContextUsageDetails, IChatContextUsageData } from './chatContextUsageDetails.js';
+ import type { IChatWidget } from '../../chat.js';
+@@ -324,7 +324,11 @@
+ 		this.updateFromResponse(response, modelId);
+ 
+ 		// Subscribe to response changes to update whenever usage data changes
+-		this._lastRequestDisposable.value = response.onDidChange(() => {
++		this._lastRequestDisposable.value = response.onDidChange(change => {
++			// 用量只在结构或状态变化时更新, 正文和进度增量不必重算.
++			if (isBatchedResponseChange(change)) {
++				return;
++			}
+ 			this.updateFromResponse(response, modelId);
+ 		});
+ 	}
+--- a/lib/vscode/src/vs/workbench/contrib/chat/common/model/chatModel.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/common/model/chatModel.ts
+@@ -400,10 +400,19 @@
+ export type ChatResponseModelChangeReason =
+ 	| { reason: 'other' }
+ 	| { reason: 'markdown' }
++	| { reason: 'incremental' }
+ 	| { reason: 'completedRequest' }
+ 	| { reason: 'undoStop'; id: string };
+ 
+ export const defaultChatResponseModelChangeReason: ChatResponseModelChangeReason = { reason: 'other' };
++
++/**
++ * 内容增量变化: 只追加或改写已有内容, 不改变回复的结构和状态.
++ * 视图模型可以把它们合并到固定时间窗口, 避免每个增量都重排整棵列表.
++ */
++export function isBatchedResponseChange(change: ChatResponseModelChangeReason): boolean {
++	return change.reason === 'markdown' || change.reason === 'incremental';
++}
+ 
+ export interface IChatRequestModeInfo {
+ 	kind: ChatModeKind | undefined; // is undefined in case of telemetryModeId === 'applyCodeBlock'
+@@ -1093,7 +1102,7 @@
+ 					} else {
+ 						Object.assign(part, timing);
+ 					}
+-					this._contentChanged(quiet);
++					this._contentChanged(quiet, { reason: 'incremental' });
+ 					return;
+ 				}
+ 			}
+@@ -1138,7 +1147,7 @@
+ 				};
+ 				this._responseParts[idx] = mergedPart;
+ 			}
+-			this._contentChanged(quiet);
++			this._contentChanged(quiet, { reason: 'incremental' });
+ 		} else if (progress.kind === 'textEdit' || progress.kind === 'notebookEdit') {
+ 			// merge edits for the same file no matter when they come in
+ 			const notebookUri = CellUri.parse(progress.uri)?.notebook;
+@@ -1157,7 +1166,7 @@
+ 				// Notebook cell edits (ICellEditOperation)
+ 				this._mergeOrPushNotebookEditGroup(uri, progress.edits, progress.done, isExternalEdit, editMetadata);
+ 			}
+-			this._contentChanged(quiet);
++			this._contentChanged(quiet, { reason: 'incremental' });
+ 		} else if (progress.kind === 'progressTask') {
+ 			// Add a new resolving part
+ 			const responsePosition = this._responseParts.push(progress) - 1;
+@@ -1189,7 +1198,7 @@
+ 				}
+ 				// A completed launch can still be reclassified when its child is discovered.
+ 				progress.toolSpecificDataKind.read(reader);
+-				this._contentChanged(false);
++				this._contentChanged(false, { reason: 'incremental' });
+ 			}));
+ 			this._responseParts.push(progress);
+ 			this._pendingConfirmationCandidates.add(progress);
+@@ -1213,7 +1222,7 @@
+ 			if (progress.remove) {
+ 				if (idx !== -1) {
+ 					this._responseParts.splice(idx, 1);
+-					this._contentChanged(quiet);
++					this._contentChanged(quiet, { reason: 'incremental' });
+ 				}
+ 			} else {
+ 				if (idx === -1) {
+@@ -1221,7 +1230,7 @@
+ 				} else {
+ 					this._responseParts[idx] = progress;
+ 				}
+-				this._contentChanged(quiet);
++				this._contentChanged(quiet, { reason: 'incremental' });
+ 			}
+ 		} else if (progress.kind === 'autoModeResolution') {
+ 			// Auto can route more than once per turn: a resolved part replaces the
+--- a/lib/vscode/src/vs/workbench/contrib/chat/common/model/chatViewModel.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/common/model/chatViewModel.ts
+@@ -19,7 +19,7 @@
+ import { ChatAgentVoteDirection, ChatRequestQueueKind, IChatCodeCitation, IChatContentReference, IChatDisabledClaudeHooksPart, IChatFollowup, IChatMcpAuthenticationRequired, IChatMcpServersStarting, IChatMcpServersStartingSlow, IChatPlanReview, IChatProgressMessage, IChatQuestionCarousel, IChatResponseErrorDetails, IChatUsage, IChatUsedContext } from '../chatService/chatService.js';
+ import { getFullyQualifiedId, IChatAgentCommand, IChatAgentData, IChatAgentNameService, IChatAgentResult } from '../participants/chatAgents.js';
+ import { IParsedChatRequest } from '../requestParser/chatParserTypes.js';
+-import { IChatModel, IChatProgressRenderableResponseContent, IChatRequestDisablement, IChatRequestModel, IChatResponseModel, IChatTextEditGroup, IResponse } from './chatModel.js';
++import { IChatModel, IChatProgressRenderableResponseContent, IChatRequestDisablement, IChatRequestModel, IChatResponseModel, IChatTextEditGroup, IResponse, isBatchedResponseChange } from './chatModel.js';
+ import { ChatStreamStatsTracker, IChatStreamStats } from './chatStreamStats.js';
+ import { countWords } from './chatWordCounter.js';
+ 
+@@ -900,8 +900,8 @@
+ 			}
+ 		}, 300)) : undefined;
+ 		this._register(_model.onDidChange(change => {
+-			// 首批正文立即刷新, 连续追加合并到固定时间窗口.
+-			if (change.reason === 'markdown' && markdownRefresh && !_model.isComplete) {
++			// 首批增量立即刷新, 连续追加合并到固定时间窗口.
++			if (isBatchedResponseChange(change) && markdownRefresh && !_model.isComplete) {
+ 				if (markdownRefresh.isScheduled()) {
+ 					hasPendingMarkdown = true;
+ 					return;

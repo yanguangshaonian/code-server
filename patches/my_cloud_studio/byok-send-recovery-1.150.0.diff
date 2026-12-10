@@ -1,0 +1,399 @@
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostAuth.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostAuth.ts
+@@ -14,7 +14,10 @@
+ import { URI } from '../../../../../../base/common/uri.js';
+ import { isEqual } from '../../../../../../base/common/resources.js';
+ import { isObject } from '../../../../../../base/common/types.js';
+-import type { AuthenticateResult } from '../../../../../../platform/agentHost/common/agent.js';
++import type { AgentProvider, AuthenticateResult } from '../../../../../../platform/agentHost/common/agent.js';
++import { isByokLmAgentModelId } from '../../../../../../platform/agentHost/common/agentHostByokLm.js';
++import { isCopilotAgentHostProvider } from '../../../../../../platform/agentHost/common/agentHostSessionType.js';
++import { AgentHostClientConnectionKind } from '../../../../../../platform/agentHost/common/agentHostTelemetry.js';
+ import { readAgentModelByokIdentifier } from '../../../../../../platform/agentHost/common/agentModelByokMeta.js';
+ import { IAgentHostMcpOAuthMetadataService } from '../../../../../../platform/agentHost/common/agentHostMcpOAuthMetadataService.js';
+ import { copilotEntraDiscoveryResource, copilotEntraResources, copilotServiceForResource } from '../../../../../../platform/agentHost/common/copilotEntraAuthentication.js';
+@@ -62,6 +65,13 @@
+ 	return `agent-host-mcp:${authority}/${encodeURIComponent(serverName)}/${encodeURIComponent(resourceUrl)}`;
+ }
+ 
++/** Identifies a selection that can be waiting for the renderer bridge. Authentication still uses the advertised model. */
++export function isRemoteExtensionHostByokSelection(connection: IAgentConnection | undefined, provider: AgentProvider | undefined, modelId: string): boolean {
++	return connection?.clientConnectionKind === AgentHostClientConnectionKind.RemoteExtensionHost
++		&& isCopilotAgentHostProvider(provider)
++		&& isByokLmAgentModelId(modelId);
++}
++
+ /**
+  * Whether creating a session with the selected model requires the agent's protected-resource authentication.
+  * @param registered The host's registered model sources. Their models are called with the user's own credential,
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSessionHandler.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSessionHandler.ts
+@@ -7,7 +7,7 @@
+ import { withoutAgentMessageDelegationMeta } from '../../../../../../platform/agentHost/common/meta/agentMessageDelegationMeta.js';
+ import { readUsageInfoMeta, readAgentContextUsage, readChatUsage } from '../../../../../../platform/agentHost/common/meta/agentUsageMeta.js';
+ import { status } from '../../../../../../base/browser/ui/aria/aria.js';
+-import { Delayer, disposableTimeout, raceCancellation, raceCancellationError, RunOnceScheduler } from '../../../../../../base/common/async.js';
++import { Delayer, disposableTimeout, raceCancellation, raceCancellationError, raceTimeout, RunOnceScheduler } from '../../../../../../base/common/async.js';
+ import { decodeBase64, encodeBase64, VSBuffer } from '../../../../../../base/common/buffer.js';
+ import { CancellationToken, CancellationTokenSource } from '../../../../../../base/common/cancellation.js';
+ import { CancellationError, getErrorCode, getErrorMessage, isCancellationError } from '../../../../../../base/common/errors.js';
+@@ -199,7 +199,7 @@
+ import { getFusionAutoModeTierLabel } from '../../../../../../platform/agentHost/common/autoModeTiers.js';
+ import { getFusionTierLabel } from '../../widget/input/modelPicker/modelPickerPresentation.js';
+ import { findSameModel } from '../../widget/input/chatInputModelUtils.js';
+-import { autoAuthenticateMcpServer, agentHostMcpServerId, modelRequiresAgentAuthentication } from './agentHostAuth.js';
++import { autoAuthenticateMcpServer, agentHostMcpServerId, isRemoteExtensionHostByokSelection, modelRequiresAgentAuthentication } from './agentHostAuth.js';
+ import { AgentHostSubagentProgress, isUnstartedSubagent } from './agentHostSubagentProgress.js';
+ import { ICanvasOwner } from '../../../../../common/canvasReference.js';
+ export { toolDataToDefinition };
+@@ -1453,10 +1453,13 @@
+ 	readonly variableData: IChatRequestVariableData | undefined;
+ }
+ 
++class ByokModelUnavailableError extends Error { }
++
+ export class AgentHostSessionHandler extends Disposable implements IChatSessionContentProvider {
+ 
+ 	private static readonly DRAFT_SYNC_DEBOUNCE_MS = 500;
+ 	private static readonly ACTIVE_CLIENT_RECONCILIATION_DEBOUNCE_MS = 5;
++	private static readonly BYOK_MODEL_SYNC_WAIT_MS = 10_000;
+ 	/**
+ 	 * How long a chat stays loaded after a turn completes while the host still
+ 	 * has messages queued for it. The host starts the next queued message
+@@ -2449,7 +2452,7 @@
+ 				);
+ 			} else {
+ 				failureStage = 'authentication';
+-				await this._ensureRequiredAuthentication(this._createModelSelection(request.userSelectedModelId, request.modelConfiguration));
++				await this._ensureRequiredAuthentication(this._createModelSelection(request.userSelectedModelId, request.modelConfiguration), cancellationToken);
+ 				if (this._isInvocationAbandoned(cancellationToken)) {
+ 					return {};
+ 				}
+@@ -2540,6 +2543,15 @@
+ 			if (getErrorCode(error) === 'policyResolutionFailed' && !this._isInvocationAbandoned(cancellationToken)) {
+ 				return { errorDetails: this._getPolicyErrorDetails(getErrorMessage(error)) };
+ 			}
++			if (error instanceof ByokModelUnavailableError && !this._isInvocationAbandoned(cancellationToken)) {
++				return {
++					errorDetails: {
++						message: error.message,
++						isExpectedError: true,
++						confirmationButtons: [{ label: localize('agentHost.retryByokModel', "Retry"), data: undefined, resend: true, preserveRequestId: true }],
++					},
++				};
++			}
+ 			throw error;
+ 		} finally {
+ 			// Always cancel the pending "preparing" status — including when an
+@@ -7522,9 +7534,34 @@
+ 		};
+ 	}
+ 
+-	private async _ensureRequiredAuthentication(model: ModelSelection | undefined): Promise<ProtectedResourceMetadata[]> {
+-		const rootState = this._getRootState();
+-		const agentInfo = rootState?.agents.find(a => a.provider === this._config.provider);
++	private async _ensureRequiredAuthentication(model: ModelSelection | undefined, cancellationToken: CancellationToken): Promise<ProtectedResourceMetadata[]> {
++		const { connection, provider } = this._config;
++		const getAgent = (state: RootState | undefined) => state?.agents.find(agent => agent.provider === provider);
++		let rootState = this._getRootState();
++		const modelId = model?.id;
++		if (modelId && isRemoteExtensionHostByokSelection(connection, provider, modelId)) {
++			const hasSelectedModel = (state: RootState | undefined) => getAgent(state)?.models.some(candidate => candidate.id === modelId) === true;
++			if (!hasSelectedModel(rootState)) {
++				// A renderer can connect before it has reported its BYOK catalog.
++				const store = new DisposableStore();
++				const source = store.add(new CancellationTokenSource(cancellationToken));
++				store.add(this._lifetime.token.onCancellationRequested(() => source.cancel()));
++				try {
++					await raceTimeout(waitForState(observableFromSubscription(this, connection.rootState), hasSelectedModel, undefined, source.token),
++						AgentHostSessionHandler.BYOK_MODEL_SYNC_WAIT_MS, () => source.cancel());
++				} finally {
++					store.dispose();
++				}
++				if (this._isInvocationAbandoned(cancellationToken)) {
++					throw new CancellationError();
++				}
++				rootState = this._getRootState();
++				if (!hasSelectedModel(rootState)) {
++					throw new ByokModelUnavailableError(localize('agentHost.byokModelUnavailable', "The selected BYOK model is unavailable. Check its configuration and retry."));
++				}
++			}
++		}
++		const agentInfo = getAgent(rootState);
+ 		const protectedResources = agentInfo?.protectedResources ?? [];
+ 
+ 		if (modelRequiresAgentAuthentication(agentInfo, model, rootState?.modelSources) && this._config.resolveAuthentication) {
+@@ -7546,7 +7583,7 @@
+ 		this._logService.trace(`[AgentHost] Creating new session, model=${model?.id ?? '(default)'}, provider=${this._config.provider}`);
+ 
+ 		onFailureStage?.('authentication');
+-		const protectedResources = await this._ensureRequiredAuthentication(model);
++		const protectedResources = await this._ensureRequiredAuthentication(model, cancellationToken);
+ 
+ 		onFailureStage?.('createSession');
+ 		if (this._config.prepareSession) {
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/chatWidget.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/chatWidget.ts
+@@ -120,6 +120,7 @@
+ import { ChatCustomizationMigrationNotice, IChatCustomizationMigrationNoticeContext } from '../aiCustomization/chatCustomizationMigrationNotice.js';
+ import { getNewSessionContextFolder, hasImmutablePrimaryWorkingDirectory, resolveFolderPickerDecisionUpdate, IAgentHostNewSessionFolderService } from '../agentSessions/agentHost/agentHostNewSessionFolderService.js';
+ import { IAgentHostCustomizationService } from '../agentSessions/agentHost/agentHostCustomizationService.js';
++import { isRemoteExtensionHostByokSelection } from '../agentSessions/agentHost/agentHostAuth.js';
+ import { IChatTipService } from '../chatTipService.js';
+ import { ChatInputTipPresenter } from './input/chatInputTipPresenter.js';
+ import { isModelRouter } from './input/modelPicker/modelPickerPresentation.js';
+@@ -4921,14 +4922,22 @@
+ 		const intendedModel = model?.inputModel.intendedModel;
+ 		// An inline request edit owns its selection independently of the main composer's intent.
+ 		const isInlineEdit = this.viewModel?.editing && this.configurationService.getValue<string>('chat.editRequests') !== 'input';
+-		if (!isInlineEdit && this._lockedAgent?.agentHostProviderId && model?.getRequests().length && intendedModel && intendedModel.modelId !== modelId) {
++		const provider = this._lockedAgent?.agentHostProviderId;
++		if (!isInlineEdit && provider && model && intendedModel && intendedModel.modelId !== modelId) {
++			const prefix = `agent-host-${provider}:`;
++			if (intendedModel.modelId.startsWith(prefix)
++				&& isRemoteExtensionHostByokSelection(this._agentHostService, provider, intendedModel.modelId.slice(prefix.length))) {
++				return { userSelectedModelId: intendedModel.modelId, userSelectedModelConfiguration: this.input.getModelConfiguration(intendedModel.modelId) };
++			}
+ 			// The picker shows a stand-in for the model this conversation runs on. The stand-in is not sent, so the agent
+ 			// host keeps the model its session is on. A model router is picked anew for each turn and is not that model:
+ 			// a turn that left it out would skip the router and run on the last route's model. So the turn names the router.
+-			if (intendedModel.model && isModelRouter(intendedModel.model)) {
+-				return { userSelectedModelId: intendedModel.modelId, userSelectedModelConfiguration: this.input.getModelConfiguration(intendedModel.modelId) };
++			if (model.getRequests().length) {
++				if (intendedModel.model && isModelRouter(intendedModel.model)) {
++					return { userSelectedModelId: intendedModel.modelId, userSelectedModelConfiguration: this.input.getModelConfiguration(intendedModel.modelId) };
++				}
++				return { userSelectedModelId: undefined, userSelectedModelConfiguration: undefined };
+ 			}
+-			return { userSelectedModelId: undefined, userSelectedModelConfiguration: undefined };
+ 		}
+ 		return {
+ 			userSelectedModelId: modelId,
+--- a/lib/vscode/src/vs/workbench/contrib/chat/common/chatService/chatServiceImpl.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/common/chatService/chatServiceImpl.ts
+@@ -1543,6 +1543,10 @@
+ 
+ 		const resendOptions: IChatSendRequestOptions = {
+ 			...options,
++			...(preservedRequest ? {
++				userSelectedModelId: preservedRequest.modelId,
++				userSelectedModelConfiguration: preservedRequest.modelConfiguration,
++			} : {}),
+ 			metadata: options?.metadata ?? request.agentHostMetadata,
+ 			locationData: request.locationData,
+ 			attachedContext: request.attachedContext,
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentHostChatContribution.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentHostChatContribution.test.ts
+@@ -166,6 +166,7 @@
+ import { IAgentHostFileSystemService } from '../../../../../services/agentHost/common/agentHostFileSystemService.js';
+ import { IRemoteAgentHostService, NullRemoteAgentHostService } from '../../../../../../platform/agentHost/common/remoteAgentHostService.js';
+ import { AgentHostClientConnectionKind } from '../../../../../../platform/agentHost/common/agentHostTelemetry.js';
++import { createAgentModelByokMeta } from '../../../../../../platform/agentHost/common/agentModelByokMeta.js';
+ import { IWorkbenchEnvironmentService } from '../../../../../services/environment/common/environmentService.js';
+ import { IWorkingCopyService } from '../../../../../services/workingCopy/common/workingCopyService.js';
+ import { IWorkbenchAssignmentService } from '../../../../../services/assignment/common/assignmentService.js';
+@@ -21604,6 +21605,89 @@
+ 			});
+ 		});
+ 
++		for (const scenario of ['on the first send', 'after reconnect', 'with a retry after timeout']) {
++			test(`handler waits for the selected BYOK model ${scenario} without prompting for GitHub`, () => runWithFakedTimers({ useFakeTimers: true }, async () => {
++				const { instantiationService, agentHostService, chatAgentService } = createTestServices(disposables);
++				agentHostService.clientConnectionKind = AgentHostClientConnectionKind.RemoteExtensionHost;
++				let authenticationRequests = 0;
++				disposables.add(instantiationService.createInstance(AgentHostSessionHandler, {
++					provider: 'copilotcli',
++					agentId: 'byok-sync-agent',
++					sessionType: 'agent-host-copilotcli',
++					fullName: 'Agent Host - Copilot',
++					description: 'test',
++					connection: agentHostService,
++					connectionAuthority: 'local',
++					resolveAuthentication: async () => {
++						authenticationRequests += 1;
++						return false;
++					},
++				}));
++				const modelId = 'customendpoint/test-model';
++				const agent: AgentInfo = {
++					provider: 'copilotcli',
++					displayName: 'Copilot',
++					description: 'test',
++					models: [],
++					protectedResources: [{
++						resource: 'https://api.github.com',
++						authorization_servers: ['https://github.com/login/oauth'],
++						required: true,
++					}],
++				};
++				agentHostService.setRootState({ agents: [agent], activeSessions: 0 });
++				const sessionResource = URI.from({ scheme: 'agent-host-copilotcli', path: '/byok-sync' });
++				if (scenario === 'after reconnect') {
++					const backendSession = AgentSession.uri('copilotcli', 'byok-sync');
++					agentHostService.seedSessionMetadata(backendSession);
++					disposables.add(agentHostService.getSubscription(StateComponents.Session, backendSession));
++				}
++				const registered = chatAgentService.registeredAgents.get('byok-sync-agent')!;
++				const send = (acceptedConfirmationData?: unknown[]) => registered.impl.invoke(makeRequest({
++					agentId: 'byok-sync-agent',
++					message: 'Use the selected model',
++					sessionResource,
++					userSelectedModelId: `agent-host-copilotcli:${modelId}`,
++					acceptedConfirmationData,
++				}), () => { }, [], CancellationToken.None).then(result => ({ result }), error => ({ error }));
++				let turnPromise = send();
++				await timeout(10);
++				assert.deepStrictEqual({ authenticationRequests, dispatched: agentHostService.turnActions.length }, { authenticationRequests: 0, dispatched: 0 });
++
++				const timesOut = scenario === 'with a retry after timeout';
++				if (timesOut) {
++					const outcome = await turnPromise;
++					assert.ok('result' in outcome);
++					assert.match(outcome.result.errorDetails?.message ?? '', /selected BYOK model is unavailable/);
++					assert.deepStrictEqual(outcome.result.errorDetails?.confirmationButtons?.map(button => [button.label, button.resend, button.preserveRequestId]), [['Retry', true, true]]);
++					assert.deepStrictEqual({ authenticationRequests, dispatched: agentHostService.turnActions.length, created: agentHostService.createSessionCalls.length }, { authenticationRequests: 0, dispatched: 0, created: 0 });
++				}
++
++				agentHostService.setRootState({
++					agents: [{
++						...agent,
++						models: [{ provider: 'copilotcli', id: modelId, name: 'Test Model', _meta: createAgentModelByokMeta('customendpoint/Test/test-model') }],
++					}],
++					activeSessions: 0,
++				});
++				if (timesOut) {
++					turnPromise = send([undefined]);
++				}
++				await timeout(10);
++				const dispatch = agentHostService.turnActions[0];
++				assert.ok(dispatch, 'The turn should start when the selected model returns to the catalog');
++				const action = dispatch.action as ITurnStartedAction;
++				assert.strictEqual(action.message.model?.id, modelId);
++				assert.strictEqual(action.message.text, 'Use the selected model');
++				agentHostService.fireAction({ channel: dispatch.channel.toString(), action, serverSeq: 1, origin: { clientId: agentHostService.clientId, clientSeq: dispatch.clientSeq } });
++				agentHostService.fireAction({ channel: dispatch.channel.toString(), action: { type: 'chat/turnComplete', turnId: action.turnId, endedAt: '2025-01-01T00:00:00.000Z' } as ChatAction, serverSeq: 2, origin: undefined });
++				const outcome = await turnPromise;
++				assert.ok('result' in outcome && !outcome.result.errorDetails);
++				assert.strictEqual(authenticationRequests, 0);
++				assert.deepStrictEqual(agentHostService.createSessionCalls.map(call => call.model?.id), scenario === 'after reconnect' ? [] : [modelId]);
++			}));
++		}
++
+ 		test('handler does not clobber picker-set session config on eager-create path', () => runWithFakedTimers({ useFakeTimers: true }, async () => {
+ 			// Repro for the VS Code chat-input picker bug: the user picks
+ 			// "Worktree" via the chip, the picker dispatches
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widget/chatWidget.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widget/chatWidget.test.ts
+@@ -977,6 +977,7 @@
+ 		const savedModelId = 'agent-host-codex:@provider=openai:future-model';
+ 		const fallbackModelId = 'agent-host-codex:@provider=vscode-proxy:default-model';
+ 		const routerModelId = 'agent-host-copilotcli:model-router:daily';
++		const byokModelId = 'agent-host-copilotcli:customendpoint/test-model';
+ 		const configuration = { thinkingLevel: 'medium' };
+ 		const scenarios = [
+ 			{ provider: 'codex', hasRequests: true, intendedModelId: savedModelId },
+@@ -987,11 +988,14 @@
+ 			// A model router is picked for each turn, so the turn names it rather than keeping the session's model.
+ 			{ provider: 'copilotcli', hasRequests: true, intendedModelId: routerModelId, intendedModelMetadata: { modelRouterRoutes: [] } },
+ 			{ provider: 'copilotcli', hasRequests: true, intendedModelId: routerModelId, intendedModelMetadata: {} },
++			{ provider: 'copilotcli', hasRequests: false, intendedModelId: byokModelId, clientConnectionKind: AgentHostClientConnectionKind.RemoteExtensionHost },
++			{ provider: 'copilotcli', hasRequests: true, intendedModelId: byokModelId, clientConnectionKind: AgentHostClientConnectionKind.RemoteExtensionHost },
+ 		];
+ 		const selections = scenarios.map(scenario => {
+ 			const widget = Object.create(ChatWidget.prototype) as ChatWidget;
+ 			Object.defineProperties(widget, {
+ 				_lockedAgent: { value: { agentHostProviderId: scenario.provider } },
++				_agentHostService: { value: { clientConnectionKind: scenario.clientConnectionKind } },
+ 				viewModel: {
+ 					value: {
+ 						model: {
+@@ -1024,6 +1028,8 @@
+ 			selectedFallback,
+ 			{ userSelectedModelId: routerModelId, userSelectedModelConfiguration: configuration },
+ 			{ userSelectedModelId: undefined, userSelectedModelConfiguration: undefined },
++			{ userSelectedModelId: byokModelId, userSelectedModelConfiguration: configuration },
++			{ userSelectedModelId: byokModelId, userSelectedModelConfiguration: configuration },
+ 		]);
+ 	});
+ 
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/common/chatService/chatService.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/common/chatService/chatService.test.ts
+@@ -2186,13 +2186,13 @@
+ 		assert.ok(hasHookHint2, 'Response should contain the disabledClaudeHooks hint on second request');
+ 	});
+ 
+-	test('resendRequest honors an agent selected outside the parsed request', async () => {
++	test('resendRequest honors an agent selected outside the parsed request and keeps a preserved request on its original model', async () => {
+ 		const retryAgentId = 'retryAgent';
+-		const invokedRequestIds: string[] = [];
++		const invocations: { id: string; modelId: string | undefined; configuration: Record<string, unknown> | undefined }[] = [];
+ 		testDisposables.add(chatAgentService.registerAgent(retryAgentId, getAgentData(retryAgentId)));
+ 		testDisposables.add(chatAgentService.registerAgentImplementation(retryAgentId, {
+ 			async invoke(request) {
+-				invokedRequestIds.push(request.requestId);
++				invocations.push({ id: request.requestId, modelId: request.userSelectedModelId, configuration: request.modelConfiguration });
+ 				return {};
+ 			},
+ 		}));
+@@ -2203,18 +2203,26 @@
+ 		const testService = createChatService();
+ 		const modelRef = testDisposables.add(startSessionModel(testService));
+ 		const model = modelRef.object;
+-		const response = await testService.sendRequest(model.sessionResource, 'retry me', { agentIdSilent: retryAgentId });
++		const configuration = { thinkingLevel: 'high' };
++		const response = await testService.sendRequest(model.sessionResource, 'retry me', {
++			agentIdSilent: retryAgentId,
++			userSelectedModelId: 'test-provider/model',
++			userSelectedModelConfiguration: configuration,
++		});
+ 		ChatSendResult.assertSent(response);
+ 		await response.data.responseCompletePromise;
+ 		const firstRequest = model.getRequests()[0];
+ 
+-		await testService.resendRequest(firstRequest, { agentId: retryAgentId }, true);
++		await testService.resendRequest(firstRequest, { agentId: retryAgentId, userSelectedModelId: 'auto' }, true);
+ 
+ 		assert.deepStrictEqual({
+-			invokedRequestIds,
++			invocations,
+ 			requestIds: model.getRequests().map(request => request.id),
+ 		}, {
+-			invokedRequestIds: [firstRequest.id, firstRequest.id],
++			invocations: [
++				{ id: firstRequest.id, modelId: 'test-provider/model', configuration },
++				{ id: firstRequest.id, modelId: 'test-provider/model', configuration },
++			],
+ 			requestIds: [firstRequest.id],
+ 		});
+ 	});
+--- a/lib/vscode/src/vs/workbench/contrib/sessions/providers/agentHost/browser/baseAgentHostSessionsProvider.ts
++++ b/lib/vscode/src/vs/workbench/contrib/sessions/providers/agentHost/browser/baseAgentHostSessionsProvider.ts
+@@ -40,7 +40,7 @@
+ import type { IAgentHostManagedWorktree } from '../../../../../../platform/agentHost/common/agentHostWorktreeCleanup.js';
+ import { Schemas } from '../../../../../../base/common/network.js';
+ import { isWeb } from '../../../../../../base/common/platform.js';
+-import { isCopilotAgentHostProvider } from '../../../../../../platform/agentHost/common/agentHostSessionType.js';
++import { isCopilotAgentHostProvider, parseAgentHostHarness } from '../../../../../../platform/agentHost/common/agentHostSessionType.js';
+ import type { RemoteAgentHostConnectionStatus } from '../../../../../../platform/agentHost/common/remoteAgentHostService.js';
+ import { AgentHostTransportFailureReason } from '../../../../../../platform/agentHost/common/state/sessionTransport.js';
+ import { supportsAgentHostArtifactRemoval, supportsAgentHostCreateChatWorkspace } from '../../../../../../platform/agentHost/common/agentHostExtensionProtocol.js';
+@@ -65,6 +65,7 @@
+ import { readAgentMessageDelegationMeta } from '../../../../../../platform/agentHost/common/meta/agentMessageDelegationMeta.js';
+ import { readAgentCustomizationMeta } from '../../../../../../platform/agentHost/common/meta/agentCustomizationMeta.js';
+ import { getAgentModelPolicyError, IAgentModelPreferences, resolveAgentModelPreference, resolveAgentModelPreferences, resolveAgentReasoningEffort } from '../../../../chat/common/promptSyntax/languageProviders/promptModelResolver.js';
++import { isRemoteExtensionHostByokSelection } from '../../../../chat/browser/agentSessions/agentHost/agentHostAuth.js';
+ import { readAgentHeadBranchPullRequest, toAgentHeadBranchPullRequestMeta } from '../../../../../../platform/agentHost/common/meta/agentSessionGitHubReferences.js';
+ import { readRemoteSessionOrigin, withRemoteSessionOrigin, type IRemoteSessionOrigin } from '../../../../../../platform/agentHost/common/meta/agentRemoteSessionMeta.js';
+ import { readSessionDeletedForkParents, resolveForkListParent, SESSION_META_DELETED_FORK_PARENTS_KEY } from '../../../../../../platform/agentHost/common/meta/cloudStudioForkTreeMeta.js';
+@@ -8149,6 +8150,11 @@
+ 			return selectedModelId;
+ 		}
+ 		const resourceScheme = this._resolveSessionResourceScheme(sessionId, chat);
++		if (resourceScheme && selectedModelId.startsWith(`${resourceScheme}:`)
++			&& isRemoteExtensionHostByokSelection(this.connection, parseAgentHostHarness(resourceScheme), selectedModelId.slice(resourceScheme.length + 1))) {
++			// The handler waits for the same BYOK selection to return to the host catalog.
++			return selectedModelId;
++		}
+ 		const supportsAuto = !resourceScheme || this._chatSessionsService.supportsAutoModelForSessionType(resourceScheme);
+ 		if (!supportsAuto) {
+ 			return selectedModelId;

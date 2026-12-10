@@ -1,0 +1,176 @@
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/promptTimeline/promptTimelineGutterRail.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/promptTimeline/promptTimelineGutterRail.ts
+@@ -120,6 +120,11 @@
+ 
+ 	get domNode(): HTMLElement { return this._domNode; }
+ 
++	get isBrowsingHistory(): boolean {
++		return this._hostWidth >= MIN_HOST_WIDTH && !this._domNode.classList.contains('hidden')
++			&& (this._open || this._hovering || this._hoverReveal.isScheduled());
++	}
++
+ 	constructor() {
+ 		super();
+ 		this._domNode = $('nav.prompt-timeline-rail.prompt-timeline-rail-gutter');
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/promptTimeline/promptTimelineModel.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/promptTimeline/promptTimelineModel.ts
+@@ -264,7 +264,8 @@
+ 		this._activeModel = observableFromEvent(this, this.widget.onDidChangeViewModel, () => this.widget.viewModel?.model);
+ 		this.olderHistoryLoader = derived(this, reader => {
+ 			const model = this._activeModel.read(reader);
+-			return model?.olderHistoryCursor?.read(reader) !== undefined ? model.loadOlderHistory : undefined;
++			return model?.olderHistoryCursor?.read(reader) !== undefined && !model.olderHistoryUnavailable?.read(reader)
++				? model.loadOlderHistory : undefined;
+ 		});
+ 		this._register(this.widget.onDidChangeViewModel(() => this._bindViewModel()));
+ 		this._register(this.widget.onDidScroll(() => { this._updateActive(); this._triggerScrollLayout(); }));
+@@ -426,6 +427,16 @@
+ 		if (promptsEqual(prompts, this._prompts.get())) {
+ 			this._updateActive();
+ 			return;
++		}
++		if (this._previewCache.size > prompts.length) {
++			// 旧轮次被回收时, 预览缓存也不再持有被移除的原始提示词.
++			const ids = new Set(prompts.map(prompt => prompt.requestId));
++			for (const id of this._previewCache.keys()) {
++				if (!ids.has(id)) {
++					this._previewCache.delete(id);
++				}
++			}
++			this._signalCache.clear();
+ 		}
+ 		this._prompts.set(prompts, undefined);
+ 	}
+@@ -517,11 +528,11 @@
+ 
+ 	/** Reveals the request with the given id at the top of the transcript. */
+ 	reveal(requestId: string): void {
+-		const items = this.widget.viewModel?.getItems();
+-		const index = items?.findIndex(i => isRequestVM(i) && i.id === requestId) ?? -1;
+-		if (items && index >= 0) {
+-			this.widget.reveal(items[index], 0);
+-		}
++		const item = this.widget.viewModel?.getItems().find(i => isRequestVM(i) && i.id === requestId);
++		if (!item) {
++			return;
++		}
++		this.widget.reveal(item, 0);
+ 		// Normalize to the owning tick's representative id so the active highlight
+ 		// works even when the id is a mid-bucket prompt (picker).
+ 		const owningTick = this._baseTicks.get().find(t => t.allRequestIds.includes(requestId));
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/promptTimeline/promptTimelineWidgetContrib.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/promptTimeline/promptTimelineWidgetContrib.ts
+@@ -81,6 +81,11 @@
+ 
+ 	/** Holds the model and every surface's wiring while at least one surface is enabled. */
+ 	private readonly _enablement = this._register(new DisposableStore());
++	private _gutter: PromptTimelineGutterRail | undefined;
++
++	get isBrowsingHistory(): boolean {
++		return this._gutter?.isBrowsingHistory === true;
++	}
+ 
+ 	constructor(
+ 		private readonly widget: IChatWidget,
+@@ -141,6 +146,10 @@
+ 		const rail = this._enablement.add(
+ 			railStyle === 'gutter' ? new PromptTimelineGutterRail() : new PromptTimelineRulerRail()
+ 		);
++		if (rail instanceof PromptTimelineGutterRail) {
++			this._gutter = rail;
++			this._enablement.add(toDisposable(() => this._gutter = undefined));
++		}
+ 		this._enablement.add(observePromptTimelineHostWidth(this.widget as ChatWidget, host, rail));
+ 		// The ruler reserves room beside the transcript's right scrollbar. The gutter rail lives in the
+ 		// left gutter, which the Agents window's centered rows already leave room for; elsewhere the host
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/chatWidget.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/chatWidget.ts
+@@ -87,6 +87,8 @@
+ import { ChatViewModel, IChatResponseViewModel, IChatScheduledRequestEditing, IChatScheduledRequestViewModel, IChatViewModelChangeEvent, isRequestVM, isResponseVM, isScheduledRequestVM } from '../../common/model/chatViewModel.js';
+ import { ChatMessageRole, IChatMessage } from '../../common/languageModels.js';
+ import { ChatAgentLocation, ChatConfiguration, ChatModeKind, ChatPermissionLevel, CONTINUE_CHAT_IN_COPILOT_ACTION_ID, getAgentHostSessionResource, IResolvedNewChatSessionType, isLocalChatSessionSubjectToManagedPolicy, managedPolicyRequiresAgentHostMessage, ThinkingDisplayMode } from '../../common/constants.js';
++import { PROMPT_TIMELINE_CONTRIB_ID } from '../../common/promptTimeline.js';
++import type { PromptTimelineWidgetContrib } from '../promptTimeline/promptTimelineWidgetContrib.js';
+ import { IManagedSettingsService, requiresCopilotAgentHost } from '../../../../../platform/policy/common/copilotManagedSettings.js';
+ import { ICommandService } from '../../../../../platform/commands/common/commands.js';
+ import { MarshalledId } from '../../../../../base/common/marshallingIds.js';
+@@ -1243,6 +1245,7 @@
+ 		const node = this.transcriptDomNode;
+ 		const selection = dom.getWindow(node).getSelection();
+ 		return this.listWidget.canReleaseOlderHistory && !this._findController?.visible && !this.viewModel?.editing
++			&& !this.getContrib<PromptTimelineWidgetContrib>(PROMPT_TIMELINE_CONTRIB_ID)?.isBrowsingHistory
+ 			&& !node.contains(node.ownerDocument.activeElement)
+ 			&& !(selection && !selection.isCollapsed && (node.contains(selection.anchorNode) || node.contains(selection.focusNode)));
+ 	}
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/promptTimeline/promptTimelineModel.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/promptTimeline/promptTimelineModel.test.ts
+@@ -43,7 +43,7 @@
+ 
+ 	type PositionedRequest = { readonly item: IChatRequestViewModel; readonly top: number };
+ 
+-	function createWidget(positionedRequests: readonly PositionedRequest[], viewportHeight: number, scrollHeight: number, overrides?: Partial<ChatWidget>) {
++	function createWidget(positionedRequests: readonly PositionedRequest[], viewportHeight: number, scrollHeight: number, overrides?: Partial<ChatWidget>, paging?: Pick<IChatModel, 'olderHistoryCursor' | 'loadOlderHistory'>) {
+ 		const items: ChatTreeItem[] = positionedRequests.map(({ item }) => item);
+ 		const tops = new Map<ChatTreeItem, number>(positionedRequests.map(({ item, top }) => [item, top]));
+ 		const onDidScroll = store.add(new Emitter<void>());
+@@ -52,7 +52,7 @@
+ 		let scrollTop = 0;
+ 		const olderHistoryUnavailable = observableValue('olderHistoryUnavailable', false);
+ 		let viewModel = upcastPartial<ChatViewModel>({
+-			model: upcastPartial<IChatModel>({ olderHistoryUnavailable }),
++			model: upcastPartial<IChatModel>({ olderHistoryUnavailable, ...paging }),
+ 			sessionResource: URI.parse('test:/first'),
+ 			onDidChange: onDidChange.event,
+ 			getItems: () => items,
+@@ -122,6 +122,51 @@
+ 		assert.deepStrictEqual([offline?.text, offline?.total, model.activePrompt.get()?.total], ['Last', undefined, 1]);
+ 	});
+ 
++	test('the editor gutter opens an earlier page and jumps to its exact request', async () => {
++		const host = document.body.appendChild(document.createElement('div'));
++		host.style.width = '800px';
++		store.add(toDisposable(() => host.remove()));
++		const latest = request('latest', 'Latest', 3);
++		const earlier = request('earlier', 'Earlier', 2);
++		const cursor = observableValue<string | undefined>('olderHistoryCursor', 'page-1');
++		const jumps: [string, number | undefined][] = [];
++		let reads = 0;
++		const { widget, setRequests } = createWidget([{ item: latest, top: 0 }], 300, 1200, {
++			location: ChatAgentLocation.Chat,
++			domNode: host,
++			onDidLayout: Event.None,
++			inputPart: upcastPartial<ChatWidget['inputPart']>({ height: observableValue('inputHeight', 0) }),
++			reveal: (item, top) => { jumps.push([item.id, top]); },
++		}, {
++			olderHistoryCursor: cursor,
++			loadOlderHistory: async () => {
++				reads += 1;
++				setRequests([earlier, latest]);
++			},
++		});
++		const services = store.add(new TestInstantiationService());
++		services.stub(IChatResponseFileChangesService, {});
++		services.stub(IChatEditingService, {});
++		services.stub(IEditorService, {});
++		services.stub(IFileService, {});
++		const timeline = store.add(new PromptTimelineWidgetContrib(widget, services, new TestConfigurationService({
++			[PROMPT_TIMELINE_DISPLAY_SETTING]: 'gutter',
++			[PROMPT_TIMELINE_STICKY_SCROLL_SETTING]: false,
++		}), upcastPartial<IWorkbenchEnvironmentService>({ isSessionsWindow: false })));
++
++		host.querySelector<HTMLButtonElement>('.prompt-timeline-gutter-rest')!.click();
++		assert.strictEqual(timeline.isBrowsingHistory, true);
++		host.querySelector<HTMLElement>('.prompt-timeline-gutter-older')!.click();
++		await Promise.resolve();
++		host.querySelector<HTMLButtonElement>('.prompt-timeline-gutter-row-jump')!.click();
++		assert.deepStrictEqual(jumps, [['earlier', 0]]);
++		assert.strictEqual(reads, 1);
++		assert.strictEqual(timeline.isBrowsingHistory, false);
++
++		setRequests([latest]);
++		assert.deepStrictEqual([...host.querySelectorAll('.prompt-timeline-gutter-row-jump')].map(row => row.textContent), ['Latest']);
++	});
++
+ 	test('opening, expanding and returning to a 1000-prompt gutter never requests turn changes', () => {
+ 		const host = document.body.appendChild(document.createElement('div'));
+ 		store.add(toDisposable(() => host.remove()));

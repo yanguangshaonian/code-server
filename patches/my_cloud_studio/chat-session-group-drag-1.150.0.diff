@@ -1,0 +1,468 @@
+--- a/lib/vscode/src/vs/base/browser/ui/list/listView.ts
++++ b/lib/vscode/src/vs/base/browser/ui/list/listView.ts
+@@ -64,6 +64,18 @@
+ 	CENTER_TOP = 1, 		// [25%-50%)
+ 	CENTER_BOTTOM = 2, 		// [50%-75%)
+ 	BOTTOM = 3				// [75%-100%)
++}
++
++/** Measures against the whole row, since offsetY is relative to the child under the pointer. */
++export function getListRowDragSector(event: DragEvent | undefined, listSector: ListViewTargetSector | undefined): ListViewTargetSector | undefined {
++	const target = event?.target;
++	const bounds = listSector !== undefined && (isHTMLElement(target) || isSVGElement(target))
++		? target.closest('.monaco-list-row')?.getBoundingClientRect()
++		: undefined;
++	if (!event || !bounds?.height) {
++		return listSector;
++	}
++	return clamp(Math.floor((event.clientY - bounds.top) / bounds.height * 4), ListViewTargetSector.TOP, ListViewTargetSector.BOTTOM);
+ }
+ 
+ export type CheckBoxAccessibleState = boolean | 'mixed';
+--- a/lib/vscode/src/vs/base/browser/ui/tree/asyncDataTree.ts
++++ b/lib/vscode/src/vs/base/browser/ui/tree/asyncDataTree.ts
+@@ -881,6 +881,10 @@
+ 		return this.nodeMapper.map(node);
+ 	}
+ 
++	getListRenderCount(element: T): number {
++		return this.tree.getListRenderCount(this.getDataNode(element));
++	}
++
+ 	collapse(element: T, recursive: boolean = false): boolean {
+ 		const node = this.getDataNode(element);
+ 		return this.tree.collapse(node === this.root ? null : node, recursive);
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsControl.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsControl.ts
+@@ -407,7 +407,11 @@
+ 			sessionDataSource,
+ 			{
+ 				accessibilityProvider: new AgentSessionsAccessibilityProvider(),
+-				dnd: this.instantiationService.createInstance(AgentSessionsDragAndDrop, groups, () => sessionDataSource.organizedRows),
++				dnd: this.instantiationService.createInstance(AgentSessionsDragAndDrop,
++					groups,
++					() => sessionDataSource.organizedRows,
++					section => this.sessionsList?.getListRenderCount(section) ?? 1,
++				),
+ 				identityProvider: new AgentSessionsIdentityProvider(),
+ 				horizontalScrolling: false,
+ 				multipleSelectionSupport: true,
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsViewer.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsViewer.ts
+@@ -25,8 +25,7 @@
+ import { allowedChatMarkdownHtmlTags } from '../widget/chatContentMarkdownRenderer.js';
+ import { IProductService } from '../../../../../platform/product/common/productService.js';
+ import { IDragAndDropData } from '../../../../../base/browser/dnd.js';
+-import { ElementsDragAndDropData, ListViewTargetSector } from '../../../../../base/browser/ui/list/listView.js';
+-import { coalesce } from '../../../../../base/common/arrays.js';
++import { ElementsDragAndDropData, getListRowDragSector, ListViewTargetSector } from '../../../../../base/browser/ui/list/listView.js';
+ import { IInstantiationService } from '../../../../../platform/instantiation/common/instantiation.js';
+ import { fillEditorsDragData } from '../../../../browser/dnd.js';
+ import { HoverStyle, IDelayedHoverOptions } from '../../../../../base/browser/ui/hover/hover.js';
+@@ -50,7 +49,7 @@
+ import { URI } from '../../../../../base/common/uri.js';
+ import { parseRemoteAgentHostHarness, parseRemoteAgentHostSessionTypeAuthority } from '../../../../../platform/agentHost/common/agentHostSessionType.js';
+ import { getRepositoryRootFromWorktree } from '../../../../../platform/agentHost/common/worktreePaths.js';
+-import { CloudStudioSessionGroups, getCloudStudioProjectPath, ICloudStudioConversation } from '../../../sessions/browser/cloudStudioSessionGroups.js';
++import { CloudStudioSessionGroups, compareCloudStudioGroupOrder, getCloudStudioGroupDropReaction, getCloudStudioProjectPath, ICloudStudioConversation } from '../../../sessions/browser/cloudStudioSessionGroups.js';
+ import { Button } from '../../../../../base/browser/ui/button/button.js';
+ import { defaultButtonStyles } from '../../../../../platform/theme/browser/defaultStyles.js';
+ import { AgentSessionApprovalModel } from './agentSessionApprovalModel.js';
+@@ -1627,9 +1626,7 @@
+ 					}
+ 				}
+ 			}
+-			const build = (parentId: string | undefined, depth: number): IAgentSessionSection[] => groups.groups
+-				.filter(group => group.parentId === parentId)
+-				.sort((a, b) => a.name.localeCompare(b.name))
++			const build = (parentId: string | undefined, depth: number): IAgentSessionSection[] => groups.getChildGroups(parentId)
+ 				.map(group => {
+ 					const subgroups = build(group.id, depth + 1);
+ 					return {
+@@ -1688,7 +1685,7 @@
+ 			label: labelCounts.get(label) === 1 ? label : `${label} (${root.path})`,
+ 			sessions,
+ 		}))];
+-		result.sort((a, b) => compareIgnoreCase(a.label, b.label));
++		result.sort((a, b) => compareCloudStudioGroupOrder(a.cloudStudioGroup, b.cloudStudioGroup) || compareIgnoreCase(a.label, b.label));
+ 		if (unassigned.length > 0) {
+ 			result.push({ section: AgentSessionSection.Project, label: AgentSessionSectionLabels[AgentSessionSection.Project], sessions: unassigned });
+ 		}
+@@ -2137,26 +2134,37 @@
+ 	constructor(
+ 		private readonly groups: CloudStudioSessionGroups | undefined,
+ 		private readonly organizedRows: () => readonly ICloudStudioConversation<IAgentSession>[],
++		private readonly getRenderedRowCount: (section: IAgentSessionSection) => number,
+ 		@IInstantiationService private readonly instantiationService: IInstantiationService
+ 	) {
+ 		super();
+ 	}
+ 
+ 	onDragStart(data: IDragAndDropData, originalEvent: DragEvent): void {
+-		const elements = (data.getData() as AgentSessionListItem[]).filter(e => isAgentSession(e));
+-		const uris = coalesce(elements.map(e => e.resource));
+-		this.instantiationService.invokeFunction(accessor => fillEditorsDragData(accessor, uris, originalEvent));
++		const sessions = (data.getData() as AgentSessionListItem[]).filter(isAgentSession);
++		const id = sessions.length === 1 ? this.groups?.conversationId(sessions[0].resource) : undefined;
++		// 共享会话的列表内移动不注册编辑器拖放数据.
++		if (!sessions.length || (id && this.organizedRows().some(row => row.id === id))) {
++			return;
++		}
++		this.instantiationService.invokeFunction(accessor => fillEditorsDragData(accessor, sessions.map(session => session.resource), originalEvent));
+ 	}
+ 
+ 	getDragURI(element: AgentSessionListItem): string | null {
+-		if (isAgentSessionSection(element) || isAgentSessionShowMore(element) || isAgentSessionShowLess(element)) {
+-			return null; // section headers, show-more and show-less items are not draggable
++		if (isAgentSessionSection(element)) {
++			return element.cloudStudioGroup ? `sessionGroup:${element.cloudStudioGroup.id}` : null;
++		}
++		if (isAgentSessionShowMore(element) || isAgentSessionShowLess(element)) {
++			return null;
+ 		}
+ 
+ 		return element.resource.toString();
+ 	}
+ 
+ 	getDragLabel?(elements: AgentSessionListItem[], originalEvent: DragEvent): string | undefined {
++		if (elements.length === 1 && isAgentSessionSection(elements[0])) {
++			return elements[0].label;
++		}
+ 		const sessions = elements.filter(e => isAgentSession(e));
+ 		if (sessions.length === 1) {
+ 			return sessions[0].label;
+@@ -2166,29 +2174,39 @@
+ 	}
+ 
+ 	onDragOver(data: IDragAndDropData, targetElement: AgentSessionListItem | undefined, targetIndex: number | undefined, targetSector: ListViewTargetSector | undefined, originalEvent: DragEvent): boolean | ITreeDragOverReaction {
+-		return this.groupDrop(data, targetElement)
+-			? { accept: true, effect: { type: ListDragOverEffectType.Move, position: ListDragOverEffectPosition.Over } }
+-			: false;
++		return this.groupDrop(data, targetElement, targetIndex, targetSector, originalEvent)?.reaction ?? false;
+ 	}
+ 
+ 	drop(data: IDragAndDropData, targetElement: AgentSessionListItem | undefined, targetIndex: number | undefined, targetSector: ListViewTargetSector | undefined, originalEvent: DragEvent): void {
+-		const target = this.groupDrop(data, targetElement);
+-		if (target && this.groups) {
+-			this.groups.run(this.groups.requestMove(this.organizedRows, target.id, target.groupId, { x: originalEvent.clientX, y: originalEvent.clientY }));
+-		}
+-	}
+-
+-	private groupDrop(data: IDragAndDropData, target: AgentSessionListItem | undefined): { id: string; groupId: string } | undefined {
+-		const group = target && isAgentSessionSection(target) ? target.cloudStudioGroup : undefined;
+-		if (!this.groups || !group || !(data instanceof ElementsDragAndDropData)) {
++		this.groupDrop(data, targetElement, targetIndex, targetSector, originalEvent)?.run();
++	}
++
++	private groupDrop(data: IDragAndDropData, target: AgentSessionListItem | undefined, targetIndex: number | undefined, targetSector: ListViewTargetSector | undefined, event: DragEvent): { reaction: ITreeDragOverReaction; run(): void } | undefined {
++		const groups = this.groups;
++		if (!groups || !target || !isAgentSessionSection(target) || !target.cloudStudioGroup || !(data instanceof ElementsDragAndDropData)) {
+ 			return undefined;
+ 		}
+ 		const elements: unknown[] = data.getData();
++		if (elements.length !== 1) {
++			return undefined;
++		}
+ 		const source = elements[0];
+-		if (elements.length === 1 && isAgentSession(source)) {
+-			const id = this.groups.conversationId(source.resource);
+-			if (id && this.groups.canMove(this.organizedRows(), id, group.id)) {
+-				return { id, groupId: group.id };
++		const groupId = target.cloudStudioGroup.id;
++		if (isAgentSessionSection(source) && source.cloudStudioGroup) {
++			const sourceId = source.cloudStudioGroup.id;
++			const drop = groups.getGroupDrop(sourceId, groupId, getListRowDragSector(event, targetSector));
++			return drop && {
++				reaction: getCloudStudioGroupDropReaction(drop, targetIndex, this.getRenderedRowCount(target)),
++				run: () => groups.run(groups.moveGroup(sourceId, drop)),
++			};
++		}
++		if (isAgentSession(source)) {
++			const id = groups.conversationId(source.resource);
++			if (id && groups.canMove(this.organizedRows(), id, groupId)) {
++				return {
++					reaction: { accept: true, effect: { type: ListDragOverEffectType.Move, position: ListDragOverEffectPosition.Over } },
++					run: () => groups.run(groups.requestMove(this.organizedRows, id, groupId, { x: event.clientX, y: event.clientY })),
++				};
+ 			}
+ 		}
+ 		return undefined;
+--- a/lib/vscode/src/vs/workbench/contrib/sessions/browser/cloudStudioSessionGroups.ts
++++ b/lib/vscode/src/vs/workbench/contrib/sessions/browser/cloudStudioSessionGroups.ts
+@@ -3,6 +3,9 @@
+  *  Licensed under the MIT License. See License.txt in the project root for license information.
+  *--------------------------------------------------------------------------------------------*/
+ 
++import { ListDragOverEffectPosition, ListDragOverEffectType } from '../../../../base/browser/ui/list/list.js';
++import { ListViewTargetSector } from '../../../../base/browser/ui/list/listView.js';
++import type { ITreeDragOverReaction } from '../../../../base/browser/ui/tree/tree.js';
+ import { IAction, toAction } from '../../../../base/common/actions.js';
+ import { Sequencer } from '../../../../base/common/async.js';
+ import { Emitter } from '../../../../base/common/event.js';
+@@ -10,6 +13,7 @@
+ import { Schemas } from '../../../../base/common/network.js';
+ import { isWeb } from '../../../../base/common/platform.js';
+ import { basename, extUri, normalizePath } from '../../../../base/common/resources.js';
++import { compareIgnoreCase } from '../../../../base/common/strings.js';
+ import { isObject } from '../../../../base/common/types.js';
+ import { URI } from '../../../../base/common/uri.js';
+ import { generateUuid } from '../../../../base/common/uuid.js';
+@@ -26,7 +30,7 @@
+ import { IStorageService, StorageScope } from '../../../../platform/storage/common/storage.js';
+ import { IWorkbenchEnvironmentService } from '../../../services/environment/common/environmentService.js';
+ import { RemoteWorkbenchStorageService } from '../../../services/storage/common/remoteStorageService.js';
+-import type { ISessionGroup } from './sessionGroupsService.js';
++import type { ISessionGroup, ISessionGroupPlacement } from './sessionGroupsService.js';
+ 
+ const GROUPS_KEY = 'cloudStudio.sessionGroups.v1';
+ export const CloudStudioSessionGroupsEnabled = new RawContextKey<boolean>('cloudStudio.sessionGroupsEnabled', false);
+@@ -38,6 +42,12 @@
+ 
+ export interface ICloudStudioSessionGroup extends ISessionGroup {
+ 	readonly projectPath: string;
++	readonly order?: number;
++}
++
++export interface ICloudStudioGroupDrop {
++	readonly parentId: string | undefined;
++	readonly placement?: ISessionGroupPlacement;
+ }
+ 
+ export interface ICloudStudioConversation<T> {
+@@ -75,7 +85,8 @@
+ function isStoredGroup(value: unknown): value is ICloudStudioSessionGroup {
+ 	return isRecord(value) && typeof value.id === 'string' && typeof value.name === 'string'
+ 		&& typeof value.createdAt === 'number' && typeof value.projectPath === 'string'
+-		&& (value.parentId === undefined || typeof value.parentId === 'string');
++		&& (value.parentId === undefined || typeof value.parentId === 'string')
++		&& (value.order === undefined || (typeof value.order === 'number' && Number.isSafeInteger(value.order) && value.order >= 0));
+ }
+ 
+ function isStoredPlacement(value: unknown): value is IConversationPlacement {
+@@ -118,6 +129,26 @@
+ 
+ function groupWithName(groups: readonly ICloudStudioSessionGroup[], name: string, parentId?: string): ICloudStudioSessionGroup | undefined {
+ 	return groups.find(group => group.parentId === parentId && sameName(group.name, name));
++}
++
++export function compareCloudStudioGroupOrder(a: ICloudStudioSessionGroup | undefined, b: ICloudStudioSessionGroup | undefined): number {
++	return (a?.order ?? Number.MAX_SAFE_INTEGER) - (b?.order ?? Number.MAX_SAFE_INTEGER);
++}
++
++function orderedChildGroups(groups: readonly ICloudStudioSessionGroup[], parentId: string | undefined): ICloudStudioSessionGroup[] {
++	return groups.filter(group => group.parentId === parentId)
++		.sort((a, b) => compareCloudStudioGroupOrder(a, b) || compareIgnoreCase(a.name, b.name));
++}
++
++export function getCloudStudioGroupDropReaction(drop: ICloudStudioGroupDrop, targetIndex: number | undefined, renderedRows: number): ITreeDragOverReaction {
++	const edge = drop.placement?.position;
++	const position = edge === 'before' ? ListDragOverEffectPosition.Before
++		: edge === 'after' ? ListDragOverEffectPosition.After : ListDragOverEffectPosition.Over;
++	return {
++		accept: true,
++		effect: { type: ListDragOverEffectType.Move, position },
++		feedback: edge === 'after' && targetIndex !== undefined ? [targetIndex + renderedRows - 1] : undefined,
++	};
+ }
+ 
+ function appendDefaultGroup(groups: ICloudStudioSessionGroup[], projectPath: string): string {
+@@ -205,6 +236,10 @@
+ 
+ 	get groups(): readonly ICloudStudioSessionGroup[] { return this.state.groups; }
+ 
++	getChildGroups(parentId: string | undefined): ICloudStudioSessionGroup[] {
++		return orderedChildGroups(this.state.groups, parentId);
++	}
++
+ 	getGroup(id: string): ICloudStudioSessionGroup | undefined {
+ 		return this.state.groups.find(group => group.id === id);
+ 	}
+@@ -358,6 +393,66 @@
+ 			} }),
+ 			toAction({ id: 'cloudStudio.newSubgroup', label: localize('cloudStudio.newSubgroup', "New Subgroup"), run: () => this.createGroup(group.projectPath, group) }),
+ 		];
++	}
++
++	getGroupDrop(id: string, targetId: string, sector: ListViewTargetSector | undefined): ICloudStudioGroupDrop | undefined {
++		const target = this.getGroup(targetId);
++		if (!target || id === targetId) {
++			return undefined;
++		}
++
++		const position = sector === ListViewTargetSector.TOP ? 'before' : sector === ListViewTargetSector.BOTTOM ? 'after' : undefined;
++		const drop: ICloudStudioGroupDrop = position
++			? { parentId: target.parentId, placement: { siblingId: target.id, position } }
++			: { parentId: target.id };
++		return this.getMovableGroup(this.state, id, drop) ? drop : undefined;
++	}
++
++	moveGroup(id: string, drop: ICloudStudioGroupDrop): Promise<void> {
++		return this.update(state => {
++			const group = this.getMovableGroup(state, id, drop);
++			if (!group) {
++				throw new Error(localize('cloudStudio.groupMoveChanged', "The group or its destination changed. Start the move again."));
++			}
++
++			const { parentId, placement } = drop;
++			const siblings = orderedChildGroups(state.groups, parentId).filter(item => item.id !== id);
++			let insertIndex = siblings.length;
++			if (placement) {
++				const siblingIndex = siblings.findIndex(item => item.id === placement.siblingId);
++				insertIndex = siblingIndex + (placement.position === 'after' ? 1 : 0);
++			}
++			siblings.splice(insertIndex, 0, { ...group, parentId });
++
++			// 一次保存这一级的顺序, 新增分组按名称排在已排序的分组之后.
++			const reordered = new Map(siblings.map((item, order) => [item.id, { ...item, order }]));
++			return { ...state, groups: state.groups.map(item => reordered.get(item.id) ?? item) };
++		});
++	}
++
++	private getMovableGroup(state: IGroupsState, id: string, { parentId, placement }: ICloudStudioGroupDrop): ICloudStudioSessionGroup | undefined {
++		const group = state.groups.find(item => item.id === id);
++		if (!group || this.nameError(state, group.name, parentId, id)) {
++			return undefined;
++		}
++		if (placement) {
++			const sibling = state.groups.find(item => item.id === placement.siblingId);
++			if (!sibling || sibling.id === id || sibling.parentId !== parentId) {
++				return undefined;
++			}
++		} else if (group.parentId === parentId) {
++			return undefined;
++		}
++
++		// 拒绝把分组放进自己或它的子树.
++		for (let ancestorId = parentId; ancestorId !== undefined;) {
++			const ancestor = state.groups.find(item => item.id === ancestorId);
++			if (!ancestor || ancestor.id === id) {
++				return undefined;
++			}
++			ancestorId = ancestor.parentId;
++		}
++		return group;
+ 	}
+ 
+ 	canMove(rows: readonly ICloudStudioConversation<unknown>[], id: string, groupId: string): boolean {
+--- a/lib/vscode/src/vs/workbench/contrib/sessions/browser/views/sessionsListDragAndDrop.ts
++++ b/lib/vscode/src/vs/workbench/contrib/sessions/browser/views/sessionsListDragAndDrop.ts
+@@ -18,7 +18,8 @@
+ import { DraggedSessionIdentifier, fillSessionChatDragData, onDidEndSessionChatDrag, SessionsDataTransfers } from '../dnd.js';
+ import { getSessionsListChatDrop, getSessionsListSessionDrop, ISessionsListChatDropTarget, SessionsListChatDrop, SessionsListSessionDrop } from './sessionsListChatMove.js';
+ import { IDragAndDropData } from '../../../../../base/browser/dnd.js';
+-import { ElementsDragAndDropData, ListViewTargetSector } from '../../../../../base/browser/ui/list/listView.js';
++import { ElementsDragAndDropData, getListRowDragSector, ListViewTargetSector } from '../../../../../base/browser/ui/list/listView.js';
++import { CloudStudioSessionGroups, getCloudStudioGroupDropReaction } from '../cloudStudioSessionGroups.js';
+ 
+ //#region Drag and Drop
+ 
+@@ -230,7 +231,7 @@
+ 	/** The one session this list is dragging, which stands for the chat it shows. */
+ 	private _draggedSession: ISession | undefined;
+ 
+-	constructor(private readonly delegate: ISessionsListDndDelegate) {
++	constructor(private readonly delegate: ISessionsListDndDelegate, private readonly cloudStudioGroups?: CloudStudioSessionGroups) {
+ 		super();
+ 	}
+ 
+@@ -239,7 +240,7 @@
+ 			return null;
+ 		}
+ 		if (isSessionGroupItem(element)) {
+-			return element.cloudStudioProjectPath ? null : `sessionGroup:${element.group.id}`;
++			return `sessionGroup:${element.group.id}`;
+ 		}
+ 		if (isSessionSection(element)) {
+ 			// Only grouping sections are reorderable; Pinned, Done
+@@ -332,7 +333,7 @@
+ 	}
+ 
+ 	onDragOver(data: IDragAndDropData, targetElement: SessionListItem | undefined, targetIndex: number | undefined, listTargetSector: ListViewTargetSector | undefined, originalEvent?: DragEvent): boolean | ITreeDragOverReaction {
+-		const operation = this.resolveDrop(data, targetElement, targetIndex, getRowSector(originalEvent, listTargetSector));
++		const operation = this.resolveDrop(data, targetElement, targetIndex, getListRowDragSector(originalEvent, listTargetSector));
+ 		this.delegate.setDropTargetHeader(operation?.header);
+ 		this.delegate.setMoveDropFeedback(operation?.moveFeedback ?? 'none');
+ 		this.delegate.setHeaderInsertionDepth(operation?.insertionDepth);
+@@ -343,7 +344,7 @@
+ 		this.delegate.setDropTargetHeader(undefined);
+ 		this.delegate.setMoveDropFeedback('none');
+ 		this.delegate.setHeaderInsertionDepth(undefined);
+-		this.resolveDrop(data, targetElement, targetIndex, getRowSector(originalEvent, listTargetSector), originalEvent)?.run();
++		this.resolveDrop(data, targetElement, targetIndex, getListRowDragSector(originalEvent, listTargetSector), originalEvent)?.run();
+ 	}
+ 
+ 	/**
+@@ -359,6 +360,22 @@
+ 			return undefined;
+ 		}
+ 		const elements = this.draggedElements(data);
++		const sharedGroup = elements.find((item): item is ISessionGroupItem => isSessionGroupItem(item) && !!item.cloudStudioProjectPath);
++		if (sharedGroup) {
++			const groups = this.cloudStudioGroups;
++			if (elements.length !== 1 || !groups || !target || !isSessionGroupItem(target) || !target.cloudStudioProjectPath) {
++				return undefined;
++			}
++			const sourceId = sharedGroup.group.id;
++			const groupId = target.group.id;
++			const drop = groups.getGroupDrop(sourceId, groupId, sector);
++			return drop && {
++				reaction: getCloudStudioGroupDropReaction(drop, targetIndex, this.delegate.getRenderedRowCount(target)),
++				header: drop.placement ? undefined : { kind: 'group', id: groupId },
++				insertionDepth: drop.placement ? target.depth : undefined,
++				run: () => groups.run(groups.moveGroup(sourceId, drop)),
++			};
++		}
+ 		if (target && isSessionGroupItem(target) && target.cloudStudioProjectPath) {
+ 			const groupId = target.group.id;
+ 			const source = elements[0];
+@@ -678,19 +695,6 @@
+ }
+ 
+ /**
+- * The quarter of the row under the pointer. The list computes it from `offsetY`, which is relative to the element under
+- * the pointer (e.g. a row's title or description), not to the row: a pointer low on a row's title reads as its top.
+- */
+-function getRowSector(e: DragEvent | undefined, listSector: ListViewTargetSector | undefined): ListViewTargetSector | undefined {
+-	const row = listSector !== undefined && e && DOM.isHTMLElement(e.target) ? e.target.closest<HTMLElement>('.monaco-list-row') : null;
+-	const bounds = row?.getBoundingClientRect();
+-	if (!e || !bounds?.height) {
+-		return listSector;
+-	}
+-	return Math.min(Math.max(Math.floor((e.clientY - bounds.top) / bounds.height * 4), ListViewTargetSector.TOP), ListViewTargetSector.BOTTOM);
+-}
+-
+-/**
+  * Dropping into a session, like into a folder in the Explorer: the session's row and its shown nested rows highlight,
+  * and a collapsed session expands after a moment so the drop can go between its nested rows.
+  */
+--- a/lib/vscode/src/vs/workbench/contrib/sessions/browser/views/sessionsList.ts
++++ b/lib/vscode/src/vs/workbench/contrib/sessions/browser/views/sessionsList.ts
+@@ -10,7 +10,7 @@
+ import { AppearanceCustomization, IAppearanceCustomizationSummary, IAppearanceMenuOptions } from '../../../../browser/appearanceCustomization/appearanceCustomization.js';
+ import { findSearchWords, getSessionSearchHint, ISessionSearchDocument, ISessionSearchField, ISessionSearchHint, ISessionSearchMatch, ISessionsListSearchResults, matchSessionSearch, SessionsListFindController, SessionsListSearchQuery, SessionsListSearchTelemetry, SessionSearchFieldKind, toSearchFilterData } from './sessionsListSearch.js';
+ import { ISessionRowIndent, SessionRowIndent, SessionsListIndentGuides } from './sessionsListIndentGuides.js';
+-import { CANVASES_SECTION_ID, SessionItemContextMenuId, SessionItemOrganizeMenuGroup, NEW_SESSION_IN_ENVIRONMENT_ACTION_ID, SESSIONS_LIST_SHOW_EMPTY_DEFAULT_GROUPS_SETTING, SESSIONS_LIST_SHOW_UNREAD_IN_COLLAPSED_SECTIONS_SETTING, SESSIONS_LIST_SHOW_ARCHIVED_BY_DEFAULT_SETTING, SESSIONS_LIST_INDENT_ITEMS_SETTING, SESSIONS_LIST_CANVASES_SECTION_SETTING, IsSessionPinnedContext, SessionItemInboxStateContext, SessionItemCanAcknowledgeContext, SessionItemCanMergePullRequestContext, SessionItemHasUnreadNestedSessionsContext, SessionChatItemCanRenameContext, SessionChatItemCanArchiveContext, SessionChatItemCanDeleteContext, SessionChatItemCanMoveContext, SessionChatItemHasMoveDestinationContext, SessionItemHasMoveDestinationContext, SessionChatItemIsArchivedContext, SessionChatItemIsReadContext, SessionChatItemCanSetReadStateContext, SessionChatItemIsUntitledContext, SessionChatItemIsStandaloneContext, SessionChatItemCanMoveUpContext, SessionChatItemCanMoveDownContext, SessionsListFocusedChatItemContext, SessionItemInGroupContext, SessionItemInExternalSectionContext, SessionItemCanImportContext, SessionItemHasPinnedCanvasContext, SessionItemIsAutomationContext, SessionItemIsInSessionsListContext, SessionSectionTypeContext, SessionSectionHasNonCloudRepositoryContext, SessionSectionHasRootFolderContext, SessionSectionHasSessionsContext, SessionSectionWorkspaceKindContext, SessionSectionWorkspaceIsLocalContext, SessionSectionOpensLocallyContext, SessionGroupHasVisibleSessionsContext, SessionGroupIsEmptyContext, SessionGroupIsComparisonContext, SessionsGrouping, SessionsSorting, ISessionSection, ISessionGroupItem, ISessionShowMore, ISessionPlaceholder, ISessionChatItem, SessionListItem, isSessionChatItem, isSessionGroupItem, isSessionSection, isSessionShowMore, isSessionPlaceholder, isSessionItem, SessionsListSearchOpenContext, RENAME_SESSION_GROUP_ACTION_ID, NEW_SESSION_IN_GROUP_ACTION_ID, NEW_SESSION_IN_FOCUSED_GROUP_COMMAND_ID, RENAME_FOCUSED_SESSION_GROUP_COMMAND_ID, SessionsListFocusedGroupContext } from './sessionsListCommon.js';
++import { CANVASES_SECTION_ID, SessionItemContextMenuId, SessionItemOrganizeMenuGroup, NEW_SESSION_IN_ENVIRONMENT_ACTION_ID, SESSIONS_LIST_SHOW_EMPTY_DEFAULT_GROUPS_SETTING, SESSIONS_LIST_SHOW_UNREAD_IN_COLLAPSED_SECTIONS_SETTING, SESSIONS_LIST_SHOW_ARCHIVED_BY_DEFAULT_SETTING, SESSIONS_LIST_INDENT_ITEMS_SETTING, SESSIONS_LIST_CANVASES_SECTION_SETTING, IsSessionPinnedContext, SessionItemInboxStateContext, SessionItemCanAcknowledgeContext, SessionItemCanMergePullRequestContext, SessionItemHasUnreadNestedSessionsContext, SessionChatItemCanRenameContext, SessionChatItemCanArchiveContext, SessionChatItemCanDeleteContext, SessionChatItemCanMoveContext, SessionChatItemHasMoveDestinationContext, SessionItemHasMoveDestinationContext, SessionChatItemIsArchivedContext, SessionChatItemIsReadContext, SessionChatItemCanSetReadStateContext, SessionChatItemIsUntitledContext, SessionChatItemIsStandaloneContext, SessionChatItemCanMoveUpContext, SessionChatItemCanMoveDownContext, SessionsListFocusedChatItemContext, SessionItemInGroupContext, SessionItemInExternalSectionContext, SessionItemCanImportContext, SessionItemHasPinnedCanvasContext, SessionItemIsAutomationContext, SessionItemIsInSessionsListContext, SessionSectionTypeContext, SessionSectionHasNonCloudRepositoryContext, SessionSectionHasRootFolderContext, SessionSectionHasSessionsContext, SessionSectionWorkspaceKindContext, SessionSectionWorkspaceIsLocalContext, SessionSectionOpensLocallyContext, SessionGroupHasVisibleSessionsContext, SessionGroupIsEmptyContext, SessionGroupIsComparisonContext, SessionsGrouping, SessionsSorting, ISessionSection, ISessionGroupItem, ISessionShowMore, ISessionPlaceholder, ISessionChatItem, SessionChatItem, SessionListItem, isSessionChatItem, isSessionGroupItem, isSessionSection, isSessionShowMore, isSessionPlaceholder, isSessionItem, SessionsListSearchOpenContext, RENAME_SESSION_GROUP_ACTION_ID, NEW_SESSION_IN_GROUP_ACTION_ID, NEW_SESSION_IN_FOCUSED_GROUP_COMMAND_ID, RENAME_FOCUSED_SESSION_GROUP_COMMAND_ID, SessionsListFocusedGroupContext } from './sessionsListCommon.js';
+ import { NEW_SESSION_SECTION_ID, AUTOMATIONS_SECTION_ID, CUSTOMIZATIONS_SECTION_ID, PINNED_CANVAS_SECTION_PREFIX, EXTERNAL_SESSIONS_SECTION_ID, DATE_SECTION_IDS, getChatTitle, getSessionListChats, isShortcutSection, REPOSITORY_SECTION_PREFIX, ENVIRONMENT_SECTION_PREFIX, isSessionGroupingSection, getSessionSectionType, computeReorderSortChanges, QUICK_CHATS_SECTION_ID, isQuickChatSession, groupingHasQuickChatsSection, isAutomationSession, IInboxPlacement, inboxPlacementsEqual, getListedSessionWorkspaceLabel, isGroupingSpecificCollapseStateId, getSessionRepository, getRepositorySectionId, getSessionGroupingSectionId, getNewSessionSources, partitionByDate, getComparisonGroupConfiguration, getSessionWorkspaceUri, getSessionsRootFolder, ISessionLabelWorkspaces, ISessionListWorkspaces, GROUPS_SECTION_ID, WORKSPACES_SECTION_ID, getSessionInboxSectionLabel, sortSessionListChats, sortSessions } from './sessionsListHelpers.js';
+ import { buildSessionsListModel, computeInboxPlacements, EMPTY_SESSIONS_LIST_RENDER_SNAPSHOT, filterSessionsForList, getComparisonSessions, getComparisonSortEntry, getSessionListItemId, IHeaderAliases, IPrecomputedInboxFilter, ISessionsListModelInput, ISessionsListRenderSnapshot, ISessionsListSearchContext, SHOW_MORE_FOLDERS_LABEL, sortingToMode } from './sessionsListModel.js';
+ import { SESSION_SHORTCUT_SECTION_TEMPLATE_ID, SESSION_HEADER_GAP, SESSION_SHORTCUT_ROW_HEIGHT, EMPTY_GUIDE_SESSION_IDS, isOpenChat, getSessionRowStatus, INSET_ROW_GAP, DEFAULT_APPROVAL_ROW_MAX_LINES, ISessionRowConfig, SessionsTreeDelegate, withSessionsListHoverPresentation, getCreatorHoverData, SessionChatItemRenderer, SessionItemActionRunner, ISessionOnboardingTarget, SessionItemRenderer, getSessionArchiveOnboardingTargetId, getSessionOnboardingTargetId, getWorkspaceSectionOnboardingTargetId, logDefaultSettingExperimentTrigger, ISessionHeaderStatusTrigger, SessionSectionRenderer, SessionShortcutListDelegate, SessionShortcutListRenderer, SessionGroupRenderer, SessionShowMoreRenderer, SessionPlaceholderRenderer, SessionNotificationRenderer, SessionsAccessibilityProvider, getSessionSectionIcon } from './sessionsListRenderers.js';
+@@ -1286,7 +1286,7 @@
+ 							this.listContainer.style.removeProperty('--session-group-insertion-depth');
+ 						}
+ 					},
+-				})),
++				}, this.cloudStudioGroups)),
+ 				identityProvider: {
+ 					getId: getSessionListItemId,
+ 					getGroupId: (element: SessionListItem) => {
+@@ -2346,9 +2346,7 @@
+ 				children: branches.map((branch, index) => buildRow(branch, sessions, chat ? depth + 1 : depth, index === branches.length - 1)),
+ 			};
+ 		};
+-		const buildGroups = (parentId: string | undefined, depth: number): (IObjectTreeElement<SessionListItem> & { readonly element: ISessionGroupItem })[] => groups.groups
+-			.filter(group => group.parentId === parentId)
+-			.sort((a, b) => a.name.localeCompare(b.name))
++		const buildGroups = (parentId: string | undefined, depth: number): (IObjectTreeElement<SessionListItem> & { readonly element: ISessionGroupItem })[] => groups.getChildGroups(parentId)
+ 			.map(group => {
+ 				const subgroups = buildGroups(group.id, depth + 1);
+ 				const rows = layout.roots.get(group.id) ?? [];

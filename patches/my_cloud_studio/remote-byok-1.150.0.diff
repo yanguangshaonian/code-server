@@ -1,0 +1,693 @@
+--- a/lib/vscode/src/vs/platform/agentHost/browser/agentHostProtocolClient.ts
++++ b/lib/vscode/src/vs/platform/agentHost/browser/agentHostProtocolClient.ts
+@@ -16,6 +16,8 @@
+ import { AgentDecisionsUnavailableError, type IAgentDecisionsRequest, type IAgentDecisionsResult } from '../common/agentDecisions.js';
+ import { CancellationError, getErrorMessage, onUnexpectedError } from '../../../base/common/errors.js';
+ import { Emitter, Event } from '../../../base/common/event.js';
++import { AgentHostClientByokLmChannel } from '../common/agentHostClientByokLmChannel.js';
++import { IByokLmModelInfo } from '../common/agentHostByokLm.js';
+ import { Disposable, DisposableMap, DisposableStore, MutableDisposable, IReference, IDisposable, toDisposable } from '../../../base/common/lifecycle.js';
+ import { ArtifactIntegrationRequest, ArtifactIntegrationResponse, ArtifactIntegrationUpdate, IArtifactIntegrationTransport, isArtifactIntegrationRequest, isArtifactIntegrationResponse, isArtifactIntegrationUpdate } from '../../artifactIntegrations/common/artifactIntegrationProtocol.js';
+ import { ArtifactIntegrationsSettingId, type ArtifactIntegrationDescriptor } from '../../artifactIntegrations/common/artifactIntegration.js';
+@@ -55,7 +57,7 @@
+ import { ConfigurationTarget, ConfigurationTargetToString, IConfigurationService } from '../../configuration/common/configuration.js';
+ import { AgentPolicyError, type AgentProvider, type IAgentSandboxRequirementsReport, type IAgentSandboxRequirementsVerification, type AgentExtensionMode, type AgentExtensionSource, type AgentExtensionStatus, IAgentCreateChatRequestOptions, IAgentCreateChatWorkspace, IAgentCreateSessionConfig, type IAgentExtensionInventory, IAgentResolveSessionConfigParams, IAgentSessionConfigCompletionsParams, IAgentSessionMetadata, AuthenticateParams, AuthenticateResult, IMcpNotification } from '../common/agent.js';
+ import { isPolicyResolutionErrorData } from '../common/meta/errorMeta.js';
+-import { AGENT_HOST_DEBUG_LOGS_CHUNK_BYTES, AGENT_HOST_DEBUG_LOGS_MAX_ENTRIES, IAgentConnection, IAgentHostManagedSettingsDiagnostics, IAgentHostNetworkDiagnosticsInfo, IAgentHostNetworkFetchResult, type AgentHostDebugLogsArtifactKind, type IAgentHostDebugLogsArtifact, type IAgentHostDebugLogsChunk, type IMissionControlCredentialSealingRequest, type IAgentImportSessionOptions } from '../common/agentService.js';
++import { AGENT_HOST_DEBUG_LOGS_CHUNK_BYTES, AGENT_HOST_DEBUG_LOGS_MAX_ENTRIES, AgentHostByokModelsEnabledSettingId, IAgentConnection, IAgentHostManagedSettingsDiagnostics, IAgentHostNetworkDiagnosticsInfo, IAgentHostNetworkFetchResult, type AgentHostDebugLogsArtifactKind, type IAgentHostDebugLogsArtifact, type IAgentHostDebugLogsChunk, type IMissionControlCredentialSealingRequest, type IAgentImportSessionOptions } from '../common/agentService.js';
+ import { readAgentHostAuthenticationEncryption, type IAgentHostAuthenticationEncryption } from '../common/meta/agentHostAuthenticationEncryption.js';
+ import { sealAgentHostCredential } from './agentHostCredentialSealing.js';
+ import { supportsAgentHostDebugLogsCancellation } from '../common/meta/agentHostDebugLogsMeta.js';
+@@ -591,6 +593,32 @@
+ 	private _forwardingGeneration = 0;
+ 	private readonly _onDispose: (() => void) | undefined;
+ 	private _didDispose = false;
++	private _byokChannel: AgentHostClientByokLmChannel | undefined;
++
++	serveRemoteByok(channel: AgentHostClientByokLmChannel): void {
++		this._byokChannel = channel;
++		let models: IByokLmModelInfo[] = [];
++		const publish = () => {
++			if (this.connectionState === AgentHostClientState.Connected) {
++				const enabled = this._configurationService.getValue<boolean>(AgentHostByokModelsEnabledSettingId);
++				void this.sendHostExtensionRequest('extensions/byok/models', enabled ? models : []).catch(error => this._logService.warn('Failed to synchronize remote BYOK models', error));
++			}
++		};
++		this._register(channel.listen<IByokLmModelInfo[]>(undefined, 'models')(snapshot => {
++			models = snapshot;
++			publish();
++		}));
++		this._register(this.onDidChangeConnectionState(state => {
++			if (state === AgentHostClientState.Connected) {
++				publish();
++			}
++		}));
++		this._register(this._configurationService.onDidChangeConfiguration(event => {
++			if (event.affectsConfiguration(AgentHostByokModelsEnabledSettingId)) {
++				publish();
++			}
++		}));
++	}
+ 
+ 	/**
+ 	 * URIs we have already granted implicit read access for on this connection.
+@@ -3918,6 +3946,13 @@
+ 		void (async () => {
+ 			try {
+ 				switch (method) {
++					case 'extensions/byok/chat': {
++						if (!this._byokChannel || !this._configurationService.getValue<boolean>(AgentHostByokModelsEnabledSettingId)) {
++							throw new Error('Remote BYOK is not enabled on this client');
++						}
++						sendResult(await this._byokChannel.call(undefined, 'chat', params));
++						return;
++					}
+ 					case LoadClientCertificatesExtensionMethod: {
+ 						const certificates = this._clientCertificates?.isEnabled() ? await this._clientCertificates.loadCertificates() : [];
+ 						sendResult({ certificates: [...certificates] } satisfies IAgentHostExtensionServerCommandMap[typeof LoadClientCertificatesExtensionMethod]['result']);
+--- a/lib/vscode/src/vs/platform/agentHost/common/agentHostByokLm.ts
++++ b/lib/vscode/src/vs/platform/agentHost/common/agentHostByokLm.ts
+@@ -189,9 +189,17 @@
+ export type IByokLmStreamDelta = IByokLmStreamDeltaBody & { readonly requestId: string };
+ 
+ /**
+- * Metadata for a renderer BYOK model, enumerated over the bridge so the node
+- * agent host can advertise it to the SDK runtime without any host-side config.
+- */
++ * Ephemeral provider configuration used by the SDK for server-side inference.
++ */
++export interface IByokLmDirectProviderConfig {
++	readonly name: string;
++	readonly type: 'openai' | 'anthropic';
++	readonly wireApi?: 'completions' | 'responses';
++	readonly baseUrl: string;
++	readonly apiKey?: string;
++	readonly modelId: string;
++}
++
+ export interface IByokLmModelInfo {
+ 	/** Provider/vendor name (the LM API vendor that registered the model). */
+ 	readonly vendor: string;
+@@ -218,6 +226,7 @@
+ 	readonly supportedReasoningEfforts?: readonly string[];
+ 	/** Default reasoning effort advertised by the renderer model, when known. */
+ 	readonly defaultReasoningEffort?: string;
++	readonly directProvider?: IByokLmDirectProviderConfig;
+ }
+ 
+ /**
+@@ -234,7 +243,9 @@
+ 
+ /** Returns the provider-qualified model id advertised by the agent host. */
+ export function getByokLmAgentModelId(model: IByokLmModelInfo): string {
+-	return `${model.vendor}/${getByokLmSelectionModelId(model)}`;
++	return model.directProvider
++		? `${model.directProvider.name}/${model.directProvider.modelId}`
++		: `${model.vendor}/${getByokLmSelectionModelId(model)}`;
+ }
+ 
+ /**
+--- a/lib/vscode/src/vs/platform/agentHost/common/ahpJsonlLogger.ts
++++ b/lib/vscode/src/vs/platform/agentHost/common/ahpJsonlLogger.ts
+@@ -459,6 +459,9 @@
+ 		if ((value.kind === 'review' || value.kind === 'configuration') && typeof value.hostGeneration === 'string' && typeof value.ownershipToken === 'string') {
+ 			return { kind: value.kind, hostGeneration: value.hostGeneration, content: '<redacted customization preparation>' };
+ 		}
++		if (value.method === 'extensions/byok/models') {
++			return { ...value, params: '<redacted BYOK configuration>' };
++		}
+ 		if (typeof value.authorization === 'string') {
+ 			return { ...value, authorization: '<redacted>' };
+ 		}
+--- a/lib/vscode/src/vs/platform/agentHost/node/agentHostMain.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/agentHostMain.ts
+@@ -381,6 +381,7 @@
+ 					completionTriggerCharacters,
+ 					terminalCommandPrefix: BANG_COMMAND_PREFIX,
+ 					otlpLogEmitter,
++					byokLmBridgeRegistry,
+ 				},
+ 				clientFileSystemProvider,
+ 			));
+@@ -614,6 +615,7 @@
+ 		instantiationService,
+ 		logService,
+ 		otlpLogEmitter,
++		byokLmBridgeRegistry,
+ 		protocolIngressDisposables,
+ 		hostLaunchKind,
+ 		count => connectionCountEmitter.fire(count),
+@@ -716,6 +718,7 @@
+ 	instantiationService: IInstantiationService,
+ 	logService: ILogService,
+ 	otlpLogEmitter: OtlpLogEmitter,
++	byokLmBridgeRegistry: ByokLmBridgeRegistry,
+ 	disposables: DisposableStore,
+ 	hostLaunchKind: AgentHostLaunchKind,
+ 	onConnectionCountChanged: (count: number) => void,
+@@ -769,6 +772,7 @@
+ 			terminalCommandPrefix: BANG_COMMAND_PREFIX,
+ 			otlpLogEmitter,
+ 			requestRestart,
++			byokLmBridgeRegistry,
+ 			...(githubEnvironment ? { githubEnvironment } : {}),
+ 		},
+ 		clientFileSystemProvider,
+--- a/lib/vscode/src/vs/platform/agentHost/node/byokLmBridgeRegistry.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/byokLmBridgeRegistry.ts
+@@ -41,8 +41,8 @@
+ 	register(clientId: string, connection: IByokLmBridgeConnection): IDisposable;
+ 
+ 	/**
+-	 * The serving window's BYOK models, read synchronously from the cache (no
+-	 * enumeration). Use this for fast reads driven by {@link onDidChangeModels}.
++	 * Cached direct models plus the serving window's bridge-only models.
++	 * Direct models remain in process memory after the window disconnects.
+ 	 */
+ 	getModels(): readonly IByokLmModelInfo[];
+ 
+@@ -91,6 +91,7 @@
+ 
+ 	private readonly _entries = new Map<string, IConnectionEntry>();
+ 	private readonly _changeListeners = new Set<() => void>();
++	private _directModels: readonly IByokLmModelInfo[] = [];
+ 
+ 	onDidChangeModels(listener: () => void): IDisposable {
+ 		this._changeListeners.add(listener);
+@@ -123,6 +124,7 @@
+ 			}
+ 			if (entry.models === undefined || !modelsEqual(entry.models, models)) {
+ 				entry.models = models;
++				this._directModels = models.filter(model => model.directProvider !== undefined);
+ 				this._notifyChanged();
+ 			}
+ 		}));
+@@ -140,7 +142,8 @@
+ 	}
+ 
+ 	getModels(): readonly IByokLmModelInfo[] {
+-		return this._servingEntry()?.models ?? [];
++		const bridged = this._servingEntry()?.models ?? [];
++		return [...this._directModels, ...bridged.filter(model => !model.directProvider)];
+ 	}
+ 
+ 	getServingConnection(): IByokLmBridgeConnection | undefined {
+@@ -208,6 +211,7 @@
+ 			&& m.maxPromptTokens === n.maxPromptTokens
+ 			&& m.maxOutputTokens === n.maxOutputTokens
+ 			&& m.supportsVision === n.supportsVision
++			&& JSON.stringify(m.directProvider) === JSON.stringify(n.directProvider)
+ 			&& m.defaultReasoningEffort === n.defaultReasoningEffort
+ 			&& arraysEqual(m.supportedReasoningEfforts, n.supportedReasoningEfforts);
+ 	});
+--- a/lib/vscode/src/vs/platform/agentHost/node/copilot/copilotSessionLauncher.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/copilot/copilotSessionLauncher.ts
+@@ -26,7 +26,7 @@
+ import { AgentSession, type IAgentModelInfo } from '../../common/agent.js';
+ import { AGENT_HOST_FILE_SCHEME } from '../../common/agentPluginManager.js';
+ import type { IAgentProviderSendStageRecorder } from '../../common/agentHostTelemetry.js';
+-import { getByokLmSelectionModelId, isByokLmAgentModelId, resolveByokLmEnablement, type IByokLmModelInfo } from '../../common/agentHostByokLm.js';
++import { getByokLmAgentModelId, getByokLmSelectionModelId, isByokLmAgentModelId, resolveByokLmEnablement, type IByokLmModelInfo } from '../../common/agentHostByokLm.js';
+ import { LOCAL_MODEL_SENTINEL_PROVIDER_NAME } from '../../common/localModel.js';
+ import { AgentHostAutoApprovePolicyRestrictedConfigKey, AgentHostByokModelsEnabledConfigKey, AgentHostCanvasesEnabledConfigKey, AgentHostHooksEnabledConfigKey, AgentHostMcpConnectorsEnabledConfigKey, AgentHostMcpSkillsEnabledConfigKey, AgentHostTelemetryLevelConfigKey, AgentHostWorkspaceTrustConfigKey, agentHostConfigValueToTelemetryLevel, platformRootSchema, type AgentHostMcpServers, type IAgentHostWorkspaceTrust } from '../../common/agentHostSchema.js';
+ import { isAgentHostWorkspaceTrusted } from '../../common/agentHostWorkspaceTrust.js';
+@@ -997,33 +997,46 @@
+ 	// selection ids ("Duplicate BYOK model selection id ...").
+ 	const seenSelectionIds = new Set<string>();
+ 	byokModels = byokModels.filter(m => {
+-		const selectionId = `${m.vendor}/${getByokLmSelectionModelId(m)}`;
++		const selectionId = getByokLmAgentModelId(m);
+ 		if (seenSelectionIds.has(selectionId)) {
+ 			return false;
+ 		}
+ 		seenSelectionIds.add(selectionId);
+ 		return true;
+ 	});
+-	// `startProxy` binds a local loopback listener — unlikely to fail, but it
+-	// must never break session materialization (which fires the cross-window
+-	// `sessionAdded` broadcast). Degrade to no BYOK config on failure.
+-	let handle: IByokLmProxyHandle;
+-	try {
+-		handle = await startProxy();
+-	} catch (err) {
+-		logService.warn(`[Copilot:${sessionId}] Failed to start BYOK loopback proxy`, err);
++	const providers: NamedProviderConfig[] = [];
++	const directNames = new Set<string>();
++	for (const { directProvider } of byokModels) {
++		if (directProvider && !directNames.has(directProvider.name)) {
++			directNames.add(directProvider.name);
++			providers.push({
++				name: directProvider.name,
++				type: directProvider.type,
++				baseUrl: directProvider.baseUrl,
++				...(directProvider.wireApi ? { wireApi: directProvider.wireApi } : {}),
++				...(directProvider.apiKey ? { apiKey: directProvider.apiKey } : {}),
++			});
++		}
++	}
++	const bridged = byokModels.filter(model => !model.directProvider);
++	// 代理启动失败时保留可直连的模型, 让会话继续初始化.
++	if (bridged.length > 0) {
++		try {
++			const handle = await startProxy();
++			for (const vendor of new Set(bridged.map(model => model.vendor))) {
++				providers.push({ name: vendor, type: 'openai', wireApi: 'responses', baseUrl: handle.providerBaseUrl(vendor), bearerToken: `${handle.nonce}.${sessionId}` });
++			}
++		} catch (err) {
++			logService.warn(`[Copilot:${sessionId}] Failed to start BYOK loopback proxy`, err);
++			byokModels = byokModels.filter(model => model.directProvider !== undefined);
++		}
++	}
++	if (byokModels.length === 0) {
+ 		return {};
+ 	}
+-	const providers: NamedProviderConfig[] = [...new Set(byokModels.map(m => m.vendor))].map(vendor => ({
+-		name: vendor,
+-		type: 'openai',
+-		wireApi: 'responses',
+-		baseUrl: handle.providerBaseUrl(vendor),
+-		bearerToken: `${handle.nonce}.${sessionId}`,
+-	}));
+ 	const models: ProviderModelConfig[] = byokModels.map(m => ({
+-		id: getByokLmSelectionModelId(m),
+-		provider: m.vendor,
++		id: m.directProvider?.modelId ?? getByokLmSelectionModelId(m),
++		provider: m.directProvider?.name ?? m.vendor,
+ 		// Tool/prompt policy uses the canonical model, not the provider group's routing id.
+ 		modelId: m.id,
+ 		...(m.name !== undefined ? { name: m.name } : {}),
+@@ -1746,9 +1759,7 @@
+ 		// These are independent, so resolve them concurrently rather than paying each in turn.
+ 		const [externalByok, shellTools, pluginCustomAgents, computerUseTools, pluginDirectories] = await Promise.all([byokPromise, shellToolsPromise, customAgentsPromise, computerUseToolsPromise, pluginDirectoriesPromise]);
+ 		if (externalByok.models?.length) {
+-			// The provider base URL carries the proxy's host:port, which correlates a
+-			// session with its `ByokLmProxyService` bind when reading logs.
+-			this._logService.info(`[Copilot:${plan.sessionId}] Wired ${externalByok.models.length} BYOK model(s) across ${externalByok.providers?.length ?? 0} provider(s) via loopback proxy ${externalByok.providers?.[0]?.baseUrl}`);
++			this._logService.info(`[Copilot:${plan.sessionId}] Wired ${externalByok.models.length} BYOK model(s) across ${externalByok.providers?.length ?? 0} provider(s)`);
+ 		}
+ 		// On-device direct-selection rows are added outside the BYOK gate.
+ 		const localModelConfig = plan.localModelProvider?.contributeSessionConfig();
+--- a/lib/vscode/src/vs/platform/agentHost/node/protocolServerHandler.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/protocolServerHandler.ts
+@@ -35,6 +35,9 @@
+ import { deepClone, equals, mixin } from '../../../base/common/objects.js';
+ import { decodeBase64, encodeBase64, type VSBuffer } from '../../../base/common/buffer.js';
+ import { Emitter, Event } from '../../../base/common/event.js';
++import { IByokLmModelInfo } from '../common/agentHostByokLm.js';
++import { createAgentHostClientByokLmConnection } from '../common/agentHostClientByokLmChannel.js';
++import { IByokLmBridgeRegistry } from './byokLmBridgeRegistry.js';
+ import { isJsonRpcResponse } from '../../../base/common/jsonRpcProtocol.js';
+ import type { ILoadEstimator } from '../../../base/parts/ipc/common/ipc.net.js';
+ import { ProtocolLivenessMonitor } from '../common/protocolLivenessMonitor.js';
+@@ -672,6 +675,7 @@
+  * Configuration for protocol-level concerns outside of IAgentService.
+  */
+ export interface IProtocolServerConfig {
++	readonly byokLmBridgeRegistry?: IByokLmBridgeRegistry;
+ 	readonly loadEstimator?: ILoadEstimator;
+ 	readonly scopedRelayCredentials?: boolean;
+ 	/** Trusted listener-owned delegation, available only to an authorized relay caller. */
+@@ -792,6 +796,7 @@
+ 	private _lastEvictedServerSeq = 0;
+ 	private readonly _chatSubscribeResults = new WeakMap<SubscribeResult, Extract<ChannelSubscription, { kind: ChannelKind.State }>>();
+ 	private readonly _extensionEnvelopes = new WeakSet<ActionEnvelope>();
++	private readonly _byokModels = new WeakMap<IConnectedClient, Emitter<IByokLmModelInfo[]>>();
+ 	private readonly _relayRootConfigEnvelopes = new WeakMap<ActionEnvelope, ActionEnvelope>();
+ 	private readonly _telemetryReporter: AgentHostTelemetryReporter;
+ 	private readonly _managedSettingsOwnerId = generateUuid();
+@@ -3186,6 +3191,37 @@
+ 		}
+ 
+ 		// VS Code extension methods (not in the typed protocol maps yet)
++		if (method === 'extensions/byok/models' && this._config.allowExtensionMethods !== false && this._config.byokLmBridgeRegistry && client.transport.relayClientId === undefined) {
++			if (!Array.isArray(params) || params.length > 256 || !params.every(model => {
++				if (!model || typeof model.vendor !== 'string' || typeof model.id !== 'string') {
++					return false;
++				}
++				const direct = model.directProvider;
++				return direct === undefined || (direct !== null && typeof direct === 'object'
++					&& typeof direct.name === 'string' && direct.name.length > 0
++					&& typeof direct.modelId === 'string' && direct.modelId.length > 0
++					&& (direct.type === 'openai' || direct.type === 'anthropic')
++					&& (direct.wireApi === undefined || direct.wireApi === 'responses' || direct.wireApi === 'completions')
++					&& typeof direct.baseUrl === 'string' && /^https?:\/\//.test(direct.baseUrl)
++					&& (direct.apiKey === undefined || typeof direct.apiKey === 'string'));
++			})) {
++				client.transport.send(jsonRpcError(id, JsonRpcErrorCodes.InvalidParams, 'Invalid BYOK model list'));
++				return;
++			}
++			let models = this._byokModels.get(client);
++			if (!models) {
++				models = client.initializationDisposables.add(new Emitter<IByokLmModelInfo[]>());
++				this._byokModels.set(client, models);
++				client.initializationDisposables.add(toDisposable(() => this._byokModels.delete(client)));
++				client.initializationDisposables.add(this._config.byokLmBridgeRegistry.register(`remote:${client.clientId}`, createAgentHostClientByokLmConnection({
++					listen: () => models!.event as Event<never>,
++					call: (_command, request) => this._sendReverseRequestToConnection(client, 'extensions/byok/chat', request),
++				})));
++			}
++			models.fire(params);
++			client.transport.send(jsonRpcSuccess(id, null));
++			return;
++		}
+ 		const artifactResult = method === ArtifactIntegrationExtensionMethod && client.artifactIntegrations
+ 			? isArtifactIntegrationRequest(params) ? client.artifactIntegrations.request(params) : Promise.reject(new ProtocolError(JsonRpcErrorCodes.InvalidParams, 'Invalid artifact integration request'))
+ 			: undefined;
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/byokLmBridgeRegistry.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/byokLmBridgeRegistry.test.ts
+@@ -61,6 +61,17 @@
+ 		regNonServing.dispose();
+ 	});
+ 
++	test('retains direct models after the browser disconnects', () => {
++		const registry = new ByokLmBridgeRegistry();
++		const serving = pushable();
++		const registration = registry.register('editor', serving.connection);
++		const direct: IByokLmModelInfo = { vendor: 'customoai', id: 'test', directProvider: { name: 'test-provider', type: 'openai', baseUrl: 'https://example.invalid/v1', modelId: 'test' } };
++		serving.push([direct, { vendor: 'bridge', id: 'other' }]);
++		registration.dispose();
++		assert.deepStrictEqual(registry.getModels(), [direct]);
++		assert.strictEqual(registry.getServingConnection(), undefined);
++	});
++
+ 	test('a window that pushes an empty list is still a valid serving target', () => {
+ 		const registry = new ByokLmBridgeRegistry();
+ 		const only = pushable();
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/copilotSessionLauncher.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/copilotSessionLauncher.test.ts
+@@ -1734,6 +1734,29 @@
+ 
+ 		assert.deepStrictEqual(config, {});
+ 		assert.strictEqual(proxy.starts, 0);
++	});
++
++	test('registers direct models with the SDK after the renderer disconnects', async () => {
++		const registry = new ByokLmBridgeRegistry();
++		const registration = registry.register('client-1', connectionOf([
++			{
++				vendor: 'customoai', id: 'custom-model', supportsVision: true,
++				directProvider: { name: 'direct', type: 'openai', wireApi: 'completions', baseUrl: 'https://example.invalid/v1', apiKey: 'test-key', modelId: 'custom-model' },
++			},
++			{ vendor: 'bridge', id: 'bridge-only' },
++		]));
++		registration.dispose();
++		const proxy = countingProxy();
++
++		const config = await synthesizeByokSessionConfig(sessionId, registry, proxy.startProxy, log);
++
++		assert.deepStrictEqual({ config, proxyStarts: proxy.starts }, {
++			config: {
++				providers: [{ name: 'direct', type: 'openai', wireApi: 'completions', baseUrl: 'https://example.invalid/v1', apiKey: 'test-key' }],
++				models: [{ id: 'custom-model', provider: 'direct', modelId: 'custom-model', capabilities: { supports: { vision: true } } }],
++			},
++			proxyStarts: 0,
++		});
+ 	});
+ 
+ 	test('synthesizes deduped providers and per-model config from the active bridge', async () => {
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostByokLmHandler.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostByokLmHandler.ts
+@@ -6,7 +6,7 @@
+ import { CancellationToken } from '../../../../../../base/common/cancellation.js';
+ import { Emitter, Event } from '../../../../../../base/common/event.js';
+ import { Disposable } from '../../../../../../base/common/lifecycle.js';
+-import { decodeBase64, VSBuffer } from '../../../../../../base/common/buffer.js';
++import { decodeBase64, encodeBase64, VSBuffer } from '../../../../../../base/common/buffer.js';
+ import {
+ 	ByokLmImageMimeType,
+ 	getByokLmAgentModelId,
+@@ -16,6 +16,7 @@
+ 	IByokLmContentPart,
+ 	IByokLmInputItem,
+ 	IByokLmModelInfo,
++	IByokLmDirectProviderConfig,
+ 	IByokLmOutputItem,
+ 	IByokLmReasoningItem,
+ 	IByokLmStreamDelta,
+@@ -41,6 +42,62 @@
+ const REASONING_METADATA_PREFIX = 'vscode-reasoning-metadata:';
+ const VSCODE_REASONING_SUMMARY_PART_DONE = 'vscode_reasoning_summary_part_done';
+ const CLIENT_BYOK_CONTEXT_KEYS = new Set([ChatEntitlementContextKeys.clientByokEnabled.key]);
++
++function asRecord(value: unknown): Record<string, unknown> | undefined {
++	return typeof value === 'object' && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
++}
++
++function toDirectProvider(vendor: string, identifier: string, modelId: string, configuration: Record<string, unknown>): IByokLmDirectProviderConfig | undefined {
++	const name = `vscode-byok-${vendor}-${encodeBase64(VSBuffer.fromString(identifier), false, true)}`;
++	const apiKey = typeof configuration.apiKey === 'string' ? configuration.apiKey : undefined;
++	if (name.length > 16 * 1024 || configuration.zeroDataRetentionEnabled === true
++		|| Object.keys(asRecord(configuration.requestHeaders) ?? {}).length || Object.keys(asRecord(configuration.modelOptions) ?? {}).length) {
++		return undefined;
++	}
++	const defaults: Record<string, { baseUrl: string; type: 'openai' | 'anthropic'; wireApi?: 'responses' | 'completions' }> = {
++		openai: { baseUrl: 'https://api.openai.com/v1', type: 'openai', wireApi: 'responses' },
++		openrouter: { baseUrl: 'https://openrouter.ai/api/v1', type: 'openai', wireApi: 'completions' },
++		xai: { baseUrl: 'https://api.x.ai/v1', type: 'openai', wireApi: 'completions' },
++		anthropic: { baseUrl: 'https://api.anthropic.com', type: 'anthropic' },
++	};
++	if (defaults[vendor]) {
++		return vendor === 'openrouter' && modelId.startsWith('anthropic/') ? undefined : { name, ...defaults[vendor], apiKey, modelId };
++	}
++	if (vendor === 'ollama') {
++		return typeof configuration.url === 'string'
++			? { name, type: 'openai', wireApi: 'completions', baseUrl: `${configuration.url.replace(/\/$/, '')}/v1`, apiKey, modelId }
++			: undefined;
++	}
++	if (vendor !== 'customendpoint' && vendor !== 'customoai') {
++		return undefined;
++	}
++	const model = Array.isArray(configuration.models) ? configuration.models.map(asRecord).find(entry => entry?.id === modelId) : undefined;
++	if (model && (Object.keys(asRecord(model.modelOptions) ?? {}).length || Object.keys(asRecord(model.requestHeaders) ?? {}).length
++		|| model.zeroDataRetentionEnabled === true || model.adaptiveThinking === true || model.thinking === true
++		|| (Array.isArray(model.editTools) && model.editTools.length) || typeof model.minThinkingBudget === 'number'
++		|| typeof model.maxThinkingBudget === 'number' || model.streaming === false || typeof model.reasoningEffortFormat === 'string')) {
++		return undefined;
++	}
++	const url = typeof model?.url === 'string' ? model.url : typeof configuration.url === 'string' ? configuration.url : undefined;
++	if (!url || url.includes('?') || url.includes('#')) {
++		return undefined;
++	}
++	const apiType = model?.apiType ?? configuration.apiType ?? (url.includes('/messages') ? 'messages' : url.includes('/responses') ? 'responses' : 'chat-completions');
++	if (apiType !== 'messages' && apiType !== 'responses' && apiType !== 'chat-completions') {
++		return undefined;
++	}
++	const suffix = apiType === 'chat-completions' ? '/chat/completions' : `/${apiType}`;
++	let baseUrl = url.replace(/\/$/, '');
++	if (['/messages', '/responses', '/chat/completions'].some(endpoint => baseUrl.endsWith(endpoint) && endpoint !== suffix)) {
++		return undefined;
++	}
++	if (baseUrl.endsWith(suffix)) {
++		baseUrl = baseUrl.slice(0, -suffix.length);
++	} else if (!/\/v\d+$/.test(baseUrl)) {
++		baseUrl += '/v1';
++	}
++	return { name, type: apiType === 'messages' ? 'anthropic' : 'openai', ...(apiType === 'messages' ? {} : { wireApi: apiType === 'responses' ? 'responses' : 'completions' }), baseUrl, apiKey, modelId };
++}
+ 
+ /**
+  * Renderer-side {@link IAgentHostByokLmHandler}. Services BYOK chat requests
+@@ -193,6 +250,8 @@
+ 			// Only genuine renderer BYOK models — exclude agent-host copies, which
+ 			// carry a `targetChatSessionType` and would otherwise re-enter the bridge.
+ 			if (metadata?.isBYOK && !metadata.targetChatSessionType && !servedModels.has(identifier)) {
++				const resolvedProvider = await this._languageModelsService.getResolvedProviderConfiguration?.(identifier);
++				const directProvider = resolvedProvider ? toDirectProvider(metadata.vendor, identifier, metadata.id, resolvedProvider.configuration) : undefined;
+ 				const reasoningEffortSchema = metadata.configurationSchema?.properties?.reasoningEffort;
+ 				const supportedReasoningEfforts = reasoningEffortSchema?.enum?.filter((value): value is string => typeof value === 'string');
+ 				const defaultReasoningEffort = typeof reasoningEffortSchema?.default === 'string' ? reasoningEffortSchema.default : undefined;
+@@ -205,6 +264,7 @@
+ 					maxPromptTokens: metadata.maxInputTokens,
+ 					maxOutputTokens: metadata.maxOutputTokens,
+ 					supportsVision: !!metadata.capabilities?.vision,
++					...(directProvider ? { directProvider } : {}),
+ 					...(supportedReasoningEfforts?.length ? { supportedReasoningEfforts } : {}),
+ 					...(defaultReasoningEffort !== undefined ? { defaultReasoningEffort } : {}),
+ 				};
+--- a/lib/vscode/src/vs/workbench/contrib/chat/common/chatSessionsService.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/common/chatSessionsService.ts
+@@ -479,14 +479,14 @@
+ 
+ /**
+  * Returns why models cannot be added for the given chat session type (harness), or `undefined` when they can.
+- * Added models are extension-provided BYOK models, which a remotely running Copilot agent host reaches only when it
+- * calls their endpoints directly. `canServe` says whether the agent host with a connection authority would do so.
++ * The remote editor's Copilot harness can reach extension-provided models through the editor bridge.
++ * `canServe` says whether another connected host can call their endpoints directly.
+  */
+ export function getAddModelsUnavailableReason(sessionType: string | undefined, remoteAuthority: string | undefined, canServe: (authority: string) => boolean): string | undefined {
+ 	// A cloud sandbox task connects through a relay, which is never given keys.
+ 	if (sessionType !== CLOUD_SANDBOX_TASK_SCHEME) {
+ 		const authority = getRemoteCopilotAgentHostAuthority(sessionType, remoteAuthority);
+-		if (authority === undefined || canServe(authority)) {
++		if (authority === undefined || authority === AMBIENT_AGENT_HOST_AUTHORITY || canServe(authority)) {
+ 			return undefined;
+ 		}
+ 	}
+--- a/lib/vscode/src/vs/workbench/contrib/chat/common/languageModels.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/common/languageModels.ts
+@@ -633,6 +633,11 @@
+ }
+ 
+ /** Read/write access to model-specific configuration, globally or within one conversation. */
++export interface ILanguageModelResolvedProviderConfiguration {
++	readonly name: string;
++	readonly configuration: IStringDictionary<unknown>;
++}
++
+ export interface IModelConfigurationAccess {
+ 	getModelConfiguration(modelId: string): IStringDictionary<unknown> | undefined;
+ 	/** Effective schema for this scope, including provider or managed startup defaults. */
+@@ -673,6 +678,7 @@
+ 	lookupLanguageModelByQualifiedName(qualifiedName: string): ILanguageModelChatMetadataAndIdentifier | undefined;
+ 
+ 	getLanguageModelGroups(vendor: string): ILanguageModelsGroup[];
++	getResolvedProviderConfiguration?(modelId: string): Promise<ILanguageModelResolvedProviderConfiguration | undefined>;
+ 
+ 	/**
+ 	 * Returns true if the given vendor's provider has completed at least one
+@@ -1674,6 +1680,15 @@
+ 		return this._modelsGroups.get(vendor) ?? [];
+ 	}
+ 
++	async getResolvedProviderConfiguration(modelId: string): Promise<ILanguageModelResolvedProviderConfiguration | undefined> {
++		const metadata = this._modelCache.get(modelId);
++		const group = metadata && this._modelsGroups.get(metadata.vendor)?.find(candidate => candidate.modelIdentifiers.includes(modelId))?.group;
++		if (!metadata || !group) {
++			return undefined;
++		}
++		return { name: group.name, configuration: await this._resolveConfiguration(group, this._vendors.get(metadata.vendor)?.configuration) };
++	}
++
+ 	hasResolvedVendor(vendor: string): boolean {
+ 		return this._modelsGroups.has(vendor);
+ 	}
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/common/chatSessionsService.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/common/chatSessionsService.test.ts
+@@ -11,7 +11,7 @@
+ 
+ 	ensureNoDisposablesAreLeakedInTestSuite();
+ 
+-	test('only the remotely running Copilot agent-host harness cannot add models', () => {
++	test('the editor host can use the bridge and other remote hosts need direct models', () => {
+ 		const reason = (sessionType: string | undefined, remoteAuthority?: string) => getAddModelsUnavailableReason(sessionType, remoteAuthority, () => false) !== undefined;
+ 		assert.deepStrictEqual({
+ 			noHarness: reason(undefined, 'ssh-remote+host'),
+@@ -20,14 +20,16 @@
+ 			copilotHarnessInRemoteWindow: reason('agent-host-copilotcli', 'ssh-remote+host'),
+ 			remoteAgentHostCopilotHarness: reason('remote-my-host-copilotcli'),
+ 			remoteAgentHostClaudeHarness: reason('remote-my-host-claude'),
++			cloudSandbox: reason('cloud-sandbox-task'),
+ 			claudeHarnessInRemoteWindow: reason('agent-host-claude', 'ssh-remote+host'),
+ 		}, {
+ 			noHarness: false,
+ 			localHarnessInRemoteWindow: false,
+ 			copilotHarnessLocally: false,
+-			copilotHarnessInRemoteWindow: true,
++			copilotHarnessInRemoteWindow: false,
+ 			remoteAgentHostCopilotHarness: true,
+ 			remoteAgentHostClaudeHarness: false,
++			cloudSandbox: true,
+ 			claudeHarnessInRemoteWindow: false,
+ 		});
+ 	});
+--- a/lib/vscode/src/vs/workbench/services/agentHost/browser/editorRemoteAgentHostServiceClient.ts
++++ b/lib/vscode/src/vs/workbench/services/agentHost/browser/editorRemoteAgentHostServiceClient.ts
+@@ -43,6 +43,7 @@
+ import type { InitializeResult } from '../../../../platform/agentHost/common/state/protocol/common/commands.js';
+ import { IRemoteAgentService } from '../../remote/common/remoteAgentService.js';
+ import { IWorkbenchEnvironmentService } from '../../environment/common/environmentService.js';
++import { AgentHostClientByokLmChannel } from '../../../../platform/agentHost/common/agentHostClientByokLmChannel.js';
+ import { agentsWindowAgentHostClientInfo, editorWindowAgentHostClientInfo } from '../../../../platform/agentHost/common/agentHostClientInfo.js';
+ import { agentHostAuthority, agentHostLabelFormatter, createEditorRemoteAgentHostResourceUriMapper, identityAgentHostResourceUriMapper } from '../../../../platform/agentHost/common/agentHostUri.js';
+ import { getAgentHostPathStyle } from '../../../../platform/agentHost/common/agentHostPathStyle.js';
+@@ -173,6 +174,7 @@
+ 				onDidChange: workspaceContextService.onDidChangeWorkspaceFolders,
+ 			},
+ 		}));
++		this._protocolClient.serveRemoteByok(instantiationService.createInstance(AgentHostClientByokLmChannel));
+ 		// Resources this client hands out (e.g. debug-log artifacts) are stamped with the
+ 		// address-derived authority, so register it for reads. The ambient `local` authority
+ 		// registered elsewhere covers a different URI namespace.
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostModelSourceRegistrar.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostModelSourceRegistrar.ts
+@@ -485,7 +485,9 @@
+ 	}
+ 
+ 	private _updateConnections(removedGroups: ReadonlySet<string> = new Set()): void {
+-		const live = new Set(this._connectionsService.connections.flatMap(info => info.connection ? [info.connection] : []));
++		const connections = this._connectionsService.connections;
++		const live = new Set(connections.flatMap(info => info.connection ? [info.connection] : []));
++		const codeServerAmbient = this._productService.codeServerVersion ? connections.find(info => info.isAmbient)?.connection : undefined;
+ 		for (const connection of [...this._connections.keys()]) {
+ 			if (!live.has(connection)) {
+ 				this._connections.deleteAndDispose(connection);
+@@ -494,6 +496,10 @@
+ 		const allowed = areByokModelSourcesAllowed(this._configurationService, this._chatEntitlementService);
+ 		for (const connection of live) {
+ 			const kind = connection.clientConnectionKind;
++			// The code-server bridge preserves saved model IDs and keeps direct models after the browser disconnects.
++			if (connection === codeServerAmbient && kind === AgentHostClientConnectionKind.RemoteExtensionHost) {
++				continue;
++			}
+ 			// A relay sees what passes through it, and an unknown connection may be one.
+ 			if (kind === AgentHostClientConnectionKind.WebPubSub || kind === AgentHostClientConnectionKind.MissionControl || kind === AgentHostClientConnectionKind.Unknown) {
+ 				continue;
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentHostModelSourceRegistrar.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentHostModelSourceRegistrar.test.ts
+@@ -188,7 +188,7 @@
+ 	readonly preference?: string;
+ }
+ 
+-function createAuthenticationServices(microsoft: IFakeMicrosoftAccounts, onDidChangeSessions: Emitter<{ providerId: string; label: string; event: AuthenticationSessionsChangeEvent }>) {
++function createAuthenticationServices(microsoft: IFakeMicrosoftAccounts, onDidChangeSessions: Emitter<{ providerId: string; label: string; event: AuthenticationSessionsChangeEvent }>, codeServerVersion?: string) {
+ 	const sessionOf = (label: string): AuthenticationSession => ({ id: `session-${label}`, accessToken: microsoftToken(label, Math.floor(Date.now() / 1000)), account: { id: `id-${label}`, label }, scopes: ['https://cognitiveservices.azure.com/.default'] });
+ 	return {
+ 		authenticationService: new class extends mock<IAuthenticationService>() {
+@@ -210,6 +210,7 @@
+ 			}
+ 		},
+ 		productService: new class extends mock<IProductService>() {
++			override readonly codeServerVersion = codeServerVersion;
+ 			override readonly defaultChatAgent = new class extends mock<IDefaultChatAgent>() {
+ 				override readonly chatExtensionId = 'github.copilot-chat';
+ 			};
+@@ -270,7 +271,7 @@
+ 
+ 	const store = ensureNoDisposablesAreLeakedInTestSuite();
+ 
+-	function createRegistrar(options: { readonly kind?: AgentHostClientConnectionKind; readonly formats?: readonly string[]; readonly models?: readonly { readonly id: string; readonly url: string }[]; readonly languageModels?: IFakeLanguageModels; readonly microsoft?: IFakeMicrosoftAccounts; readonly existing?: readonly ModelSource[]; readonly publishAfterConfirming?: boolean; readonly enabled?: boolean } = {}) {
++	function createRegistrar(options: { readonly kind?: AgentHostClientConnectionKind; readonly formats?: readonly string[]; readonly models?: readonly { readonly id: string; readonly url: string }[]; readonly languageModels?: IFakeLanguageModels; readonly microsoft?: IFakeMicrosoftAccounts; readonly existing?: readonly ModelSource[]; readonly publishAfterConfirming?: boolean; readonly enabled?: boolean; readonly codeServerVersion?: string } = {}) {
+ 		const disposables = store.add(new DisposableStore());
+ 		const root = disposables.add(new FakeRootSubscription({
+ 			agents: [{ provider: 'copilotcli', displayName: 'Copilot', description: '', models: [], capabilities: { modelSourceRegistration: { formats: (options.formats ?? [BYOK_ENDPOINTS_MODEL_SOURCE_FORMAT]).map(format => ({ format })) } } }],
+@@ -291,7 +292,7 @@
+ 		const configurationService = new TestConfigurationService({ [AgentHostByokDirectEndpointsSettingId]: options.enabled ?? true });
+ 		const telemetryService = new TestExperimentTriggerTelemetryService();
+ 		const statusService = disposables.add(new AgentHostModelSourceStatusService());
+-		const authentication = createAuthenticationServices(options.microsoft ?? { accounts: [] }, disposables.add(new Emitter()));
++		const authentication = createAuthenticationServices(options.microsoft ?? { accounts: [] }, disposables.add(new Emitter()), options.codeServerVersion);
+ 
+ 		const registrar = disposables.add(new AgentHostModelSourceRegistrar(
+ 			new class extends mock<IAgentHostConnectionsService>() {
+@@ -670,7 +671,19 @@
+ 			turnedOff: false,
+ 			olderHost: [false, true],
+ 		});
+-	});
++		});
++
++		test('leaves code-server ambient BYOK to the persistent bridge and preserves native registration on other hosts', async () => {
++			const kind = AgentHostClientConnectionKind.RemoteExtensionHost;
++			const codeServer = createRegistrar({ kind, codeServerVersion: '4.150.0' });
++			const upstream = createRegistrar({ kind });
++			const ssh = createRegistrar({ kind: AgentHostClientConnectionKind.SSH, codeServerVersion: '4.150.0' });
++			await timeout(0);
++			assert.deepStrictEqual(codeServer.connection.actions, []);
++			assert.strictEqual(codeServer.statusService.canServe('host'), false);
++			assert.strictEqual(upstream.connection.definitions.length, 1);
++			assert.strictEqual(ssh.connection.definitions.length, 1);
++		});
+ });
+ 
+ suite('ConnectionModelSourceRegistrar', () => {

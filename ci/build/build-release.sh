@@ -102,7 +102,7 @@ bundle_code_server() {
     cat << EOF
   {
     "version": "$(jq -r .codeServerVersion "./lib/vscode-reh-web-$VSCODE_TARGET/product.json")",
-    "commit": "$(git rev-parse HEAD)",
+    "commit": "${BUILD_SOURCEVERSION:-$(git rev-parse HEAD)}",
     "scripts": {
       "postinstall": "sh ./postinstall.sh"
     }
@@ -133,6 +133,7 @@ bundle_vscode() {
   # dependencies, so if we do keep them there is no need to do any
   # post-processing to remove dev dependencies.
   if [[ $KEEP_MODULES = 0 ]]; then
+    rsync_opts+=(--include '/out-mobile/***')
     rsync_opts+=(--exclude node_modules)
   fi
 
@@ -145,6 +146,7 @@ bundle_vscode() {
     else
       cp "./lib/vscode-reh-web-$VSCODE_TARGET/node" "$RELEASE_PATH/lib"
     fi
+    return
   fi
 
   # - Include the dependencies so unsupported platforms can use this package
