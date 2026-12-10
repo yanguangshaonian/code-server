@@ -1,0 +1,552 @@
+--- a/lib/vscode/src/vs/platform/agentHost/common/agentHostByokLm.ts
++++ b/lib/vscode/src/vs/platform/agentHost/common/agentHostByokLm.ts
+@@ -6,6 +6,7 @@
+ import { encodeBase64, VSBuffer } from '../../../base/common/buffer.js';
+ import { CancellationToken } from '../../../base/common/cancellation.js';
+ import { Event } from '../../../base/common/event.js';
++import { localize } from '../../../nls.js';
+ import { createDecorator } from '../../instantiation/common/instantiation.js';
+ 
+ export const ServerByokConfigEnvVar = 'CODE_SERVER_BYOK_CONFIG';
+@@ -269,6 +270,14 @@
+ 	return modelId.includes('/');
+ }
+ 
++export class ByokModelUnavailableError extends Error {
++	readonly code = 'byokModelUnavailable';
++
++	constructor() {
++		super(localize('agentHost.byokModelUnavailable', "The selected BYOK model is unavailable. Check its configuration and retry."));
++	}
++}
++
+ /**
+  * Returns the model id a Copilot turn's reported model id names. The Copilot runtime reports a BYOK
+  * model without its provider, which in a turn that selected a BYOK model is that selection.
+--- a/lib/vscode/src/vs/platform/agentHost/node/agentSideEffects.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/agentSideEffects.ts
+@@ -2826,7 +2826,7 @@
+ 	const message = getErrorMessage(err);
+ 	const forwarded = tryParseForwardedChatError(err instanceof Error ? err.message : message);
+ 	const code = getErrorCode(err);
+-	const errorType = code === 'policyResolutionFailed' || code === 'modelSourceUnavailable' ? code
++	const errorType = code === 'policyResolutionFailed' || code === 'modelSourceUnavailable' || code === 'byokModelUnavailable' ? code
+ 		: stage === 'modelSelection' ? 'modelSelectionFailed'
+ 			: stage === 'workingDirectory' ? 'workingDirectoryFailed' : 'sendFailed';
+ 	const errorCode = code === 'modelSourceUnavailable' ? { errorCode: AhpErrorCodes.ModelSourceUnavailable } : {};
+--- a/lib/vscode/src/vs/platform/agentHost/node/copilot/copilotAgent.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/copilot/copilotAgent.ts
+@@ -113,7 +113,7 @@
+ import { CustomizationLoadStatus, CustomizationType, ChatInputResponseKind, customizationId, buildChatUri, hasReportedUsage, AH_META_WORKSPACELESS_DB_KEY, AH_META_IS_ARCHIVED_DB_KEY, AH_META_IS_DONE_DB_KEY, AH_META_EHCLI_ADOPTED_DB_KEY, AH_META_EHCLI_LAST_TURN_DB_KEY, AH_META_IS_READ_DB_KEY, ResponsePartKind, SessionStatus, withSessionEhcliAdoptable, withSessionStatusFlag, withSessionWorkspaceless, type ChildCustomization, type ClientPluginCustomization, type Customization, type DirectoryCustomization, type ISessionFolderPickerDecision, type MessageAttachment, type PendingMessage, type PluginCustomization, type PolicyState, type ChatInputAnswer, type ToolCallResult, type Turn, type UsageInfo } from '../../common/state/sessionState.js';
+ import { CopilotChatDiscovery, ICopilotChatDiscoveryScan } from './copilotChatDiscovery.js';
+ import { EXTENSION_HOST_CLI_PER_INSTALL_BULK_FILE, EXTENSION_HOST_CLI_SHARED_BULK_FILE, restoreMissingLegacyMarkers } from './copilotLegacyMarkerFallback.js';
+-import { getByokLmAgentModelId, resolveByokLmEnablement } from '../../common/agentHostByokLm.js';
++import { ByokModelUnavailableError, getByokLmAgentModelId, resolveByokLmEnablement } from '../../common/agentHostByokLm.js';
+ import { isCustomizationEnabled } from '../../common/customizationEnablement.js';
+ import { ActiveClientToolSet } from '../activeClientState.js';
+ import { IAgentConfigurationService } from '../agentConfigurationService.js';
+@@ -10250,6 +10250,14 @@
+ 		});
+ 	}
+ 
++	private async _isRendererByokModelMissing(context: IResolvedCopilotChatContext): Promise<boolean> {
++		const model = context.sdkSessionId === context.sessionBackedId
++			? (await this._readSessionMetadata({ storage: context.resource, owner: context.ownerSession }, context.workspaceless)).model
++			: this._chatBackings.get(context.chatKey)?.model;
++		const modelId = this._resolveModelSourceAlias(model)?.id;
++		return modelId !== undefined && this._sessionLauncher.isRendererByokModelMissing(modelId);
++	}
++
+ 	private async _getChatMessages(chat: URI, sessionOrContext: URI | IAgentChatContext): Promise<readonly Turn[]> {
+ 		if (this._isShuttingDown) {
+ 			return [];
+@@ -10271,11 +10279,14 @@
+ 		}
+ 		const entry = await this._queueChat(context.lifetimeId, context.sequencerKey, 'getChatMessages', async () => {
+ 			const resolved = this._resolveChatContext(chat, sessionOrContext);
++			if (!resolved.target && resolved.sdkSessionId && await this._isRendererByokModelMissing(resolved)) {
++				return 'persistedHistory' as const;
++			}
+ 			if (!resolved.target && resolved.credentials) {
+ 				await this._applyChatCredentialBoundary(resolved, this._captureChatCredential(resolved));
+ 			}
+ 			return this._ensureResolvedChatSession(resolved).catch(err => {
+-				if (err instanceof SessionWorkingDirectoryMissingError || err instanceof CopilotMcpConfigReadError) {
++				if (err instanceof SessionWorkingDirectoryMissingError || err instanceof CopilotMcpConfigReadError || err instanceof ByokModelUnavailableError) {
+ 					if (context.sdkSessionId) {
+ 						this._logService.info(`[Copilot:${context.ownerSessionId}] Falling back to persisted history from disk on restore: ${err.message}`);
+ 						return 'persistedHistory' as const;
+@@ -10397,13 +10408,14 @@
+ 			return [];
+ 		}
+ 		const parentContext = this._resolveChatContext(spawnedFrom.chat, { sessionSettings: undefined, launchWorkingDirectories: undefined, workspaceless: false, owner, resource: parentStorage, credentials });
+-		if (!parentContext.target && parentContext.sdkSessionId && (this._byokBridgeRegistry.serverOnly || parentContext.credentials || this._readOnlyChatInputErrors.get(parentContext.chatKey)?.errorType === 'sessionAdoptionPending')) {
++		if (!parentContext.target && parentContext.sdkSessionId && (this._byokBridgeRegistry.serverOnly || parentContext.credentials
++			|| this._readOnlyChatInputErrors.get(parentContext.chatKey)?.errorType === 'sessionAdoptionPending' || await this._isRendererByokModelMissing(parentContext))) {
+ 			const history = await this._readPersistedChatHistory(parentContext, parentContext.sdkSessionId);
+ 			return history.subagentTurnsByToolCallId.get(spawnedFrom.toolCallId) ?? [];
+ 		}
+ 		const parentEntry = await this._ensureResolvedChatSession(parentContext).catch(err => {
+ 			const error = getReadOnlyHistoryError(err);
+-			if ((err instanceof SessionWorkingDirectoryMissingError || err instanceof CopilotMcpConfigReadError || error) && parentContext.sdkSessionId) {
++			if ((err instanceof SessionWorkingDirectoryMissingError || err instanceof CopilotMcpConfigReadError || err instanceof ByokModelUnavailableError || error) && parentContext.sdkSessionId) {
+ 				this._logService.info(`[Copilot:${parentContext.ownerSessionId}] Runtime unavailable on subagent restore; reading persisted history from disk: ${getErrorMessage(err)}`);
+ 				if (error) {
+ 					this._readOnlyChatInputErrors.set(parentContext.chatKey, error);
+--- a/lib/vscode/src/vs/platform/agentHost/node/copilot/copilotSessionLauncher.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/copilot/copilotSessionLauncher.ts
+@@ -26,7 +26,7 @@
+ import { AgentSession, type IAgentModelInfo } from '../../common/agent.js';
+ import { AGENT_HOST_FILE_SCHEME } from '../../common/agentPluginManager.js';
+ import type { IAgentProviderSendStageRecorder } from '../../common/agentHostTelemetry.js';
+-import { getByokLmAgentModelId, getByokLmSelectionModelId, isByokLmAgentModelId, resolveByokLmEnablement, type IByokLmModelInfo } from '../../common/agentHostByokLm.js';
++import { ByokModelUnavailableError, getByokLmAgentModelId, getByokLmSelectionModelId, isByokLmAgentModelId, resolveByokLmEnablement, type IByokLmModelInfo } from '../../common/agentHostByokLm.js';
+ import { LOCAL_MODEL_SENTINEL_PROVIDER_NAME } from '../../common/localModel.js';
+ import { AgentHostAutoApprovePolicyRestrictedConfigKey, AgentHostByokModelsEnabledConfigKey, AgentHostCanvasesEnabledConfigKey, AgentHostHooksEnabledConfigKey, AgentHostMcpConnectorsEnabledConfigKey, AgentHostMcpSkillsEnabledConfigKey, AgentHostTelemetryLevelConfigKey, AgentHostWorkspaceTrustConfigKey, agentHostConfigValueToTelemetryLevel, platformRootSchema, type AgentHostMcpServers, type IAgentHostWorkspaceTrust } from '../../common/agentHostSchema.js';
+ import { isAgentHostWorkspaceTrusted } from '../../common/agentHostWorkspaceTrust.js';
+@@ -1624,22 +1624,26 @@
+ 		}, this._logService);
+ 	}
+ 
+-	/**
+-	 * The external BYOK config a session launches with. The runtime refuses to resume a session whose model is a
+-	 * BYOK model the resume does not register, and a chat restored during startup resumes before the renderer has
+-	 * reported its BYOK models — so a resume first waits for the model its session last ran on. A model the
+-	 * renderer does not report in time is left out, and the runtime then reports it as no longer registered.
+-	 */
++	/** Checks the original model against the registry used to build the SDK resume config. */
++	isRendererByokModelMissing(modelId: string): boolean {
++		return !this._byokLmBridgeRegistry.serverOnly
++			&& isByokLmAgentModelId(modelId) && !isLocalModelSelectionId(modelId) && !isModelSourceModelId(modelId)
++			&& resolveByokLmEnablement(this._configurationService.getRootValue(platformRootSchema, AgentHostByokModelsEnabledConfigKey)).enabled
++			&& !this._byokLmBridgeRegistry.getModels().some(model => getByokLmAgentModelId(model) === modelId);
++	}
++
++	/** Waits for the exact BYOK model the SDK requires to resume the chat. */
+ 	private async _resolveLaunchByokSessionConfig(plan: CopilotSessionLaunchPlan, token: CancellationToken): Promise<ICopilotByokSessionConfig> {
+-		if (this._byokLmBridgeRegistry.serverOnly) {
+-			return this.resolveByokSessionConfig(plan.sessionId);
+-		}
+ 		const modelId = plan.kind === 'resume' ? plan.fallback.model?.id : undefined;
+-		// A registered model source's model is the agent's own, which the renderer never reports.
+-		const awaitsModel = modelId !== undefined && isByokLmAgentModelId(modelId) && !isLocalModelSelectionId(modelId) && !isModelSourceModelId(modelId)
+-			&& resolveByokLmEnablement(this._configurationService.getRootValue(platformRootSchema, AgentHostByokModelsEnabledConfigKey)).enabled;
+-		if (awaitsModel && !await this._byokLmBridgeRegistry.whenModelAvailable(modelId, BYOK_MODEL_RESUME_WAIT_MS, token) && !token.isCancellationRequested) {
+-			this._logService.warn(`[Copilot:${plan.sessionId}] The renderer did not report BYOK model '${modelId}' within ${BYOK_MODEL_RESUME_WAIT_MS}ms; resuming without it`);
++		if (modelId !== undefined && this.isRendererByokModelMissing(modelId)) {
++			const available = await this._byokLmBridgeRegistry.whenModelAvailable(modelId, BYOK_MODEL_RESUME_WAIT_MS, token);
++			if (token.isCancellationRequested) {
++				throw new CancellationError();
++			}
++			if (!available || this.isRendererByokModelMissing(modelId)) {
++				this._logService.warn(`[Copilot:${plan.sessionId}] BYOK model '${modelId}' unavailable during session resume`);
++				throw new ByokModelUnavailableError();
++			}
+ 		}
+ 		return this.resolveByokSessionConfig(plan.sessionId);
+ 	}
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/copilotAgent.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/copilotAgent.test.ts
+@@ -20345,6 +20345,72 @@
+ 		]);
+ 	});
+ 
++	test('opens persisted BYOK history and retries the same session when its original model arrives after 15 seconds', () => runWithFakedTimers({ useFakeTimers: true }, async () => {
++		const modelSnapshots = disposables.add(new Emitter<IByokLmModelInfo[]>());
++		const byokBridgeRegistry = new ByokLmBridgeRegistry();
++		disposables.add(byokBridgeRegistry.register('renderer', {
++			chat: async () => ({ output: [] }),
++			onDidChangeModels: modelSnapshots.event,
++			onDidDelta: Event.None,
++		}));
++		const sessionId = 'byok-late-restore';
++		const session = AgentSession.uri('copilotcli', sessionId);
++		const chat = defaultChatUri(session);
++		const context = exactChatContext(session, chat, session);
++		const modelId = 'customendpoint/Pool/late-model';
++		const sessionDataService = disposables.add(new TestSessionDataService());
++		const ref = disposables.add(sessionDataService.openDatabase(session));
++		await ref.object.setMetadata('copilot.model', JSON.stringify({ id: modelId }));
++		const client = new TestCopilotClient([sdkSession(sessionId, '/workspace')]);
++		const sdk = new MockCopilotSession(sessionId);
++		const resumeCalls: { sessionId: string; modelIds: string[] }[] = [];
++		client.rpc.sessions.readPersistedEvents = async () => ({
++			events: toSessionEvents([
++				{ type: 'user.message', data: { content: 'Earlier prompt' } },
++				{ type: 'assistant.message', data: { messageId: 'reply', content: 'Earlier reply', toolRequests: [] } },
++				{ type: 'session.idle', data: {} },
++			]),
++			cursor: 'end', hasMore: false, cursorStatus: 'ok',
++		});
++		client.resumeSession = async (id, options) => {
++			const modelIds = (options?.inference?.models ?? []).map(m => `${m.provider}/${m.id}`);
++			resumeCalls.push({ sessionId: id, modelIds });
++			if (!modelIds.includes(modelId)) {
++				throw new Error(`Previously registered provider model '${modelId}' is no longer registered`);
++			}
++			return sdk as unknown as CopilotSession;
++		};
++		const byokProxyService: IByokLmProxyService = {
++			_serviceBrand: undefined,
++			onDidCapTools: Event.None,
++			start: async () => ({ baseUrl: 'http://127.0.0.1:1', nonce: 'NONCE', providerBaseUrl: vendor => `http://127.0.0.1:1/v/${vendor}`, dispose: () => { } }),
++		} as IByokLmProxyService;
++		const agent = createTestAgent(disposables, { copilotClient: client, useRealResumePath: true, sessionDataService, byokBridgeRegistry, byokProxyService });
++		chatBackings(agent).set(chat.toString(), { sdkSessionId: sessionId });
++		chatScopes(agent).set(chat.toString(), session);
++		afterTest(() => disposeAgent(agent));
++		await agent.authenticate(GITHUB_COPILOT_PROTECTED_RESOURCE.resource, 'token');
++		modelSnapshots.fire([]);
++		const modelWait = spy(byokBridgeRegistry, 'whenModelAvailable');
++
++		const history = await agent.chats.getMessages(chat, context);
++		assert.deepStrictEqual(resumeCalls, []);
++		assert.deepStrictEqual(history.map(turn => turn.message.text), ['Earlier prompt']);
++		assert.strictEqual(modelWait.callCount, 0, 'Opening history should not wait for the model');
++
++		const send = () => agent.chats.sendMessage(chat, 'Continue this conversation', undefined, [], 'retry-turn', undefined, context);
++		await assert.rejects(send(), { code: 'byokModelUnavailable' });
++		assert.deepStrictEqual(resumeCalls, []);
++		assert.strictEqual(sdk.sendCalls, 0);
++		assert.deepStrictEqual(modelWait.args.map(([id, ms]) => [id, ms]), [[modelId, 10_000]]);
++
++		await timeout(5_000);
++		modelSnapshots.fire([{ vendor: 'customendpoint', id: 'late-model', name: 'Late model', modelIdentifier: modelId }]);
++		await send();
++		assert.deepStrictEqual(resumeCalls, [{ sessionId, modelIds: [modelId] }]);
++		assert.strictEqual(sdk.sendCalls, 1);
++	}));
++
+ 	test('a session resumed before the first BYOK snapshot registers BYOK models once they arrive (#337742)', async () => {
+ 		const byokBridgeRegistry = new ByokLmBridgeRegistry();
+ 		const modelSnapshots = disposables.add(new Emitter<IByokLmModelInfo[]>());
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostChatInputState.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostChatInputState.ts
+@@ -30,10 +30,13 @@
+ 	return localize('agentHost.codexWriterLock', "This conversation is in use by another Codex app. Let any running task finish, then quit the app holding it open, such as ChatGPT, or exit the Codex CLI session.");
+ }
+ 
++type InputState = AgentChatInputState | { readonly kind: 'syncingByokModel'; readonly modelName: string };
++
+ /** Keeps chat preparation failures out of the transcript and preserves the unsent draft. */
+ export class AgentHostChatInputState extends Disposable {
+ 	private static _nextId = 0;
+ 	readonly isInputBlocked: IObservable<boolean>;
++	private readonly _blockingState: IObservable<AgentChatInputState | undefined>;
+ 	private readonly _notificationId = `agentHost.chatInput.${AgentHostChatInputState._nextId++}`;
+ 	private readonly _retrying = observableValue(this, false);
+ 	private readonly _retryError = observableValue<{ readonly state: AgentChatInputState; readonly error: ErrorInfo } | undefined>(this, undefined);
+@@ -42,21 +45,25 @@
+ 
+ 	constructor(
+ 		private readonly _sessionResource: URI,
+-		private readonly _state: IObservable<AgentChatInputState | undefined>,
++		state: IObservable<InputState | undefined>,
+ 		private readonly _refresh: () => Promise<void>,
+ 		@IChatInputNotificationService private readonly _notifications: IChatInputNotificationService,
+ 	) {
+ 		super();
++		this._blockingState = derived(this, reader => {
++			const current = state.read(reader);
++			return current?.kind === 'syncingByokModel' ? undefined : current;
++		});
+ 		const retryError = derived(this, reader => {
+ 			const failure = this._retryError.read(reader);
+-			return failure?.state === this._state.read(reader) ? failure?.error : undefined;
++			return failure?.state === this._blockingState.read(reader) ? failure?.error : undefined;
+ 		});
+-		this.isInputBlocked = derived(this, reader => !!this._state.read(reader) || this._retrying.read(reader) || !!retryError.read(reader));
+-		this._register(autorun(reader => this._updateNotification(this._state.read(reader), this._retrying.read(reader), retryError.read(reader))));
++		this.isInputBlocked = derived(this, reader => !!this._blockingState.read(reader) || this._retrying.read(reader) || !!retryError.read(reader));
++		this._register(autorun(reader => this._updateNotification(state.read(reader), this._retrying.read(reader), retryError.read(reader))));
+ 	}
+ 
+ 	retry(): Promise<void> {
+-		if (this._store.isDisposed || !this._state.get()) {
++		if (this._store.isDisposed || !this._blockingState.get()) {
+ 			return Promise.resolve();
+ 		}
+ 		if (!this._pending) {
+@@ -69,7 +76,7 @@
+ 						this._retryError.set(undefined, undefined);
+ 					}
+ 				} catch (error) {
+-					const state = this._state.get();
++					const state = this._blockingState.get();
+ 					if (!this._store.isDisposed && state) {
+ 						this._retryError.set({ state, error: { errorType: 'ChatRefreshFailed', message: toErrorMessage(error) } }, undefined);
+ 					}
+@@ -82,7 +89,7 @@
+ 		return this._pending;
+ 	}
+ 
+-	private _updateNotification(state: AgentChatInputState | undefined, retrying: boolean, retryError: ErrorInfo | undefined): void {
++	private _updateNotification(state: InputState | undefined, retrying: boolean, retryError: ErrorInfo | undefined): void {
+ 		if (!state && !retrying && !retryError) {
+ 			this._notification = undefined;
+ 			this._notifications.deleteNotification(this._notificationId);
+@@ -91,12 +98,22 @@
+ 		const checking = retrying || state?.kind === 'checking';
+ 		// Keep the explanation and Retry button in place until the check finishes.
+ 		// Replacing them with a shorter progress message makes the input jump.
+-		if (checking && this._notification) {
++		if (checking && this._notification?.severity === ChatInputNotificationSeverity.Error) {
+ 			return;
+ 		}
+ 		const error = retryError ?? (state?.kind === 'blocked' ? state.error : undefined);
+ 		const locked = error?.errorType === 'CodexThreadInUse';
+-		const notification: IChatInputNotification = {
++		const notification: IChatInputNotification = !checking && state?.kind === 'syncingByokModel' ? {
++			id: this._notificationId,
++			telemetryId: 'agentHost.byokModelSync',
++			severity: ChatInputNotificationSeverity.Info,
++			message: localize('agentHost.syncingByokModel', "Waiting for BYOK model {0} to sync", state.modelName),
++			description: undefined,
++			actions: [],
++			dismissible: false,
++			autoDismissOnMessage: false,
++			sessionResources: [this._sessionResource],
++		} : {
+ 			id: this._notificationId,
+ 			telemetryId: 'agentHost.chatInput',
+ 			severity: ChatInputNotificationSeverity.Error,
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSessionHandler.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSessionHandler.ts
+@@ -153,7 +153,7 @@
+ import { IChatSessionReviewPreferencesService } from '../../../common/editing/chatSessionReviewPreferences.js';
+ import { HIDE_AUTO_EXPLAINABILITY_TREATMENT } from '../../../common/chatAutoModeExplainability.js';
+ import { isModelRouterModelId, modelRouterNameFromModelId } from '../../../../../../platform/agentHost/common/modelRouter.js';
+-import { isByokLmAgentModelId, resolveByokLmReportedModelId } from '../../../../../../platform/agentHost/common/agentHostByokLm.js';
++import { ByokModelUnavailableError, isByokLmAgentModelId, resolveByokLmReportedModelId } from '../../../../../../platform/agentHost/common/agentHostByokLm.js';
+ import { AUTO_RAW_MODEL_ID, getLanguageModelDisplayNameWithProvider, ILanguageModelChatMetadata, ILanguageModelsService } from '../../../common/languageModels.js';
+ import { getLanguageModelDisplayNameWithSubscriptionSource } from '../../../common/languageModelSourcePresentation.js';
+ import { ChatInputStateOrigin, reviveSerializableInputState, type IChatModel, type IChatModelInputState, type IChatRequestModeInstructions, type IChatRequestVariableData, type IInputModel, type ISerializableChatModelInputState } from '../../../common/model/chatModel.js';
+@@ -558,7 +558,7 @@
+ 	return part.kind === 'markdownContent' || part.kind === 'thinking' || part.kind === 'toolInvocation';
+ }
+ 
+-function lastTurnMessage(state: ISessionWithDefaultChat | undefined): Message | undefined {
++function lastTurnMessage(state: Pick<ChatState, 'activeTurn' | 'turns'> | undefined): Message | undefined {
+ 	return state?.activeTurn?.message ?? (state && state.turns.length ? state.turns[state.turns.length - 1].message : undefined);
+ }
+ 
+@@ -945,6 +945,7 @@
+ 		chatSubscription: IAgentSubscription<ChatState> | undefined,
+ 		canvases: { readonly provider: AgentHostCanvasCollection; readonly available: IObservable<boolean> } | undefined,
+ 		private readonly _promptCacheNotification: AgentHostPromptCacheNotification | undefined,
++		getSyncingByokModel: (chat: ChatState, reader: IReader) => string | undefined,
+ 		refreshChat: (() => Promise<void>) | undefined,
+ 		private readonly _fetchTurns: IAgentConnection['fetchTurns'],
+ 		private readonly _forkSession: NonNullable<IChatSession['forkSession']>,
+@@ -980,7 +981,15 @@
+ 		const providerInputState = derived(this, reader => {
+ 			const session = this._sessionState.read(reader).read(reader);
+ 			const chat = this._chatState.read(reader).read(reader);
+-			return session && chat && !((session.status | chat.status) & SessionStatus.IsArchived) ? readChatInputState(session, chat.resource) : undefined;
++			if (!session || !chat || (session.status | chat.status) & SessionStatus.IsArchived) {
++				return undefined;
++			}
++			const inputState = readChatInputState(session, chat.resource);
++			if (inputState || chat.activeTurn || !chat.turns.length || isChatReadOnly(chat.interactivity, false)) {
++				return inputState;
++			}
++			const modelName = getSyncingByokModel(chat, reader);
++			return modelName ? { kind: 'syncingByokModel' as const, modelName } : undefined;
+ 		});
+ 		this._inputState = refreshChat ? this._register(this._instantiationService.createInstance(AgentHostChatInputState, sessionResource, providerInputState, refreshChat)) : undefined;
+ 		this.isInputBlocked = this._inputState?.isInputBlocked ?? constObservable(false);
+@@ -1453,8 +1462,6 @@
+ 	readonly variableData: IChatRequestVariableData | undefined;
+ }
+ 
+-class ByokModelUnavailableError extends Error { }
+-
+ export class AgentHostSessionHandler extends Disposable implements IChatSessionContentProvider {
+ 
+ 	private static readonly DRAFT_SYNC_DEBOUNCE_MS = 500;
+@@ -2151,6 +2158,8 @@
+ 			}
+ 		}
+ 		let session: AgentHostChatSession;
++		const { connection, provider } = this._config;
++		const rootState = observableFromSubscription(this, connection.rootState);
+ 		try {
+ 			session = this._instantiationService.createInstance(
+ 				AgentHostChatSession,
+@@ -2165,6 +2174,16 @@
+ 				chatSubscription,
+ 				this._canvases,
+ 				this._config.promptCacheNotification,
++				(chat, reader) => {
++					const modelId = (chat.draft?.model ?? lastTurnMessage(chat)?.model)?.id;
++					if (!modelId || !isRemoteExtensionHostByokSelection(connection, provider, modelId)) {
++						return undefined;
++					}
++					const agent = rootState.read(reader)?.agents.find(candidate => candidate.provider === provider);
++					return agent && !agent.capabilities?.serverManagedByok && !agent.models.some(model => model.id === modelId)
++						? modelId.slice(modelId.lastIndexOf('/') + 1)
++						: undefined;
++				},
+ 				this._config.connection.refreshSubscription
+ 					? () => {
+ 						const chat = this._getChatURIOrDefault(sessionResource, resolvedSession);
+@@ -2544,13 +2563,7 @@
+ 				return { errorDetails: this._getPolicyErrorDetails(getErrorMessage(error)) };
+ 			}
+ 			if (error instanceof ByokModelUnavailableError && !this._isInvocationAbandoned(cancellationToken)) {
+-				return {
+-					errorDetails: {
+-						message: error.message,
+-						isExpectedError: true,
+-						confirmationButtons: [{ label: localize('agentHost.retryByokModel', "Retry"), data: undefined, resend: true, preserveRequestId: true }],
+-					},
+-				};
++				return { errorDetails: this._getByokModelErrorDetails(error.message, true) };
+ 			}
+ 			throw error;
+ 		} finally {
+@@ -2599,6 +2612,16 @@
+ 		};
+ 	}
+ 
++	private _getByokModelErrorDetails(message: string, allowRetry: boolean): IChatResponseErrorDetails {
++		return {
++			message,
++			isExpectedError: true,
++			...(allowRetry ? {
++				confirmationButtons: [{ label: localize('agentHost.retryByokModel', "Retry"), data: undefined, resend: true, preserveRequestId: true }],
++			} : {}),
++		};
++	}
++
+ 	/**
+ 	 * Builds the {@link IChatResponseErrorDetails} for a failed turn so the
+ 	 * chat response renders a proper error (and, for quota errors, the upgrade
+@@ -2615,6 +2638,9 @@
+ 		if (error.errorType === 'policyResolutionFailed') {
+ 			return this._getPolicyErrorDetails(error.message, allowResume);
+ 		}
++		if (error.errorType === 'byokModelUnavailable') {
++			return this._getByokModelErrorDetails(error.message, allowResume);
++		}
+ 		if (error.errorType === 'CodexThreadInUse') {
+ 			return {
+ 				message: localize('agentHost.codexThreadInUse', "{0} Then send your message again in VS Code. Your message has not been sent.", codexWriterLockMessage()),
+@@ -7557,7 +7583,7 @@
+ 				}
+ 				rootState = this._getRootState();
+ 				if (!hasSelectedModel(rootState)) {
+-					throw new ByokModelUnavailableError(localize('agentHost.byokModelUnavailable', "The selected BYOK model is unavailable. Check its configuration and retry."));
++					throw new ByokModelUnavailableError();
+ 				}
+ 			}
+ 		}
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentHostChatContribution.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentHostChatContribution.test.ts
+@@ -21605,12 +21605,12 @@
+ 			});
+ 		});
+ 
+-		for (const scenario of ['on the first send', 'after reconnect', 'with a retry after timeout']) {
++		for (const scenario of ['on the first send', 'after reconnect', 'with a retry after timeout', 'in a restored chat with a 15-second delay']) {
+ 			test(`handler waits for the selected BYOK model ${scenario} without prompting for GitHub`, () => runWithFakedTimers({ useFakeTimers: true }, async () => {
+ 				const { instantiationService, agentHostService, chatAgentService } = createTestServices(disposables);
+ 				agentHostService.clientConnectionKind = AgentHostClientConnectionKind.RemoteExtensionHost;
+ 				let authenticationRequests = 0;
+-				disposables.add(instantiationService.createInstance(AgentHostSessionHandler, {
++				const handler = disposables.add(instantiationService.createInstance(AgentHostSessionHandler, {
+ 					provider: 'copilotcli',
+ 					agentId: 'byok-sync-agent',
+ 					sessionType: 'agent-host-copilotcli',
+@@ -21637,8 +21637,33 @@
+ 				};
+ 				agentHostService.setRootState({ agents: [agent], activeSessions: 0 });
+ 				const sessionResource = URI.from({ scheme: 'agent-host-copilotcli', path: '/byok-sync' });
+-				if (scenario === 'after reconnect') {
+-					const backendSession = AgentSession.uri('copilotcli', 'byok-sync');
++				const backendSession = AgentSession.uri('copilotcli', 'byok-sync');
++				const restoresHistory = scenario === 'in a restored chat with a 15-second delay';
++				const notifications = new Map<string, IChatInputNotification>();
++				const configuration = { thinkingLevel: 'high' };
++				const selectedModelId = `agent-host-copilotcli:${modelId}`;
++				let modelConfiguration: Record<string, unknown> | undefined;
++				if (restoresHistory) {
++					const service = instantiationService.get(IChatInputNotificationService);
++					service.setNotification = notice => notifications.set(notice.id, notice);
++					service.deleteNotification = id => { notifications.delete(id); };
++					const connection: IAgentHostService = agentHostService;
++					connection.refreshSubscription = async () => { };
++					const resource = backendSession.toString();
++					const createdAt = new Date().toISOString();
++					agentHostService.sessionStates.set(resource, {
++						...createSessionState({ resource, provider: 'copilotcli', title: 'Restored BYOK chat', status: SessionStatus.Idle, createdAt, modifiedAt: createdAt }),
++						lifecycle: SessionLifecycle.Ready,
++						turns: [{ id: 'restored-turn', state: TurnState.Complete, message: { text: 'Earlier prompt', origin: { kind: MessageKind.User }, model: { id: modelId, config: configuration } }, responseParts: [], usage: undefined }],
++					});
++					const session = disposables.add(await handler.provideChatSessionContent(sessionResource, CancellationToken.None));
++					assert.ok(session.history.length > 0);
++					assert.strictEqual(session.historyLoadError, undefined);
++					assert.strictEqual(session.isInputBlocked?.get(), false);
++					assert.deepStrictEqual([...notifications.values()].map(notice => notice.message), ['Waiting for BYOK model test-model to sync']);
++					assert.strictEqual(session.transferredState?.selectedModelId, selectedModelId);
++					modelConfiguration = session.transferredState.selectedModelConfiguration;
++				} else if (scenario === 'after reconnect') {
+ 					agentHostService.seedSessionMetadata(backendSession);
+ 					disposables.add(agentHostService.getSubscription(StateComponents.Session, backendSession));
+ 				}
+@@ -21647,20 +21672,26 @@
+ 					agentId: 'byok-sync-agent',
+ 					message: 'Use the selected model',
+ 					sessionResource,
+-					userSelectedModelId: `agent-host-copilotcli:${modelId}`,
++					userSelectedModelId: selectedModelId,
++					modelConfiguration,
+ 					acceptedConfirmationData,
+ 				}), () => { }, [], CancellationToken.None).then(result => ({ result }), error => ({ error }));
++				const started = Date.now();
+ 				let turnPromise = send();
+ 				await timeout(10);
+ 				assert.deepStrictEqual({ authenticationRequests, dispatched: agentHostService.turnActions.length }, { authenticationRequests: 0, dispatched: 0 });
+ 
+-				const timesOut = scenario === 'with a retry after timeout';
++				const timesOut = restoresHistory || scenario === 'with a retry after timeout';
+ 				if (timesOut) {
+ 					const outcome = await turnPromise;
+ 					assert.ok('result' in outcome);
+ 					assert.match(outcome.result.errorDetails?.message ?? '', /selected BYOK model is unavailable/);
+ 					assert.deepStrictEqual(outcome.result.errorDetails?.confirmationButtons?.map(button => [button.label, button.resend, button.preserveRequestId]), [['Retry', true, true]]);
+ 					assert.deepStrictEqual({ authenticationRequests, dispatched: agentHostService.turnActions.length, created: agentHostService.createSessionCalls.length }, { authenticationRequests: 0, dispatched: 0, created: 0 });
++					if (restoresHistory) {
++						assert.strictEqual(Date.now() - started, 10_000);
++						await timeout(5_000);
++					}
+ 				}
+ 
+ 				agentHostService.setRootState({
+@@ -21673,18 +21704,25 @@
+ 				if (timesOut) {
+ 					turnPromise = send([undefined]);
+ 				}
++				if (restoresHistory) {
++					assert.strictEqual(notifications.size, 0);
++				}
+ 				await timeout(10);
+ 				const dispatch = agentHostService.turnActions[0];
+ 				assert.ok(dispatch, 'The turn should start when the selected model returns to the catalog');
+ 				const action = dispatch.action as ITurnStartedAction;
+ 				assert.strictEqual(action.message.model?.id, modelId);
+ 				assert.strictEqual(action.message.text, 'Use the selected model');
++				if (restoresHistory) {
++					assert.deepStrictEqual(action.message.model?.config, configuration);
++					assert.strictEqual(dispatch.channel.toString(), buildDefaultChatUri(backendSession.toString()));
++				}
+ 				agentHostService.fireAction({ channel: dispatch.channel.toString(), action, serverSeq: 1, origin: { clientId: agentHostService.clientId, clientSeq: dispatch.clientSeq } });
+ 				agentHostService.fireAction({ channel: dispatch.channel.toString(), action: { type: 'chat/turnComplete', turnId: action.turnId, endedAt: '2025-01-01T00:00:00.000Z' } as ChatAction, serverSeq: 2, origin: undefined });
+ 				const outcome = await turnPromise;
+ 				assert.ok('result' in outcome && !outcome.result.errorDetails);
+ 				assert.strictEqual(authenticationRequests, 0);
+-				assert.deepStrictEqual(agentHostService.createSessionCalls.map(call => call.model?.id), scenario === 'after reconnect' ? [] : [modelId]);
++				assert.deepStrictEqual(agentHostService.createSessionCalls.map(call => call.model?.id), restoresHistory || scenario === 'after reconnect' ? [] : [modelId]);
+ 			}));
+ 		}
+ 

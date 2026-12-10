@@ -22,6 +22,8 @@ VS Code 1.150.0 支持通过原生 Model Source 向独立远程 Agent Host 注�
 
 普通工作台和 Agents 发送消息时，若所选的 BYOK 模型还在同步，会等待宿主公布该模型，最多等待 10 秒。超时后原消息留在对话中，点击 `Retry` 会用原请求的模型和配置重试。[BYOK 发送恢复补丁](../patches/my_cloud_studio/byok-send-recovery-1.150.0.diff)
 
+打开旧会话时，若原 BYOK 模型还在同步，先显示已保存的历史，并在输入区提示等待该模型。发送时超时会保留原消息并显示 `Retry`。模型就绪后，用原会话和原模型继续。[BYOK 旧会话恢复补丁](../patches/my_cloud_studio/byok-open-recovery-1.150.0.diff)
+
 ### 离线 BYOK
 
 在 code-server 服务的环境变量中设 `CODE_SERVER_BYOK_CONFIG=/绝对路径/byok.json`。Copilot Agent Host 启动时读取该文件，只提供其中的模型。只要服务器能访问配置的推理端点，就可以在 GitHub 不可达、未登录 GitHub 的情况下打开聊天和发送消息。修改文件后重启 code-server。
