@@ -60,7 +60,7 @@ VS Code 已支持手选会话目录和记住上次选择。定制版创建草稿
 
 桌面聊天侧栏中的 Copilot 会话在首发确认工作目录后，会从该目录创建一个专属终端。首发创建可以在后台完成，同一个项目里的不同会话各有自己的终端。切回会话时，工作台先等终端重连，再选中已有的终端并沿用 shell 当前的目录。终端关闭后，再次进入会话会从会话工作目录补建。切走会话或收起侧栏会取消本次进入触发的终端恢复和补建等待。终端面板收起时也会切换选中的标签。[聊天会话专属终端补丁](../patches/my_cloud_studio/copilot-session-terminal-1.149.0.diff)
 
-点击聊天输入区的「会话信息」，可以查看最近结束一轮的缓存命中率并展开模型调用。命中率按该轮已上报的缓存读取 token 总数除以输入 token 总数计算。比如三次调用共输入 50,000 token，其中 30,000 来自缓存，命中率就是 60%。计数缺失时显示「数据不完整」。列表显示已上报的模型、输入、缓存读取量和耗时，包含上报了用量的子代理调用。网关内部未上报的调用无法从会话信息看到。[回合用量补丁](../patches/my_cloud_studio/chat-turn-model-usage-1.149.0.diff)
+点击聊天输入区的「会话信息」，可以查看上下文窗口和最近结束一轮的缓存命中率。窗口数据暂缺时保留当前会话最近一次可用的统计。点击 `Reported Model Calls` 会在独立的浮层中显示模型调用，主面板保持原位。命中率按该轮已上报的缓存读取 token 总数除以输入 token 总数计算。比如三次调用共输入 50,000 token，其中 30,000 来自缓存，命中率就是 60%。计数缺失时显示「数据不完整」。列表显示已上报的模型、输入、缓存读取量和耗时，包含上报了用量的子代理调用。网关内部未上报的调用无法从会话信息看到。[回合用量补丁](../patches/my_cloud_studio/chat-turn-model-usage-1.149.0.diff) · [会话信息弹窗补丁](../patches/my_cloud_studio/chat-session-info-1.149.0.diff)
 
 多根工作区的挂钩设置页会合并同一用户配置在各项目中的副本，每条挂钩单独列出。[用户挂钩去重补丁](../patches/my_cloud_studio/copilot-user-hook-dedup-1.149.0.diff)
 
@@ -76,9 +76,11 @@ Agents 会话列表把派生对话显示在直接来源下方。有子对话的�
 
 在普通工作台或 Agents 删除一个中间派生对话时，它的子对话接到同一会话内最近仍存在的祖先下。重开后沿用这个层级。没有可用祖先时，子对话显示在主会话下。[派生对话删除补丁](../patches/my_cloud_studio/chat-fork-reparent-1.149.0.diff)
 
-开启 `--enable-remote-storage` 后，普通 Web 工作台与桌面、手机 Agents 共用服务器上的会话分组，适用于在该服务器运行且带项目目录的 Agent Host 会话。点「新建会话」旁的文件夹按钮新建分组。分组可以留空，也可以改名、建立子组和从组内新建会话。同一层级的共享分组名称唯一，会话标题可以重复。已有会话和从顶部新建并首发的会话按项目目录查找根层同名分组，找不到就创建。两个路径下的同名项目用路径区分默认分组。给分组改名时，已有成员仍在该组，下一次顶部新建会话重新按项目名查找。
+开启 `--enable-remote-storage` 后，普通 Web 工作台与桌面、手机 Agents 共用服务器上的会话分组，适用于在该服务器运行且带项目目录的 Agent Host 会话。普通 Web 工作台侧栏的「新建会话」与「新建分组」按钮并排等宽。Agents 用文件夹图标新建分组。分组可以留空，也可以改名、建立子组和从组内新建会话。同一层级的共享分组名称唯一，会话标题可以重复。已有会话和从顶部新建并首发的会话按项目目录查找根层同名分组，找不到就创建。两个路径下的同名项目用路径区分默认分组。给分组改名时，已有成员仍在该组，下一次顶部新建会话重新按项目名查找。
 
-可以把会话拖到分组里，也可以在手机的会话菜单选「移动到分组」。会话有下级时，选择「移动整个分支」或「仅移动此会话」。仅移动此会话时，直接下级接到它原来的列表父节点。如果它原本直接在分组下，下级就提升到原分组顶层。关闭选择菜单时取消移动。移动保存的是列表位置，会话的工作目录和聊天历史继续由 Agent Host 管理。[共享会话分组补丁](../patches/my_cloud_studio/chat-session-groups-1.149.0.diff)
+电脑上可以拖动共享分组。放到另一个分组标题的中间会移入该组，放到标题的上、下边缘会插到该组的前、后。拖到顶层分组的边缘可将子组移回顶层。手动顺序随分组保存并跨端同步，之后新增的分组按名称排在已排序的分组后面。[分组拖放补丁](../patches/my_cloud_studio/chat-session-group-drag-1.149.0.diff)
+
+电脑上可以将单条会话拖到目标共享分组的标题上，手机上可以从会话菜单选「移动到分组」。会话有下级时，选择「移动整个分支」或「仅移动此会话」。仅移动此会话时，直接下级接到它原来的列表父节点。如果它原本直接在分组下，下级就提升到原分组顶层。关闭选择菜单时取消移动。移动保存的是列表位置，会话的工作目录和聊天历史继续由 Agent Host 管理。[共享会话分组补丁](../patches/my_cloud_studio/chat-session-groups-1.149.0.diff)
 
 Web 普通工作台和 Agents 通过远程 Agent Host 打开聊天时自动使用 VS Code 原生历史分页，首屏请求最近 10 轮已完成的对话，每页目标大小约 4 MiB。向上滚动或搜索历史时按需加载更早的对话，断线恢复沿用原生分页恢复机制。单轮超出目标大小时仍可能返回更大的页面。[聊天历史分页补丁](../patches/my_cloud_studio/chat-history-pagination-1.149.0.diff)
 
@@ -102,6 +104,8 @@ VS Code 的桌面 Agents Web 入口用于 CDN 构建，定制版将桌面 Agents
 
 在桌面 Agents 的用户设置 JSON 中填写 `"sessions.showTitleBar": false` 并刷新页面，可隐藏整条顶栏。改回 `true` 或删除该设置后刷新可恢复。隐藏顶栏后，可从命令面板运行 `Back to Editor`。[Agents 顶栏补丁](../patches/my_cloud_studio/agents-titlebar-visibility-1.149.0.diff)
 
+普通工作台和桌面 Agents 可以共用一条 `cmd+l` 绑定，执行 `workbench.action.toggleSidebarAndActivityBar`。活动栏开启时同时关闭主侧栏和活动栏，活动栏关闭时同时开启两栏。普通工作台显示时会恢复原活动栏位置，桌面 Agents 控制聊天旁边的 `Session Activity Bar`。快捷键的 `when` 可设为 `!layoutMode && !inZenMode && (!isSessionsWindow || agentSessionsDesktopLayout)`。[侧栏与活动栏快捷键补丁](../patches/my_cloud_studio/sidebar-activity-bar-visibility-1.149.0.diff)
+
 启用 `--enable-remote-storage` 后，可以在同一实例的电脑版通过 `Manage Language Models` 配置 BYOK，并在手机版使用。选好项目后，点输入框旁的模型名称，在 `Configure Session` 的 `Model` 中选好首条消息使用的模型。
 
 Linux x64 独立包复用微软的标准 `server-web` 构建和 Coder 的 pnpm 发布流程。使用 `.node-version` 所指定的 Node 版本：
@@ -115,6 +119,8 @@ pnpm run build
 VERSION=4.149.0-byok VSCODE_TARGET=linux-x64 pnpm run build:vscode
 KEEP_MODULES=1 VSCODE_TARGET=linux-x64 pnpm run release
 ```
+
+Cloud Studio 的 Debian 安装包统一使用 xz 6 级压缩。用 `dpkg-deb` 打包时传入 `-Zxz -z6`。
 
 ## Highlights
 

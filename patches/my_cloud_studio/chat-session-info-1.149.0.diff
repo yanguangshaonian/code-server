@@ -1,0 +1,333 @@
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/input/chatInputPart.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/input/chatInputPart.ts
+@@ -3772,7 +3772,7 @@ export class ChatInputPart extends Dispo
+ 		// metadata providing context window size may not be registered yet).
+ 		store.add(this.languageModelsService.onDidChangeLanguageModels(() => {
+ 			const lastRequest = model.lastRequest;
+-			if (lastRequest?.modelId) {
++			if (lastRequest) {
+ 				this.contextUsageWidget?.update(lastRequest);
+ 			}
+ 		}));
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/chatContextUsageDetails.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/chatContextUsageDetails.ts
+@@ -5,9 +5,12 @@
+ 
+ import './media/chatContextUsageDetails.css';
+ import * as dom from '../../../../../../base/browser/dom.js';
++import { Button } from '../../../../../../base/browser/ui/button/button.js';
++import type { IHoverWidget } from '../../../../../../base/browser/ui/hover/hover.js';
++import { HoverPosition } from '../../../../../../base/browser/ui/hover/hoverWidget.js';
+ import { toAction, type IAction } from '../../../../../../base/common/actions.js';
+ import { getDurationString } from '../../../../../../base/common/date.js';
+-import { Disposable } from '../../../../../../base/common/lifecycle.js';
++import { Disposable, MutableDisposable } from '../../../../../../base/common/lifecycle.js';
+ import { autorun, type IObservable } from '../../../../../../base/common/observable.js';
+ import { localize } from '../../../../../../nls.js';
+ import { IMenuService, MenuId } from '../../../../../../platform/actions/common/actions.js';
+@@ -15,6 +18,8 @@ import { IInstantiationService } from '.
+ import { WorkbenchButtonBar } from '../../../../../../platform/actions/browser/buttonbar.js';
+ import { IContextKeyService } from '../../../../../../platform/contextkey/common/contextkey.js';
+ import { getActionBarActions } from '../../../../../../platform/actions/browser/menuEntryActionViewItem.js';
++import { IHoverService } from '../../../../../../platform/hover/browser/hover.js';
++import { defaultButtonStyles } from '../../../../../../platform/theme/browser/defaultStyles.js';
+ import { formatCopilotCreditsLabel, type IChatUsage } from '../../../common/chatService/chatService.js';
+ import { getTurnPromptCacheUsage } from '../../../common/chatUsage.js';
+ import type { IChatWidget } from '../../chat.js';
+@@ -53,10 +58,11 @@ export class ChatContextUsageDetails ext
+ 	private readonly sessionCostValue: HTMLElement;
+ 	private readonly turnUsageSection: HTMLElement;
+ 	private readonly cacheRateValue: HTMLElement;
+-	private readonly modelCallsSummary: HTMLElement;
++	private readonly modelCallsButton: Button;
+ 	private readonly modelCallsList: HTMLElement;
++	private readonly modelCallsHover = this._register(new MutableDisposable<IHoverWidget>());
+ 	private renderedModelCalls: IChatUsage['turnModelCalls'];
+-	private readonly contextWindowHeader: HTMLElement;
++	private readonly contextUsageUnavailable: HTMLElement;
+ 	private readonly quotaItem: HTMLElement;
+ 	private readonly percentageLabel: HTMLElement;
+ 	private readonly tokenCountLabel: HTMLElement;
+@@ -73,6 +79,7 @@ export class ChatContextUsageDetails ext
+ 		@IInstantiationService private readonly instantiationService: IInstantiationService,
+ 		@IMenuService private readonly menuService: IMenuService,
+ 		@IContextKeyService private readonly contextKeyService: IContextKeyService,
++		@IHoverService hoverService: IHoverService,
+ 	) {
+ 		super();
+ 
+@@ -90,22 +97,14 @@ export class ChatContextUsageDetails ext
+ 		sessionCostLabel.textContent = localize('sessionCost', "Session Cost");
+ 		this.sessionCostValue = sessionCostRow.appendChild($('span.session-cost-value'));
+ 
+-		this.turnUsageSection = this.domNode.appendChild($('.turn-usage-section'));
+-		this.turnUsageSection.style.display = 'none';
+-		const cacheRateRow = this.turnUsageSection.appendChild($('.session-cost-row'));
+-		cacheRateRow.appendChild($('span.session-cost-label')).textContent = localize('turnCacheRate', "Last Turn Cache Hit Rate");
+-		this.cacheRateValue = cacheRateRow.appendChild($('span.session-cost-value'));
+-		const modelCalls = this.turnUsageSection.appendChild($('details.model-calls'));
+-		this.modelCallsSummary = modelCalls.appendChild($('summary'));
+-		this.modelCallsList = modelCalls.appendChild($('ol.model-call-list'));
++		const contextWindowHeader = this.domNode.appendChild($('div.header'));
++		contextWindowHeader.textContent = localize('contextWindow', "Context Window");
++		this.contextUsageUnavailable = this.domNode.appendChild($('div.description'));
++		this.contextUsageUnavailable.textContent = localize('contextUsageUnavailable', "Context window usage unavailable.");
+ 
+ 		// Quota indicator — using same structure as ChatStatusDashboard
+ 		this.quotaItem = this.domNode.appendChild($('.quota-indicator'));
+ 
+-		// Context Window header
+-		this.contextWindowHeader = this.domNode.insertBefore($('div.header'), this.quotaItem);
+-		this.contextWindowHeader.textContent = localize('contextWindow', "Context Window");
+-
+ 		// Quota label row with token count + percentage
+ 		const quotaLabel = this.quotaItem.appendChild($('.quota-label'));
+ 		this.tokenCountLabel = quotaLabel.appendChild($('span'));
+@@ -131,6 +130,38 @@ export class ChatContextUsageDetails ext
+ 		this.warningMessage.textContent = localize('qualityWarning', "Quality may decline as limit nears.");
+ 		this.warningMessage.style.display = 'none';
+ 
++		this.turnUsageSection = this.domNode.appendChild($('.turn-usage-section'));
++		this.turnUsageSection.style.display = 'none';
++		const cacheRateRow = this.turnUsageSection.appendChild($('.session-cost-row'));
++		cacheRateRow.appendChild($('span.session-cost-label')).textContent = localize('turnCacheRate', "Last Turn Cache Hit Rate");
++		this.cacheRateValue = cacheRateRow.appendChild($('span.session-cost-value'));
++		this.modelCallsButton = this._register(new Button(this.turnUsageSection, { ...defaultButtonStyles, secondary: true, small: true }));
++		this.modelCallsButton.element.setAttribute('aria-expanded', 'false');
++		this.modelCallsList = $('ol.chat-context-usage-model-calls', { tabindex: '0' });
++		this._register(this.modelCallsButton.onDidClick(() => {
++			if (this.modelCallsHover.value) {
++				this.modelCallsHover.clear();
++				return;
++			}
++
++			this.modelCallsHover.value = hoverService.showInstantHover({
++				content: this.modelCallsList,
++				target: this.domNode,
++				position: { hoverPosition: HoverPosition.RIGHT },
++				appearance: { compact: true, showPointer: true },
++				persistence: { hideOnHover: false, sticky: true },
++				trapFocus: true,
++				onDidHide: () => {
++					this.modelCallsHover.clearAndLeak();
++					this.modelCallsList.remove();
++					this.modelCallsButton.element.setAttribute('aria-expanded', 'false');
++				},
++			}, true);
++			if (this.modelCallsHover.value) {
++				this.modelCallsButton.element.setAttribute('aria-expanded', 'true');
++			}
++		}));
++
+ 		// Actions section with button bar
+ 		this.actionsSection = this.domNode.appendChild($('.actions-section'));
+ 		const buttonBarContainer = this.actionsSection.appendChild($('.button-bar-container'));
+@@ -197,7 +228,7 @@ export class ChatContextUsageDetails ext
+ 		this.renderTurnUsage(data.turnModelCalls, data.turnModelCallsIncomplete);
+ 
+ 		const hasContextUsage = percentage !== undefined && usedTokens !== undefined && totalContextWindow !== undefined;
+-		this.contextWindowHeader.style.display = hasContextUsage ? '' : 'none';
++		this.contextUsageUnavailable.style.display = hasContextUsage ? 'none' : '';
+ 		this.quotaItem.style.display = hasContextUsage ? '' : 'none';
+ 		if (!hasContextUsage) {
+ 			dom.clearNode(this.tokenDetailsContainer);
+@@ -247,6 +278,7 @@ export class ChatContextUsageDetails ext
+ 	private renderTurnUsage(calls: IChatUsage['turnModelCalls'], isIncomplete: IChatUsage['turnModelCallsIncomplete']): void {
+ 		this.turnUsageSection.style.display = calls?.length ? '' : 'none';
+ 		if (!calls?.length) {
++			this.modelCallsHover.clear();
+ 			this.renderedModelCalls = undefined;
+ 			dom.clearNode(this.modelCallsList);
+ 			return;
+@@ -260,7 +292,7 @@ export class ChatContextUsageDetails ext
+ 			return;
+ 		}
+ 		this.renderedModelCalls = calls;
+-		this.modelCallsSummary.textContent = localize('turnModelCalls', "Reported Model Calls ({0})", calls.length);
++		this.modelCallsButton.label = localize('turnModelCalls', "Reported Model Calls ({0})", calls.length);
+ 		dom.clearNode(this.modelCallsList);
+ 
+ 		const unavailable = localize('modelCallMeasurementUnavailable', "Unavailable");
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/chatContextUsageWidget.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/chatContextUsageWidget.ts
+@@ -419,26 +419,22 @@ export class ChatContextUsageWidget exte
+ 			turnModelCallsIncomplete: completedUsage?.turnModelCallsIncomplete,
+ 		};
+ 
+-		// When a meta-model (e.g. "auto") routes to a concrete model, the
+-		// usage reports the actual model that served the request.
+-		const effectiveModelId = usage?.actualModelId ?? modelId;
+-
+ 		// The denominator (context window) follows the currently selected model so switching models updates the widget
+ 		// immediately; the numerator (usage) still comes from the last response. A meta-model such as "auto" has no
+ 		// context window of its own, so fall back to the model that actually served the request (see issue #321781).
+-		const contextWindow = this.resolveContextWindow(this._selectedModelId) ?? this.resolveContextWindow(effectiveModelId);
++		const contextWindow = this.resolveContextWindow(this._selectedModelId)
++			?? this.resolveContextWindow(usage?.actualModelId)
++			?? this.resolveContextWindow(modelId);
+ 		const reportedContext = usage?.contextUsage
+ 			&& Number.isFinite(usage.contextUsage.currentTokens) && usage.contextUsage.currentTokens >= 0
+ 			&& Number.isFinite(usage.contextUsage.tokenLimit) && usage.contextUsage.tokenLimit > 0
+ 			? usage.contextUsage : undefined;
+ 		if (!usage || (!contextWindow && !reportedContext)) {
+ 			const currentData = this._currentData.get();
+-			if (turnUsage.turnModelCalls?.length) {
+-				// 历史模型可能已从清单移除. 逐次用量不依赖上下文窗口大小.
+-				this.render({ ...turnUsage, sessionCost: response.session.sessionCost });
++			if (currentData?.percentage !== undefined || turnUsage.turnModelCalls?.length) {
++				// 调用明细可以单独更新, 保留同一会话已有的窗口统计.
++				this.render({ ...currentData, ...turnUsage, sessionCost: response.session.sessionCost });
+ 				this.show();
+-			} else if (currentData?.percentage !== undefined) {
+-				this.render({ ...currentData, ...turnUsage });
+ 			} else {
+ 				this._currentData.set(undefined, undefined);
+ 				this.hide();
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/media/chatContextUsageDetails.css
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/media/chatContextUsageDetails.css
+@@ -34,8 +34,7 @@
+ }
+ 
+ /* Session cost section */
+-.chat-context-usage-details .session-cost-section,
+-.chat-context-usage-details .turn-usage-section {
++.chat-context-usage-details .session-cost-section {
+ 	margin-bottom: 8px;
+ }
+ 
+@@ -54,27 +53,29 @@
+ 	font-weight: 600;
+ }
+ 
+-.chat-context-usage-details .model-calls {
+-	margin-top: 4px;
++.chat-context-usage-details .turn-usage-section {
++	margin-top: 8px;
+ }
+ 
+-.chat-context-usage-details .model-calls summary {
+-	cursor: pointer;
++.chat-context-usage-details .turn-usage-section > .monaco-button {
++	margin-top: 4px;
+ }
+ 
+-.chat-context-usage-details .model-call-list {
++.chat-context-usage-model-calls {
++	box-sizing: border-box;
++	max-width: min(360px, calc(100vw - 32px));
+ 	max-height: 160px;
+ 	overflow: auto;
+ 	margin: 4px 0;
+ 	padding-inline-start: 22px;
+ }
+ 
+-.chat-context-usage-details .model-call-list li {
++.chat-context-usage-model-calls li {
+ 	padding-bottom: 4px;
+ 	overflow-wrap: anywhere;
+ }
+ 
+-.chat-context-usage-details .model-call-measurements {
++.chat-context-usage-model-calls .model-call-measurements {
+ 	color: var(--vscode-descriptionForeground);
+ 	font-size: 11px;
+ }
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widgetHosts/viewPane/chatContextUsageDetails.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widgetHosts/viewPane/chatContextUsageDetails.test.ts
+@@ -4,8 +4,11 @@
+  *--------------------------------------------------------------------------------------------*/
+ 
+ import assert from 'assert';
++import type { IHoverOptions } from '../../../../../../../base/browser/ui/hover/hover.js';
+ import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../../../base/test/common/utils.js';
+ import { observableValue } from '../../../../../../../base/common/observable.js';
++import { IHoverService } from '../../../../../../../platform/hover/browser/hover.js';
++import { NullHoverService } from '../../../../../../../platform/hover/test/browser/nullHoverService.js';
+ import { workbenchInstantiationService } from '../../../../../../test/browser/workbenchTestServices.js';
+ import { ChatContextUsageDetails, IChatContextUsageData } from '../../../../browser/widgetHosts/viewPane/chatContextUsageDetails.js';
+ 
+@@ -26,8 +29,9 @@ suite('ChatContextUsageDetails', () => {
+ 		return details.domNode.querySelector('.quota-value')?.textContent;
+ 	}
+ 
+-	function createDetails(initial: IChatContextUsageData | undefined) {
++	function createDetails(initial: IChatContextUsageData | undefined, hoverService = NullHoverService) {
+ 		const instaService = workbenchInstantiationService(undefined, disposables);
++		instaService.stub(IHoverService, hoverService);
+ 		const observable = observableValue<IChatContextUsageData | undefined>('test', initial);
+ 		const details = disposables.add(instaService.createInstance(ChatContextUsageDetails, undefined, observable));
+ 		return { details, observable };
+@@ -63,4 +67,32 @@ suite('ChatContextUsageDetails', () => {
+ 		observable.set(data({ percentage: 15 }), undefined);
+ 		assert.strictEqual(tokenText(details), '15%');
+ 	});
++
++	test('opens reported calls in a separate hover anchored to the session info', () => {
++		const hovers: IHoverOptions[] = [];
++		const { details, observable } = createDetails(data({
++			turnModelCalls: [{ model: 'test-model', inputTokens: 200, cacheReadTokens: 120 }],
++		}), {
++			...NullHoverService,
++			showInstantHover: options => {
++				hovers.push(options);
++				return { isDisposed: false, dispose: () => options.onDidHide?.() };
++			},
++		});
++		const button = details.domNode.querySelector<HTMLElement>('.turn-usage-section > .monaco-button');
++		assert.ok(button);
++
++		button.click();
++		const [hover] = hovers;
++		assert.ok(hover?.content instanceof HTMLElement);
++		assert.strictEqual(hover.target, details.domNode);
++		assert.strictEqual(details.domNode.contains(hover.content), false);
++		assert.match(hover.content.textContent ?? '', /test-model/);
++		assert.strictEqual(tokenText(details), '50%');
++		assert.strictEqual(button.getAttribute('aria-expanded'), 'true');
++
++		observable.set(data(), undefined);
++		assert.strictEqual(button.getAttribute('aria-expanded'), 'false');
++		assert.strictEqual(tokenText(details), '50%');
++	});
+ });
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widgetHosts/viewPane/chatContextUsageWidget.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widgetHosts/viewPane/chatContextUsageWidget.test.ts
+@@ -235,6 +235,38 @@ suite('ChatContextUsageWidget', () => {
+ 		assert.strictEqual(getData()?.percentage, undefined);
+ 	});
+ 
++	test('keeps the last context usage when only model calls update in the same session', () => {
++		const { widget, getData } = createWidgetWithData();
++		const initialRequest = createRequest(CONCRETE_MODEL, usage());
++		widget.update(initialRequest);
++		assert.strictEqual(widget.showDetails(), true);
++
++		const turnModelCalls = [{ model: 'removed-model', inputTokens: 200, cacheReadTokens: 120 }];
++		const callsOnlyRequest = createRequest('removed-model', { ...usage(), turnModelCalls });
++		widget.update({
++			...callsOnlyRequest,
++			session: initialRequest.session,
++			response: upcastPartial<IChatResponseModel>({ ...callsOnlyRequest.response, session: initialRequest.session }),
++		});
++		assert.deepStrictEqual({
++			usedTokens: getData()?.usedTokens,
++			totalContextWindow: getData()?.totalContextWindow,
++			turnModelCalls: getData()?.turnModelCalls,
++		}, { usedTokens: 54_000, totalContextWindow: 108_000, turnModelCalls });
++
++		widget.update(callsOnlyRequest);
++		assert.strictEqual(getData()?.totalContextWindow, undefined);
++		assert.deepStrictEqual(getData()?.turnModelCalls, turnModelCalls);
++	});
++
++	test('uses the request model window when the reported model is absent from the catalogue', () => {
++		const { widget, getData } = createWidgetWithData();
++		widget.update(createRequest(CONCRETE_MODEL, usage('removed-model')));
++
++		assert.strictEqual(widget.showDetails(), true);
++		assert.strictEqual(getData()?.totalContextWindow, 108_000);
++	});
++
+ 	test('uses reported Copilot context usage instead of cumulative turn consumption', () => {
+ 		const { widget, getData } = createWidgetWithData();
+ 		const reported = usageInfoToChatUsage({ inputTokens: 70_000, outputTokens: 10_000 }, undefined, { currentTokens: 25_000, tokenLimit: 100_000, messagesLength: 3 });
