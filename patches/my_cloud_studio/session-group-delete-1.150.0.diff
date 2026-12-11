@@ -1,0 +1,447 @@
+Index: byok-4.150.0/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsControl.ts
+===================================================================
+--- byok-4.150.0.orig/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsControl.ts
++++ byok-4.150.0/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsControl.ts
+@@ -25,7 +25,7 @@ import { CancellationToken } from '../..
+ import { onUnexpectedError } from '../../../../../base/common/errors.js';
+ import { Throttler } from '../../../../../base/common/async.js';
+ import { autorun, derived, observableValue } from '../../../../../base/common/observable.js';
+-import { ITreeContextMenuEvent, ITreeNode } from '../../../../../base/browser/ui/tree/tree.js';
++import { ITreeContextMenuEvent, ITreeMouseEvent, ITreeNode } from '../../../../../base/browser/ui/tree/tree.js';
+ import { MarshalledId } from '../../../../../base/common/marshallingIds.js';
+ import { Separator } from '../../../../../base/common/actions.js';
+ import { RenderIndentGuides, TreeFindMode } from '../../../../../base/browser/ui/tree/abstractTree.js';
+@@ -46,7 +46,7 @@ import { IAccessibilityService } from '.
+ import { IConfigurationService } from '../../../../../platform/configuration/common/configuration.js';
+ import { LayoutSettings } from '../../../../services/layout/browser/layoutService.js';
+ import { isEqual } from '../../../../../base/common/resources.js';
+-import type { CloudStudioSessionGroups, ICloudStudioSessionGroup } from '../../../sessions/browser/cloudStudioSessionGroups.js';
++import type { CloudStudioSessionGroups, ICloudStudioConversation, ICloudStudioSessionGroup } from '../../../sessions/browser/cloudStudioSessionGroups.js';
+ 
+ export interface IAgentSessionsControlOptions {
+ 	readonly initiallyVisible?: boolean;
+@@ -695,6 +695,28 @@ export class AgentSessionsControl extend
+ 		this._register(list.onDidOpen(e => this.openAgentSession(e)));
+ 		this._register(list.onContextMenu(e => this.showContextMenu(e)));
+ 
++		// 点到列表空白处时, 底层列表会清空选中, 当前对话所在的行就不再高亮, 之后难以找回.
++		// 记下按下时的选中行和焦点行, 点到空白处后恢复, 让这次点击不改变列表的选中.
++		let selectionOnPointerDown: AgentSessionListItem[] = [];
++		let focusOnPointerDown: AgentSessionListItem[] = [];
++		this._register(addDisposableListener(list.getHTMLElement(), EventType.POINTER_DOWN, () => {
++			selectionOnPointerDown = [...list.getSelection()];
++			focusOnPointerDown = [...list.getFocus()];
++		}));
++		this._register(Event.any<ITreeMouseEvent<AgentSessionListItem>>(list.onMouseClick, list.onTap)(e => {
++			const selection = selectionOnPointerDown;
++			const focus = focusOnPointerDown;
++			selectionOnPointerDown = [];
++			focusOnPointerDown = [];
++			// 点在行上时由底层列表照常处理; 按下时没有选中行的, 保持清空.
++			if (e.element !== null || selection.length === 0) {
++				return;
++			}
++			// 按下到点击之间列表可能已刷新, 只恢复仍在列表里的行.
++			list.setSelection(selection.filter(item => list.hasNode(item)));
++			list.setFocus(focus.filter(item => list.hasNode(item)));
++		}));
++
+ 		this._register(list.onMouseDblClick(({ element }) => {
+ 			if (element === null) {
+ 				this.options.createNewChat();
+@@ -837,6 +859,7 @@ export class AgentSessionsControl extend
+ 			const group = section.cloudStudioGroup;
+ 			const open = this.options.openGroupSession;
+ 			const actions = this.options.cloudStudioGroups.groupActions(group, () => open(group));
++			actions.push(this.options.cloudStudioGroups.deleteAction(() => this.sessionsDataSource?.organizedRows ?? [], rows => this.deleteCloudStudioConversations(rows)));
+ 			this.contextMenuService.showContextMenu({ getActions: () => actions, getAnchor: () => anchor });
+ 			return;
+ 		}
+@@ -854,6 +877,18 @@ export class AgentSessionsControl extend
+ 		menu.dispose();
+ 	}
+ 
++	/** 删除分组里的会话: agent 工作台按资源交给会话服务删除. */
++	private async deleteCloudStudioConversations(rows: readonly ICloudStudioConversation<unknown>[]): Promise<void> {
++		// 会话删除后它自己的对话随之消失, 只删父会话不在本次删除范围内的对话.
++		const ids = new Set(rows.map(row => row.id));
++		for (const row of rows) {
++			if (row.sourceParent && ids.has(row.sourceParent)) {
++				continue;
++			}
++			await this.chatSessionsService.deleteChatSessionItem((row.value as IAgentSession).resource, CancellationToken.None);
++		}
++	}
++
+ 	private async showAgentSessionContextMenu(session: IAgentSession, anchor: HTMLElement | IMouseEvent): Promise<void> {
+ 		this.chatSessionsService.activateChatSessionItemProvider(session.providerType);
+ 
+Index: byok-4.150.0/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsViewer.ts
+===================================================================
+--- byok-4.150.0.orig/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsViewer.ts
++++ byok-4.150.0/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsViewer.ts
+@@ -1601,7 +1601,12 @@ export class AgentSessionsDataSource ext
+ 				};
+ 				for (const session of sessions) {
+ 					const projectPath = getCloudStudioAgentSessionProjectPath(session);
+-					if (projectPath && !session.isArchived()) {
++					if (!projectPath) {
++						// 已保存在分组里的会话解析不出项目路径, 提示一次便于定位.
++						groups.reportMissingRow(groups.conversationId(session.resource), '无法解析项目路径');
++						continue;
++					}
++					if (!session.isArchived()) {
+ 						add(session, projectPath);
+ 					}
+ 				}
+@@ -1609,6 +1614,7 @@ export class AgentSessionsDataSource ext
+ 			};
+ 			this.organizedRows = collect(inventory, false);
+ 			groups.ensureDefaults(this.organizedRows);
++			groups.reportEmptyGroups(this.organizedRows);
+ 			const rows = collect(sortedSessions, true);
+ 			const { placements, roots, children } = groups.project(rows, this.organizedRows);
+ 			this.organizedChildren = new Map(rows.filter(row => placements.has(row.id)).map(row =>
+Index: byok-4.150.0/lib/vscode/src/vs/workbench/contrib/sessions/browser/cloudStudioSessionGroups.ts
+===================================================================
+--- byok-4.150.0.orig/lib/vscode/src/vs/workbench/contrib/sessions/browser/cloudStudioSessionGroups.ts
++++ byok-4.150.0/lib/vscode/src/vs/workbench/contrib/sessions/browser/cloudStudioSessionGroups.ts
+@@ -8,6 +8,7 @@ import { ListViewTargetSector } from '..
+ import type { ITreeDragOverReaction } from '../../../../base/browser/ui/tree/tree.js';
+ import { IAction, toAction } from '../../../../base/common/actions.js';
+ import { Sequencer } from '../../../../base/common/async.js';
++import { toErrorMessage } from '../../../../base/common/errorMessage.js';
+ import { Emitter } from '../../../../base/common/event.js';
+ import { Disposable } from '../../../../base/common/lifecycle.js';
+ import { Schemas } from '../../../../base/common/network.js';
+@@ -22,9 +23,9 @@ import { AMBIENT_AGENT_HOST_AUTHORITY, I
+ import { getRepositoryRootFromWorktree } from '../../../../platform/agentHost/common/worktreePaths.js';
+ import { IContextKeyService, RawContextKey } from '../../../../platform/contextkey/common/contextkey.js';
+ import { IContextMenuService } from '../../../../platform/contextview/browser/contextView.js';
+-import { IFileDialogService } from '../../../../platform/dialogs/common/dialogs.js';
++import { IDialogService, IFileDialogService } from '../../../../platform/dialogs/common/dialogs.js';
+ import { InstantiationType, registerSingleton } from '../../../../platform/instantiation/common/extensions.js';
+-import { createDecorator } from '../../../../platform/instantiation/common/instantiation.js';
++import { createDecorator, IInstantiationService } from '../../../../platform/instantiation/common/instantiation.js';
+ import { INotificationService } from '../../../../platform/notification/common/notification.js';
+ import { IQuickInputService } from '../../../../platform/quickinput/common/quickInput.js';
+ import { IStorageService, StorageScope } from '../../../../platform/storage/common/storage.js';
+@@ -42,6 +43,11 @@ export function getCloudStudioNewGroupLa
+ 	return getNLSLanguage() === 'zh-cn' ? { ...label, value: "新建分组" } : label;
+ }
+ 
++/** 官方语言包不含这些定制文案, 跟随已加载的界面语言在已本地化的文案和简体中文之间选择. */
++function cloudStudioText(localized: string, simplifiedChinese: string): string {
++	return getNLSLanguage() === 'zh-cn' ? simplifiedChinese : localized;
++}
++
+ export function supportsCloudStudioSessionGroups(storage: IStorageService): boolean {
+ 	return isWeb && storage instanceof RemoteWorkbenchStorageService;
+ }
+@@ -215,6 +221,8 @@ export class CloudStudioSessionGroups ex
+ 	private readonly writes = new Sequencer();
+ 	private readonly drafts = new Map<string, string>();
+ 	private readonly committing = new Set<string>();
++	/** 已经提示过的会话行缺失问题, 见 {@link reportMissingRow} 和 {@link reportEmptyGroups}. */
++	private readonly reportedRowIssues = new Set<string>();
+ 	private state = emptyState;
+ 	private raw: string | undefined;
+ 	readonly enabled: boolean;
+@@ -228,6 +236,7 @@ export class CloudStudioSessionGroups ex
+ 		@IQuickInputService private readonly input: IQuickInputService,
+ 		@IFileDialogService private readonly dialogs: IFileDialogService,
+ 		@IContextMenuService private readonly contextMenu: IContextMenuService,
++		@IInstantiationService private readonly instantiationService: IInstantiationService,
+ 	) {
+ 		super();
+ 		this.enabled = !!environment.remoteAuthority && supportsCloudStudioSessionGroups(storage);
+@@ -250,6 +259,55 @@ export class CloudStudioSessionGroups ex
+ 		return this.state.groups.find(group => group.id === id);
+ 	}
+ 
++	/** 某个分组里已经保存了位置的会话标识. */
++	private savedPlacementsInGroup(groupId: string): string[] {
++		const ids: string[] = [];
++		for (const [id, placement] of this.state.placements) {
++			if (placement.groupId === groupId) {
++				ids.push(id);
++			}
++		}
++		return ids;
++	}
++
++	/**
++	 * 已保存位置却没有生成会话行时提示一次, 便于定位是哪条判断拦下了这条会话.
++	 * 同一条会话和原因只提示一次, 避免列表频繁刷新时刷屏.
++	 */
++	reportMissingRow(id: string | undefined, reason: string): void {
++		if (!id || !this.state.placements.has(id)) {
++			return;
++		}
++		const key = `${id}\n${reason}`;
++		if (this.reportedRowIssues.has(key)) {
++			return;
++		}
++		this.reportedRowIssues.add(key);
++		this.notifications.warn(`会话 ${id} 已保存在分组里, 但没有生成会话行: ${reason}.`);
++	}
++
++	/**
++	 * 分组里保存了会话位置, 列表里却一个会话行都没有时提示一次, 便于定位会话为什么没进分组.
++	 * 同一条会话只提示一次.
++	 */
++	reportEmptyGroups(rows: readonly ICloudStudioConversation<unknown>[]): void {
++		const groupsWithRows = new Set([...this.project(rows).placements.values()].map(placement => placement.groupId));
++		for (const group of this.state.groups) {
++			// 有会话行或子分组的分组不需要排查.
++			if (groupsWithRows.has(group.id) || this.getChildGroups(group.id).length > 0) {
++				continue;
++			}
++			for (const id of this.savedPlacementsInGroup(group.id)) {
++				const key = `empty-group\n${id}`;
++				if (this.reportedRowIssues.has(key)) {
++					continue;
++				}
++				this.reportedRowIssues.add(key);
++				this.notifications.warn(`分组"${group.name}"里保存了会话 ${id}, 但列表里没有生成对应的会话行.`);
++			}
++		}
++	}
++
+ 	conversationId(resource: URI): string | undefined {
+ 		const identity = this.connections.resolveSessionResourceIdentity(resource.with({ fragment: '' }));
+ 		return identity?.connectionAuthority === AMBIENT_AGENT_HOST_AUTHORITY
+@@ -387,8 +445,8 @@ export class CloudStudioSessionGroups ex
+ 
+ 	groupActions(group: ICloudStudioSessionGroup, open: () => void | Promise<void>): IAction[] {
+ 		return [
+-			toAction({ id: 'cloudStudio.newSessionInGroup', label: localize('cloudStudio.newSessionInGroup', "New Session Here"), run: open }),
+-			toAction({ id: 'cloudStudio.renameGroup', label: localize('cloudStudio.renameGroup', "Rename Group"), run: async () => {
++			toAction({ id: 'cloudStudio.newSessionInGroup', label: cloudStudioText(localize('cloudStudio.newSessionInGroup', "New Session Here"), "在此新建会话"), run: open }),
++			toAction({ id: 'cloudStudio.renameGroup', label: cloudStudioText(localize('cloudStudio.renameGroup', "Rename Group"), "重命名分组"), run: async () => {
+ 				const name = await this.readName(group.parentId, group);
+ 				if (name !== undefined && name !== group.name) {
+ 					await this.update(state => {
+@@ -397,7 +455,7 @@ export class CloudStudioSessionGroups ex
+ 					});
+ 				}
+ 			} }),
+-			toAction({ id: 'cloudStudio.newSubgroup', label: localize('cloudStudio.newSubgroup', "New Subgroup"), run: () => this.createGroup(group.projectPath, group) }),
++			toAction({ id: 'cloudStudio.newSubgroup', label: cloudStudioText(localize('cloudStudio.newSubgroup', "New Subgroup"), "新建子分组"), run: () => this.createGroup(group.projectPath, group) }),
+ 		];
+ 	}
+ 
+@@ -436,6 +494,82 @@ export class CloudStudioSessionGroups ex
+ 		});
+ 	}
+ 
++	/**
++	 * 删除分组: 确认后删除分组、它的子分组以及组内的全部会话.
++	 * 会话由调用方按自己窗口的数据删除, 这里只负责确认和分组状态.
++	 */
++	deleteAction(group: ICloudStudioSessionGroup, rows: () => readonly ICloudStudioConversation<unknown>[], deleteRows: (rows: readonly ICloudStudioConversation<unknown>[]) => Promise<void>): IAction {
++		return toAction({
++			id: 'cloudStudio.deleteGroup',
++			label: cloudStudioText(localize('cloudStudio.deleteGroup', "Delete Group"), "删除分组"),
++			run: () => this.deleteGroup(group, rows, deleteRows),
++		});
++	}
++
++	private async deleteGroup(group: ICloudStudioSessionGroup, rows: () => readonly ICloudStudioConversation<unknown>[], deleteRows: (rows: readonly ICloudStudioConversation<unknown>[]) => Promise<void>): Promise<void> {
++		// 子分组随父分组一起删除; 逐个向上找祖先, 数组顺序不影响结果.
++		const subtree = new Set<string>([group.id]);
++		for (const candidate of this.groups) {
++			for (let parentId = candidate.parentId; parentId !== undefined;) {
++				if (subtree.has(parentId)) {
++					subtree.add(candidate.id);
++					break;
++				}
++				parentId = this.getGroup(parentId)?.parentId;
++			}
++		}
++
++		// 落在子树里的会话行; 会话删除后它自己的对话随之消失.
++		const inventory = rows();
++		const placements = this.project(inventory).placements;
++		const targets = inventory.filter(row => {
++			const placement = placements.get(row.id);
++			return !!placement && subtree.has(placement.groupId);
++		});
++
++		const dialogService = this.instantiationService.invokeFunction(accessor => accessor.get(IDialogService));
++		const { confirmed } = await dialogService.confirm({
++			message: cloudStudioText(localize('cloudStudio.deleteGroup.confirm', "Delete the group \"{0}\"?", group.name), `确定删除分组"${group.name}"吗?`),
++			detail: targets.length > 0
++				? cloudStudioText(localize('cloudStudio.deleteGroup.detail', "{0} conversations in the group are deleted as well. This action cannot be undone.", targets.length), `分组内的 ${targets.length} 个会话会被一并删除, 无法恢复.`)
++				: cloudStudioText(localize('cloudStudio.deleteGroup.detailEmpty', "This action cannot be undone."), "此操作无法撤销."),
++			primaryButton: cloudStudioText(localize('cloudStudio.deleteGroup.delete', "Delete"), "删除"),
++		});
++		if (!confirmed.confirmed) {
++			return;
++		}
++
++		try {
++			// 先删会话再删分组: 分组先消失的话, 这些会话会被重新分进默认分组.
++			await deleteRows(targets);
++			await this.deleteGroups([...subtree]);
++		} catch (error) {
++			this.notifications.error(cloudStudioText(localize('cloudStudio.deleteGroup.error', "Failed to delete the group: {0}", toErrorMessage(error)), `删除分组失败: ${toErrorMessage(error)}`));
++		}
++	}
++
++	/**
++	 * 删除分组和它们的全部子分组, 并清掉落在这些分组里的位置记录.
++	 * 调用方负责先删除这些分组里的会话.
++	 */
++	deleteGroups(groupIds: readonly string[]): Promise<void> {
++		return this.update(state => {
++			const removed = new Set(groupIds);
++			// 子分组随父分组一起删除; 逐个向上找祖先, 数组顺序不影响结果.
++			for (const group of state.groups) {
++				for (let parentId = group.parentId; parentId !== undefined;) {
++					if (removed.has(parentId)) {
++						removed.add(group.id);
++						break;
++					}
++					parentId = state.groups.find(item => item.id === parentId)?.parentId;
++				}
++			}
++			const placements = new Map([...state.placements].filter(([, placement]) => !removed.has(placement.groupId)));
++			return { groups: state.groups.filter(group => !removed.has(group.id)), placements };
++		});
++	}
++
+ 	private getMovableGroup(state: IGroupsState, id: string, { parentId, placement }: ICloudStudioGroupDrop): ICloudStudioSessionGroup | undefined {
+ 		const group = state.groups.find(item => item.id === id);
+ 		if (!group || this.nameError(state, group.name, parentId, id)) {
+@@ -560,7 +694,7 @@ export class CloudStudioSessionGroups ex
+ 
+ 	private async readName(parentId: string | undefined, group?: ICloudStudioSessionGroup): Promise<string | undefined> {
+ 		return (await this.input.input({
+-			title: group ? localize('cloudStudio.renameGroup', "Rename Group") : getCloudStudioNewGroupLabel().value,
++			title: group ? cloudStudioText(localize('cloudStudio.renameGroup', "Rename Group"), "重命名分组") : getCloudStudioNewGroupLabel().value,
+ 			value: group?.name,
+ 			validateInput: async value => this.nameError(this.state, value.trim(), parentId, group?.id),
+ 		}))?.trim();
+Index: byok-4.150.0/lib/vscode/src/vs/workbench/contrib/sessions/browser/views/sessionsList.ts
+===================================================================
+--- byok-4.150.0.orig/lib/vscode/src/vs/workbench/contrib/sessions/browser/views/sessionsList.ts
++++ byok-4.150.0/lib/vscode/src/vs/workbench/contrib/sessions/browser/views/sessionsList.ts
+@@ -18,7 +18,7 @@ import { SessionListPlacement, getPlacem
+ import * as DOM from '../../../../../base/browser/dom.js';
+ import { NotSelectableGroupId } from '../../../../../base/browser/ui/list/list.js';
+ import { IListStyles } from '../../../../../base/browser/ui/list/listWidget.js';
+-import { IObjectTreeElement, ITreeNode, ITreeRenderer, ITreeContextMenuEvent, ObjectTreeElementCollapseState, TreeFilterResult, TreeVisibility } from '../../../../../base/browser/ui/tree/tree.js';
++import { IObjectTreeElement, ITreeMouseEvent, ITreeNode, ITreeRenderer, ITreeContextMenuEvent, ObjectTreeElementCollapseState, TreeFilterResult, TreeVisibility } from '../../../../../base/browser/ui/tree/tree.js';
+ import { IFindFilter } from '../../../../../base/browser/ui/tree/abstractTree.js';
+ import { groupByMap } from '../../../../../base/common/collections.js';
+ import { onUnexpectedError } from '../../../../../base/common/errors.js';
+@@ -1484,6 +1484,22 @@ export class SessionsList extends Dispos
+ 				this.commandService.executeCommand(OPEN_SESSION_COMPARISON_COMMAND_ID, e.element.comparison.id);
+ 			}
+ 		}));
++		// 点到列表空白处时, 底层列表会清空选中, 当前对话所在的行就不再高亮, 之后难以找回.
++		// 记下按下时的选中行, 点到空白处后恢复, 让这次点击不改变列表的选中.
++		let selectionOnPointerDown: SessionListItem[] = [];
++		this._register(DOM.addDisposableListener(this.tree.getHTMLElement(), DOM.EventType.POINTER_DOWN, () => {
++			selectionOnPointerDown = [...this.tree.getSelection()];
++		}));
++		this._register(Event.any<ITreeMouseEvent<SessionListItem>>(this.tree.onMouseClick, this.tree.onTap)(e => {
++			const selection = selectionOnPointerDown;
++			selectionOnPointerDown = [];
++			// 点在行上时由底层列表照常处理; 按下时没有选中行的, 保持清空.
++			if (e.element !== null || selection.length === 0) {
++				return;
++			}
++			// 按下到点击之间列表可能已刷新, 只恢复仍在列表里的行.
++			this.tree.setSelection(selection.filter(item => this.tree.hasElement(item)));
++		}));
+ 		this._register(this.tree.onDidChangeSelection(() => {
+ 			this.selectedGuideSessionIds.set(guideOwnerSessionIds(this.tree.getSelection()), undefined);
+ 		}));
+@@ -2121,6 +2137,7 @@ export class SessionsList extends Dispos
+ 		const cloudGroups = inbox ? undefined : this.cloudStudioGroups;
+ 		this.cloudStudioRows = cloudGroups ? this.collectCloudStudioRows(this.sessions, true) : [];
+ 		cloudGroups?.ensureDefaults(this.cloudStudioRows);
++		cloudGroups?.reportEmptyGroups(this.cloudStudioRows);
+ 		const result = buildSessionsListModel({
+ 			...modelInput,
+ 			getCloudStudioGroups: cloudGroups && (filtered => {
+@@ -2297,12 +2314,14 @@ export class SessionsList extends Dispos
+ 			return rows;
+ 		}
+ 		for (const session of sessions) {
++			const id = groups.conversationId(session.resource);
++			const projectPath = getCloudStudioProjectPath(getSessionsRootFolder([session]));
+ 			if (!isSessionCreated(session) || session.isArchived.get() || this.sessionComparisonService.getComparisonForSession(session.resource)) {
++				groups.reportMissingRow(id, '会话未创建, 已归档或处于对比中');
+ 				continue;
+ 			}
+-			const id = groups.conversationId(session.resource);
+-			const projectPath = getCloudStudioProjectPath(getSessionsRootFolder([session]));
+ 			if (!id || !projectPath) {
++				groups.reportMissingRow(id, !id ? '无法解析会话标识' : '无法解析项目路径');
+ 				continue;
+ 			}
+ 			rows.push({ id, projectPath, label: session.title.get(), value: { session } });
+@@ -2330,10 +2349,11 @@ export class SessionsList extends Dispos
+ 		layout: ICloudStudioGroupLayout<{ session: ISession; chat?: IChat }>,
+ 		resolveCollapsed: (item: SessionListItem, state: boolean | ObjectTreeElementCollapseState) => boolean | ObjectTreeElementCollapseState,
+ 	): IObjectTreeElement<SessionListItem>[] {
+-		const buildRow = (row: ICloudStudioConversation<{ session: ISession; chat?: IChat }>, sessions: Set<ISession>, depth: number, isLast: boolean): IObjectTreeElement<SessionListItem> => {
++		const buildRow = (row: ICloudStudioConversation<{ session: ISession; chat?: IChat }>, sessions: Set<ISession>, depth: number, isLast: boolean, groupRoot: boolean): IObjectTreeElement<SessionListItem> => {
+ 			const { session, chat } = row.value;
+ 			sessions.add(session);
+-			const element = chat ? new SessionChatItem(session, chat, isLast, undefined, undefined, depth) : session;
++			// 分组顶层的对话行直接列在分组下, 渲染时不画层级树线.
++			const element = chat ? new SessionChatItem(session, chat, isLast, undefined, undefined, depth, groupRoot) : session;
+ 			const branches = layout.children.get(row.id) ?? [];
+ 			if (!branches.length) {
+ 				return { element, collapsible: false, collapsed: false };
+@@ -2343,7 +2363,7 @@ export class SessionsList extends Dispos
+ 				collapsible: true,
+ 				collapsed: resolveCollapsed(element, this.collapsedSessionResources.has((chat ?? session).resource.toString())
+ 					? ObjectTreeElementCollapseState.PreserveOrCollapsed : ObjectTreeElementCollapseState.PreserveOrExpanded),
+-				children: branches.map((branch, index) => buildRow(branch, sessions, chat ? depth + 1 : depth, index === branches.length - 1)),
++				children: branches.map((branch, index) => buildRow(branch, sessions, chat ? depth + 1 : depth, index === branches.length - 1, false)),
+ 			};
+ 		};
+ 		const buildGroups = (parentId: string | undefined, depth: number): (IObjectTreeElement<SessionListItem> & { readonly element: ISessionGroupItem })[] => groups.getChildGroups(parentId)
+@@ -2351,7 +2371,7 @@ export class SessionsList extends Dispos
+ 				const subgroups = buildGroups(group.id, depth + 1);
+ 				const rows = layout.roots.get(group.id) ?? [];
+ 				const sessions = new Set<ISession>();
+-				const children: IObjectTreeElement<SessionListItem>[] = [...subgroups, ...rows.map((row, index) => buildRow(row, sessions, 0, index === rows.length - 1))];
++				const children: IObjectTreeElement<SessionListItem>[] = [...subgroups, ...rows.map((row, index) => buildRow(row, sessions, 0, index === rows.length - 1, true))];
+ 				const sectionId = getSessionGroupSectionId(group.id);
+ 				const element: ISessionGroupItem = {
+ 					group: { ...group, icon: 'folder' },
+@@ -5219,6 +5239,20 @@ export class SessionsList extends Dispos
+ 		];
+ 	}
+ 
++	/** 删除分组里的会话行: 会话删除后它自己的对话随之消失, 只剩会话不在本次删除范围内的对话. */
++	private async deleteCloudStudioRows(rows: readonly ICloudStudioConversation<unknown>[]): Promise<void> {
++		const targets = rows as readonly ICloudStudioConversation<{ session: ISession; chat?: IChat }>[];
++		const sessions = new Set(targets.filter(row => !row.value.chat).map(row => row.value.session));
++		if (sessions.size > 0) {
++			await this._sessionsManagementService.deleteSessions([...sessions]);
++		}
++		for (const { value } of targets) {
++			if (value.chat && !sessions.has(value.session)) {
++				await this._sessionsManagementService.deleteChat(value.session, value.chat.resource, { skipConfirmation: true });
++			}
++		}
++	}
++
+ 	private showGroupContextMenu(groupItem: ISessionGroupItem, anchor: ITreeContextMenuEvent<SessionListItem>['anchor'], entryPoint: 'pointerContext' | 'keyboardContext'): void {
+ 		const cloudGroups = this.cloudStudioGroups;
+ 		const group = groupItem.cloudStudioProjectPath && cloudGroups?.getGroup(groupItem.group.id);
+@@ -5226,6 +5260,7 @@ export class SessionsList extends Dispos
+ 			const actions = cloudGroups.groupActions(group, async () => {
+ 				await this.commandService.executeCommand('sessionsView.newSessionInGroup', groupItem);
+ 			});
++			actions.push(cloudGroups.deleteAction(() => this.cloudStudioRows, rows => this.deleteCloudStudioRows(rows)));
+ 			this.contextMenuService.showContextMenu({ getActions: () => actions, getAnchor: () => anchor });
+ 			return;
+ 		}

@@ -1,0 +1,71 @@
+Index: byok-4.150.0/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSessionListStore.ts
+===================================================================
+--- byok-4.150.0.orig/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSessionListStore.ts
++++ byok-4.150.0/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSessionListStore.ts
+@@ -573,7 +573,7 @@ export class AgentHostSessionListStore e
+ 	/**
+ 	 * Whether the session's project is a folder of the window, while matching by project (`matchProjectRoot`). Not a session
+ 	 * of a multi-root workspace, which only the windows of its workspace file list, nor one without a workspace, which only
+-	 * the Sessions list shows, nor any in a workspace window, which lists only the sessions of its own workspace file.
++	 * the Sessions list shows.
+ 	 */
+ 	private _matchesProjectRoot(summary: SessionSummary): boolean {
+ 		if (!summary.project?.uri || !this._options.matchProjectRoot?.get() || readSessionMultiRootMetadata(summary._meta) || readSessionWorkspaceless(summary._meta)) {
+@@ -581,7 +581,7 @@ export class AgentHostSessionListStore e
+ 		}
+ 		const project = URI.parse(summary.project.uri);
+ 		const workspace = this._workspaceContextService.getWorkspace();
+-		// A workspace window has only the sessions of its own workspace file, which this session does not record
++		// A workspace window also lists the sessions of folders alone, which this session is one of: its project decides
+ 		if (matchesWindowWorkspaceFile(URI.isUri(workspace.configuration) ? workspace.configuration : undefined, undefined) === false) {
+ 			return false;
+ 		}
+@@ -613,8 +613,8 @@ export class AgentHostSessionListStore e
+ 		if (!windowWorkspaceFile && folders.length === 0) {
+ 			return true;
+ 		}
+-		// By the workspace file the session records, not by the folders it shares with the window: a workspace window has only
+-		// the sessions of its own file, a single-folder window none of a workspace file
++		// By the workspace file the session records, then by the folders it shares with the window: a workspace window has the
++		// sessions of its own file and those of folders alone, a single-folder window none of a workspace file
+ 		const multiRoot = readSessionMultiRootMetadata(entry.summary._meta);
+ 		const byWorkspaceFile = matchesWindowWorkspaceFile(windowWorkspaceFile, multiRoot ? URI.parse(multiRoot.workspaceFile) : undefined);
+ 		if (byWorkspaceFile !== undefined) {
+Index: byok-4.150.0/lib/vscode/src/vs/workbench/contrib/chat/common/sessionWorkspaceFile.ts
+===================================================================
+--- byok-4.150.0.orig/lib/vscode/src/vs/workbench/contrib/chat/common/sessionWorkspaceFile.ts
++++ byok-4.150.0/lib/vscode/src/vs/workbench/contrib/chat/common/sessionWorkspaceFile.ts
+@@ -9,7 +9,7 @@ import { URI } from '../../../../base/co
+ /**
+  * Whether a session belongs to a window's own workspace by the `.code-workspace` file the session records as created in
+  * (its multi-root metadata), never by the folders they share:
+- * - a window of a workspace file has only the sessions recorded in that same file;
++ * - a window of a workspace file has the sessions recorded in that same file, and those of folders alone, which its folders decide;
+  * - a window of a single folder has no session recorded in any workspace file, also one whose folders include its folder;
+  * - otherwise, a session without a workspace file in a single-folder window, `undefined`: its folders decide.
+  *
+@@ -18,7 +18,8 @@ import { URI } from '../../../../base/co
+  */
+ export function matchesWindowWorkspaceFile(windowWorkspaceFile: URI | undefined, sessionWorkspaceFile: URI | undefined, extUri: IExtUri = extUriBiasedIgnorePathCase): boolean | undefined {
+ 	if (windowWorkspaceFile) {
+-		return !!sessionWorkspaceFile && extUri.isEqual(windowWorkspaceFile, sessionWorkspaceFile);
++		// 会话没有记录工作区文件时(只在某个文件夹里新建的会话就是这样), 交给文件夹判断, 否则它在这个工作区窗口里永远不显示.
++		return sessionWorkspaceFile ? extUri.isEqual(windowWorkspaceFile, sessionWorkspaceFile) : undefined;
+ 	}
+ 	return sessionWorkspaceFile ? false : undefined;
+ }
+Index: byok-4.150.0/lib/vscode/src/vs/workbench/contrib/sessions/browser/sessionScope.ts
+===================================================================
+--- byok-4.150.0.orig/lib/vscode/src/vs/workbench/contrib/sessions/browser/sessionScope.ts
++++ byok-4.150.0/lib/vscode/src/vs/workbench/contrib/sessions/browser/sessionScope.ts
+@@ -83,8 +83,8 @@ export class SessionScopeMatcher {
+ 	}
+ 
+ 	/**
+-	 * By the workspace file the session records, then by its folders: a scope of a `.code-workspace` file has only the
+-	 * sessions of that file, a scope of single folders none of a workspace file (see {@link matchesWindowWorkspaceFile}).
++	 * By the workspace file the session records, then by its folders: a scope of a `.code-workspace` file has the sessions
++	 * of that file and those of folders alone, a scope of single folders none of a workspace file (see {@link matchesWindowWorkspaceFile}).
+ 	 */
+ 	private isSessionInScope(session: ISession, reader: IReader | undefined): boolean {
+ 		const recorded = session.workspace.read(reader)?.workspaceConfig?.uri;
