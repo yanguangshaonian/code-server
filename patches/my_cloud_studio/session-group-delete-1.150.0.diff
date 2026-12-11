@@ -80,28 +80,18 @@ Index: byok-4.150.0/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessio
 ===================================================================
 --- byok-4.150.0.orig/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsViewer.ts
 +++ byok-4.150.0/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsViewer.ts
-@@ -1601,7 +1601,12 @@ export class AgentSessionsDataSource ext
+@@ -1601,7 +1601,10 @@ export class AgentSessionsDataSource ext
  				};
  				for (const session of sessions) {
  					const projectPath = getCloudStudioAgentSessionProjectPath(session);
 -					if (projectPath && !session.isArchived()) {
 +					if (!projectPath) {
-+						// 已保存在分组里的会话解析不出项目路径, 提示一次便于定位.
-+						groups.reportMissingRow(groups.conversationId(session.resource), '无法解析项目路径');
 +						continue;
 +					}
 +					if (!session.isArchived()) {
  						add(session, projectPath);
  					}
  				}
-@@ -1609,6 +1614,7 @@ export class AgentSessionsDataSource ext
- 			};
- 			this.organizedRows = collect(inventory, false);
- 			groups.ensureDefaults(this.organizedRows);
-+			groups.reportEmptyGroups(this.organizedRows);
- 			const rows = collect(sortedSessions, true);
- 			const { placements, roots, children } = groups.project(rows, this.organizedRows);
- 			this.organizedChildren = new Map(rows.filter(row => placements.has(row.id)).map(row =>
 Index: byok-4.150.0/lib/vscode/src/vs/workbench/contrib/sessions/browser/cloudStudioSessionGroups.ts
 ===================================================================
 --- byok-4.150.0.orig/lib/vscode/src/vs/workbench/contrib/sessions/browser/cloudStudioSessionGroups.ts
@@ -138,16 +128,7 @@ Index: byok-4.150.0/lib/vscode/src/vs/workbench/contrib/sessions/browser/cloudSt
  export function supportsCloudStudioSessionGroups(storage: IStorageService): boolean {
  	return isWeb && storage instanceof RemoteWorkbenchStorageService;
  }
-@@ -215,6 +221,8 @@ export class CloudStudioSessionGroups ex
- 	private readonly writes = new Sequencer();
- 	private readonly drafts = new Map<string, string>();
- 	private readonly committing = new Set<string>();
-+	/** 已经提示过的会话行缺失问题, 见 {@link reportMissingRow} 和 {@link reportEmptyGroups}. */
-+	private readonly reportedRowIssues = new Set<string>();
- 	private state = emptyState;
- 	private raw: string | undefined;
- 	readonly enabled: boolean;
-@@ -228,6 +236,7 @@ export class CloudStudioSessionGroups ex
+@@ -228,6 +234,7 @@ export class CloudStudioSessionGroups ex
  		@IQuickInputService private readonly input: IQuickInputService,
  		@IFileDialogService private readonly dialogs: IFileDialogService,
  		@IContextMenuService private readonly contextMenu: IContextMenuService,
@@ -155,63 +136,7 @@ Index: byok-4.150.0/lib/vscode/src/vs/workbench/contrib/sessions/browser/cloudSt
  	) {
  		super();
  		this.enabled = !!environment.remoteAuthority && supportsCloudStudioSessionGroups(storage);
-@@ -250,6 +259,55 @@ export class CloudStudioSessionGroups ex
- 		return this.state.groups.find(group => group.id === id);
- 	}
- 
-+	/** 某个分组里已经保存了位置的会话标识. */
-+	private savedPlacementsInGroup(groupId: string): string[] {
-+		const ids: string[] = [];
-+		for (const [id, placement] of this.state.placements) {
-+			if (placement.groupId === groupId) {
-+				ids.push(id);
-+			}
-+		}
-+		return ids;
-+	}
-+
-+	/**
-+	 * 已保存位置却没有生成会话行时提示一次, 便于定位是哪条判断拦下了这条会话.
-+	 * 同一条会话和原因只提示一次, 避免列表频繁刷新时刷屏.
-+	 */
-+	reportMissingRow(id: string | undefined, reason: string): void {
-+		if (!id || !this.state.placements.has(id)) {
-+			return;
-+		}
-+		const key = `${id}\n${reason}`;
-+		if (this.reportedRowIssues.has(key)) {
-+			return;
-+		}
-+		this.reportedRowIssues.add(key);
-+		this.notifications.warn(`会话 ${id} 已保存在分组里, 但没有生成会话行: ${reason}.`);
-+	}
-+
-+	/**
-+	 * 分组里保存了会话位置, 列表里却一个会话行都没有时提示一次, 便于定位会话为什么没进分组.
-+	 * 同一条会话只提示一次.
-+	 */
-+	reportEmptyGroups(rows: readonly ICloudStudioConversation<unknown>[]): void {
-+		const groupsWithRows = new Set([...this.project(rows).placements.values()].map(placement => placement.groupId));
-+		for (const group of this.state.groups) {
-+			// 有会话行或子分组的分组不需要排查.
-+			if (groupsWithRows.has(group.id) || this.getChildGroups(group.id).length > 0) {
-+				continue;
-+			}
-+			for (const id of this.savedPlacementsInGroup(group.id)) {
-+				const key = `empty-group\n${id}`;
-+				if (this.reportedRowIssues.has(key)) {
-+					continue;
-+				}
-+				this.reportedRowIssues.add(key);
-+				this.notifications.warn(`分组"${group.name}"里保存了会话 ${id}, 但列表里没有生成对应的会话行.`);
-+			}
-+		}
-+	}
-+
- 	conversationId(resource: URI): string | undefined {
- 		const identity = this.connections.resolveSessionResourceIdentity(resource.with({ fragment: '' }));
- 		return identity?.connectionAuthority === AMBIENT_AGENT_HOST_AUTHORITY
-@@ -387,8 +445,8 @@ export class CloudStudioSessionGroups ex
+@@ -387,8 +394,8 @@ export class CloudStudioSessionGroups ex
  
  	groupActions(group: ICloudStudioSessionGroup, open: () => void | Promise<void>): IAction[] {
  		return [
@@ -222,7 +147,7 @@ Index: byok-4.150.0/lib/vscode/src/vs/workbench/contrib/sessions/browser/cloudSt
  				const name = await this.readName(group.parentId, group);
  				if (name !== undefined && name !== group.name) {
  					await this.update(state => {
-@@ -397,7 +455,7 @@ export class CloudStudioSessionGroups ex
+@@ -397,7 +404,7 @@ export class CloudStudioSessionGroups ex
  					});
  				}
  			} }),
@@ -231,7 +156,7 @@ Index: byok-4.150.0/lib/vscode/src/vs/workbench/contrib/sessions/browser/cloudSt
  		];
  	}
  
-@@ -436,6 +494,82 @@ export class CloudStudioSessionGroups ex
+@@ -436,6 +443,82 @@ export class CloudStudioSessionGroups ex
  		});
  	}
  
@@ -314,7 +239,7 @@ Index: byok-4.150.0/lib/vscode/src/vs/workbench/contrib/sessions/browser/cloudSt
  	private getMovableGroup(state: IGroupsState, id: string, { parentId, placement }: ICloudStudioGroupDrop): ICloudStudioSessionGroup | undefined {
  		const group = state.groups.find(item => item.id === id);
  		if (!group || this.nameError(state, group.name, parentId, id)) {
-@@ -560,7 +694,7 @@ export class CloudStudioSessionGroups ex
+@@ -560,7 +643,7 @@ export class CloudStudioSessionGroups ex
  
  	private async readName(parentId: string | undefined, group?: ICloudStudioSessionGroup): Promise<string | undefined> {
  		return (await this.input.input({
@@ -359,32 +284,21 @@ Index: byok-4.150.0/lib/vscode/src/vs/workbench/contrib/sessions/browser/views/s
  		this._register(this.tree.onDidChangeSelection(() => {
  			this.selectedGuideSessionIds.set(guideOwnerSessionIds(this.tree.getSelection()), undefined);
  		}));
-@@ -2121,6 +2137,7 @@ export class SessionsList extends Dispos
- 		const cloudGroups = inbox ? undefined : this.cloudStudioGroups;
- 		this.cloudStudioRows = cloudGroups ? this.collectCloudStudioRows(this.sessions, true) : [];
- 		cloudGroups?.ensureDefaults(this.cloudStudioRows);
-+		cloudGroups?.reportEmptyGroups(this.cloudStudioRows);
- 		const result = buildSessionsListModel({
- 			...modelInput,
- 			getCloudStudioGroups: cloudGroups && (filtered => {
-@@ -2297,12 +2314,14 @@ export class SessionsList extends Dispos
+@@ -2297,11 +2313,11 @@ export class SessionsList extends Dispos
  			return rows;
  		}
  		for (const session of sessions) {
 +			const id = groups.conversationId(session.resource);
 +			const projectPath = getCloudStudioProjectPath(getSessionsRootFolder([session]));
  			if (!isSessionCreated(session) || session.isArchived.get() || this.sessionComparisonService.getComparisonForSession(session.resource)) {
-+				groups.reportMissingRow(id, '会话未创建, 已归档或处于对比中');
  				continue;
  			}
 -			const id = groups.conversationId(session.resource);
 -			const projectPath = getCloudStudioProjectPath(getSessionsRootFolder([session]));
  			if (!id || !projectPath) {
-+				groups.reportMissingRow(id, !id ? '无法解析会话标识' : '无法解析项目路径');
  				continue;
  			}
- 			rows.push({ id, projectPath, label: session.title.get(), value: { session } });
-@@ -2330,10 +2349,11 @@ export class SessionsList extends Dispos
+@@ -2330,10 +2346,11 @@ export class SessionsList extends Dispos
  		layout: ICloudStudioGroupLayout<{ session: ISession; chat?: IChat }>,
  		resolveCollapsed: (item: SessionListItem, state: boolean | ObjectTreeElementCollapseState) => boolean | ObjectTreeElementCollapseState,
  	): IObjectTreeElement<SessionListItem>[] {
@@ -398,7 +312,7 @@ Index: byok-4.150.0/lib/vscode/src/vs/workbench/contrib/sessions/browser/views/s
  			const branches = layout.children.get(row.id) ?? [];
  			if (!branches.length) {
  				return { element, collapsible: false, collapsed: false };
-@@ -2343,7 +2363,7 @@ export class SessionsList extends Dispos
+@@ -2343,7 +2360,7 @@ export class SessionsList extends Dispos
  				collapsible: true,
  				collapsed: resolveCollapsed(element, this.collapsedSessionResources.has((chat ?? session).resource.toString())
  					? ObjectTreeElementCollapseState.PreserveOrCollapsed : ObjectTreeElementCollapseState.PreserveOrExpanded),
@@ -407,7 +321,7 @@ Index: byok-4.150.0/lib/vscode/src/vs/workbench/contrib/sessions/browser/views/s
  			};
  		};
  		const buildGroups = (parentId: string | undefined, depth: number): (IObjectTreeElement<SessionListItem> & { readonly element: ISessionGroupItem })[] => groups.getChildGroups(parentId)
-@@ -2351,7 +2371,7 @@ export class SessionsList extends Dispos
+@@ -2351,7 +2368,7 @@ export class SessionsList extends Dispos
  				const subgroups = buildGroups(group.id, depth + 1);
  				const rows = layout.roots.get(group.id) ?? [];
  				const sessions = new Set<ISession>();
@@ -416,7 +330,7 @@ Index: byok-4.150.0/lib/vscode/src/vs/workbench/contrib/sessions/browser/views/s
  				const sectionId = getSessionGroupSectionId(group.id);
  				const element: ISessionGroupItem = {
  					group: { ...group, icon: 'folder' },
-@@ -5219,6 +5239,20 @@ export class SessionsList extends Dispos
+@@ -5219,6 +5236,20 @@ export class SessionsList extends Dispos
  		];
  	}
  
@@ -437,7 +351,7 @@ Index: byok-4.150.0/lib/vscode/src/vs/workbench/contrib/sessions/browser/views/s
  	private showGroupContextMenu(groupItem: ISessionGroupItem, anchor: ITreeContextMenuEvent<SessionListItem>['anchor'], entryPoint: 'pointerContext' | 'keyboardContext'): void {
  		const cloudGroups = this.cloudStudioGroups;
  		const group = groupItem.cloudStudioProjectPath && cloudGroups?.getGroup(groupItem.group.id);
-@@ -5226,6 +5260,7 @@ export class SessionsList extends Dispos
+@@ -5226,6 +5257,7 @@ export class SessionsList extends Dispos
  			const actions = cloudGroups.groupActions(group, async () => {
  				await this.commandService.executeCommand('sessionsView.newSessionInGroup', groupItem);
  			});
