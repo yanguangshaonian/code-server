@@ -11,3 +11,12 @@
 验证界面行为时，先确认资源 URL 已更新，避免把旧缓存的结果当成新代码的行为。
 
 详见 [docs/README.md](../docs/README.md) 的"构建与部署"。
+
+## Git 推送
+
+推送前先登记凭据助手，不要让用户输入 GitHub 凭据。重建环境后登记会丢，所以每次推送都重新登记。
+
+1. 推送前执行 `gh auth setup-git`。确认 `git config --get-regexp '^credential\.https://github\.com'` 能看到 `!/usr/bin/gh auth git-credential`。
+2. 凭据助手没登记时，git 会改用环境里的 `GIT_ASKPASS`，表现为 `Invalid username or token` 或 `unable to read askpass response`。遇到这类报错，重新登记后重试，不要让用户手动登录。
+3. 推送走代理：`git -c http.proxy=http://127.0.0.1:7890 -c https.proxy=http://127.0.0.1:7890 push origin <分支>`。代理没监听时直连也能推。
+4. 推送后用 `git ls-remote --heads origin <分支>` 核对远端指向，与本地 HEAD 一致再报告成功。
