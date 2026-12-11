@@ -105,6 +105,8 @@ Agents 复用官方会话列表模型处理 Inbox、比较组及原生分组。�
 
 普通工作台按当前分组层级连接派生会话的树线。界面切换到简体中文后，「新建分组」「移动整个分支」和「仅移动此会话」随界面显示中文。[分组树线与翻译补丁](../patches/my_cloud_studio/chat-session-group-rendering-1.150.0.diff)
 
+子分组行接上父分组的竖线并用横线连到自己的图标，同层最后一个子分组收成拐角。会话增删或移动后重新计算各行的树线。拖动会话或分组时，指针越过分区边界或行边界后要再移动 3 像素才切换落点，避免停在边界附近时来回闪烁。[分组树线与拖动吸附补丁](../patches/my_cloud_studio/session-group-guides-snap-1.150.0.diff)
+
 鼠标左键或触摸点击会话列表的空白处不会清空选中，当前对话所在的行保持高亮，之后还能在列表里找到它。点在行上的选择照常处理。[会话列表保留选中补丁](../patches/my_cloud_studio/sessions-list-keep-selection-1.150.0.diff)
 
 分组顶层的对话行不画层级树线。对话保存在分组顶层时，它和会话行同级显示，不再按嵌套对话的样式画竖线和拐角。[分组顶层对话树线补丁](../patches/my_cloud_studio/sessions-list-group-chat-guides-1.150.0.diff)

@@ -1,0 +1,238 @@
+Index: byok-4.150.0/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsControl.ts
+===================================================================
+--- byok-4.150.0.orig/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsControl.ts
++++ byok-4.150.0/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsControl.ts
+@@ -1019,6 +1019,7 @@ export class AgentSessionsControl extend
+ 			this.hasPendingUpdate = false;
+ 			this.computeRecentRepositoryLabels();
+ 			await this.sessionsList?.updateChildren();
++			this.refreshGuidePositions();
+ 			this.updateArchiveDemand();
+ 
+ 			this._onDidUpdate.fire();
+@@ -1026,6 +1027,34 @@ export class AgentSessionsControl extend
+ 		});
+ 	}
+ 
++	/** 上一次更新后的树结构签名. */
++	private structureSignature: string | undefined;
++
++	/**
++	 * 按先序记录每一行的标识和所在分组层级. 一行的树线画在哪里, 取决于它在兄弟中的位置和所在分组,
++	 * 而这些只在行被重绘时才会更新; 会话增删或移动后, 没有变化的行不会重绘, 所以结构一变就整体重绘.
++	 */
++	private refreshGuidePositions(): void {
++		const list = this.sessionsList;
++		if (!list) {
++			return;
++		}
++		const parts: string[] = [];
++		const collect = (node: ITreeNode<IAgentSessionsModel | AgentSessionListItem, FuzzyScore>): void => {
++			for (const child of node.children) {
++				const element = child.element;
++				parts.push(isAgentSessionSection(element) ? `section:${element.cloudStudioGroup?.id ?? element.label}:${element.groupDepth ?? 0}` : isAgentSession(element) ? `session:${element.resource.toString()}` : 'other');
++				collect(child);
++			}
++		};
++		collect(list.getNode());
++		const signature = parts.join('\n');
++		if (this.structureSignature !== undefined && this.structureSignature !== signature) {
++			list.rerender();
++		}
++		this.structureSignature = signature;
++	}
++
+ 	private updatePauseOwner: object | undefined;
+ 	private hasPendingUpdate = false;
+ 
+Index: byok-4.150.0/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsViewer.ts
+===================================================================
+--- byok-4.150.0.orig/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsViewer.ts
++++ byok-4.150.0/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsViewer.ts
+@@ -1053,6 +1053,8 @@ export class AgentSessionSectionRenderer
+ 		template.container.classList.toggle('agent-session-project-section', isProject);
+ 		const row = template.container.closest<HTMLElement>('.monaco-list-row');
+ 		row?.classList.toggle('agent-session-subgroup-row', !!element.element.groupDepth);
++		// 同层最后一个子分组, 父分组的竖线在它这里收成拐角.
++		row?.classList.toggle('last-subgroup', !!element.element.groupDepth && element.visibleChildIndex === element.visibleChildrenCount - 1);
+ 		row?.style.setProperty('--agent-session-group-depth', String(element.element.groupDepth ?? 0));
+ 		template.icon.hidden = element.element.projectKey === undefined;
+ 		template.label.textContent = element.element.label;
+@@ -2132,8 +2134,22 @@ export class AgentSessionsKeyboardNaviga
+ 	}
+ }
+ 
++/** 拖动吸附距离(像素): 指针越过分区边界或行边界后, 要再移动这么远才切换落点, 避免停在边界附近时来回闪烁. */
++const DRAG_SNAP_PX = 3;
++
++/** 上一帧拖动命中的行及其落点分区. */
++interface IDragHit {
++	readonly row: HTMLElement;
++	readonly element: AgentSessionListItem;
++	readonly groupId: string | undefined;
++	readonly index: number;
++	sector: ListViewTargetSector;
++}
++
+ export class AgentSessionsDragAndDrop extends Disposable implements ITreeDragAndDrop<AgentSessionListItem> {
+ 
++	private lastHit: IDragHit | undefined;
++
+ 	constructor(
+ 		private readonly groups: CloudStudioSessionGroups | undefined,
+ 		private readonly organizedRows: () => readonly ICloudStudioConversation<IAgentSession>[],
+@@ -2144,6 +2160,7 @@ export class AgentSessionsDragAndDrop ex
+ 	}
+ 
+ 	onDragStart(data: IDragAndDropData, originalEvent: DragEvent): void {
++		this.lastHit = undefined;
+ 		const sessions = (data.getData() as AgentSessionListItem[]).filter(isAgentSession);
+ 		const id = sessions.length === 1 ? this.groups?.conversationId(sessions[0].resource) : undefined;
+ 		// 共享会话的列表内移动不注册编辑器拖放数据.
+@@ -2181,12 +2198,60 @@ export class AgentSessionsDragAndDrop ex
+ 	}
+ 
+ 	drop(data: IDragAndDropData, targetElement: AgentSessionListItem | undefined, targetIndex: number | undefined, targetSector: ListViewTargetSector | undefined, originalEvent: DragEvent): void {
+-		this.groupDrop(data, targetElement, targetIndex, targetSector, originalEvent)?.run();
++		const result = this.groupDrop(data, targetElement, targetIndex, targetSector, originalEvent);
++		this.lastHit = undefined;
++		result?.run();
++	}
++
++	/**
++	 * 计算本次拖动命中的行和落点分区. 指针刚越过分区边界或行边界时继续沿用上一帧的结果,
++	 * 要再移动 DRAG_SNAP_PX 才切换.
++	 */
++	private resolveHit(target: AgentSessionListItem | undefined, targetIndex: number | undefined, targetSector: ListViewTargetSector | undefined, event: DragEvent): IDragHit | undefined {
++		const sector = getListRowDragSector(event, targetSector);
++		const row = isHTMLElement(event.target) ? event.target.closest<HTMLElement>('.monaco-list-row') : undefined;
++		const bounds = row?.getBoundingClientRect();
++		if (!target || targetIndex === undefined || sector === undefined || !row || !bounds?.height) {
++			this.lastHit = undefined;
++			return undefined;
++		}
++
++		const hit: IDragHit = {
++			row,
++			element: target,
++			groupId: isAgentSessionSection(target) ? target.cloudStudioGroup?.id : undefined,
++			index: targetIndex,
++			sector
++		};
++		const previous = this.lastHit;
++		const previousBounds = previous?.row.isConnected ? previous.row.getBoundingClientRect() : undefined;
++		const y = event.clientY;
++		if (previous && previousBounds?.height) {
++			if (previous.row === row) {
++				// 同一行内: 指针已经离开上一帧的分区, 但离它的边缘还不到吸附距离.
++				const quarter = bounds.height / 4;
++				const top = bounds.top + previous.sector * quarter;
++				const bottom = top + quarter;
++				if (previous.sector !== sector && (Math.abs(y - top) < DRAG_SNAP_PX || Math.abs(y - bottom) < DRAG_SNAP_PX)) {
++					hit.sector = previous.sector;
++				}
++			} else if ((y >= previousBounds.bottom && y < previousBounds.bottom + DRAG_SNAP_PX) || (y <= previousBounds.top && y > previousBounds.top - DRAG_SNAP_PX)) {
++				// 刚越过行边界: 仍算落在上一行上.
++				return previous;
++			}
++		}
++
++		this.lastHit = hit;
++		return hit;
+ 	}
+ 
+ 	private groupDrop(data: IDragAndDropData, target: AgentSessionListItem | undefined, targetIndex: number | undefined, targetSector: ListViewTargetSector | undefined, event: DragEvent): { reaction: ITreeDragOverReaction; run(): void } | undefined {
+ 		const groups = this.groups;
+-		if (!groups || !target || !isAgentSessionSection(target) || !target.cloudStudioGroup || !(data instanceof ElementsDragAndDropData)) {
++		if (!groups || !(data instanceof ElementsDragAndDropData)) {
++			return undefined;
++		}
++		const hit = this.resolveHit(target, targetIndex, targetSector, event);
++		if (!hit || !isAgentSessionSection(hit.element) || !hit.element.cloudStudioGroup) {
+ 			return undefined;
+ 		}
+ 		const elements: unknown[] = data.getData();
+@@ -2194,12 +2259,19 @@ export class AgentSessionsDragAndDrop ex
+ 			return undefined;
+ 		}
+ 		const source = elements[0];
+-		const groupId = target.cloudStudioGroup.id;
++		const groupId = hit.element.cloudStudioGroup.id;
++		// 吸附到上一行时, 列表仍按指针下的行画反馈, 这里指定反馈画在命中的那一行上.
++		const snapped = hit.index !== targetIndex;
+ 		if (isAgentSessionSection(source) && source.cloudStudioGroup) {
+ 			const sourceId = source.cloudStudioGroup.id;
+-			const drop = groups.getGroupDrop(sourceId, groupId, getListRowDragSector(event, targetSector));
+-			return drop && {
+-				reaction: getCloudStudioGroupDropReaction(drop, targetIndex, this.getRenderedRowCount(target)),
++			const drop = groups.getGroupDrop(sourceId, groupId, hit.sector);
++			if (!drop) {
++				return undefined;
++			}
++			const renderedRows = this.getRenderedRowCount(hit.element);
++			const reaction = getCloudStudioGroupDropReaction(drop, hit.index, renderedRows);
++			return {
++				reaction: snapped ? { ...reaction, feedback: [drop.placement?.position === 'after' ? hit.index + renderedRows - 1 : hit.index] } : reaction,
+ 				run: () => groups.run(groups.moveGroup(sourceId, drop)),
+ 			};
+ 		}
+@@ -2207,7 +2279,7 @@ export class AgentSessionsDragAndDrop ex
+ 			const id = groups.conversationId(source.resource);
+ 			if (id && groups.canMove(this.organizedRows(), id, groupId)) {
+ 				return {
+-					reaction: { accept: true, effect: { type: ListDragOverEffectType.Move, position: ListDragOverEffectPosition.Over } },
++					reaction: { accept: true, effect: { type: ListDragOverEffectType.Move, position: ListDragOverEffectPosition.Over }, feedback: snapped ? [hit.index] : undefined },
+ 					run: () => groups.run(groups.requestMove(this.organizedRows, id, groupId, { x: event.clientX, y: event.clientY })),
+ 				};
+ 			}
+Index: byok-4.150.0/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/media/agentsessionsviewer.css
+===================================================================
+--- byok-4.150.0.orig/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/media/agentsessionsviewer.css
++++ byok-4.150.0/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/media/agentsessionsviewer.css
+@@ -469,6 +469,46 @@
+ 		pointer-events: none;
+ 	}
+ 
++	/* 子分组行: 接上父分组的竖线, 并用横线连到自己的图标; 同层最后一个子分组收成拐角. */
++	.monaco-list-row.agent-session-subgroup-row {
++		--agent-session-subgroup-guide-left: calc(var(--agent-session-group-offset) - var(--agent-session-chat-indent) + var(--agent-session-chat-guide-left));
++		--agent-session-subgroup-guide-width: calc(var(--vscode-spacing-size60) + var(--agent-session-chat-indent) - var(--agent-session-chat-guide-left));
++
++		&::before,
++		.agent-session-project-section::after {
++			content: '';
++			position: absolute;
++			pointer-events: none;
++		}
++
++		&::before {
++			top: 0;
++			bottom: calc(-1 * var(--vscode-spacing-size20));
++			left: var(--agent-session-subgroup-guide-left);
++			border-left: var(--vscode-strokeThickness) solid var(--vscode-tree-inactiveIndentGuidesStroke);
++		}
++
++		.agent-session-project-section::after {
++			top: 50%;
++			left: var(--agent-session-subgroup-guide-left);
++			width: var(--agent-session-subgroup-guide-width);
++			border-top: var(--vscode-strokeThickness) solid var(--vscode-tree-inactiveIndentGuidesStroke);
++		}
++
++		&.last-subgroup {
++			&::before {
++				bottom: 50%;
++				width: var(--agent-session-subgroup-guide-width);
++				border-bottom: var(--vscode-strokeThickness) solid var(--vscode-tree-inactiveIndentGuidesStroke);
++				border-bottom-left-radius: var(--vscode-cornerRadius-small);
++			}
++
++			.agent-session-project-section::after {
++				display: none;
++			}
++		}
++	}
++
+ 	.monaco-list-row.agent-session-item-row.agent-session-in-project {
+ 		&::before,
+ 		.agent-session-item::after {
