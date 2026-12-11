@@ -94,6 +94,14 @@ Agents 复用官方会话列表模型处理 Inbox、比较组及原生分组。�
 
 鼠标左键或触摸点击会话列表的空白处不会清空选中，当前对话所在的行保持高亮，之后还能在列表里找到它。点在行上的选择照常处理。[会话列表保留选中补丁](../patches/my_cloud_studio/sessions-list-keep-selection-1.150.0.diff)
 
+分组顶层的对话行不画层级树线。对话保存在分组顶层时，它和会话行同级显示，不再按嵌套对话的样式画竖线和拐角。[分组顶层对话树线补丁](../patches/my_cloud_studio/sessions-list-group-chat-guides-1.150.0.diff)
+
+Agent Host 按窗口汇总直连模型。某个窗口刚连接、扩展还没注册模型时推送的空清单不再清掉其它窗口的直连模型，发送时恢复会话不会因为另一个窗口还没加载完而报模型不可用。所有窗口都还没有模型或都已断开时，沿用最近一次的直连模型。[直连模型汇总补丁](../patches/my_cloud_studio/byok-bridge-direct-models-1.150.0.diff)
+
+模型调用明细在模型名后显示调用完成的墙上时间。悬停框里的调用列表可以用鼠标滚轮滚动，滚到边界后交给悬停框。[调用明细时间与滚动补丁](../patches/my_cloud_studio/chat-model-call-wall-clock-1.150.0.diff)
+
+自托管 Web 已配置 BYOK 模型时，聊天输入框不再提示「Add a BYOK model to use this agent.」。code-server 的 Agent Host 直接使用渲染端的 BYOK 模型，不注册面向会话类型的副本，原判断在自托管 Web 下恒为无模型。[自托管模型提示补丁](../patches/my_cloud_studio/byok-code-server-models-notice-1.150.0.diff)
+
 Web 普通工作台和 Agents 通过远程 Agent Host 打开聊天时自动使用 VS Code 原生历史分页，首屏请求最近 10 轮已完成的对话，每页目标大小约 4 MiB。向上滚动或搜索历史时按需加载更早的对话，断线恢复沿用原生分页恢复机制。单轮超出目标大小时仍可能返回更大的页面。[聊天历史分页补丁](../patches/my_cloud_studio/chat-history-pagination-1.150.0.diff)
 
 当聊天停留在底部或没有可见视图时，已加载历史超过 10 轮且约一分钟没有新历史变化，浏览器会尝试刷新到最近一页。达到 30 轮时会提前尝试。翻看旧消息、查找、生成回复、等待已排队的请求或处理检查点和未审阅编辑时会暂缓回收。每次回收会重新请求最近一页并换用新的分页游标，完整记录仍保存在服务端，旧消息可以再次上翻加载。[聊天历史回收补丁](../patches/my_cloud_studio/chat-history-window-1.150.0.diff)

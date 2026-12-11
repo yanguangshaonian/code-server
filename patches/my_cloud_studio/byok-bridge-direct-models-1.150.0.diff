@@ -1,0 +1,134 @@
+Index: byok-4.150.0/lib/vscode/src/vs/platform/agentHost/node/byokLmBridgeRegistry.ts
+===================================================================
+--- byok-4.150.0.orig/lib/vscode/src/vs/platform/agentHost/node/byokLmBridgeRegistry.ts
++++ byok-4.150.0/lib/vscode/src/vs/platform/agentHost/node/byokLmBridgeRegistry.ts
+@@ -42,8 +42,10 @@ export interface IByokLmBridgeRegistry {
+ 	register(clientId: string, connection: IByokLmBridgeConnection): IDisposable;
+ 
+ 	/**
+-	 * Cached direct models plus the serving window's bridge-only models.
+-	 * Direct models remain in process memory after the window disconnects.
++	 * Direct models from every serving window plus the serving window's
++	 * bridge-only models. A window that has not loaded its models yet never
++	 * drops a peer's direct models, and the last direct models stay in process
++	 * memory while no window has models or after they all disconnect.
+ 	 */
+ 	getModels(): readonly IByokLmModelInfo[];
+ 
+@@ -92,7 +94,8 @@ export class ByokLmBridgeRegistry implem
+ 
+ 	private readonly _entries = new Map<string, IConnectionEntry>();
+ 	private readonly _changeListeners = new Set<() => void>();
+-	private _directModels: readonly IByokLmModelInfo[] = [];
++	/** 最近一次有窗口提供的直连模型, 在所有窗口都还没有模型或都已断开时沿用. */
++	private _lastDirectModels: readonly IByokLmModelInfo[] = [];
+ 
+ 	constructor(private readonly _serverModels?: readonly IByokLmModelInfo[]) { }
+ 
+@@ -134,7 +137,7 @@ export class ByokLmBridgeRegistry implem
+ 			}
+ 			if (entry.models === undefined || !modelsEqual(entry.models, models)) {
+ 				entry.models = models;
+-				this._directModels = models.filter(model => model.directProvider !== undefined);
++				this._rememberDirectModels();
+ 				this._notifyChanged();
+ 			}
+ 		}));
+@@ -146,6 +149,7 @@ export class ByokLmBridgeRegistry implem
+ 			if (this._entries.get(clientId) === entry) {
+ 				this._entries.delete(clientId);
+ 				entry.store.dispose();
++				this._rememberDirectModels();
+ 				this._notifyChanged();
+ 			}
+ 		});
+@@ -156,7 +160,43 @@ export class ByokLmBridgeRegistry implem
+ 			return this._serverModels;
+ 		}
+ 		const bridged = this._servingEntry()?.models ?? [];
+-		return [...this._directModels, ...bridged.filter(model => !model.directProvider)];
++		// 直连模型按窗口汇总: 还没有加载完模型的窗口推送空清单时, 不清掉其它窗口的直连模型.
++		let direct = this._collectDirectModels();
++		if (!direct.length && this._hasNoModels()) {
++			direct = this._lastDirectModels;
++		}
++		return [...direct, ...bridged.filter(model => !model.directProvider)];
++	}
++
++	/** 所有已推送快照里的直连模型, 按代理模型 id 去重. */
++	private _collectDirectModels(): readonly IByokLmModelInfo[] {
++		const byId = new Map<string, IByokLmModelInfo>();
++		for (const entry of this._entries.values()) {
++			for (const model of entry.models ?? []) {
++				if (model.directProvider !== undefined) {
++					byId.set(getByokLmAgentModelId(model), model);
++				}
++			}
++		}
++		return [...byId.values()];
++	}
++
++	/** 记下当前汇总到的直连模型, 供所有窗口都还没有模型或都已断开时沿用. */
++	private _rememberDirectModels(): void {
++		const direct = this._collectDirectModels();
++		if (direct.length) {
++			this._lastDirectModels = direct;
++		}
++	}
++
++	/** 没有任何窗口提供过模型: 窗口刚连接还没加载完, 或都已断开. */
++	private _hasNoModels(): boolean {
++		for (const entry of this._entries.values()) {
++			if (entry.models?.length) {
++				return false;
++			}
++		}
++		return true;
+ 	}
+ 
+ 	getServingConnection(): IByokLmBridgeConnection | undefined {
+Index: byok-4.150.0/lib/vscode/src/vs/platform/agentHost/test/node/byokLmBridgeRegistry.test.ts
+===================================================================
+--- byok-4.150.0.orig/lib/vscode/src/vs/platform/agentHost/test/node/byokLmBridgeRegistry.test.ts
++++ byok-4.150.0/lib/vscode/src/vs/platform/agentHost/test/node/byokLmBridgeRegistry.test.ts
+@@ -72,6 +72,40 @@ suite('ByokLmBridgeRegistry', () => {
+ 		assert.strictEqual(registry.getServingConnection(), undefined);
+ 	});
+ 
++	test('a window that has not loaded its models yet does not drop a peer\'s direct models', () => {
++		const registry = new ByokLmBridgeRegistry();
++		const withModels = pushable();
++		const empty = pushable();
++		const regWithModels = registry.register('editor', withModels.connection);
++		const regEmpty = registry.register('agents', empty.connection);
++		const direct: IByokLmModelInfo = { vendor: 'customoai', id: 'test', directProvider: { name: 'test-provider', type: 'openai', baseUrl: 'https://example.invalid/v1', modelId: 'test' } };
++		withModels.push([direct]);
++		// 新窗口的扩展还没有注册模型, 推送空清单.
++		empty.push([]);
++
++		assert.deepStrictEqual(registry.getModels(), [direct]);
++
++		regWithModels.dispose();
++		regEmpty.dispose();
++	});
++
++	test('keeps the last direct models while the only window reloads', () => {
++		const registry = new ByokLmBridgeRegistry();
++		const first = pushable();
++		const regFirst = registry.register('editor', first.connection);
++		const direct: IByokLmModelInfo = { vendor: 'customoai', id: 'test', directProvider: { name: 'test-provider', type: 'openai', baseUrl: 'https://example.invalid/v1', modelId: 'test' } };
++		first.push([direct]);
++		regFirst.dispose();
++
++		const second = pushable();
++		const regSecond = registry.register('editor', second.connection);
++		second.push([]);
++
++		assert.deepStrictEqual(registry.getModels(), [direct]);
++
++		regSecond.dispose();
++	});
++
+ 	test('a window that pushes an empty list is still a valid serving target', () => {
+ 		const registry = new ByokLmBridgeRegistry();
+ 		const only = pushable();

@@ -1,0 +1,111 @@
+Index: byok-4.150.0/lib/vscode/src/vs/platform/agentHost/common/meta/vscode/agentUsageMeta.ts
+===================================================================
+--- byok-4.150.0.orig/lib/vscode/src/vs/platform/agentHost/common/meta/vscode/agentUsageMeta.ts
++++ byok-4.150.0/lib/vscode/src/vs/platform/agentHost/common/meta/vscode/agentUsageMeta.ts
+@@ -108,6 +108,8 @@ export interface IAgentTurnModelCallUsag
+ 	readonly inputTokens?: number;
+ 	readonly cacheReadTokens?: number;
+ 	readonly durationMs?: number;
++	/** 调用完成的墙上时间, 毫秒时间戳. 旧记录没有时间戳时不带这个字段. */
++	readonly endedAt?: number;
+ 	readonly kind?: 'subagent' | 'compaction';
+ }
+ 
+@@ -264,6 +266,7 @@ export function readUsageInfoMeta(usage:
+ 			inputTokens: isTokenCount(call.inputTokens) ? call.inputTokens : undefined,
+ 			cacheReadTokens: isTokenCount(call.cacheReadTokens) ? call.cacheReadTokens : undefined,
+ 			durationMs: typeof call.durationMs === 'number' && Number.isFinite(call.durationMs) && call.durationMs >= 0 ? call.durationMs : undefined,
++			endedAt: typeof call.endedAt === 'number' && Number.isFinite(call.endedAt) && call.endedAt > 0 ? call.endedAt : undefined,
+ 			kind: call.kind === 'subagent' || call.kind === 'compaction' ? call.kind : undefined,
+ 		}));
+ 	}
+Index: byok-4.150.0/lib/vscode/src/vs/platform/agentHost/node/copilot/copilotAgentSession.ts
+===================================================================
+--- byok-4.150.0.orig/lib/vscode/src/vs/platform/agentHost/node/copilot/copilotAgentSession.ts
++++ byok-4.150.0/lib/vscode/src/vs/platform/agentHost/node/copilot/copilotAgentSession.ts
+@@ -13641,6 +13641,7 @@ export class CopilotAgentSession extends
+ 					inputTokens: eventContext.inputTokens ?? previous?.inputTokens,
+ 					cacheReadTokens: eventContext.cacheReadTokens ?? previous?.cacheReadTokens,
+ 					durationMs: modelCall?.durationMs ?? previous?.durationMs,
++					endedAt: readEventWallClock(e) ?? previous?.endedAt,
+ 					kind: e.agentId || parentToolCallId || isChildUsage ? 'subagent' : previous?.kind,
+ 				});
+ 			}
+@@ -13847,6 +13848,7 @@ export class CopilotAgentSession extends
+ 							model: tokens?.model,
+ 							inputTokens: tokens?.inputTokens,
+ 							cacheReadTokens: tokens?.cacheReadTokens,
++							endedAt: readEventWallClock(e),
+ 							kind: 'compaction',
+ 						});
+ 					}
+@@ -16245,3 +16247,14 @@ function normalizeQuotaSnapshots(raw: un
+ 	}
+ 	return hasAny ? result : undefined;
+ }
++
++/**
++ * 事件的墙上时间(毫秒时间戳): 优先取事件实际发生时间, 其次取事件创建时间.
++ * 旧版运行时可能不带时间戳, 此时返回 undefined.
++ */
++function readEventWallClock(e: unknown): number | undefined {
++	const event = e as { readonly occurredAt?: unknown; readonly timestamp?: unknown };
++	const raw = typeof event.occurredAt === 'string' ? event.occurredAt : typeof event.timestamp === 'string' ? event.timestamp : undefined;
++	const parsed = raw ? Date.parse(raw) : NaN;
++	return Number.isFinite(parsed) ? parsed : undefined;
++}
+Index: byok-4.150.0/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/chatContextUsageDetails.ts
+===================================================================
+--- byok-4.150.0.orig/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/chatContextUsageDetails.ts
++++ byok-4.150.0/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/chatContextUsageDetails.ts
+@@ -140,6 +140,18 @@ export class ChatContextUsageDetails ext
+ 		this.modelCallsButton = this._register(new Button(this.turnUsageSection, { ...defaultButtonStyles, secondary: true, small: true }));
+ 		this.modelCallsButton.element.setAttribute('aria-expanded', 'false');
+ 		this.modelCallsList = $('ol.chat-context-usage-model-calls', { tabindex: '0' });
++		// 悬停框的滚动容器会接管滚轮, 列表自己能滚动时先让列表滚, 滚到边界才交给悬停框.
++		this._register(dom.addDisposableListener(this.modelCallsList, dom.EventType.MOUSE_WHEEL, e => {
++			const list = this.modelCallsList;
++			if (list.scrollHeight <= list.clientHeight) {
++				return;
++			}
++			const atTop = list.scrollTop <= 0 && e.deltaY < 0;
++			const atBottom = list.scrollTop + list.clientHeight >= list.scrollHeight - 1 && e.deltaY > 0;
++			if (!atTop && !atBottom) {
++				e.stopPropagation();
++			}
++		}));
+ 		this._register(this.modelCallsButton.onDidClick(() => {
+ 			if (this.modelCallsHover.value) {
+ 				this.modelCallsHover.clear();
+@@ -302,9 +314,14 @@ export class ChatContextUsageDetails ext
+ 		for (const call of calls) {
+ 			const item = this.modelCallsList.appendChild($('li'));
+ 			const model = call.model ?? (isSimplifiedChinese ? "未知模型" : localize('unknownCallModel', "Unknown model"));
+-			item.appendChild($('div')).textContent = call.kind === 'subagent'
++			const title = item.appendChild($('div'));
++			title.textContent = call.kind === 'subagent'
+ 				? isSimplifiedChinese ? `${model}（子代理）` : localize('subagentCallModel', "{0} (subagent)", model)
+ 				: call.kind === 'compaction' ? isSimplifiedChinese ? `${model}（压缩）` : localize('compactionCallModel', "{0} (compaction)", model) : model;
++			// 调用完成的墙上时间, 旧记录没有时间戳时不显示.
++			if (call.endedAt !== undefined) {
++				title.appendChild($('span.model-call-time')).textContent = ` · ${new Date(call.endedAt).toLocaleTimeString(undefined, { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' })}`;
++			}
+ 			const input = call.inputTokens === undefined ? unavailable : this.formatTokenCount(call.inputTokens, 1);
+ 			const cached = call.cacheReadTokens === undefined ? unavailable : this.formatTokenCount(call.cacheReadTokens, 1);
+ 			const duration = call.durationMs === undefined ? unavailable : getDurationString(call.durationMs);
+Index: byok-4.150.0/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/media/chatContextUsageDetails.css
+===================================================================
+--- byok-4.150.0.orig/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/media/chatContextUsageDetails.css
++++ byok-4.150.0/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/media/chatContextUsageDetails.css
+@@ -80,6 +80,11 @@
+ 	font-size: 11px;
+ }
+ 
++.chat-context-usage-model-calls .model-call-time {
++	color: var(--vscode-descriptionForeground);
++	font-size: 11px;
++}
++
+ /* Quota indicator — matching ChatStatusDashboard */
+ .chat-context-usage-details .quota-indicator .quota-label {
+ 	display: flex;

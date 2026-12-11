@@ -1,0 +1,81 @@
+Index: byok-4.150.0/lib/vscode/src/vs/workbench/contrib/sessions/browser/media/sessionsList.css
+===================================================================
+--- byok-4.150.0.orig/lib/vscode/src/vs/workbench/contrib/sessions/browser/media/sessionsList.css
++++ byok-4.150.0/lib/vscode/src/vs/workbench/contrib/sessions/browser/media/sessionsList.css
+@@ -1392,6 +1392,14 @@
+ 		}
+ 	}
+ 
++	/* 分组顶层的对话行不嵌套在会话下, 不画层级树线. */
++	&.session-group-root {
++		&::before,
++		&::after {
++			display: none;
++		}
++	}
++
+ 	/*
+ 	 * `::before` already draws the vertical guide past a branching chat, so the
+ 	 * elbow clips its own vertical stroke. Otherwise the translucent inactive
+Index: byok-4.150.0/lib/vscode/src/vs/workbench/contrib/sessions/browser/views/sessionsListRenderers.ts
+===================================================================
+--- byok-4.150.0.orig/lib/vscode/src/vs/workbench/contrib/sessions/browser/views/sessionsListRenderers.ts
++++ byok-4.150.0/lib/vscode/src/vs/workbench/contrib/sessions/browser/views/sessionsListRenderers.ts
+@@ -721,6 +721,8 @@ export class SessionChatItemRenderer imp
+ 		template.elementDisposables.add(toDisposable(() => template.container.classList.remove('renaming')));
+ 		template.container.classList.toggle('last-chat', element.isLast);
+ 		template.container.classList.toggle('standalone', !!element.standalone);
++		// 分组顶层的对话行不嵌套在任何会话下, 不画层级树线.
++		template.container.classList.toggle('session-group-root', !!element.groupRoot);
+ 		const comparisonConnectorPosition = element.standalone ? undefined : this.options.getComparisonConnectorPosition?.(element.session);
+ 		template.container.classList.toggle('session-comparison-chat', comparisonConnectorPosition !== undefined);
+ 		if (comparisonConnectorPosition === 'middle') {
+Index: byok-4.150.0/lib/vscode/src/vs/workbench/contrib/sessions/browser/views/sessionsList.ts
+===================================================================
+--- byok-4.150.0.orig/lib/vscode/src/vs/workbench/contrib/sessions/browser/views/sessionsList.ts
++++ byok-4.150.0/lib/vscode/src/vs/workbench/contrib/sessions/browser/views/sessionsList.ts
+@@ -2346,10 +2346,11 @@ export class SessionsList extends Dispos
+ 		layout: ICloudStudioGroupLayout<{ session: ISession; chat?: IChat }>,
+ 		resolveCollapsed: (item: SessionListItem, state: boolean | ObjectTreeElementCollapseState) => boolean | ObjectTreeElementCollapseState,
+ 	): IObjectTreeElement<SessionListItem>[] {
+-		const buildRow = (row: ICloudStudioConversation<{ session: ISession; chat?: IChat }>, sessions: Set<ISession>, depth: number, isLast: boolean): IObjectTreeElement<SessionListItem> => {
++		const buildRow = (row: ICloudStudioConversation<{ session: ISession; chat?: IChat }>, sessions: Set<ISession>, depth: number, isLast: boolean, groupRoot: boolean): IObjectTreeElement<SessionListItem> => {
+ 			const { session, chat } = row.value;
+ 			sessions.add(session);
+-			const element = chat ? new SessionChatItem(session, chat, isLast, undefined, undefined, depth) : session;
++			// 分组顶层的对话行直接列在分组下, 渲染时不画层级树线.
++			const element = chat ? new SessionChatItem(session, chat, isLast, undefined, undefined, depth, groupRoot) : session;
+ 			const branches = layout.children.get(row.id) ?? [];
+ 			if (!branches.length) {
+ 				return { element, collapsible: false, collapsed: false };
+@@ -2359,7 +2360,7 @@ export class SessionsList extends Dispos
+ 				collapsible: true,
+ 				collapsed: resolveCollapsed(element, this.collapsedSessionResources.has((chat ?? session).resource.toString())
+ 					? ObjectTreeElementCollapseState.PreserveOrCollapsed : ObjectTreeElementCollapseState.PreserveOrExpanded),
+-				children: branches.map((branch, index) => buildRow(branch, sessions, chat ? depth + 1 : depth, index === branches.length - 1)),
++				children: branches.map((branch, index) => buildRow(branch, sessions, chat ? depth + 1 : depth, index === branches.length - 1, false)),
+ 			};
+ 		};
+ 		const buildGroups = (parentId: string | undefined, depth: number): (IObjectTreeElement<SessionListItem> & { readonly element: ISessionGroupItem })[] => groups.getChildGroups(parentId)
+@@ -2367,7 +2368,7 @@ export class SessionsList extends Dispos
+ 				const subgroups = buildGroups(group.id, depth + 1);
+ 				const rows = layout.roots.get(group.id) ?? [];
+ 				const sessions = new Set<ISession>();
+-				const children: IObjectTreeElement<SessionListItem>[] = [...subgroups, ...rows.map((row, index) => buildRow(row, sessions, 0, index === rows.length - 1))];
++				const children: IObjectTreeElement<SessionListItem>[] = [...subgroups, ...rows.map((row, index) => buildRow(row, sessions, 0, index === rows.length - 1, true))];
+ 				const sectionId = getSessionGroupSectionId(group.id);
+ 				const element: ISessionGroupItem = {
+ 					group: { ...group, icon: 'folder' },
+Index: byok-4.150.0/lib/vscode/src/vs/workbench/contrib/sessions/browser/views/sessionsListCommon.ts
+===================================================================
+--- byok-4.150.0.orig/lib/vscode/src/vs/workbench/contrib/sessions/browser/views/sessionsListCommon.ts
++++ byok-4.150.0/lib/vscode/src/vs/workbench/contrib/sessions/browser/views/sessionsListCommon.ts
+@@ -236,6 +236,8 @@ export class SessionChatItem {
+ 		 */
+ 		readonly movingFrom?: ISession,
+ 		readonly forkDepth?: number,
++		/** 分组顶层的对话行: 直接列在分组下, 不嵌套在任何会话行下面. */
++		readonly groupRoot?: boolean,
+ 	) { }
+ }
+ 
