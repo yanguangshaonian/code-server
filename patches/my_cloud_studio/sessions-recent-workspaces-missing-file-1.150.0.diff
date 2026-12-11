@@ -1,0 +1,35 @@
+Index: byok-4.150.0/lib/vscode/src/vs/workbench/contrib/sessions/browser/sessionsRecentWorkspacesService.ts
+===================================================================
+--- byok-4.150.0.orig/lib/vscode/src/vs/workbench/contrib/sessions/browser/sessionsRecentWorkspacesService.ts
++++ byok-4.150.0/lib/vscode/src/vs/workbench/contrib/sessions/browser/sessionsRecentWorkspacesService.ts
+@@ -12,7 +12,7 @@ import { Disposable, DisposableMap, Disp
+ import { IObservable, observableValue } from '../../../../base/common/observable.js';
+ import { isDefined } from '../../../../base/common/types.js';
+ import { URI, UriComponents } from '../../../../base/common/uri.js';
+-import { IFileService } from '../../../../platform/files/common/files.js';
++import { FileOperationError, FileOperationResult, IFileService } from '../../../../platform/files/common/files.js';
+ import { createDecorator } from '../../../../platform/instantiation/common/instantiation.js';
+ import { ILogService } from '../../../../platform/log/common/log.js';
+ import { IStorageService, StorageScope, StorageTarget } from '../../../../platform/storage/common/storage.js';
+@@ -36,6 +36,11 @@ const MAX_CONCURRENT_WORKSPACE_FILE_READ
+ /** How many workspace files of VS Code's history are watched, to read one again when it changes on disk. */
+ const MAX_WATCHED_WORKSPACE_FILES = 50;
+ 
++/** 读取最近工作区文件时, 文件已不存在属于预期情况. */
++function isFileNotFound(error: unknown): boolean {
++	return error instanceof FileOperationError && error.fileOperationResult === FileOperationResult.FILE_NOT_FOUND;
++}
++
+ export function isWorktreeWorkspaceUri(uri: URI): boolean {
+ 	return uri.path.split('/').some(segment => {
+ 		const normalizedSegment = segment.toLowerCase();
+@@ -445,7 +450,8 @@ export class SessionsRecentWorkspacesSer
+ 							...(result.folders.length ? { workspaceFile: { ...workspaceFile, uri: entry.workspace.configPath } } : {}),
+ 						};
+ 					} catch (error) {
+-						if (!cancellation.token.isCancellationRequested) {
++						// 最近打开的工作区文件可能已被删除, 这种情况不算读取失败, 不打 WARN.
++						if (!cancellation.token.isCancellationRequested && !isFileNotFound(error)) {
+ 							this.logService.warn('[SessionsRecentWorkspaces] Could not read recent workspace folders', error);
+ 						}
+ 						loaded[index] = { folders: [], hasErrors: true };

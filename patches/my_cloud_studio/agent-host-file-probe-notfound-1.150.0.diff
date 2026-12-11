@@ -1,0 +1,62 @@
+Index: byok-4.150.0/lib/vscode/src/vs/platform/agentHost/browser/agentHostProtocolClient.ts
+===================================================================
+--- byok-4.150.0.orig/lib/vscode/src/vs/platform/agentHost/browser/agentHostProtocolClient.ts
++++ byok-4.150.0/lib/vscode/src/vs/platform/agentHost/browser/agentHostProtocolClient.ts
+@@ -113,7 +113,7 @@ import type { TelemetryCapabilities } fr
+ import type { Implementation, InitializeResult } from '../common/state/protocol/common/commands.js';
+ import { derived, observableValue, observableValueOpts, transaction, type IObservable, autorun } from '../../../base/common/observable.js';
+ import { structuralEquals } from '../../../base/common/equals.js';
+-import { isFileResourceRead } from '../common/resourceReadLogging.js';
++import { isFileResourceProbe } from '../common/resourceReadLogging.js';
+ import { ResourceSet } from '../../../base/common/map.js';
+ import { StopWatch } from '../../../base/common/stopwatch.js';
+ import { computeReconnectDelay, DEFAULT_RECONNECT_POLICY, hasExhaustedReconnectAttempts, type IRemoteAgentHostReconnectPolicy } from '../common/reconnectPolicy.js';
+@@ -4506,7 +4506,7 @@ export class AgentHostProtocolClient ext
+ 	private _createRequest<TResult>(method: string, params: unknown, timeoutMs?: number, acceptResult?: (result: unknown) => void): { request: JsonRpcRequest; result: Promise<TResult> } {
+ 		const id = this._nextRequestId++;
+ 		const deferred = new DeferredPromise<unknown>();
+-		this._pendingRequests.set(id, { deferred, acceptResult, suppressNotFoundWarning: isFileResourceRead(method, params), sentAt: Date.now() });
++		this._pendingRequests.set(id, { deferred, acceptResult, suppressNotFoundWarning: isFileResourceProbe(method, params), sentAt: Date.now() });
+ 		if (timeoutMs !== undefined) {
+ 			const deadline = disposableTimeout(() => {
+ 				if (this._pendingRequests.get(id)?.deferred === deferred) {
+Index: byok-4.150.0/lib/vscode/src/vs/platform/agentHost/common/resourceReadLogging.ts
+===================================================================
+--- byok-4.150.0.orig/lib/vscode/src/vs/platform/agentHost/common/resourceReadLogging.ts
++++ byok-4.150.0/lib/vscode/src/vs/platform/agentHost/common/resourceReadLogging.ts
+@@ -7,8 +7,11 @@ import { Schemas } from '../../../base/c
+ import { hasKey } from '../../../base/common/types.js';
+ import { URI } from '../../../base/common/uri.js';
+ 
+-export function isFileResourceRead(method: string, params: unknown): boolean {
+-	if (method !== 'resourceRead' || !hasUriParam(params)) {
++/** 探测本地文件资源的请求: 目标文件不存在是预期结果, 不按请求失败告警. */
++const FILE_RESOURCE_PROBE_METHODS = new Set(['resourceRead', 'resourceResolve', 'createResourceWatch']);
++
++export function isFileResourceProbe(method: string, params: unknown): boolean {
++	if (!FILE_RESOURCE_PROBE_METHODS.has(method) || !hasUriParam(params)) {
+ 		return false;
+ 	}
+ 	const uri = params.uri;
+Index: byok-4.150.0/lib/vscode/src/vs/platform/agentHost/node/protocolServerHandler.ts
+===================================================================
+--- byok-4.150.0.orig/lib/vscode/src/vs/platform/agentHost/node/protocolServerHandler.ts
++++ byok-4.150.0/lib/vscode/src/vs/platform/agentHost/node/protocolServerHandler.ts
+@@ -143,7 +143,7 @@ import {
+ 	type IOtlpLogRecord,
+ 	type OtlpLogLevelName,
+ } from '../common/otlp/otlpLogEmitter.js';
+-import { isFileResourceRead } from '../common/resourceReadLogging.js';
++import { isFileResourceProbe } from '../common/resourceReadLogging.js';
+ import { getAgentHostAhpLogDirectoryMeta } from '../common/meta/agentHostDebugLogsMeta.js';
+ import type { HostEnvironment, Implementation, SubscribeParams } from '../common/state/protocol/common/commands.js';
+ import { AGENT_HOST_CLIENT_CONNECTION_HISTORY_RETENTION, IAgentHostClientConnectionService, type IAgentHostClientConnectionSource, type IAgentHostConnectedClient } from './agentHostClientConnectionService.js';
+@@ -304,7 +304,7 @@ function logFailedRequest(logService: IL
+ }
+ 
+ function shouldLogFailedRequest(method: string, params: unknown, err: unknown): boolean {
+-	if (!(err instanceof ProtocolError) || err.code !== AhpErrorCodes.NotFound || !isFileResourceRead(method, params)) {
++	if (!(err instanceof ProtocolError) || err.code !== AhpErrorCodes.NotFound || !isFileResourceProbe(method, params)) {
+ 		return true;
+ 	}
+ 	return false;

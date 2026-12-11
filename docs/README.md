@@ -155,6 +155,12 @@ Agent Host 的文案跟随窗口的界面语言。Agent Host 没有窗口上下�
 
 终端命令确认里的 `Explain` 在发起对话所在的编辑器组里打开侧边聊天，不再新开侧边分组。[Explain 分组补丁](../patches/my_cloud_studio/terminal-explain-current-group-1.150.0.diff)
 
+会话初始化时，若扩展贡献的默认智能体只有数据而没有实现（扩展主机还没注册实现，或扩展未登录），改用同一位置已激活的默认智能体，不再抛出 `No default agent registered`。同一位置没有任何已激活的默认智能体时仍按原样报错。[默认智能体回退补丁](../patches/my_cloud_studio/chat-default-agent-fallback-1.150.0.diff)
+
+读取最近打开的工作区文件时，文件已被删除不再打 WARN，其余读取失败照旧告警。[最近工作区缺失文件补丁](../patches/my_cloud_studio/sessions-recent-workspaces-missing-file-1.150.0.diff)
+
+Agent Host 协议里对本地文件的存在性探测（`resourceRead`、`resourceResolve`、`createResourceWatch`）返回 `Resource not found` 时不再按请求失败告警，客户端和服务端日志都跳过。[文件探测未找到补丁](../patches/my_cloud_studio/agent-host-file-probe-notfound-1.150.0.diff)
+
 启用 `--enable-remote-storage` 后，可以在同一实例的电脑版通过 `Manage Language Models` 配置 BYOK，并在手机版使用。选好项目后，点输入框旁的模型名称，在 `Configure Session` 的 `Model` 中选好首条消息使用的模型。
 
 Linux x64 独立包复用微软的标准 `server-web` 构建和 Coder 的 pnpm 发布流程。使用 `.node-version` 所指定的 Node 版本：
