@@ -1,0 +1,152 @@
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostChatContribution.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostChatContribution.ts
+@@ -439,7 +439,7 @@
+ 			? store.add(this._instantiationService.createInstance(
+ 				AgentHostCustomizationMarketplaceInstallProvider,
+ 				agent.provider,
+-				() => this._resolveMarketplaceAuthenticationInteractively(this._protectedResourcesService.getProtectedResources(agent.provider) ?? []),
++				(allowSignInPrompt = false) => this._resolveMarketplaceAuthenticationInteractively(this._protectedResourcesService.getProtectedResources(agent.provider) ?? [], allowSignInPrompt),
+ 				undefined,
+ 			))
+ 			: undefined;
+@@ -651,10 +651,17 @@
+ 		return authenticated;
+ 	}
+ 
+-	private async _resolveMarketplaceAuthenticationInteractively(protectedResources: readonly ProtectedResourceMetadata[]): Promise<boolean> {
++	private async _resolveMarketplaceAuthenticationInteractively(protectedResources: readonly ProtectedResourceMetadata[], allowSignInPrompt: boolean): Promise<boolean> {
+ 		if (this._getScenarioAutomationToken() !== undefined) {
+ 			return this._resolveAuthenticationInteractivelyForSession(protectedResources);
+ 		}
++		if (this._isCodeServerWeb && !allowSignInPrompt) {
++			const account = this._defaultAccountService.currentDefaultAccount
++				?? await this._defaultAccountService.getDefaultAccount();
++			// 自托管 Web 安装时不弹登录: 有账号就转发凭据, 没有也继续, 由宿主决定是否真的需要.
++			await this._resolveAuthenticationInteractivelyForSession(protectedResources, account?.sessionId, false);
++			return true;
++		}
+ 		const account = this._defaultAccountService.currentDefaultAccount
+ 			?? await this._defaultAccountService.getDefaultAccount()
+ 			?? await this._defaultAccountService.signIn();
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostCustomizationMarketplaceInstallProvider.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostCustomizationMarketplaceInstallProvider.ts
+@@ -75,7 +75,7 @@
+ 
+ 	constructor(
+ 		private readonly providerId: string,
+-		private readonly resolveAuthentication: () => Promise<boolean>,
++		private readonly resolveAuthentication: (allowSignInPrompt?: boolean) => Promise<boolean>,
+ 		private readonly target: IAgentHostCustomizationMarketplaceTarget | undefined,
+ 		@IAgentHostService agentHostService: IAgentHostService,
+ 		@IAgentHostConnectionsService private readonly agentHostConnectionsService: IAgentHostConnectionsService,
+@@ -247,7 +247,8 @@
+ 			kind: 'signIn',
+ 			groupId: CustomizationMarketplaceRecoveryGroup.GitHubDefaultAccount,
+ 			run: async token => {
+-				if (!await this.resolveAuthentication()) {
++				// 显式点击 Sign In 才允许弹登录.
++				if (!await this.resolveAuthentication(true)) {
+ 					throw new CancellationError();
+ 				}
+ 				this.throwIfCancelled(token);
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/remoteAgentHost/remoteAgentHostChatContribution.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/remoteAgentHost/remoteAgentHostChatContribution.ts
+@@ -15,7 +15,7 @@
+ import { AgentHostProtocolClient } from '../../../../../platform/agentHost/browser/agentHostProtocolClient.js';
+ import { IAgentHostAdvertisedAuthenticationResolver } from '../../../../../platform/agentHost/common/agentHostAdvertisedAuthentication.js';
+ import { type AgentProvider, type AuthenticateParams, type AuthenticateResult } from '../../../../../platform/agentHost/common/agent.js';
+-import { type IAgentConnection } from '../../../../../platform/agentHost/common/agentService.js';
++import { protectedResourcesRequireGitHubCopilotSignIn, type IAgentConnection } from '../../../../../platform/agentHost/common/agentService.js';
+ import { supportsAgentHostPluginManagement, supportsAgentHostCatalogManagement } from '../../../../../platform/agentHost/common/meta/agentHostCustomizationManagementMeta.js';
+ import { IRemoteAgentHostConnectionInfo, IRemoteAgentHostService, RemoteAgentHostConnectionStatus, RemoteAgentHostEntryType, getEntryAddress, getWorkspaceRemoteAgentHostAddresses } from '../../../../../platform/agentHost/common/remoteAgentHostService.js';
+ import { type ProtectedResourceMetadata } from '../../../../../platform/agentHost/common/state/protocol/state.js';
+@@ -25,6 +25,7 @@
+ import { IDefaultAccountService } from '../../../../../platform/defaultAccount/common/defaultAccount.js';
+ import { IInstantiationService, ServicesAccessor } from '../../../../../platform/instantiation/common/instantiation.js';
+ import { ILogService } from '../../../../../platform/log/common/log.js';
++import { IProductService } from '../../../../../platform/product/common/productService.js';
+ import { Registry } from '../../../../../platform/registry/common/platform.js';
+ import { IWorkbenchContribution } from '../../../../common/contributions.js';
+ import { autoAuthenticateMcpServer, authenticateAgentProtectedResourcesWithToken, authenticateProtectedResources, authenticateProtectedResourcesWithToken, AgentHostAuthenticationRecovery, AgentHostAuthTokenCache, resolveAuthenticationInteractively, revokeAuthenticationForRemovedSessions } from '../agentSessions/agentHost/agentHostAuth.js';
+@@ -169,6 +170,7 @@
+ 	private readonly _progressConnections = this._register(new DisposableMap<IAgentConnection, DisposableStore>());
+ 	private readonly _enableSmokeTestDriver: boolean;
+ 	private readonly _isSessionsWindow: boolean;
++	private readonly _isCodeServerWeb: boolean;
+ 	private readonly _movedChatEditors: MovedChatEditorRetargeter;
+ 
+ 	constructor(
+@@ -193,10 +195,12 @@
+ 		@IEditorGroupsService editorGroupsService: IEditorGroupsService,
+ 		@IEditorService editorService: IEditorService,
+ 		@IAgentHostModelRouterStatusService private readonly _modelRouterStatusService: IAgentHostModelRouterStatusService,
++		@IProductService productService: IProductService,
+ 	) {
+ 		super();
+ 		this._enableSmokeTestDriver = !!environmentService.enableSmokeTestDriver;
+ 		this._isSessionsWindow = environmentService.isSessionsWindow;
++		this._isCodeServerWeb = isWeb && !!productService.codeServerVersion;
+ 		this._movedChatEditors = new MovedChatEditorRetargeter(editorGroupsService, editorService);
+ 
+ 		this._register(this._remoteAgentHostService.onDidChangeConnections(() => this._reconcile()));
+@@ -515,7 +519,7 @@
+ 			const management = hasPlugins || hasCatalog
+ 				? reader.store.add(this._instantiationService.createInstance(AgentHostCustomizationMarketplaceInstallProvider,
+ 					agent.provider,
+-					() => this._resolveAuthenticationInteractively(address, connection, agent.protectedResources ?? []),
++					(allowSignInPrompt = false) => this._resolveAuthenticationInteractively(address, connection, agent.protectedResources ?? [], allowSignInPrompt),
+ 					{
+ 						connection,
+ 						connectionAuthority: sanitized,
+@@ -704,6 +708,7 @@
+ 		this._instantiationService.invokeFunction(accessor => connState.authRecovery.recover(accessor, protectedResource, {
+ 			authTokenCache: connState.authTokenCache,
+ 			logPrefix: '[RemoteAgentHost]',
++			allowSignInPrompt: !this._isCodeServerWeb || !protectedResourcesRequireGitHubCopilotSignIn([protectedResource]),
+ 			isCurrent: () => this._connections.get(address) === connState,
+ 			renewAuthentication: renewAuthentication ? async resource => {
+ 				const request = await renewAuthentication(resource);
+@@ -745,7 +750,7 @@
+ 	 * Interactively prompt the user to authenticate when the user starts a session.
+ 	 * Returns true if authentication succeeded.
+ 	 */
+-	private async _resolveAuthenticationInteractively(address: string, connection: IAgentConnection, protectedResources: readonly ProtectedResourceMetadata[]): Promise<boolean> {
++	private async _resolveAuthenticationInteractively(address: string, connection: IAgentConnection, protectedResources: readonly ProtectedResourceMetadata[], allowSignInPrompt = true): Promise<boolean> {
+ 		const authTokenCache = this._connections.get(address)?.authTokenCache;
+ 		const testToken = this._getScenarioAutomationToken();
+ 		if (testToken !== undefined) {
+@@ -755,6 +760,16 @@
+ 			});
+ 			return protectedResources.length > 0;
+ 		}
++		if (this._isCodeServerWeb && !allowSignInPrompt) {
++			// 自托管 Web 安装时不弹登录: 有账号就转发凭据, 没有也继续, 由宿主决定是否真的需要.
++			await this._instantiationService.invokeFunction(resolveAuthenticationInteractively, protectedResources, {
++				authTokenCache,
++				logPrefix: '[RemoteAgentHost]',
++				allowSignInPrompt: false,
++				authenticate: this._authenticateCallback(address, connection),
++			});
++			return true;
++		}
+ 		return this._instantiationService.invokeFunction(resolveAuthenticationInteractively, protectedResources, {
+ 			authTokenCache,
+ 			logPrefix: '[RemoteAgentHost]',
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/remoteAgentHost/remoteAgentHostChatContribution.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/remoteAgentHost/remoteAgentHostChatContribution.test.ts
+@@ -28,6 +28,7 @@
+ import { TestInstantiationService } from '../../../../../../platform/instantiation/test/common/instantiationServiceMock.js';
+ import { ILabelService } from '../../../../../../platform/label/common/label.js';
+ import { ILogService, NullLogService } from '../../../../../../platform/log/common/log.js';
++import { IProductService } from '../../../../../../platform/product/common/productService.js';
+ import { IProgressService, type IProgressStep } from '../../../../../../platform/progress/common/progress.js';
+ import { ITelemetryService } from '../../../../../../platform/telemetry/common/telemetry.js';
+ import { NullTelemetryService } from '../../../../../../platform/telemetry/common/telemetryUtils.js';
+@@ -204,6 +205,7 @@
+ 		instantiation.stub(ITelemetryService, NullTelemetryService);
+ 		instantiation.stub(IWorkspaceContextService, { onDidChangeWorkspaceFolders: Event.None, onDidChangeWorkbenchState: Event.None });
+ 		instantiation.stub(IAgentHostConnectionsService, {});
++		instantiation.stub(IProductService, {});
+ 		store.add(instantiation.createInstance(RemoteAgentHostContribution));
+ 		return {
+ 			initializeResult, harnesses, pluginManagementDisposals: () => pluginManagementDisposals,
