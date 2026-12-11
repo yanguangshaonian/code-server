@@ -26,6 +26,8 @@ VS Code 1.150.0 支持通过原生 Model Source 向独立远程 Agent Host 注�
 
 ### 离线 BYOK
 
+通过 code-server 的站点认证后，普通工作台和桌面、手机 Agents 可以使用自带 API key 的模型。打开 Agents 时直接进入会话界面。可在普通工作台通过 `Manage Language Models` 添加模型，或在服务端集中配置。发送前请选择已配置的模型。使用需要 Copilot 订阅的模型时，可从 `Accounts` 手动登录。[Web BYOK 登录补丁](../patches/my_cloud_studio/byok-web-sign-in-1.150.0.diff)
+
 在 code-server 服务的环境变量中设 `CODE_SERVER_BYOK_CONFIG=/绝对路径/byok.json`。Copilot Agent Host 启动时读取该文件，只提供其中的模型。只要服务器能访问配置的推理端点，就可以在 GitHub 不可达、未登录 GitHub 的情况下打开聊天和发送消息。修改文件后重启 code-server。
 
 文件沿用 `chatLanguageModels.json` 中 `customendpoint` 组的 `vendor`、`name` 和 `models` 结构。迁移时保留原来的组名和模型 `id`，以便匹配历史会话。直连支持 `responses`、`chat-completions` 和 `messages`。服务器配置使用组级 `apiKey`，不解析 VS Code 的 `${input:…}` 凭据引用。将文件放在项目外，由运行 code-server 的账户读取，建议权限为 `0600`。

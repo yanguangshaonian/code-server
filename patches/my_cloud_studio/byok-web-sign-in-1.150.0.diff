@@ -1,0 +1,334 @@
+--- a/lib/vscode/src/vs/platform/agentHost/node/copilot/copilotAgent.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/copilot/copilotAgent.ts
+@@ -4515,6 +4515,10 @@
+ 	}
+ 
+ 	private _handleCopilotSessionAuthRequired(credentialInvalid = true): void {
++		// Server-managed BYOK uses the endpoint credential and reports failures in the turn.
++		if (this._byokBridgeRegistry.serverOnly) {
++			return;
++		}
+ 		if (credentialInvalid && !this._githubCredentialInvalid) {
+ 			this._telemetryAuthenticationGeneration++;
+ 		}
+--- a/lib/vscode/src/vs/sessions/browser/sessionsSetUpService.ts
++++ b/lib/vscode/src/vs/sessions/browser/sessionsSetUpService.ts
+@@ -136,6 +136,16 @@
+ 			return;
+ 		}
+ 
++		if (isWeb && this.productService.codeServerVersion) {
++			// The site login already gates this window; Agents opens with whatever model the user configured.
++			void this._ensureAIFeaturesEnabled().then(() => {
++				if (!this._store.isDisposed) {
++					this.onCompleted();
++				}
++			});
++			return;
++		}
++
+ 		if (shouldSkipSessionsWelcome(this.environmentService)) {
+ 			this.onCompleted();
+ 			return;
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostAuth.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostAuth.ts
+@@ -504,6 +504,10 @@
+ 				quarantinePresent,
+ 			});
+ 		};
++		if (options.allowSignInPrompt === false) {
++			deferPrompt('sign-in is available from Accounts');
++			return;
++		}
+ 		// A challenge is never something the user started. A resource the host only needs on demand is signed in to
+ 		// where it is used, such as the Sign In of a pull request artifact, rather than in a dialog.
+ 		if (resource.required === false) {
+@@ -746,6 +750,7 @@
+ export interface IAgentHostAuthenticationOptions {
+ 	readonly authTokenCache?: AgentHostAuthTokenCache;
+ 	readonly logPrefix: string;
++	readonly allowSignInPrompt?: boolean;
+ 	/** Prefer this signed-in session's account when several accounts can satisfy the resource. */
+ 	readonly preferredSessionId?: string;
+ 	readonly isCurrent?: () => boolean;
+@@ -1276,6 +1281,10 @@
+ 			return true;
+ 		}
+ 
++		if (options.allowSignInPrompt === false) {
++			logAuthenticationSessionResolution(logService, options.logPrefix, resource.resource, existingSessionResolution);
++			return false;
++		}
+ 		reportAgentHostAuthRecovery(telemetryService, {
+ 			trigger: 'sessionCreation',
+ 			action: 'prompt',
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostChatContribution.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostChatContribution.ts
+@@ -26,6 +26,7 @@
+ import { IDefaultAccountService } from '../../../../../../platform/defaultAccount/common/defaultAccount.js';
+ import { IInstantiationService } from '../../../../../../platform/instantiation/common/instantiation.js';
+ import { ILogService } from '../../../../../../platform/log/common/log.js';
++import { IProductService } from '../../../../../../platform/product/common/productService.js';
+ import { Registry } from '../../../../../../platform/registry/common/platform.js';
+ import { getVirtualWorkspaceScheme } from '../../../../../../platform/workspace/common/virtualWorkspace.js';
+ import { IWorkspaceContextService } from '../../../../../../platform/workspace/common/workspace.js';
+@@ -177,6 +178,7 @@
+ 	private _authenticationGeneration = 0;
+ 	private _didStartInitialAuthentication = false;
+ 	private _promptCacheNotification: AgentHostPromptCacheNotification | undefined;
++	private readonly _isCodeServerWeb: boolean;
+ 
+ 	constructor(
+ 		@IAgentHostService private readonly _agentHostService: IAgentHostService,
+@@ -198,9 +200,11 @@
+ 		@IWorkspaceContextService private readonly _workspaceContextService: IWorkspaceContextService,
+ 		@IChatViewSessionsListService chatViewSessionsListService: IChatViewSessionsListService,
+ 		@IContextKeyService contextKeyService: IContextKeyService,
++		@IProductService productService: IProductService,
+ 	) {
+ 		super();
+ 		this._authRecovery = this._instantiationService.createInstance(AgentHostAuthenticationRecovery);
++		this._isCodeServerWeb = isWeb && !!productService.codeServerVersion;
+ 		this._isSessionsWindow = environmentService.isSessionsWindow;
+ 		this._surfacesAllAgents = chatViewSessionsListService.surfacesAllLocalAgentHostAgents;
+ 		this._isLocalAgentHost = !environmentService.remoteAuthority;
+@@ -371,6 +375,7 @@
+ 		const agentId = sessionType;
+ 		const vendor = sessionType;
+ 		const ahService = this._agentHostService;
++		const useByokWithoutSignIn = this._isCodeServerWeb && agent.provider === COPILOT_CLI_AGENT_PROVIDER_ID;
+ 		const onDidChangeAvailability = agent.provider === COPILOT_CLI_AGENT_PROVIDER_ID ? undefined : this._onDidChangeVirtualWorkspaceContent;
+ 
+ 		// Chat session contribution.
+@@ -507,7 +512,7 @@
+ 			supportsManagedPluginRetry: this._isLocalAgentHost && agent.provider === 'copilotcli' && !!this._agentHostService.retryManagedPlugins,
+ 			supportsComputerUseSetup: this._isLocalAgentHost && agent.provider === 'copilotcli' && isComputerUseSetupPlatform(),
+ 			onSessionMaterialized: resource => this._chatSessionsService.notifySessionMaterialized?.(resource),
+-			resolveAuthentication: (resources) => this._resolveAuthenticationInteractively(resources),
++			resolveAuthentication: resources => this._resolveAuthenticationInteractively(resources, !useByokWithoutSignIn),
+ 			promptCacheNotification: this._promptCacheNotification,
+ 		}));
+ 		store.add(this._chatSessionsService.registerChatSessionContentProvider(sessionType, sessionHandler));
+@@ -619,6 +624,7 @@
+ 		this._instantiationService.invokeFunction(accessor => this._authRecovery.recover(accessor, protectedResource, {
+ 			authTokenCache: this._authTokenCache,
+ 			logPrefix: '[AgentHost]',
++			allowSignInPrompt: !this._isCodeServerWeb || !protectedResourcesRequireGitHubCopilotSignIn([protectedResource]),
+ 			isCurrent: () => this._isAuthenticationCurrent(generation),
+ 			authenticate: request => this._authenticateIfCurrent(request, generation),
+ 		}, reason))
+@@ -635,13 +641,14 @@
+ 	}
+ 
+ 	/**
+-	 * Interactively prompt the user to authenticate when the server requires it.
+-	 * Uses protectedResources from root state, resolves the auth provider,
+-	 * creates a session (which triggers the login UI), and pushes the token
+-	 * to the server. Returns true if authentication succeeded.
++	 * Forward an existing credential or offer sign-in when the caller allows it.
+ 	 */
+-	private async _resolveAuthenticationInteractively(protectedResources: readonly ProtectedResourceMetadata[]): Promise<boolean> {
+-		return this._resolveAuthenticationInteractivelyForSession(protectedResources);
++	private async _resolveAuthenticationInteractively(protectedResources: readonly ProtectedResourceMetadata[], allowSignInPrompt: boolean): Promise<boolean> {
++		const authenticated = await this._resolveAuthenticationInteractivelyForSession(protectedResources, undefined, allowSignInPrompt);
++		if (!authenticated && !allowSignInPrompt && protectedResources.length > 0) {
++			throw new Error(localize('agentHost.codeServer.selectByok', "Select a configured BYOK model, or sign in from Accounts to use GitHub Copilot models."));
++		}
++		return authenticated;
+ 	}
+ 
+ 	private async _resolveMarketplaceAuthenticationInteractively(protectedResources: readonly ProtectedResourceMetadata[]): Promise<boolean> {
+@@ -654,7 +661,7 @@
+ 		return account ? this._resolveAuthenticationInteractivelyForSession(protectedResources, account.sessionId) : false;
+ 	}
+ 
+-	private async _resolveAuthenticationInteractivelyForSession(protectedResources: readonly ProtectedResourceMetadata[], preferredSessionId?: string): Promise<boolean> {
++	private async _resolveAuthenticationInteractivelyForSession(protectedResources: readonly ProtectedResourceMetadata[], preferredSessionId?: string, allowSignInPrompt = true): Promise<boolean> {
+ 		const generation = this._authenticationGeneration;
+ 		if (!this._isAuthenticationCurrent(generation)) {
+ 			return false;
+@@ -672,6 +679,7 @@
+ 			authTokenCache: this._authTokenCache,
+ 			logPrefix: '[AgentHost]',
+ 			preferredSessionId,
++			allowSignInPrompt,
+ 			isCurrent: () => this._isAuthenticationCurrent(generation),
+ 			authenticate: request => this._authenticateIfCurrent(request, generation),
+ 		});
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSignedOutModelsNotification.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSignedOutModelsNotification.ts
+@@ -6,12 +6,14 @@
+ import { disposableTimeout } from '../../../../../../base/common/async.js';
+ import { Disposable, DisposableStore, MutableDisposable } from '../../../../../../base/common/lifecycle.js';
+ import { Event } from '../../../../../../base/common/event.js';
++import { isWeb } from '../../../../../../base/common/platform.js';
+ import { localize } from '../../../../../../nls.js';
+ import { IAgentHostService, protectedResourcesRequireGitHubCopilotSignIn } from '../../../../../../platform/agentHost/common/agentService.js';
+ import type { ProtectedResourceMetadata } from '../../../../../../platform/agentHost/common/state/protocol/state.js';
+ import { IContextKeyService } from '../../../../../../platform/contextkey/common/contextkey.js';
+ import { IDefaultAccountService } from '../../../../../../platform/defaultAccount/common/defaultAccount.js';
+ import { IInstantiationService } from '../../../../../../platform/instantiation/common/instantiation.js';
++import { IProductService } from '../../../../../../platform/product/common/productService.js';
+ import { IWorkbenchContribution } from '../../../../../common/contributions.js';
+ import { IAuthenticationService } from '../../../../../services/authentication/common/authentication.js';
+ import { ChatEntitlement, ChatEntitlementContextKeys, IChatEntitlementService } from '../../../../../services/chat/common/chatEntitlementService.js';
+@@ -109,6 +111,7 @@
+ 		@IAuthenticationService authenticationService: IAuthenticationService,
+ 		@IAgentHostProtectedResourcesService private readonly _protectedResourcesService: IAgentHostProtectedResourcesService,
+ 		@IInstantiationService private readonly _instantiationService: IInstantiationService,
++		@IProductService private readonly _productService: IProductService,
+ 	) {
+ 		super();
+ 
+@@ -279,6 +282,7 @@
+ 	}
+ 
+ 	private _createNotification(missingPermissions: boolean): IChatInputNotification {
++		const preferByok = isWeb && !!this._productService.codeServerVersion && !missingPermissions;
+ 		const signInAction: IChatInputNotificationCommandAction = {
+ 			kind: ChatInputNotificationActionKind.Command,
+ 			label: localize('agentHost.signedOutModels.signIn', "Sign In"),
+@@ -287,24 +291,26 @@
+ 			primary: missingPermissions ? true : undefined,
+ 			keepOpen: true,
+ 		};
++		const addModelsAction: IChatInputNotificationCommandAction = {
++			kind: ChatInputNotificationActionKind.Command,
++			label: localize('agentHost.signedOutModels.addModels', "Add Models"),
++			commandId: MANAGE_CHAT_COMMAND_ID,
++			keepOpen: true,
++		};
+ 		return {
+ 			id: SIGNED_OUT_MODELS_NOTIFICATION_ID,
+ 			severity: ChatInputNotificationSeverity.Info,
+-			message: missingPermissions
+-				? localize('agentHost.missingPermissions.message', "GitHub Copilot needs additional permissions.")
+-				: localize('agentHost.signedOutModels.message', "Choose how you want to use Copilot."),
+-			description: missingPermissions
+-				? localize('agentHost.missingPermissions.description', "Your GitHub sign-in doesn't grant the access Copilot requires. Sign in again to continue.")
+-				: localize('agentHost.signedOutModels.description', "Sign in to use GitHub Copilot models, or add a model with your own API key."),
+-			actions: missingPermissions ? [signInAction] : [
+-				{
+-					kind: ChatInputNotificationActionKind.Command,
+-					label: localize('agentHost.signedOutModels.addModels', "Add Models"),
+-					commandId: MANAGE_CHAT_COMMAND_ID,
+-					keepOpen: true,
+-				},
+-				signInAction,
+-			],
++			message: preferByok
++				? localize('agentHost.codeServer.addModel', "Add a BYOK model to use this agent.")
++				: missingPermissions
++					? localize('agentHost.missingPermissions.message', "GitHub Copilot needs additional permissions.")
++					: localize('agentHost.signedOutModels.message', "Choose how you want to use Copilot."),
++			description: preferByok
++				? undefined
++				: missingPermissions
++					? localize('agentHost.missingPermissions.description', "Your GitHub sign-in doesn't grant the access Copilot requires. Sign in again to continue.")
++					: localize('agentHost.signedOutModels.description', "Sign in to use GitHub Copilot models, or add a model with your own API key."),
++			actions: missingPermissions ? [signInAction] : preferByok ? [addModelsAction] : [addModelsAction, signInAction],
+ 			dismissible: false,
+ 			autoDismissOnMessage: false,
+ 			sessionTypes: [SessionType.AgentHostCopilot],
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/chatSetup/chatSetupProviders.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/chatSetup/chatSetupProviders.ts
+@@ -12,19 +12,21 @@
+ import { MarkdownString } from '../../../../../base/common/htmlContent.js';
+ import { Lazy } from '../../../../../base/common/lazy.js';
+ import { Disposable, DisposableStore, IDisposable, toDisposable } from '../../../../../base/common/lifecycle.js';
++import { isWeb } from '../../../../../base/common/platform.js';
+ import { URI } from '../../../../../base/common/uri.js';
+ import { localize, localize2 } from '../../../../../nls.js';
+ import { ContextKeyExpr, IContextKeyService } from '../../../../../platform/contextkey/common/contextkey.js';
+ import { IInstantiationService } from '../../../../../platform/instantiation/common/instantiation.js';
+ import { ILogService } from '../../../../../platform/log/common/log.js';
+ import product from '../../../../../platform/product/common/product.js';
++import { IProductService } from '../../../../../platform/product/common/productService.js';
+ import { ITelemetryService } from '../../../../../platform/telemetry/common/telemetry.js';
+ import { IWorkspaceTrustManagementService } from '../../../../../platform/workspace/common/workspaceTrust.js';
+ import { IWorkbenchEnvironmentService } from '../../../../services/environment/common/environmentService.js';
+ import { nullExtensionDescription } from '../../../../services/extensions/common/extensions.js';
+ import { ILanguageModelToolsService } from '../../common/tools/languageModelToolsService.js';
+ import { IChatAgentImplementation, IChatAgentRequest, IChatAgentResult, IChatAgentService } from '../../common/participants/chatAgents.js';
+-import { ChatEntitlementContext, chatRequiresSetup, IChatEntitlementService } from '../../../../services/chat/common/chatEntitlementService.js';
++import { ChatEntitlement, ChatEntitlementContext, chatRequiresSetup, IChatEntitlementService } from '../../../../services/chat/common/chatEntitlementService.js';
+ import { ChatModel, ChatRequestModel, IChatRequestModel, IChatRequestVariableData } from '../../common/model/chatModel.js';
+ import { ChatMode } from '../../common/chatModes.js';
+ import { ChatRequestAgentPart, ChatRequestToolPart } from '../../common/requestParser/chatParserTypes.js';
+@@ -188,6 +190,7 @@
+ 		@IOutputService private readonly outputService: IOutputService,
+ 		@IExtensionsWorkbenchService private readonly extensionsWorkbenchService: IExtensionsWorkbenchService,
+ 		@ICommandService private readonly commandService: ICommandService,
++		@IProductService private readonly productService: IProductService,
+ 	) {
+ 		super();
+ 
+@@ -243,15 +246,28 @@
+ 	}
+ 
+ 	private async doInvoke(request: IChatAgentRequest, progress: (part: IChatProgress) => void, chatService: IChatService, languageModelsService: ILanguageModelsService, chatWidgetService: IChatWidgetService, chatAgentService: IChatAgentService, languageModelToolsService: ILanguageModelToolsService, defaultAccountService: IDefaultAccountService): Promise<IChatAgentResult> {
++		const { completed, disabled, untrusted, entitlement } = this.context.state;
++		const { anonymous, hasByokModels } = this.chatEntitlementService;
+ 		if (chatRequiresSetup({
+-			completed: !!this.context.state.completed,
+-			disabled: !!this.context.state.disabled,
+-			untrusted: !!this.context.state.untrusted,
+-			entitlement: this.context.state.entitlement,
+-			anonymous: this.chatEntitlementService.anonymous,
+-			hasByokModels: this.chatEntitlementService.hasByokModels,
++			completed: !!completed,
++			disabled: !!disabled,
++			untrusted: !!untrusted,
++			entitlement,
++			anonymous,
++			hasByokModels,
+ 		})) {
+-			return this.doInvokeWithSetup(request, progress, chatService, languageModelsService, chatWidgetService, chatAgentService, languageModelToolsService, defaultAccountService);
++			// The editor can fall back to local Chat while its Agent Host is connecting.
++			const setupWouldAskForAccount = !disabled && !untrusted && !anonymous &&
++				(entitlement === ChatEntitlement.Unknown || entitlement === ChatEntitlement.Unresolved || entitlement === ChatEntitlement.Available);
++			if (!isWeb || !this.productService.codeServerVersion || this.location !== ChatAgentLocation.Chat || !setupWouldAskForAccount) {
++				return this.doInvokeWithSetup(request, progress, chatService, languageModelsService, chatWidgetService, chatAgentService, languageModelToolsService, defaultAccountService);
++			}
++			if (!hasByokModels) {
++				return { errorDetails: {
++					message: localize('chatSetup.codeServer.selectByok', "Add a model in Manage Language Models or select a configured model in a Copilot CLI session."),
++					isExpectedError: true,
++				} };
++			}
+ 		}
+ 
+ 		return this.doInvokeWithoutSetup(request, progress, chatService, languageModelsService, chatWidgetService, chatAgentService, languageModelToolsService);
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentHostAuth.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentHostAuth.test.ts
+@@ -3667,6 +3667,30 @@
+ 		});
+ 	});
+ 
++	test('forwards an existing credential without prompting for a missing one when sign-in prompts are disabled', async () => {
++		let hasSession = false;
++		const commands = new TestCommandService();
++		const authentication = createMockAuthService({
++			getOrActivateProviderIdForServer: async () => 'provider-1',
++			getSessions: async () => hasSession ? [{ scopes: ['read'], accessToken: 'existing-token' }] : [],
++		});
++		const instantiation = createAuthInstantiationService(disposables, authentication, commands);
++		const forwarded: string[] = [];
++		const options: IAgentHostAuthenticationOptions = {
++			logPrefix: '[Test]',
++			allowSignInPrompt: false,
++			authenticate: async request => { forwarded.push(request.token); },
++		};
++
++		const signedOut = await instantiation.invokeFunction(resolveAuthenticationInteractively, [protectedResource], options);
++		hasSession = true;
++		const signedIn = await instantiation.invokeFunction(resolveAuthenticationInteractively, [protectedResource], options);
++
++		assert.deepStrictEqual({ signedOut, signedIn, forwarded, prompts: commands.calls.length }, {
++			signedOut: false, signedIn: true, forwarded: ['existing-token'], prompts: 0,
++		});
++	});
++
+ 	test('uses a non-rejected existing session before prompting', async () => {
+ 		const account = { id: 'account-1', label: 'Account 1' };
+ 		const exactSession = { id: 'exact-session', scopes: ['read'], accessToken: 'stale-token', account };
