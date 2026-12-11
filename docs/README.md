@@ -60,13 +60,13 @@ VS Code 已支持手选会话目录和记住上次选择，Agents 继续使用�
 
 编辑器和 Agents 中的新 Copilot 会话默认使用一个项目目录。需要跨项目时，可在 Agents 新建聊天中通过 `Add Context` → `Folder...` 添加服务器上的目录。Agents 的工作区分组按项目根目录归并两个入口创建的 Copilot 会话，包含旧编辑器会话及同一项目的 worktree。Files 默认打开当前聊天的实际主工作目录，多根会话的其余目录可手动展开。
 
-普通聊天侧栏用 VS Code 原生的编辑器恢复接口记住每个会话最后成功显示的编辑器。切回会话时，可以重新打开原来的 Diff、Markdown 预览或其他支持恢复的编辑器，同时保留其余标签。没有编辑器或导航记录的会话会保留当前编辑器。选中聊天编辑器、打开失败的标签或暂时无法保存的视图时，会保留上次记录。新 Copilot 会话首发时，可以继承所选项目内当前显示的编辑器。选择新 worktree 时，从该会话实际打开的编辑器开始记录。已有的文件和 Markdown 记录继续可读。开启 `--enable-remote-storage` 后，记录保存在 code-server 端，重启后也可以恢复。[会话活动编辑器补丁](../patches/my_cloud_studio/copilot-session-active-editor-1.150.0.diff)
+普通聊天侧栏用 VS Code 原生的编辑器恢复接口记住每个会话最后成功显示的编辑器。切回会话时，可以重新打开原来的 Diff、Markdown 预览或其他支持恢复的编辑器，同时保留其余标签。没有编辑器或导航记录的会话会保留当前编辑器。聊天编辑器标签（如子代理对话）也会被记住，切回会话时重新激活。打开失败的标签或暂时无法保存的视图时，会保留上次记录。新 Copilot 会话首发时，可以继承所选项目内当前显示的编辑器。选择新 worktree 时，从该会话实际打开的编辑器开始记录。已有的文件和 Markdown 记录继续可读。开启 `--enable-remote-storage` 后，记录保存在 code-server 端，重启后也可以恢复。[会话活动编辑器补丁](../patches/my_cloud_studio/copilot-session-active-editor-1.150.0.diff) · [聊天标签记忆补丁](../patches/my_cloud_studio/copilot-session-chat-editor-tab-1.150.0.diff)
 
 在默认导航范围下，普通工作台的可见聊天和 Agents 的当前聊天各自保存代码跳转历史。比如 A 在同一个文件从第 20 行跳到第 80 行，再后退到第 20 行。切到 B 浏览后切回 A，恢复 A 的文件和光标位置，仍可前进到第 80 行。Agents 沿用工作集恢复标签，并把保存的行列应用到已打开的代码标签。记录保存在工作区存储，刷新后可以继续使用。[会话导航补丁](../patches/my_cloud_studio/copilot-session-navigation-1.150.0.diff)
 
 桌面聊天侧栏中的 Copilot 会话在首发确认工作目录后，会从该目录创建一个专属终端。首发创建可以在后台完成，同一个项目里的不同会话各有自己的终端。切回会话时，工作台先等终端重连，再选中已有的终端并沿用 shell 当前的目录。终端关闭后，再次进入会话会从会话工作目录补建。切走会话或收起侧栏会取消本次进入触发的终端恢复和补建等待。终端面板收起时也会切换选中的标签。[聊天会话专属终端补丁](../patches/my_cloud_studio/copilot-session-terminal-1.150.0.diff)
 
-点击聊天输入区的「会话信息」，可以查看上下文窗口和最近结束一轮的缓存命中率。窗口数据暂缺时保留当前会话最近一次可用的统计。点击 `Reported Model Calls` 会在独立的浮层中显示模型调用，主面板保持原位。命中率按该轮已上报的缓存读取 token 总数除以输入 token 总数计算。比如三次调用共输入 50,000 token，其中 30,000 来自缓存，命中率就是 60%。计数缺失时显示「数据不完整」。列表显示已上报的模型、输入、缓存读取量和耗时，包含上报了用量的子代理调用。网关内部未上报的调用无法从会话信息看到。[回合用量补丁](../patches/my_cloud_studio/chat-turn-model-usage-1.150.0.diff) · [会话信息弹窗补丁](../patches/my_cloud_studio/chat-session-info-1.150.0.diff)
+点击聊天输入区的「会话信息」，可以查看上下文窗口和最近结束一轮的缓存命中率。窗口数据暂缺时保留当前会话最近一次可用的统计。点击「已上报的模型调用」会在独立的浮层中显示模型调用，主面板保持原位。命中率按该轮已上报的缓存读取 token 总数除以输入 token 总数计算。比如三次调用共输入 50,000 token，其中 30,000 来自缓存，命中率就是 60%。计数缺失时显示「数据不完整」。列表显示已上报的模型、输入、缓存读取量和耗时，包含上报了用量的子代理调用。网关内部未上报的调用无法从会话信息看到。界面切换到简体中文后，缓存命中率和模型调用列表的文案显示中文。[回合用量补丁](../patches/my_cloud_studio/chat-turn-model-usage-1.150.0.diff) · [会话信息弹窗补丁](../patches/my_cloud_studio/chat-session-info-1.150.0.diff) · [回合用量中文补丁](../patches/my_cloud_studio/chat-turn-usage-zh-cn-1.150.0.diff)
 
 多根工作区的挂钩设置页会合并同一用户配置在各项目中的副本，每条挂钩单独列出。[用户挂钩去重补丁](../patches/my_cloud_studio/copilot-user-hook-dedup-1.150.0.diff)
 
