@@ -161,6 +161,10 @@ Agent Host 的文案跟随窗口的界面语言。Agent Host 没有窗口上下�
 
 Agent Host 协议里读取、解析或监听本地文件资源（`resourceRead`、`resourceResolve`、`createResourceWatch`）返回 `Resource not found` 时不再按请求失败告警，客户端和服务端日志都跳过。[文件探测未找到补丁](../patches/my_cloud_studio/agent-host-file-probe-notfound-1.150.0.diff)
 
+子代理的用量事件重发父轮次聚合时沿用父轮次最近一次取到的上下文归因，不再把「会话信息」里的分类明细清掉。主代理自己的用量事件仍等归因补报到达后才显示，轮次结束后归因不带到下一轮。[上下文归因保留补丁](../patches/my_cloud_studio/chat-context-attribution-keep-1.150.0.diff)
+
+`/compact` 的用量断言补上回合用量补丁加入的 `turnModelCalls`。压缩调用的完成时间是墙上时间，单独断言为数字，其余字段仍整体比较。[压缩用量断言补丁](../patches/my_cloud_studio/chat-compact-usage-assertion-1.150.0.diff)
+
 启用 `--enable-remote-storage` 后，可以在同一实例的电脑版通过 `Manage Language Models` 配置 BYOK，并在手机版使用。选好项目后，点输入框旁的模型名称，在 `Configure Session` 的 `Model` 中选好首条消息使用的模型。
 
 Linux x64 独立包复用微软的标准 `server-web` 构建和 Coder 的 pnpm 发布流程。使用 `.node-version` 所指定的 Node 版本：

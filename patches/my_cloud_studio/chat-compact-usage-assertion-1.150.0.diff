@@ -1,0 +1,22 @@
+Index: byok-4.150.0/lib/vscode/src/vs/platform/agentHost/test/node/copilotAgentSession.test.ts
+===================================================================
+--- byok-4.150.0.orig/lib/vscode/src/vs/platform/agentHost/test/node/copilotAgentSession.test.ts
++++ byok-4.150.0/lib/vscode/src/vs/platform/agentHost/test/node/copilotAgentSession.test.ts
+@@ -10009,7 +10009,16 @@ suite('CopilotAgentSession', () => {
+ 		await timeout(0);
+ 
+ 		const usageActions = getActions(signals).filter(a => a.type === ActionType.ChatUsage) as ChatUsageAction[];
+-		assert.deepStrictEqual(usageActions.at(-1), {
++		const lastUsage = usageActions.at(-1);
++		// 压缩调用的完成时间是墙上时间, 单独断言; 其余字段照常整体比较.
++		const meta = { ...(lastUsage?.usage._meta as UsageInfoMeta | undefined) };
++		const turnModelCalls = meta.turnModelCalls;
++		delete meta.turnModelCalls;
++		assert.deepStrictEqual(turnModelCalls?.map(({ endedAt, ...call }) => call), [
++			{ model: 'claude-sonnet-4.6', inputTokens: 9000, cacheReadTokens: undefined, kind: 'compaction' },
++		]);
++		assert.strictEqual(typeof turnModelCalls?.at(0)?.endedAt, 'number');
++		assert.deepStrictEqual({ ...lastUsage, usage: { ...lastUsage?.usage, _meta: meta } }, {
+ 			type: ActionType.ChatUsage,
+ 			turnId: 'turn-compact',
+ 			usage: {

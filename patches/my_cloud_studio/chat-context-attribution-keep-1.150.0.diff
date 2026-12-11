@@ -1,0 +1,129 @@
+Index: byok-4.150.0/lib/vscode/src/vs/platform/agentHost/node/copilot/copilotAgentSession.ts
+===================================================================
+--- byok-4.150.0.orig/lib/vscode/src/vs/platform/agentHost/node/copilot/copilotAgentSession.ts
++++ byok-4.150.0/lib/vscode/src/vs/platform/agentHost/node/copilot/copilotAgentSession.ts
+@@ -2207,6 +2207,9 @@ export class CopilotAgentSession extends
+ 	 */
+ 	private _sessionTotalNanoAiu = 0;
+ 	private _sessionAiCreditsStatus: NonNullable<UsageInfoMeta['copilotUsage']>['sessionAiCreditsStatus'];
++	/** 本轮主代理最近一次取到的上下文归因, 以及它所属的轮次; 子代理事件重发父轮次聚合时沿用. */
++	private _lastParentAttribution: IContextAttributionData | undefined;
++	private _lastParentAttributionTurnId: string | undefined;
+ 	private readonly _toolUsageRequestIds = new Set<string>();
+ 	private _promptCacheState: ISessionPromptCacheState | undefined;
+ 	private _promptCacheRefreshGeneration = 0;
+@@ -4303,6 +4306,9 @@ export class CopilotAgentSession extends
+ 		this._hostInstructions = undefined;
+ 		this._pendingSnapshotReminder = undefined;
+ 		this._currentTurn.clear();
++		// 轮次结束, 下一轮重新取归因.
++		this._lastParentAttribution = undefined;
++		this._lastParentAttributionTurnId = undefined;
+ 		this._computerUseSetup?.()?.cancelChat(this._computerUseSetupChat);
+ 		this._computerUseActivation.cancel();
+ 		this._cancelPendingShellAuthentications();
+@@ -13701,6 +13707,11 @@ export class CopilotAgentSession extends
+ 				if (scopedCopilotUsage) {
+ 					metadata.copilotUsage = scopedCopilotUsage;
+ 				}
++				// 子代理事件重发的父轮次聚合沿用父轮次上一次的归因: 父轮次的上下文没有变,
++				// 不带上就会把会话信息里的分类明细清掉.
++				if (isParentScope && (parentToolCallId || isUnmappedSubagent) && this._lastParentAttribution && this._lastParentAttributionTurnId === this._turnId) {
++					metadata.contextAttribution = this._lastParentAttribution;
++				}
+ 				if (quotaSnapshots) {
+ 					metadata.quotaSnapshots = quotaSnapshots;
+ 				}
+@@ -13799,6 +13810,11 @@ export class CopilotAgentSession extends
+ 			if (!turnId) {
+ 				return;
+ 			}
++			// 记住本轮主代理最近一次取到的归因, 之后子代理事件重发父轮次聚合时沿用.
++			if (attribution && turnId === this._turnId) {
++				this._lastParentAttribution = attribution;
++				this._lastParentAttributionTurnId = turnId;
++			}
+ 			// If the turn changed while we were awaiting, don't pollute the
+ 			// new turn's state with stale data. Likewise, guard against a newer
+ 			// usage event having arrived — only enrich if baseUsage is current.
+Index: byok-4.150.0/lib/vscode/src/vs/platform/agentHost/test/node/copilotAgentSession.test.ts
+===================================================================
+--- byok-4.150.0.orig/lib/vscode/src/vs/platform/agentHost/test/node/copilotAgentSession.test.ts
++++ byok-4.150.0/lib/vscode/src/vs/platform/agentHost/test/node/copilotAgentSession.test.ts
+@@ -77,7 +77,7 @@ import { IAgentHostOTelService } from '.
+ import { ActionType, isChatAction, type ChatDeltaAction, type ChatErrorAction, type ChatInputRequestedAction, type ChatResponsePartAction, type ChatToolCallCompleteAction, type ChatToolCallDeltaAction, type ChatToolCallReadyAction, type ChatToolCallStartAction, type ChatTurnCompleteAction, type ChatUsageAction, type SessionAction, type StateAction } from '../../common/state/sessionActions.js';
+ import { chatToolCallComplete, chatToolCallStart, chatTurnComplete, chatTurnStarted } from '../common/chatActionBuilders.js';
+ import { TestChatOwnerRef } from './agentChatContextTestUtils.js';
+-import { MessageAttachmentKind, MessageKind, ResponsePartKind, ChatInputAnswerState, ChatInputAnswerValueKind, ChatInputQuestionKind, ChatInputResponseKind, ToolCallCancellationReason, ToolCallConfirmationReason, ToolCallRiskAssessmentKind, ToolCallRiskAssessmentStatus, ToolCallContributorKind, ToolCallStatus, ToolResultContentType, buildChatUri, buildDefaultChatUri, buildSubagentChatUri, createChatState, createSessionState, getInlineToolInput, mergeSessionWithDefaultChat, readSessionPromptCacheState, readUsageInfoMeta, SessionStatus, withSessionPromptCacheState, type ToolResultContent, type ToolResultTerminalContent, type Turn, type UsageInfoMeta, type MessageAttachment } from '../../common/state/sessionState.js';
++import { MessageAttachmentKind, MessageKind, ResponsePartKind, ChatInputAnswerState, ChatInputAnswerValueKind, ChatInputQuestionKind, ChatInputResponseKind, ToolCallCancellationReason, ToolCallConfirmationReason, ToolCallRiskAssessmentKind, ToolCallRiskAssessmentStatus, ToolCallContributorKind, ToolCallStatus, ToolResultContentType, buildChatUri, buildDefaultChatUri, buildSubagentChatUri, createChatState, createSessionState, getInlineToolInput, mergeSessionWithDefaultChat, readSessionPromptCacheState, readUsageInfoMeta, SessionStatus, withSessionPromptCacheState, type ToolResultContent, type ToolResultTerminalContent, type Turn, type UsageInfoMeta, type MessageAttachment, type IContextAttributionData } from '../../common/state/sessionState.js';
+ import { chatReducer, sessionReducer } from '../../common/state/sessionReducers.js';
+ import { BackgroundWorkKind, TerminalClaimKind, type BackgroundWork, type ModelSelection, type ToolDefinition } from '../../common/state/protocol/state.js';
+ import { canStopBackgroundWork, toStoppableBackgroundWorkMeta } from '../../common/meta/agentHostBackgroundWorkStopMeta.js';
+@@ -403,6 +403,8 @@ class MockCopilotSession {
+ 	usageMetricsCalls = 0;
+ 	/** Awaited inside `usage.getMetrics` so tests can hold a refresh in flight. */
+ 	usageMetricsGate: Promise<unknown> | undefined;
++	/** `metadata.getContextAttribution` 返回的归因; 未设置时表示 SDK 还没有归因. */
++	contextAttribution: IContextAttributionData | undefined;
+ 	disconnectCalls = 0;
+ 	disconnectGate: Promise<void> | undefined;
+ 	disconnectHook: (() => void) | undefined;
+@@ -709,6 +711,7 @@ class MockCopilotSession {
+ 				}
+ 				return this.workingDirectorySetResults.shift() ?? { workingDirectory: params.workingDirectory };
+ 			},
++			getContextAttribution: async () => ({ contextAttribution: this.contextAttribution }),
+ 		},
+ 		mode: {
+ 			get: async () => this.currentMode,
+@@ -9946,6 +9949,50 @@ suite('CopilotAgentSession', () => {
+ 		assert.strictEqual((usageActions.at(-1)?.usage._meta as UsageInfoMeta | undefined)?.copilotUsage?.totalNanoAiu, 500_000_000);
+ 	});
+ 
++	test('a subagent usage event keeps the parent turn\'s context attribution', async () => {
++		// 子代理事件重发的父轮次聚合必须沿用父轮次上一次的归因, 否则会话信息里的分类明细会被清掉.
++		const { session, mockSession, signals } = await createAgentSession(disposables);
++
++		session.resetTurnState('turn-attribution');
++		mockSession.contextAttribution = {
++			totalTokens: 100,
++			entries: [{ kind: 'system', id: 'system', label: 'System prompt', tokens: 100 }],
++			compactions: { count: 0 },
++		};
++		mockSession.fire('assistant.usage', {
++			model: 'claude-opus-4.6',
++			inputTokens: 10,
++			outputTokens: 20,
++		} as unknown as SessionEventPayload<'assistant.usage'>['data']);
++		await timeout(0);
++
++		// 只看发往父会话的用量报告, 子代理自己的分量走 parentToolCallId.
++		const parentUsages = () => signals
++			.filter((s): s is IAgentActionSignal => isAction(s, ActionType.ChatUsage) && s.parentToolCallId === undefined)
++			.map(s => (s.action as ChatUsageAction).usage);
++		const parentAttribution = parentUsages().at(-1)?._meta?.contextAttribution;
++		assert.deepStrictEqual(parentAttribution, {
++			totalTokens: 100,
++			entries: [{ kind: 'system', id: 'system', label: 'System prompt', tokens: 100 }],
++			compactions: { count: 0 },
++		}, 'the parent call reports its attribution once the enrichment lands');
++
++		mockSession.fire('subagent.started', {
++			toolCallId: 'task',
++			agentName: 'explore',
++			agentDisplayName: 'Explorer',
++			agentDescription: 'Explore',
++		} as unknown as SessionEventPayload<'subagent.started'>['data'], { agentId: 'child' });
++		mockSession.fire('assistant.usage', {
++			model: 'claude-opus-4.6',
++			inputTokens: 5,
++			outputTokens: 6,
++		} as unknown as SessionEventPayload<'assistant.usage'>['data'], { agentId: 'child' });
++		await timeout(0);
++
++		assert.deepStrictEqual(parentUsages().at(-1)?._meta?.contextAttribution, parentAttribution, 'the parent aggregate re-emitted for the subagent event still carries it');
++	});
++
+ 	test('`/compact` reports the compaction call credits on the post-compaction usage', async () => {
+ 		const { session, mockSession, signals } = await createAgentSession(disposables);
+ 		mockSession.compactResult = { success: true, tokensRemoved: 1200, messagesRemoved: 3, contextWindow: { currentTokens: 4500, tokenLimit: 128000, messagesLength: 7 } };
