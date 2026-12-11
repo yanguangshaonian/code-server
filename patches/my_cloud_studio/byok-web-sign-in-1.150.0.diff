@@ -1,16 +1,3 @@
---- a/lib/vscode/src/vs/platform/agentHost/node/copilot/copilotAgent.ts
-+++ b/lib/vscode/src/vs/platform/agentHost/node/copilot/copilotAgent.ts
-@@ -4515,6 +4515,10 @@
- 	}
- 
- 	private _handleCopilotSessionAuthRequired(credentialInvalid = true): void {
-+		// Server-managed BYOK uses the endpoint credential and reports failures in the turn.
-+		if (this._byokBridgeRegistry.serverOnly) {
-+			return;
-+		}
- 		if (credentialInvalid && !this._githubCredentialInvalid) {
- 			this._telemetryAuthenticationGeneration++;
- 		}
 --- a/lib/vscode/src/vs/sessions/browser/sessionsSetUpService.ts
 +++ b/lib/vscode/src/vs/sessions/browser/sessionsSetUpService.ts
 @@ -136,6 +136,16 @@
@@ -287,7 +274,7 @@
 +			// The editor can fall back to local Chat while its Agent Host is connecting.
 +			const setupWouldAskForAccount = !disabled && !untrusted && !anonymous &&
 +				(entitlement === ChatEntitlement.Unknown || entitlement === ChatEntitlement.Unresolved || entitlement === ChatEntitlement.Available);
-+			if (!isWeb || !this.productService.codeServerVersion || this.location !== ChatAgentLocation.Chat || !setupWouldAskForAccount) {
++			if (!isWeb || !this.productService.codeServerVersion || !setupWouldAskForAccount) {
 +				return this.doInvokeWithSetup(request, progress, chatService, languageModelsService, chatWidgetService, chatAgentService, languageModelToolsService, defaultAccountService);
 +			}
 +			if (!hasByokModels) {
@@ -332,3 +319,21 @@
  	test('uses a non-rejected existing session before prompting', async () => {
  		const account = { id: 'account-1', label: 'Account 1' };
  		const exactSession = { id: 'exact-session', scopes: ['read'], accessToken: 'stale-token', account };
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentHostSignedOutModelsNotification.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentHostSignedOutModelsNotification.test.ts
+@@ -13,6 +13,7 @@
+ import { MockContextKeyService } from '../../../../../../platform/keybinding/test/common/mockKeybindingService.js';
+ import { IDefaultAccountService } from '../../../../../../platform/defaultAccount/common/defaultAccount.js';
+ import { TestInstantiationService } from '../../../../../../platform/instantiation/test/common/instantiationServiceMock.js';
++import { IProductService } from '../../../../../../platform/product/common/productService.js';
+ import { IAuthenticationService } from '../../../../../services/authentication/common/authentication.js';
+ import { ChatEntitlement, IChatEntitlementService } from '../../../../../services/chat/common/chatEntitlementService.js';
+ import { IExtensionService } from '../../../../../services/extensions/common/extensions.js';
+@@ -168,6 +169,7 @@
+ 			onDidChange: Event.None,
+ 			getProtectedResources: () => undefined,
+ 		});
++		instantiationService.stub(IProductService, {});
+ 
+ 		store.add(instantiationService.createInstance(AgentHostSignedOutModelsNotificationContribution));
+ 		// Let the account and extension readiness promises settle.
