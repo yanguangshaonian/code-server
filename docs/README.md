@@ -145,6 +145,8 @@ VS Code 的桌面 Agents Web 入口用于 CDN 构建，定制版将桌面 Agents
 
 普通工作台和桌面 Agents 可以共用一条 `cmd+l` 绑定，执行 `workbench.action.toggleSidebarAndActivityBar`。活动栏开启时同时关闭主侧栏和活动栏，活动栏关闭时同时开启两栏。普通工作台显示时会恢复原活动栏位置，桌面 Agents 控制聊天旁边的 `Session Activity Bar`。快捷键的 `when` 可设为 `!layoutMode && !inZenMode && (!isSessionsWindow || agentSessionsDesktopLayout)`。[侧栏与活动栏快捷键补丁](../patches/my_cloud_studio/sidebar-activity-bar-visibility-1.150.0.diff)
 
+Markdown 编辑器的大小上限从 64 KB 提到 256 KB。不超过上限的 `.md` 按 `workbench.editorAssociations` 打开成 Markdown 编辑器，不再因为文件大小退回文本编辑器；超过上限的文件仍退回文本编辑器，或用 `Reopen Editor With` 显式打开。[Markdown 编辑器大小上限补丁](../patches/my_cloud_studio/markdown-editor-max-file-size-1.150.0.diff)
+
 启用 `--enable-remote-storage` 后，可以在同一实例的电脑版通过 `Manage Language Models` 配置 BYOK，并在手机版使用。选好项目后，点输入框旁的模型名称，在 `Configure Session` 的 `Model` 中选好首条消息使用的模型。
 
 Linux x64 独立包复用微软的标准 `server-web` 构建和 Coder 的 pnpm 发布流程。使用 `.node-version` 所指定的 Node 版本：
