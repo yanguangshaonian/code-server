@@ -18,6 +18,19 @@ access it in the browser.
 
 本定制版只在浏览器中使用，覆盖电脑浏览器、浏览器安装的 PWA 和手机浏览器。补丁取舍以 code-server 的 Web 行为为准，发布目标为 `server-web` 和手机版的 `bundle-mobile`，功能验收以相关浏览器入口为准。排查构建依赖时，区分上游全量安装需要的编译依赖与 Web 发布包的运行依赖。
 
+### 构建与部署
+
+前端静态资源的目录名是 `stable-<提交>-<构建时间>`。`ci/build/build-vscode.sh` 在提交之后附加构建时间，写入 `product.json` 的 `commit`；`lib/vscode/build/lib/getVersion.ts` 允许提交后带一段构建标识。[构建标识补丁](../patches/my_cloud_studio/build-version-build-stamp-1.150.0.diff)
+
+目录名每次构建都不同，浏览器和网关不会继续用旧脚本，部署后不需要手动清缓存。不要改回只用提交的做法：改了源码但还没提交时目录名不变，浏览器会一直加载旧代码。
+
+安装新包后必须重启 code-server 实例。`product.json` 在进程启动时读入内存，只安装不重启，浏览器拿到的仍是旧目录名和旧脚本。
+
+核对新版本是否生效：
+
+- 已安装的 `/usr/lib/code-server/lib/vscode/product.json` 里 `commit` 末尾带构建时间。
+- 浏览器开发者工具的 Network 里，静态资源 URL 的 `stable-` 段与该值一致。
+
 VS Code 1.150.0 支持通过原生 Model Source 向独立远程 Agent Host 注册符合条件的公网 HTTPS 模型。code-server 自带的远程 Copilot Agent Host 继续使用原来的模型 ID，兼容的模型仍由服务器直连，浏览器断开后配置保留在宿主内存中，宿主重启后重新同步。在这条连接上由原有桥接统一公布模型，避免同一个模型被注册两次。其他模型继续走浏览器桥接，云沙箱沿用官方限制。[远程 BYOK 补丁](../patches/my_cloud_studio/remote-byok-1.150.0.diff)
 
 普通工作台和 Agents 发送消息时，若所选的 BYOK 模型还在同步，会等待宿主公布该模型，最多等待 10 秒。超时后原消息留在对话中，点击 `Retry` 会用原请求的模型和配置重试。[BYOK 发送恢复补丁](../patches/my_cloud_studio/byok-send-recovery-1.150.0.diff)

@@ -47,8 +47,11 @@ main() {
   # Also, we use code-server's commit rather than VS Code's otherwise it would
   # not update when only our patch files change, and that will cause caching
   # issues where the browser keeps using outdated code.
+  #
+  # 提交之外, 再附加构建时间: 静态资源目录名由它决定, 而浏览器和网关会按目录名长期缓存前端资源.
+  # 只用提交的话, 改了源码但还没提交时目录名不变, 浏览器会一直用旧代码, 只能手动清缓存.
   export BUILD_SOURCEVERSION
-  BUILD_SOURCEVERSION=${BUILD_SOURCEVERSION:-$(git rev-parse HEAD)}
+  BUILD_SOURCEVERSION=${BUILD_SOURCEVERSION:-$(git rev-parse HEAD)-$(date -u +%Y%m%d%H%M%S)}
 
   pushd lib/vscode
 
