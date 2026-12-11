@@ -76,22 +76,6 @@ Index: byok-4.150.0/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessio
  	private async showAgentSessionContextMenu(session: IAgentSession, anchor: HTMLElement | IMouseEvent): Promise<void> {
  		this.chatSessionsService.activateChatSessionItemProvider(session.providerType);
  
-Index: byok-4.150.0/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsViewer.ts
-===================================================================
---- byok-4.150.0.orig/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsViewer.ts
-+++ byok-4.150.0/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsViewer.ts
-@@ -1601,7 +1601,10 @@ export class AgentSessionsDataSource ext
- 				};
- 				for (const session of sessions) {
- 					const projectPath = getCloudStudioAgentSessionProjectPath(session);
--					if (projectPath && !session.isArchived()) {
-+					if (!projectPath) {
-+						continue;
-+					}
-+					if (!session.isArchived()) {
- 						add(session, projectPath);
- 					}
- 				}
 Index: byok-4.150.0/lib/vscode/src/vs/workbench/contrib/sessions/browser/cloudStudioSessionGroups.ts
 ===================================================================
 --- byok-4.150.0.orig/lib/vscode/src/vs/workbench/contrib/sessions/browser/cloudStudioSessionGroups.ts
@@ -156,7 +140,7 @@ Index: byok-4.150.0/lib/vscode/src/vs/workbench/contrib/sessions/browser/cloudSt
  		];
  	}
  
-@@ -436,6 +443,83 @@ export class CloudStudioSessionGroups ex
+@@ -436,6 +443,77 @@ export class CloudStudioSessionGroups ex
  		});
  	}
  
@@ -172,18 +156,23 @@ Index: byok-4.150.0/lib/vscode/src/vs/workbench/contrib/sessions/browser/cloudSt
 +		});
 +	}
 +
-+	private async deleteGroup(group: ICloudStudioSessionGroup, rows: () => readonly ICloudStudioConversation<unknown>[], deleteRows: (rows: readonly ICloudStudioConversation<unknown>[]) => Promise<void>): Promise<void> {
-+		// 子分组随父分组一起删除; 逐个向上找祖先, 数组顺序不影响结果.
-+		const subtree = new Set<string>([group.id]);
-+		for (const candidate of this.groups) {
-+			for (let parentId = candidate.parentId; parentId !== undefined;) {
++	/** 分组和它们的全部子分组 id; 逐个向上找祖先, 数组顺序不影响结果. */
++	private collectSubtree(groups: readonly ICloudStudioSessionGroup[], ids: Iterable<string>): Set<string> {
++		const subtree = new Set(ids);
++		for (const group of groups) {
++			for (let parentId = group.parentId; parentId !== undefined;) {
 +				if (subtree.has(parentId)) {
-+					subtree.add(candidate.id);
++					subtree.add(group.id);
 +					break;
 +				}
-+				parentId = this.getGroup(parentId)?.parentId;
++				parentId = groups.find(item => item.id === parentId)?.parentId;
 +			}
 +		}
++		return subtree;
++	}
++
++	private async deleteGroup(group: ICloudStudioSessionGroup, rows: () => readonly ICloudStudioConversation<unknown>[], deleteRows: (rows: readonly ICloudStudioConversation<unknown>[]) => Promise<void>): Promise<void> {
++		const subtree = this.collectSubtree(this.groups, [group.id]);
 +
 +		// 落在子树里的会话行; 会话删除后它自己的对话随之消失.
 +		const inventory = rows();
@@ -194,7 +183,6 @@ Index: byok-4.150.0/lib/vscode/src/vs/workbench/contrib/sessions/browser/cloudSt
 +		});
 +
 +		const dialogService = this.instantiationService.invokeFunction(accessor => accessor.get(IDialogService));
-+		// confirm() 的返回值是 { confirmed: boolean }, 直接解构出的是布尔值, 不能再读它的 confirmed 属性.
 +		const result = await dialogService.confirm({
 +			message: cloudStudioText(localize('cloudStudio.deleteGroup.confirm', "Delete the group \"{0}\"?", group.name), `确定删除分组"${group.name}"吗?`),
 +			detail: targets.length > 0
@@ -221,17 +209,7 @@ Index: byok-4.150.0/lib/vscode/src/vs/workbench/contrib/sessions/browser/cloudSt
 +	 */
 +	deleteGroups(groupIds: readonly string[]): Promise<void> {
 +		return this.update(state => {
-+			const removed = new Set(groupIds);
-+			// 子分组随父分组一起删除; 逐个向上找祖先, 数组顺序不影响结果.
-+			for (const group of state.groups) {
-+				for (let parentId = group.parentId; parentId !== undefined;) {
-+					if (removed.has(parentId)) {
-+						removed.add(group.id);
-+						break;
-+					}
-+					parentId = state.groups.find(item => item.id === parentId)?.parentId;
-+				}
-+			}
++			const removed = this.collectSubtree(state.groups, groupIds);
 +			const placements = new Map([...state.placements].filter(([, placement]) => !removed.has(placement.groupId)));
 +			return { groups: state.groups.filter(group => !removed.has(group.id)), placements };
 +		});
@@ -240,7 +218,7 @@ Index: byok-4.150.0/lib/vscode/src/vs/workbench/contrib/sessions/browser/cloudSt
  	private getMovableGroup(state: IGroupsState, id: string, { parentId, placement }: ICloudStudioGroupDrop): ICloudStudioSessionGroup | undefined {
  		const group = state.groups.find(item => item.id === id);
  		if (!group || this.nameError(state, group.name, parentId, id)) {
-@@ -560,7 +644,7 @@ export class CloudStudioSessionGroups ex
+@@ -560,7 +638,7 @@ export class CloudStudioSessionGroups ex
  
  	private async readName(parentId: string | undefined, group?: ICloudStudioSessionGroup): Promise<string | undefined> {
  		return (await this.input.input({
@@ -253,85 +231,7 @@ Index: byok-4.150.0/lib/vscode/src/vs/workbench/contrib/sessions/browser/views/s
 ===================================================================
 --- byok-4.150.0.orig/lib/vscode/src/vs/workbench/contrib/sessions/browser/views/sessionsList.ts
 +++ byok-4.150.0/lib/vscode/src/vs/workbench/contrib/sessions/browser/views/sessionsList.ts
-@@ -18,7 +18,7 @@ import { SessionListPlacement, getPlacem
- import * as DOM from '../../../../../base/browser/dom.js';
- import { NotSelectableGroupId } from '../../../../../base/browser/ui/list/list.js';
- import { IListStyles } from '../../../../../base/browser/ui/list/listWidget.js';
--import { IObjectTreeElement, ITreeNode, ITreeRenderer, ITreeContextMenuEvent, ObjectTreeElementCollapseState, TreeFilterResult, TreeVisibility } from '../../../../../base/browser/ui/tree/tree.js';
-+import { IObjectTreeElement, ITreeMouseEvent, ITreeNode, ITreeRenderer, ITreeContextMenuEvent, ObjectTreeElementCollapseState, TreeFilterResult, TreeVisibility } from '../../../../../base/browser/ui/tree/tree.js';
- import { IFindFilter } from '../../../../../base/browser/ui/tree/abstractTree.js';
- import { groupByMap } from '../../../../../base/common/collections.js';
- import { onUnexpectedError } from '../../../../../base/common/errors.js';
-@@ -1484,6 +1484,22 @@ export class SessionsList extends Dispos
- 				this.commandService.executeCommand(OPEN_SESSION_COMPARISON_COMMAND_ID, e.element.comparison.id);
- 			}
- 		}));
-+		// 点到列表空白处时, 底层列表会清空选中, 当前对话所在的行就不再高亮, 之后难以找回.
-+		// 记下按下时的选中行, 点到空白处后恢复, 让这次点击不改变列表的选中.
-+		let selectionOnPointerDown: SessionListItem[] = [];
-+		this._register(DOM.addDisposableListener(this.tree.getHTMLElement(), DOM.EventType.POINTER_DOWN, () => {
-+			selectionOnPointerDown = [...this.tree.getSelection()];
-+		}));
-+		this._register(Event.any<ITreeMouseEvent<SessionListItem>>(this.tree.onMouseClick, this.tree.onTap)(e => {
-+			const selection = selectionOnPointerDown;
-+			selectionOnPointerDown = [];
-+			// 点在行上时由底层列表照常处理; 按下时没有选中行的, 保持清空.
-+			if (e.element !== null || selection.length === 0) {
-+				return;
-+			}
-+			// 按下到点击之间列表可能已刷新, 只恢复仍在列表里的行.
-+			this.tree.setSelection(selection.filter(item => this.tree.hasElement(item)));
-+		}));
- 		this._register(this.tree.onDidChangeSelection(() => {
- 			this.selectedGuideSessionIds.set(guideOwnerSessionIds(this.tree.getSelection()), undefined);
- 		}));
-@@ -2297,11 +2313,11 @@ export class SessionsList extends Dispos
- 			return rows;
- 		}
- 		for (const session of sessions) {
-+			const id = groups.conversationId(session.resource);
-+			const projectPath = getCloudStudioProjectPath(getSessionsRootFolder([session]));
- 			if (!isSessionCreated(session) || session.isArchived.get() || this.sessionComparisonService.getComparisonForSession(session.resource)) {
- 				continue;
- 			}
--			const id = groups.conversationId(session.resource);
--			const projectPath = getCloudStudioProjectPath(getSessionsRootFolder([session]));
- 			if (!id || !projectPath) {
- 				continue;
- 			}
-@@ -2330,10 +2346,11 @@ export class SessionsList extends Dispos
- 		layout: ICloudStudioGroupLayout<{ session: ISession; chat?: IChat }>,
- 		resolveCollapsed: (item: SessionListItem, state: boolean | ObjectTreeElementCollapseState) => boolean | ObjectTreeElementCollapseState,
- 	): IObjectTreeElement<SessionListItem>[] {
--		const buildRow = (row: ICloudStudioConversation<{ session: ISession; chat?: IChat }>, sessions: Set<ISession>, depth: number, isLast: boolean): IObjectTreeElement<SessionListItem> => {
-+		const buildRow = (row: ICloudStudioConversation<{ session: ISession; chat?: IChat }>, sessions: Set<ISession>, depth: number, isLast: boolean, groupRoot: boolean): IObjectTreeElement<SessionListItem> => {
- 			const { session, chat } = row.value;
- 			sessions.add(session);
--			const element = chat ? new SessionChatItem(session, chat, isLast, undefined, undefined, depth) : session;
-+			// 分组顶层的对话行直接列在分组下, 渲染时不画层级树线.
-+			const element = chat ? new SessionChatItem(session, chat, isLast, undefined, undefined, depth, groupRoot) : session;
- 			const branches = layout.children.get(row.id) ?? [];
- 			if (!branches.length) {
- 				return { element, collapsible: false, collapsed: false };
-@@ -2343,7 +2360,7 @@ export class SessionsList extends Dispos
- 				collapsible: true,
- 				collapsed: resolveCollapsed(element, this.collapsedSessionResources.has((chat ?? session).resource.toString())
- 					? ObjectTreeElementCollapseState.PreserveOrCollapsed : ObjectTreeElementCollapseState.PreserveOrExpanded),
--				children: branches.map((branch, index) => buildRow(branch, sessions, chat ? depth + 1 : depth, index === branches.length - 1)),
-+				children: branches.map((branch, index) => buildRow(branch, sessions, chat ? depth + 1 : depth, index === branches.length - 1, false)),
- 			};
- 		};
- 		const buildGroups = (parentId: string | undefined, depth: number): (IObjectTreeElement<SessionListItem> & { readonly element: ISessionGroupItem })[] => groups.getChildGroups(parentId)
-@@ -2351,7 +2368,7 @@ export class SessionsList extends Dispos
- 				const subgroups = buildGroups(group.id, depth + 1);
- 				const rows = layout.roots.get(group.id) ?? [];
- 				const sessions = new Set<ISession>();
--				const children: IObjectTreeElement<SessionListItem>[] = [...subgroups, ...rows.map((row, index) => buildRow(row, sessions, 0, index === rows.length - 1))];
-+				const children: IObjectTreeElement<SessionListItem>[] = [...subgroups, ...rows.map((row, index) => buildRow(row, sessions, 0, index === rows.length - 1, true))];
- 				const sectionId = getSessionGroupSectionId(group.id);
- 				const element: ISessionGroupItem = {
- 					group: { ...group, icon: 'folder' },
-@@ -5219,6 +5236,20 @@ export class SessionsList extends Dispos
+@@ -5236,6 +5236,20 @@ export class SessionsList extends Dispos
  		];
  	}
  
@@ -352,7 +252,7 @@ Index: byok-4.150.0/lib/vscode/src/vs/workbench/contrib/sessions/browser/views/s
  	private showGroupContextMenu(groupItem: ISessionGroupItem, anchor: ITreeContextMenuEvent<SessionListItem>['anchor'], entryPoint: 'pointerContext' | 'keyboardContext'): void {
  		const cloudGroups = this.cloudStudioGroups;
  		const group = groupItem.cloudStudioProjectPath && cloudGroups?.getGroup(groupItem.group.id);
-@@ -5226,6 +5257,7 @@ export class SessionsList extends Dispos
+@@ -5243,6 +5257,7 @@ export class SessionsList extends Dispos
  			const actions = cloudGroups.groupActions(group, async () => {
  				await this.commandService.executeCommand('sessionsView.newSessionInGroup', groupItem);
  			});

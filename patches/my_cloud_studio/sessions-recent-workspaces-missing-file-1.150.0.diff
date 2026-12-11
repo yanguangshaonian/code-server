@@ -28,8 +28,67 @@ Index: byok-4.150.0/lib/vscode/src/vs/workbench/contrib/sessions/browser/session
  						};
  					} catch (error) {
 -						if (!cancellation.token.isCancellationRequested) {
-+						// 最近打开的工作区文件可能已被删除, 这种情况不算读取失败, 不打 WARN.
++						// 最近打开的工作区文件可能已被删除, 属于预期情况, 不打 WARN.
 +						if (!cancellation.token.isCancellationRequested && !isFileNotFound(error)) {
  							this.logService.warn('[SessionsRecentWorkspaces] Could not read recent workspace folders', error);
  						}
  						loaded[index] = { folders: [], hasErrors: true };
+@@ -576,7 +582,7 @@ export class SessionsRecentWorkspacesSer
+ 				const { hasErrors: _hasErrors, ...content } = await this._readWorkspaceFolders(entry, token);
+ 				return [entry, version, content.folders.length ? { ...content, uri: entry.workspace.configPath } : undefined] as const;
+ 			} catch (error) {
+-				if (!token.isCancellationRequested) {
++				if (!token.isCancellationRequested && !isFileNotFound(error)) {
+ 					this.logService.warn('[SessionsRecentWorkspaces] Could not read a recent workspace file again', error);
+ 				}
+ 				return [entry, version, undefined] as const;
+Index: byok-4.150.0/lib/vscode/src/vs/workbench/contrib/sessions/test/browser/sessionsRecentWorkspacesService.test.ts
+===================================================================
+--- byok-4.150.0.orig/lib/vscode/src/vs/workbench/contrib/sessions/test/browser/sessionsRecentWorkspacesService.test.ts
++++ byok-4.150.0/lib/vscode/src/vs/workbench/contrib/sessions/test/browser/sessionsRecentWorkspacesService.test.ts
+@@ -16,7 +16,7 @@ import { URI } from '../../../../../base
+ import { upcastPartial } from '../../../../../base/test/common/mock.js';
+ import { runWithFakedTimers } from '../../../../../base/test/common/timeTravelScheduler.js';
+ import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../base/test/common/utils.js';
+-import { FileChangesEvent, IFileContent, IFileService, IFileSystemProviderRegistrationEvent, IFileSystemWatcher } from '../../../../../platform/files/common/files.js';
++import { FileChangesEvent, FileOperationError, FileOperationResult, IFileContent, IFileService, IFileSystemProviderRegistrationEvent, IFileSystemWatcher } from '../../../../../platform/files/common/files.js';
+ import { TestInstantiationService } from '../../../../../platform/instantiation/test/common/instantiationServiceMock.js';
+ import { ILogService } from '../../../../../platform/log/common/log.js';
+ import { IStorageService, StorageScope, StorageTarget } from '../../../../../platform/storage/common/storage.js';
+@@ -83,7 +83,8 @@ suite('SessionsRecentWorkspacesService',
+ 				reads.push({ uri, sizeLimit: options?.limits?.size, token });
+ 				const content = files.get(extUri.getComparisonKey(uri));
+ 				if (content === undefined) {
+-					throw new Error('Workspace file not found');
++					// 与真实 fileService 一致: 缺失的文件抛 FileOperationError(FILE_NOT_FOUND).
++					throw new FileOperationError('Workspace file not found', FileOperationResult.FILE_NOT_FOUND);
+ 				}
+ 				return upcastPartial<IFileContent>({ value: VSBuffer.fromString(typeof content === 'string' ? content : await content.p) });
+ 			},
+@@ -365,7 +366,7 @@ suite('SessionsRecentWorkspacesService',
+ 		assert.deepStrictEqual({
+ 			entries: snapshot(harness.service), state: harness.service.historyLoadState.get(), warningCount: harness.warnings.length,
+ 		}, {
+-			entries: [{ uri: firstFolder.toString(), source: 'vscode', checked: false }], state: 'error', warningCount: 2,
++			entries: [{ uri: firstFolder.toString(), source: 'vscode', checked: false }], state: 'error', warningCount: 1,
+ 		});
+ 	});
+ 
+@@ -570,7 +571,7 @@ suite('SessionsRecentWorkspacesService',
+ 			await timeout(500);
+ 			states.push(listed());
+ 		}
+-		assert.deepStrictEqual({ watched: harness.watched.map(uri => extUri.basename(uri)), states, rereads: harness.reads.slice(readsBefore).map(read => extUri.basename(read.uri)) }, {
++		assert.deepStrictEqual({ watched: harness.watched.map(uri => extUri.basename(uri)), states, rereads: harness.reads.slice(readsBefore).map(read => extUri.basename(read.uri)), warnings: harness.warnings }, {
+ 			watched: ['project.code-workspace', 'other.code-workspace'],
+ 			states: [
+ 				['project.code-workspace: 2', 'other.code-workspace: 2'],
+@@ -579,6 +580,8 @@ suite('SessionsRecentWorkspacesService',
+ 				['project.code-workspace: 2', 'other.code-workspace: 2'],
+ 			],
+ 			rereads: ['project.code-workspace', 'project.code-workspace', 'project.code-workspace'],
++			// 文件被删除后重读失败属于预期情况, 不打 WARN.
++			warnings: [],
+ 		});
+ 	}));
+ 
