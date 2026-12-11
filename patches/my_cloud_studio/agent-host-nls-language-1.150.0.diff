@@ -1,0 +1,139 @@
+Index: byok-4.150.0/lib/vscode/src/vs/platform/agentHost/node/nodeAgentHostStarter.ts
+===================================================================
+--- byok-4.150.0.orig/lib/vscode/src/vs/platform/agentHost/node/nodeAgentHostStarter.ts
++++ byok-4.150.0/lib/vscode/src/vs/platform/agentHost/node/nodeAgentHostStarter.ts
+@@ -14,6 +14,7 @@ import { IConfigurationService } from '.
+ import { IEnvironmentService, INativeEnvironmentService } from '../../environment/common/environment.js';
+ import { parseAgentHostDebugPort } from '../../environment/node/environmentService.js';
+ import { ILogService } from '../../log/common/log.js';
++import type { INLSConfiguration } from '../../../nls.js';
+ import { getResolvedShellEnv } from '../../shell/node/shellEnv.js';
+ import { ITelemetryService } from '../../telemetry/common/telemetry.js';
+ import { IAgentHostConnection, IAgentHostStarter } from '../common/agent.js';
+@@ -63,6 +64,7 @@ export class NodeAgentHostStarter extend
+ 
+ 	private _wsConfig: IAgentHostWebSocketConfig | undefined;
+ 	private _environment: IProcessEnvironment | undefined;
++	private _nlsConfiguration: INLSConfiguration | undefined;
+ 
+ 	constructor(
+ 		@IConfigurationService private readonly _configurationService: IConfigurationService,
+@@ -86,6 +88,11 @@ export class NodeAgentHostStarter extend
+ 		this._environment = mergeAgentHostEnvironments(debugEnvironment, environment);
+ 	}
+ 
++	/** Makes the agent host's strings follow the UI language. Must be called before {@link start}. */
++	setNlsConfiguration(nlsConfiguration: INLSConfiguration | undefined): void {
++		this._nlsConfiguration = nlsConfiguration;
++	}
++
+ 	async start(): Promise<IAgentHostConnection> {
+ 		// Resolve user shell environment so spawned tools/terminals inherit
+ 		// PATH and other vars from the user's login shell (macOS/Linux).
+@@ -104,6 +111,11 @@ export class NodeAgentHostStarter extend
+ 			[AgentHostAhpJsonlLoggingEnvVar]: String(this._configurationService.getValue<boolean>(AgentHostAhpJsonlLoggingSettingId)),
+ 		};
+ 
++		// 让 Agent Host 的文案跟随界面语言, 与远程扩展宿主使用同一份 NLS 配置.
++		if (this._nlsConfiguration) {
++			env.VSCODE_NLS_CONFIG = JSON.stringify(this._nlsConfiguration);
++		}
++
+ 		// Forward the Claude/Codex SDK overrides + codex home/args from
+ 		// workbench settings to the agent host process. Parent env wins on
+ 		// collision — see `buildAgentSdkEnv` for the precedence rule.
+Index: byok-4.150.0/lib/vscode/src/vs/server/node/extensionHostConnection.ts
+===================================================================
+--- byok-4.150.0.orig/lib/vscode/src/vs/server/node/extensionHostConnection.ts
++++ byok-4.150.0/lib/vscode/src/vs/server/node/extensionHostConnection.ts
+@@ -18,7 +18,7 @@ import { ILogService } from '../../platf
+ import { IRemoteExtensionHostStartParams } from '../../platform/remote/common/remoteAgentConnection.js';
+ import { getResolvedShellEnv } from '../../platform/shell/node/shellEnv.js';
+ import { IExtensionHostStatusService } from './extensionHostStatusService.js';
+-import { getNLSConfiguration } from './remoteLanguagePacks.js';
++import { getNLSConfiguration, rememberClientLanguage } from './remoteLanguagePacks.js';
+ import { IServerEnvironmentService } from './serverEnvironmentService.js';
+ import { IPCExtHostConnection, SocketExtHostConnection, writeExtHostConnection } from '../../workbench/services/extensions/common/extensionHostEnv.js';
+ import { IExtHostReadyMessage, IExtHostReduceGraceTimeMessage, IExtHostSocketMessage } from '../../workbench/services/extensions/common/extensionHostProtocol.js';
+@@ -257,6 +257,8 @@ export class ExtensionHostConnection ext
+ 
+ 			this._log(`Starting extension host process...`);
+ 
++			// 记下这个窗口的界面语言, 供没有窗口上下文的 Agent Host 使用.
++			rememberClientLanguage(startParams.language);
+ 			const env = await buildUserEnvironment(startParams.env, true, startParams.language, this._environmentService, this._logService, this._configurationService);
+ 			removeDangerousEnvVariables(env);
+ 
+Index: byok-4.150.0/lib/vscode/src/vs/server/node/remoteLanguagePacks.ts
+===================================================================
+--- byok-4.150.0.orig/lib/vscode/src/vs/server/node/remoteLanguagePacks.ts
++++ byok-4.150.0/lib/vscode/src/vs/server/node/remoteLanguagePacks.ts
+@@ -16,6 +16,22 @@ const nlsMetadataPath = join(FileAccess.
+ const defaultMessagesFile = join(nlsMetadataPath, 'nls.messages.json');
+ const nlsConfigurationCache = new Map<string, Promise<INLSConfiguration>>();
+ 
++let lastClientLanguage: string | undefined;
++
++/**
++ * Remembers the UI language a window reported when it started its extension host, for server-side
++ * processes that have no window of their own, such as the agent host.
++ */
++export function rememberClientLanguage(language: string | undefined): void {
++	if (language) {
++		lastClientLanguage = language;
++	}
++}
++
++export function getLastClientLanguage(): string | undefined {
++	return lastClientLanguage;
++}
++
+ export async function getNLSConfiguration(language: string, userDataPath: string): Promise<INLSConfiguration> {
+ 	if (!product.commit || !(await Promises.exists(defaultMessagesFile))) {
+ 		return {
+Index: byok-4.150.0/lib/vscode/src/vs/server/node/serverServices.ts
+===================================================================
+--- byok-4.150.0.orig/lib/vscode/src/vs/server/node/serverServices.ts
++++ byok-4.150.0/lib/vscode/src/vs/server/node/serverServices.ts
+@@ -78,6 +78,8 @@ import { ExtensionsProfileScannerService
+ import { LogService } from '../../platform/log/common/logService.js';
+ import { LoggerChannel } from '../../platform/log/common/logIpc.js';
+ import { localize } from '../../nls.js';
++import type { INLSConfiguration } from '../../nls.js';
++import { getLastClientLanguage, getLocaleFromConfig, getNLSConfiguration } from './remoteLanguagePacks.js';
+ import { RemoteExtensionsScannerChannel, RemoteExtensionsScannerService } from './remoteExtensionsScanner.js';
+ import { RemoteExtensionsScannerChannelName } from '../../platform/remote/common/remoteExtensionsScanner.js';
+ import { RemoteUserDataProfilesServiceChannel } from '../../platform/userDataProfile/common/userDataProfileIpc.js';
+@@ -117,6 +119,15 @@ import { SandboxHelperService } from '..
+ 
+ const eventPrefix = 'monacoworkbench';
+ 
++/**
++ * Resolves the NLS configuration for the agent host, which has no window of its own: an explicit
++ * locale wins, then the locale file, then the UI language the most recent window reported.
++ */
++async function resolveAgentHostNlsConfiguration(environmentService: ServerEnvironmentService): Promise<INLSConfiguration> {
++	const language = environmentService.args.locale || await getLocaleFromConfig(environmentService.argvResource.fsPath) || getLastClientLanguage() || 'en';
++	return getNLSConfiguration(language, environmentService.userDataPath);
++}
++
+ export async function setupServerServices(connectionToken: ServerConnectionToken, args: ServerParsedArgs, REMOTE_DATA_FOLDER: string, disposables: DisposableStore) {
+ 	const githubEnvironment = readGithubEnvironmentOptions(process.env);
+ 	if (githubEnvironment && !(args['agent-host-port'] || args['agent-host-path'])) {
+@@ -288,6 +299,7 @@ export async function setupServerService
+ 	const spawnAgentHost = !!(spawnPort || spawnPath);
+ 	if (spawnAgentHost) {
+ 		const agentHostStarter = instantiationService.createInstance(NodeAgentHostStarter);
++		agentHostStarter.setNlsConfiguration(await resolveAgentHostNlsConfiguration(environmentService));
+ 		agentHostStarter.setWebSocketConfig({
+ 			port: spawnPort,
+ 			socketPath: spawnPath,
+@@ -407,6 +419,8 @@ export async function setupServerService
+ 						throw new CancellationError();
+ 					}
+ 					await environment.update(ctx, options);
++					// 此时已有窗口连接, Agent Host 的文案跟随这个窗口的界面语言.
++					agentHostStarter.setNlsConfiguration(await resolveAgentHostNlsConfiguration(environmentService));
+ 					await agentHostManager.ensureStarted();
+ 					return { host, port, connectionToken };
+ 				},

@@ -147,6 +147,14 @@ VS Code 的桌面 Agents Web 入口用于 CDN 构建，定制版将桌面 Agents
 
 Markdown 编辑器的大小上限从 64 KB 提到 256 KB。不超过上限的 `.md` 按 `workbench.editorAssociations` 打开成 Markdown 编辑器，不再因为文件大小退回文本编辑器；超过上限的文件仍退回文本编辑器，或用 `Reopen Editor With` 显式打开。[Markdown 编辑器大小上限补丁](../patches/my_cloud_studio/markdown-editor-max-file-size-1.150.0.diff)
 
+未登录时，工作台向 Agent Host 索取会话绑定的 SDK 安装记录不再报错。运行时因为没有策略上下文拒绝列出 MCP 安装时按空清单处理，已配置的 MCP 服务器仍会列出。[策略上下文补丁](../patches/my_cloud_studio/customization-installations-policy-context-1.150.0.diff)
+
+Agent Host 的文案跟随窗口的界面语言。Agent Host 没有窗口上下文，启动时沿用启动参数、配置文件或最近一个窗口上报的语言加载语言包。[Agent Host 语言补丁](../patches/my_cloud_studio/agent-host-nls-language-1.150.0.diff)
+
+终端命令确认里的辅助权限审核提示和 `Explain` 按钮在简体中文下显示中文。官方语言包不含这些较新的文案。[权限提示中文补丁](../patches/my_cloud_studio/permission-prompt-zh-cn-1.150.0.diff)
+
+终端命令确认里的 `Explain` 在发起对话所在的编辑器组里打开侧边聊天，不再新开侧边分组。[Explain 分组补丁](../patches/my_cloud_studio/terminal-explain-current-group-1.150.0.diff)
+
 启用 `--enable-remote-storage` 后，可以在同一实例的电脑版通过 `Manage Language Models` 配置 BYOK，并在手机版使用。选好项目后，点输入框旁的模型名称，在 `Configure Session` 的 `Model` 中选好首条消息使用的模型。
 
 Linux x64 独立包复用微软的标准 `server-web` 构建和 Coder 的 pnpm 发布流程。使用 `.node-version` 所指定的 Node 版本：

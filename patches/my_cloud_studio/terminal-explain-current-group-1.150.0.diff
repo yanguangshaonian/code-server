@@ -1,0 +1,46 @@
+Index: byok-4.150.0/lib/vscode/src/vs/workbench/contrib/chat/browser/chatSideChatProvider.ts
+===================================================================
+--- byok-4.150.0.orig/lib/vscode/src/vs/workbench/contrib/chat/browser/chatSideChatProvider.ts
++++ byok-4.150.0/lib/vscode/src/vs/workbench/contrib/chat/browser/chatSideChatProvider.ts
+@@ -58,9 +58,12 @@ export class EditorSideChatProviderContr
+ 		const sourceGroup = this.editorGroupsService.getGroup(sourceEditor?.groupId ?? this.editorGroupsService.activeGroup.id);
+ 		const sideChat = await this.chatSessionsService.createSideChat(sessionResource, turn.id, options?.token ?? CancellationToken.None, selection, options?.includeSourceContext);
+ 		const direction = preferredSideBySideGroupDirection(this.configurationService);
+-		const target = sourceGroup && sourceGroup.id !== this.editorGroupsService.activeGroup.id
+-			? this.editorGroupsService.findGroup({ direction }, sourceGroup) ?? this.editorGroupsService.addGroup(sourceGroup, direction)
+-			: SIDE_GROUP;
++		// 终端命令的 Explain 留在发起对话所在的编辑器组, 不新开侧边分组.
++		const target = options?.openInSourceGroup
++			? sourceGroup ?? this.editorGroupsService.activeGroup
++			: sourceGroup && sourceGroup.id !== this.editorGroupsService.activeGroup.id
++				? this.editorGroupsService.findGroup({ direction }, sourceGroup) ?? this.editorGroupsService.addGroup(sourceGroup, direction)
++				: SIDE_GROUP;
+ 		const widget = await this.chatWidgetService.openSession(sideChat.resource, target, { pinned: true });
+ 		if (!widget) {
+ 			throw new Error(localize('sideChat.openFailed', "The side chat could not be opened."));
+Index: byok-4.150.0/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/chatContentParts/toolInvocationParts/chatTerminalToolExplanation.ts
+===================================================================
+--- byok-4.150.0.orig/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/chatContentParts/toolInvocationParts/chatTerminalToolExplanation.ts
++++ byok-4.150.0/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/chatContentParts/toolInvocationParts/chatTerminalToolExplanation.ts
+@@ -56,7 +56,7 @@ export class ChatTerminalToolExplanation
+ 				this.sessionResource,
+ 				localize('tool.explain.query', "Explain what this terminal command will do. Do not run it.\n\n{0}", formattedCommand),
+ 				undefined,
+-				{ sourceTurnId: this.sourceTurnId, includeSourceContext: false },
++				{ sourceTurnId: this.sourceTurnId, includeSourceContext: false, openInSourceGroup: true },
+ 			);
+ 		} catch (error) {
+ 			this.notificationService.error(localize('tool.explain.failed', "The side chat could not be started: {0}", toErrorMessage(error)));
+Index: byok-4.150.0/lib/vscode/src/vs/workbench/contrib/chat/common/chatSideChatService.ts
+===================================================================
+--- byok-4.150.0.orig/lib/vscode/src/vs/workbench/contrib/chat/common/chatSideChatService.ts
++++ byok-4.150.0/lib/vscode/src/vs/workbench/contrib/chat/common/chatSideChatService.ts
+@@ -41,6 +41,8 @@ export interface IChatSideChatRequestOpt
+ 	readonly sourceTurnId?: string;
+ 	/** Defaults to true. Set to false to exclude source history and active-turn context while retaining side-chat provenance. */
+ 	readonly includeSourceContext?: boolean;
++	/** Open the side chat in the source conversation's editor group instead of a new group to the side. */
++	readonly openInSourceGroup?: boolean;
+ }
+ 
+ /** Supplies window-specific side chat creation and origin navigation. */
