@@ -167,56 +167,15 @@
  	) {
  		super();
  
-@@ -279,6 +282,7 @@
- 	}
- 
- 	private _createNotification(missingPermissions: boolean): IChatInputNotification {
-+		const preferByok = isWeb && !!this._productService.codeServerVersion && !missingPermissions;
- 		const signInAction: IChatInputNotificationCommandAction = {
- 			kind: ChatInputNotificationActionKind.Command,
- 			label: localize('agentHost.signedOutModels.signIn', "Sign In"),
-@@ -287,24 +291,26 @@
- 			primary: missingPermissions ? true : undefined,
- 			keepOpen: true,
- 		};
-+		const addModelsAction: IChatInputNotificationCommandAction = {
-+			kind: ChatInputNotificationActionKind.Command,
-+			label: localize('agentHost.signedOutModels.addModels', "Add Models"),
-+			commandId: MANAGE_CHAT_COMMAND_ID,
-+			keepOpen: true,
-+		};
- 		return {
- 			id: SIGNED_OUT_MODELS_NOTIFICATION_ID,
- 			severity: ChatInputNotificationSeverity.Info,
--			message: missingPermissions
--				? localize('agentHost.missingPermissions.message', "GitHub Copilot needs additional permissions.")
--				: localize('agentHost.signedOutModels.message', "Choose how you want to use Copilot."),
--			description: missingPermissions
--				? localize('agentHost.missingPermissions.description', "Your GitHub sign-in doesn't grant the access Copilot requires. Sign in again to continue.")
--				: localize('agentHost.signedOutModels.description', "Sign in to use GitHub Copilot models, or add a model with your own API key."),
--			actions: missingPermissions ? [signInAction] : [
--				{
--					kind: ChatInputNotificationActionKind.Command,
--					label: localize('agentHost.signedOutModels.addModels', "Add Models"),
--					commandId: MANAGE_CHAT_COMMAND_ID,
--					keepOpen: true,
--				},
--				signInAction,
--			],
-+			message: preferByok
-+				? localize('agentHost.codeServer.addModel', "Add a BYOK model to use this agent.")
-+				: missingPermissions
-+					? localize('agentHost.missingPermissions.message', "GitHub Copilot needs additional permissions.")
-+					: localize('agentHost.signedOutModels.message', "Choose how you want to use Copilot."),
-+			description: preferByok
-+				? undefined
-+				: missingPermissions
-+					? localize('agentHost.missingPermissions.description', "Your GitHub sign-in doesn't grant the access Copilot requires. Sign in again to continue.")
-+					: localize('agentHost.signedOutModels.description', "Sign in to use GitHub Copilot models, or add a model with your own API key."),
-+			actions: missingPermissions ? [signInAction] : preferByok ? [addModelsAction] : [addModelsAction, signInAction],
- 			dismissible: false,
- 			autoDismissOnMessage: false,
- 			sessionTypes: [SessionType.AgentHostCopilot],
+@@ -265,5 +268,7 @@
+ 	private _setNotification(state: SignedOutModelsNotificationState): void {
+ 		const missingPermissions = state === SignedOutModelsNotificationState.VisibleMissingPermissions;
+-		const key = state === SignedOutModelsNotificationState.Visible || missingPermissions
++		// 自托管 Web 的模型选择器已显示可用模型, 只保留账号权限不足的通知.
++		const showSignedOut = state === SignedOutModelsNotificationState.Visible && !(isWeb && this._productService.codeServerVersion);
++		const key = showSignedOut || missingPermissions
+ 			? JSON.stringify([state, missingPermissions ? this._copilotAuthentication?.scopes ?? [] : []])
+ 			: undefined;
 --- a/lib/vscode/src/vs/workbench/contrib/chat/browser/chatSetup/chatSetupProviders.ts
 +++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/chatSetup/chatSetupProviders.ts
 @@ -12,19 +12,21 @@

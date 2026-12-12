@@ -14,16 +14,17 @@ Index: byok-4.150.0/lib/vscode/src/vs/sessions/contrib/automations/browser/codeS
 ===================================================================
 --- /dev/null
 +++ byok-4.150.0/lib/vscode/src/vs/sessions/contrib/automations/browser/codeServerWorkbenchAutomations.contribution.ts
-@@ -0,0 +1,111 @@
+@@ -0,0 +1,120 @@
 +/*---------------------------------------------------------------------------------------------
 + *  Copyright (c) Microsoft Corporation. All rights reserved.
 + *  Licensed under the MIT License. See License.txt in the project root for license information.
 + *--------------------------------------------------------------------------------------------*/
 +
++import { Codicon } from '../../../../base/common/codicons.js';
 +import { Event } from '../../../../base/common/event.js';
 +import { Disposable } from '../../../../base/common/lifecycle.js';
 +import { localize, localize2 } from '../../../../nls.js';
-+import { Action2, registerAction2 } from '../../../../platform/actions/common/actions.js';
++import { Action2, MenuId, registerAction2 } from '../../../../platform/actions/common/actions.js';
 +import { ChatAIDisabledSettingId } from '../../../../platform/chat/common/chatSettings.js';
 +import { IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
 +import { ConfigurationScope, Extensions as ConfigurationExtensions, IConfigurationRegistry } from '../../../../platform/configuration/common/configurationRegistry.js';
@@ -33,6 +34,7 @@ Index: byok-4.150.0/lib/vscode/src/vs/sessions/contrib/automations/browser/codeS
 +import { Registry } from '../../../../platform/registry/common/platform.js';
 +import { registerWorkbenchContribution2, WorkbenchPhase } from '../../../../workbench/common/contributions.js';
 +import { CHAT_CATEGORY } from '../../../../workbench/contrib/chat/browser/actions/chatActions.js';
++import { ChatViewId } from '../../../../workbench/contrib/chat/browser/chat.js';
 +import { ChatContextKeys } from '../../../../workbench/contrib/chat/common/actions/chatContextKeys.js';
 +import { ChatAutomationsEnabledContext, CHAT_AUTOMATIONS_ENABLED_SETTING } from '../../../../workbench/contrib/chat/common/automations/automationsEnabled.js';
 +import { IAgentsViewProvidersService } from '../../../../workbench/contrib/sessions/browser/agentsView/agentsViewProviders.js';
@@ -94,6 +96,13 @@ Index: byok-4.150.0/lib/vscode/src/vs/sessions/contrib/automations/browser/codeS
 +			title: localize2('manageAutomationsInWorkbench', "Manage Automations"),
 +			category: CHAT_CATEGORY,
 +			f1: true,
++			icon: Codicon.calendar,
++			menu: {
++				id: MenuId.ViewTitle,
++				group: 'navigation',
++				order: -1.5, // 排在重做 (-2) 和新建会话 (-1) 之间.
++				when: ContextKeyExpr.and(ContextKeyExpr.equals('view', ChatViewId), ChatAutomationsEnabledContext, ContextKeyExpr.has(`config.${AUTOMATIONS_MODAL_SETTING}`)),
++			},
 +			precondition: ContextKeyExpr.and(ChatContextKeys.enabled, ChatAutomationsEnabledContext),
 +		});
 +	}
@@ -138,7 +147,15 @@ Index: byok-4.150.0/lib/vscode/src/vs/sessions/contrib/automations/browser/autom
  import { AccessibilityVerbositySettingId } from '../../../../workbench/contrib/accessibility/browser/accessibilityConfiguration.js';
  import { IAutomationDescriptor, IAutomationRun } from '../../../../workbench/contrib/chat/common/automations/automation.js';
  import { IAutomationService } from '../../../../workbench/contrib/chat/common/automations/automationService.js';
-@@ -116,6 +117,8 @@ export class AutomationsModalWidget exte
+@@ -71,6 +72,7 @@ export class AutomationsModalWidget exte
+ 	private readonly toggleRenderer: AutomationCellRenderer;
+ 	private readonly message: HTMLElement;
+ 	private readonly warnings: HTMLElement;
++	private showUnavailableMessage = false;
+ 	private readonly detail: HTMLElement;
+ 	private readonly detailContent: HTMLElement;
+ 	private readonly history = this._register(new MutableDisposable<AutomationsModalHistory>());
+@@ -116,6 +118,8 @@ export class AutomationsModalWidget exte
  		const hasOthersContext = AutomationsModalHasOthersContext.bindTo(scopedContext);
  		const showOthersContext = ShowSharedAutomationsByOthersContext.bindTo(scopedContext);
  		const showSharedByOthers = observableShowSharedAutomationsByOthers(this, storageService, this._store);
@@ -147,7 +164,16 @@ Index: byok-4.150.0/lib/vscode/src/vs/sessions/contrib/automations/browser/autom
  		const actionContext: IAutomationsModalActionContext = { openWithAgent, runAutomation: automation => this.runAutomation(automation) };
  		const actionRunner = this._register(new ActionRunner());
  		this._register(actionRunner.onDidRun(event => {
-@@ -292,7 +295,8 @@ export class AutomationsModalWidget exte
+@@ -198,7 +202,7 @@ export class AutomationsModalWidget exte
+ 			horizontalScrollbarSize: 10,
+ 		}));
+ 		this.tableContainer.appendChild(this.tableScrollable.getDomNode());
+-		let ariaLabel = localize('automations.modal.table', "Automations. Columns: Name, Schedule, Runs on, Last run, On.");
++		let ariaLabel = localize('automations.modal.table', "Automations. Columns: Name, Schedule, Runs on, Last run, Added, On.");
+ 		const help = keybindingService.lookupKeybinding('editor.action.accessibilityHelp')?.getAriaLabel();
+ 		if (configurationService.getValue<boolean>(AccessibilityVerbositySettingId.Automations) && help) {
+ 			ariaLabel = localize('automations.modal.tableWithHelp', "{0} Use {1} for accessibility help.", ariaLabel, help);
+@@ -292,9 +296,11 @@ export class AutomationsModalWidget exte
  				automationService.automations.read(reader),
  				automationService.runs.read(reader),
  				showSharedByOthers.read(reader),
@@ -155,5 +181,198 @@ Index: byok-4.150.0/lib/vscode/src/vs/sessions/contrib/automations/browser/autom
 +				// 一次性定时请求只在 Agents 窗口有独立列表, 那里保持上游的隐藏规则.
 +				isSessionsWindow && configurationService.getValue<boolean>(SESSIONS_SEND_LATER_ENABLED_SETTING) === true,
  			);
- 			const providers = [...automationService.availableProviders.read(reader), ...automationService.unavailableProviders.read(reader)];
+-			const providers = [...automationService.availableProviders.read(reader), ...automationService.unavailableProviders.read(reader)];
++			const unavailableProviders = automationService.unavailableProviders.read(reader);
++			const providers = [...automationService.availableProviders.read(reader), ...unavailableProviders];
  			const catalogueState = automationService.catalogueState.read(reader);
+ 			const historyState = automationService.historyState?.read(reader) ?? catalogueState;
+ 			const starting = this.startingRuns.read(reader);
+@@ -330,6 +336,7 @@ export class AutomationsModalWidget exte
+ 					lastRun: requesting ? localize('automations.modal.starting', "Starting run...") : time ? localize('automations.modal.runAt', "{0} {1}", label, new Date(time).toLocaleString()).trim()
+ 						: historyState === 'ready' && catalogueState === 'ready' ? localize('automations.modal.never', "Never") : localize('automations.modal.unknownRun', "Unknown"),
+ 					lastRunTime: time,
++					createdAt: new Date(automation.createdAt).toLocaleString(),
+ 					enabled: automation.enabled ? localize('automations.modal.enabled', "Enabled") : localize('automations.modal.disabled', "Disabled"),
+ 					canUpdate: automationService.canUpdateAutomation(automation.id),
+ 				};
+@@ -337,18 +344,21 @@ export class AutomationsModalWidget exte
+ 			const managementEnabled = !!configurationService.getValue<boolean>(RemoteAgentHostsEnabledSettingId)
+ 				&& !!configurationService.getValue<boolean>(ENVIRONMENT_PICKER_SETTING)
+ 				&& !!configurationService.getValue<boolean>(ENVIRONMENT_PICKER_MANAGE_REMOTES_SETTING);
+-			const remoteStatus = getAutomationRemoteStatusPresentation(automationService.unavailableProviders.read(reader), remoteAgentHostService.configuredEntries, managementEnabled);
++			// 普通工作台只过滤云端提示, 任务列表和本机或远程宿主的异常仍按原规则显示.
++			const warningProviders = isSessionsWindow ? unavailableProviders : unavailableProviders.filter(provider => !automationService.getProviderConfiguration?.(provider.id));
++			const remoteStatus = getAutomationRemoteStatusPresentation(warningProviders, remoteAgentHostService.configuredEntries, managementEnabled);
+ 			const connected = getConnectedAutomationRemoteCount(remoteStatus.tunnelEntries, remoteAgentHostService.connections);
+ 			const reasons = getUnavailableAutomationsReasons(remoteStatus.visibleUnavailableProviders);
+ 			if (managementEnabled && remoteStatus.tunnelEntries.length > 0) {
+ 				reasons.unshift(localize('automations.modal.remotes', "{0}/{1} remotes connected", connected, remoteStatus.tunnelEntries.length));
+ 			}
+-			if (configurationService.getValue<boolean>(CHAT_CLOUD_AUTOMATIONS_ENABLED_SETTING) === false) {
++			if (isSessionsWindow && configurationService.getValue<boolean>(CHAT_CLOUD_AUTOMATIONS_ENABLED_SETTING) === false) {
+ 				reasons.push(localize('automations.modal.cloudDisabled', "Cloud automations are disabled."));
+ 			}
+ 			warningText.textContent = reasons.join(' ');
+ 			this.warnings.hidden = reasons.length === 0;
+ 			const hasWarning = remoteStatus.visibleUnavailableProviders.length > 0;
++			this.showUnavailableMessage = catalogueState === 'unavailable' && (unavailableProviders.length === 0 || hasWarning);
+ 			warningIcon.hidden = !hasWarning;
+ 			this.warnings.classList.toggle('has-warning', hasWarning);
+ 			this.renderRows();
+@@ -446,7 +456,9 @@ export class AutomationsModalWidget exte
+ 		this.rows.sort((first, second) => {
+ 			const a = this.sort === 'lastRun' ? first.lastRunTime : first[this.sort];
+ 			const b = this.sort === 'lastRun' ? second.lastRunTime : second[this.sort];
+-			const order = this.sort === 'enabled' ? Number(first.automation.enabled) - Number(second.automation.enabled) : a.localeCompare(b);
++			const order = this.sort === 'enabled' ? Number(first.automation.enabled) - Number(second.automation.enabled)
++				: this.sort === 'createdAt' ? Date.parse(first.automation.createdAt) - Date.parse(second.automation.createdAt)
++					: a.localeCompare(b);
+ 			return (this.descending ? -1 : 1) * (order || first.automation.id.localeCompare(second.automation.id));
+ 		});
+ 		this.table.splice(0, this.table.length, this.rows);
+@@ -473,12 +485,9 @@ export class AutomationsModalWidget exte
+ 			button.element.setAttribute('aria-pressed', String(category === this.category));
+ 		}
+ 		const state = this.automationService.catalogueState.get();
+-		const unavailableProviders = this.automationService.unavailableProviders.get();
+-		const showUnavailableMessage = state === 'unavailable'
+-			&& (unavailableProviders.length === 0 || getUnavailableAutomationsReasons(unavailableProviders).length > 0);
+ 		this.message.textContent = state === 'loading' ? localize('automations.modal.loading', "Loading automations...")
+ 			: state === 'error' ? localize('automations.modal.error', "The catalogue could not be read completely. Use Refresh to try again.")
+-				: showUnavailableMessage ? localize('automations.modal.unavailable', "Some providers are unavailable. Showing available automations.")
++				: this.showUnavailableMessage ? localize('automations.modal.unavailable', "Some providers are unavailable. Showing available automations.")
+ 					: localize('automations.modal.count', "{0} automations found", this.rows.length);
+ 		this.renderDetail();
+ 	}
+@@ -517,7 +526,7 @@ export class AutomationsModalWidget exte
+ 	}
+ 
+ 	private rowSummary(row: AutomationRow): string {
+-		return localize('automations.modal.rowSummary', "{0}. {1}. Runs on {2}. Last run: {3}. {4}.", row.name, row.schedule, row.target, row.lastRun, row.enabled);
++		return localize('automations.modal.rowSummary', "{0}. {1}. Runs on {2}. Last run: {3}. Added: {4}. {5}.", row.name, row.schedule, row.target, row.lastRun, row.createdAt, row.enabled);
+ 	}
+ 
+ 	getAccessibilityContent(): string {
+Index: byok-4.150.0/lib/vscode/src/vs/sessions/contrib/automations/browser/automationsTableRenderers.ts
+===================================================================
+--- byok-4.150.0.orig/lib/vscode/src/vs/sessions/contrib/automations/browser/automationsTableRenderers.ts
++++ byok-4.150.0/lib/vscode/src/vs/sessions/contrib/automations/browser/automationsTableRenderers.ts
+@@ -13,7 +13,7 @@ import { defaultCheckboxStyles } from '.
+ import { IAutomationDescriptor } from '../../../../workbench/contrib/chat/common/automations/automation.js';
+ 
+ export type AutomationCategory = 'all' | 'personal' | 'cloud' | 'repository';
+-export type AutomationColumn = 'name' | 'schedule' | 'target' | 'lastRun' | 'enabled';
++export type AutomationColumn = 'name' | 'schedule' | 'target' | 'lastRun' | 'createdAt' | 'enabled';
+ 
+ export interface AutomationRow {
+ 	readonly automation: IAutomationDescriptor;
+@@ -23,6 +23,7 @@ export interface AutomationRow {
+ 	readonly target: string;
+ 	readonly lastRun: string;
+ 	readonly lastRunTime: string;
++	readonly createdAt: string;
+ 	readonly enabled: string;
+ 	readonly canUpdate: boolean;
+ }
+@@ -98,35 +99,42 @@ interface AutomationColumnDefinition {
+ 
+ export const automationTableColumns: readonly AutomationColumnDefinition[] = [
+ 	{
+-		id: 'name', label: localize('automations.modal.name', "Name"), weight: 0.3, minimumWidth: 180,
++		id: 'name', label: localize('automations.modal.name', "Name"), weight: 0.22, minimumWidth: 180,
+ 		sortOptions: [
+ 			{ descending: false, text: localize('automations.modal.sort.nameAscending', "Name (A-Z)") },
+ 			{ descending: true, text: localize('automations.modal.sort.nameDescending', "Name (Z-A)") },
+ 		],
+ 	},
+ 	{
+-		id: 'schedule', label: localize('automations.modal.schedule', "Schedule"), weight: 0.25, minimumWidth: 160,
++		id: 'schedule', label: localize('automations.modal.schedule', "Schedule"), weight: 0.21, minimumWidth: 200,
+ 		sortOptions: [
+ 			{ descending: false, text: localize('automations.modal.sort.scheduleAscending', "Schedule (A-Z)") },
+ 			{ descending: true, text: localize('automations.modal.sort.scheduleDescending', "Schedule (Z-A)") },
+ 		],
+ 	},
+ 	{
+-		id: 'target', label: localize('automations.modal.target', "Runs on"), weight: 0.2, minimumWidth: 140,
++		id: 'target', label: localize('automations.modal.target', "Runs on"), weight: 0.13, minimumWidth: 128,
+ 		sortOptions: [
+ 			{ descending: false, text: localize('automations.modal.sort.targetAscending', "Runs on (A-Z)") },
+ 			{ descending: true, text: localize('automations.modal.sort.targetDescending', "Runs on (Z-A)") },
+ 		],
+ 	},
+ 	{
+-		id: 'lastRun', label: localize('automations.modal.lastRun', "Last run"), weight: 0.2, minimumWidth: 160,
++		id: 'lastRun', label: localize('automations.modal.lastRun', "Last run"), weight: 0.21, minimumWidth: 200,
+ 		sortOptions: [
+ 			{ descending: true, text: localize('automations.modal.sort.newest', "Last Run (Newest First)") },
+ 			{ descending: false, text: localize('automations.modal.sort.oldest', "Last Run (Oldest First)") },
+ 		],
+ 	},
+ 	{
+-		id: 'enabled', label: localize('automations.modal.on', "On"), weight: 0.05, minimumWidth: 48,
++		id: 'createdAt', label: localize('automations.modal.createdAt', "Added"), weight: 0.18, minimumWidth: 168,
++		sortOptions: [
++			{ descending: true, text: localize('automations.modal.sort.createdNewest', "Added (Newest First)") },
++			{ descending: false, text: localize('automations.modal.sort.createdOldest', "Added (Oldest First)") },
++		],
++	},
++	{
++		id: 'enabled', label: localize('automations.modal.on', "On"), weight: 0.05, minimumWidth: 56,
+ 		sortOptions: [
+ 			{ descending: true, text: localize('automations.modal.sort.enabled', "Enabled First") },
+ 			{ descending: false, text: localize('automations.modal.sort.disabled', "Disabled First") },
+Index: byok-4.150.0/lib/vscode/src/vs/sessions/contrib/automations/browser/automationDialog.ts
+===================================================================
+--- byok-4.150.0.orig/lib/vscode/src/vs/sessions/contrib/automations/browser/automationDialog.ts
++++ byok-4.150.0/lib/vscode/src/vs/sessions/contrib/automations/browser/automationDialog.ts
+@@ -54,6 +54,7 @@ import { defaultButtonStyles, defaultChe
+ import { asCssVariable } from '../../../../platform/theme/common/colorUtils.js';
+ import { selectBorder } from '../../../../platform/theme/common/colors/inputColors.js';
+ import { hasNativeContextMenu } from '../../../../platform/window/common/window.js';
++import { IsSessionsWindowContext } from '../../../../workbench/common/contextkeys.js';
+ import { IResolvedFolderWorkspace, IWorkspacePickerItem, WorkspacePicker } from '../../../../workbench/contrib/sessions/browser/chat/sessionWorkspacePicker.js';
+ import { BranchPicker, IBranchPickerBranch, NEW_WORKTREE_LABEL } from '../../../../workbench/contrib/sessions/browser/chat/branchPicker.js';
+ import { MobileSessionTypePicker } from '../../../../workbench/contrib/sessions/browser/chat/mobile/mobileSessionTypePicker.js';
+@@ -1361,9 +1362,9 @@ export function renderForm(
+ 			updateIntervalOptions(runInCloud.get());
+ 			revalidate();
+ 		}, () => cloudConfiguration.get()?.loadTriggers?.()));
+-	// Shown whenever cloud automations are enabled, decided once so the switch never appears or disappears
+-	// while the dialog is open. Turning it on connects to the provider when it cannot create yet.
+-	const showCloudSwitch = isEdit ? initialProviderConfiguration !== undefined : cloudProvider.get() !== undefined;
++	// 普通工作台不提供切换到云端的入口. 已在云端运行或从云端复制的任务仍标明运行位置.
++	const isWorkbench = contextKeyService.getContextKeyValue<boolean>(IsSessionsWindowContext.key) === false;
++	const showCloudSwitch = initialProviderConfiguration !== undefined || (!isWorkbench && !isEdit && cloudProvider.get() !== undefined);
+ 	setAutomationControlVisible(cloudRow, showCloudSwitch);
+ 	cloudSwitch.disabled = isEdit;
+ 	disposables.add(autorun(reader => {
+Index: byok-4.150.0/lib/vscode/src/vs/sessions/contrib/automations/browser/media/automationsModal.css
+===================================================================
+--- byok-4.150.0.orig/lib/vscode/src/vs/sessions/contrib/automations/browser/media/automationsModal.css
++++ byok-4.150.0/lib/vscode/src/vs/sessions/contrib/automations/browser/media/automationsModal.css
+@@ -43,8 +43,11 @@
+ 	min-width: 120px;
+ }
+ 
+-.automations-modal-filter .monaco-select-box {
++.automations-modal-filter .monaco-select-box,
++.automations-modal-sort .monaco-select-box {
++	box-sizing: border-box;
+ 	width: 100%;
++	padding-inline-start: var(--vscode-spacing-size80);
+ }
+ 
+ .automations-modal-sort {
+@@ -183,6 +186,11 @@
+ 	display: none;
+ }
+ 
++.automations-modal-table .monaco-table-th,
++.automations-modal-table .monaco-table-td {
++	padding-inline: var(--vscode-spacing-size100);
++}
++
+ .automations-modal-cell {
+ 	display: block;
+ 	height: 100%;

@@ -153,7 +153,7 @@ Agent Host 按窗口汇总直连模型。某个窗口刚连接、扩展还没注
 
 模型调用明细在模型名后显示调用完成的墙上时间。悬停框里的调用列表可以用鼠标滚轮滚动，滚到边界后交给悬停框。[调用明细时间与滚动补丁](../patches/my_cloud_studio/chat-model-call-wall-clock-1.150.0.diff)
 
-自托管 Web 已配置 BYOK 模型时，聊天输入框不再提示「Add a BYOK model to use this agent.」。code-server 的 Agent Host 直接使用渲染端的 BYOK 模型，不注册面向会话类型的副本，原判断在自托管 Web 下恒为无模型。[自托管模型提示补丁](../patches/my_cloud_studio/byok-code-server-models-notice-1.150.0.diff)
+自托管 Web 的聊天输入框不显示添加 BYOK 模型的横幅，可从模型选择器查看可用模型。已登录但缺少 Copilot 权限时仍会提示。判断模型是否可用时会计入渲染端的直连模型。[Web BYOK 登录补丁](../patches/my_cloud_studio/byok-web-sign-in-1.150.0.diff) · [自托管模型提示补丁](../patches/my_cloud_studio/byok-code-server-models-notice-1.150.0.diff)
 
 Web 普通工作台和 Agents 通过远程 Agent Host 打开聊天时自动使用 VS Code 原生历史分页，首屏请求最近 10 轮已完成的对话，每页目标大小约 4 MiB。向上滚动或搜索历史时按需加载更早的对话，断线恢复沿用原生分页恢复机制。单轮超出目标大小时仍可能返回更大的页面。[聊天历史分页补丁](../patches/my_cloud_studio/chat-history-pagination-1.150.0.diff)
 
@@ -205,7 +205,9 @@ code-server 的普通工作台也注册本机 Agent Host 的会话提供方，�
 
 code-server 下一次性定时（Send Later）默认打开，可以在聊天里让智能体定时向已有会话发送后续消息，其它构建保持上游的默认关闭。在设置里把 `sessions.sendLater.enabled` 设为 `false` 可以关掉。[一次性定时默认补丁](../patches/my_cloud_studio/sessions-send-later-default-1.150.0.diff)
 
-code-server 普通 Web 工作台可以通过命令面板执行 `Chat: Manage Automations` 打开 Automations 弹窗目录，查看、新建、编辑和删除本机 Agent Host 上的自动化。`chat.automations.modal` 默认打开，可以在设置里关掉。普通工作台没有 Send Later 的定时请求列表，所以面板也显示一次性定时请求；Agents 窗口保持上游行为，这类请求仍只在聊天输入框的定时列表里管理。[工作台 Automations 面板补丁](../patches/my_cloud_studio/code-server-workbench-automations-panel-1.150.0.diff)
+在 code-server 普通 Web 工作台的 Chat 面板顶部，点击“新建会话”（＋）左侧的日历按钮即可打开“管理自动化”，也可以在命令面板执行 `Chat: Manage Automations`。日历按钮不依赖工作台标题栏或命令中心。关闭 `chat.automations.enabled` 或 `chat.automations.modal` 会隐藏按钮。面板支持查看、新建、编辑和删除本机 Agent Host 上的自动化，也会显示一次性定时请求。Agents 窗口的一次性定时请求仍在聊天输入框的定时列表里管理。
+
+自动化表格在“上次运行”右侧显示“添加时间”，按本地时间显示任务创建日期和时刻，可按从新到旧或从旧到新排序。普通工作台新建本地任务时隐藏“在云端运行”开关和“预览”标记，列表不提示云端自动化不可用或已禁用。编辑或复制云端任务时仍标明云端运行位置。[工作台 Automations 面板补丁](../patches/my_cloud_studio/code-server-workbench-automations-panel-1.150.0.diff)
 
 启用简体中文语言包并重新加载窗口后，在命令面板搜索“管理自动化”。自动化列表、创建和编辑表单、触发条件、高级设置、运行历史及操作确认使用项目补充的简体中文译文。任务名称、提示词和 Cron 表达式保留原内容，其他界面语言仍使用原语言包。[自动化简体中文补丁](../patches/my_cloud_studio/automations-zh-cn-1.150.0.diff)
 
