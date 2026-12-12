@@ -2,17 +2,19 @@ Index: byok-4.150.0/lib/vscode/src/vs/platform/agentHost/node/copilot/copilotAge
 ===================================================================
 --- byok-4.150.0.orig/lib/vscode/src/vs/platform/agentHost/node/copilot/copilotAgentSession.ts
 +++ byok-4.150.0/lib/vscode/src/vs/platform/agentHost/node/copilot/copilotAgentSession.ts
-@@ -2207,6 +2207,9 @@ export class CopilotAgentSession extends
+@@ -2207,6 +2207,11 @@ export class CopilotAgentSession extends
  	 */
  	private _sessionTotalNanoAiu = 0;
  	private _sessionAiCreditsStatus: NonNullable<UsageInfoMeta['copilotUsage']>['sessionAiCreditsStatus'];
 +	/** 本轮主代理最近一次取到的上下文归因, 以及它所属的轮次; 子代理事件重发父轮次聚合时沿用. */
 +	private _lastParentAttribution: IContextAttributionData | undefined;
 +	private _lastParentAttributionTurnId: string | undefined;
++	/** 主代理归因读取序号, 防止较早完成的异步读取覆盖新结果. */
++	private _parentAttributionReadGeneration = 0;
  	private readonly _toolUsageRequestIds = new Set<string>();
  	private _promptCacheState: ISessionPromptCacheState | undefined;
  	private _promptCacheRefreshGeneration = 0;
-@@ -4303,6 +4306,9 @@ export class CopilotAgentSession extends
+@@ -4303,6 +4308,9 @@ export class CopilotAgentSession extends
  		this._hostInstructions = undefined;
  		this._pendingSnapshotReminder = undefined;
  		this._currentTurn.clear();
@@ -22,7 +24,7 @@ Index: byok-4.150.0/lib/vscode/src/vs/platform/agentHost/node/copilot/copilotAge
  		this._computerUseSetup?.()?.cancelChat(this._computerUseSetupChat);
  		this._computerUseActivation.cancel();
  		this._cancelPendingShellAuthentications();
-@@ -13701,6 +13707,11 @@ export class CopilotAgentSession extends
+@@ -13701,6 +13709,11 @@ export class CopilotAgentSession extends
  				if (scopedCopilotUsage) {
  					metadata.copilotUsage = scopedCopilotUsage;
  				}
@@ -34,12 +36,23 @@ Index: byok-4.150.0/lib/vscode/src/vs/platform/agentHost/node/copilot/copilotAge
  				if (quotaSnapshots) {
  					metadata.quotaSnapshots = quotaSnapshots;
  				}
-@@ -13799,6 +13810,11 @@ export class CopilotAgentSession extends
+@@ -13785,6 +13798,10 @@ export class CopilotAgentSession extends
+ 			}
+ 			const isSubagentEvent = !!this._parentToolCallIdForSubagentEvent(e);
+ 			const turnId = this._turnId;
++			const attributionReadGeneration = turnId && !isSubagentEvent ? this._parentAttributionReadGeneration + 1 : undefined;
++			if (attributionReadGeneration !== undefined) {
++				this._parentAttributionReadGeneration = attributionReadGeneration;
++			}
+ 			// Capture the base usage before the await boundary so concurrent
+ 			// usage events don't overwrite what we merge into.
+ 			const baseUsage = lastParentUsageTurnId === turnId ? lastParentUsage : undefined;
+@@ -13799,6 +13816,11 @@ export class CopilotAgentSession extends
  			if (!turnId) {
  				return;
  			}
-+			// 记住本轮主代理最近一次取到的归因, 之后子代理事件重发父轮次聚合时沿用.
-+			if (attribution && turnId === this._turnId) {
++			// 仅允许本轮最新发起的主代理归因读取更新缓存; 子代理事件仍可复用该缓存.
++			if (attribution && turnId === this._turnId && attributionReadGeneration === this._parentAttributionReadGeneration) {
 +				this._lastParentAttribution = attribution;
 +				this._lastParentAttributionTurnId = turnId;
 +			}
@@ -59,24 +72,32 @@ Index: byok-4.150.0/lib/vscode/src/vs/platform/agentHost/test/node/copilotAgentS
  import { chatReducer, sessionReducer } from '../../common/state/sessionReducers.js';
  import { BackgroundWorkKind, TerminalClaimKind, type BackgroundWork, type ModelSelection, type ToolDefinition } from '../../common/state/protocol/state.js';
  import { canStopBackgroundWork, toStoppableBackgroundWorkMeta } from '../../common/meta/agentHostBackgroundWorkStopMeta.js';
-@@ -403,6 +403,8 @@ class MockCopilotSession {
+@@ -403,6 +403,11 @@ class MockCopilotSession {
  	usageMetricsCalls = 0;
  	/** Awaited inside `usage.getMetrics` so tests can hold a refresh in flight. */
  	usageMetricsGate: Promise<unknown> | undefined;
 +	/** `metadata.getContextAttribution` 返回的归因; 未设置时表示 SDK 还没有归因. */
 +	contextAttribution: IContextAttributionData | undefined;
++	readonly contextAttributionReads: Array<Promise<IContextAttributionData | undefined>> = [];
++	contextAttributionCalls = 0;
++	onContextAttributionRead: ((callCount: number) => void) | undefined;
  	disconnectCalls = 0;
  	disconnectGate: Promise<void> | undefined;
  	disconnectHook: (() => void) | undefined;
-@@ -709,6 +711,7 @@ class MockCopilotSession {
+@@ -709,6 +714,12 @@ class MockCopilotSession {
  				}
  				return this.workingDirectorySetResults.shift() ?? { workingDirectory: params.workingDirectory };
  			},
-+			getContextAttribution: async () => ({ contextAttribution: this.contextAttribution }),
++			getContextAttribution: async () => {
++				this.contextAttributionCalls = this.contextAttributionCalls + 1;
++				this.onContextAttributionRead?.(this.contextAttributionCalls);
++				const pendingRead = this.contextAttributionReads.shift();
++				return { contextAttribution: pendingRead ? await pendingRead : this.contextAttribution };
++			},
  		},
  		mode: {
  			get: async () => this.currentMode,
-@@ -9946,6 +9949,50 @@ suite('CopilotAgentSession', () => {
+@@ -9946,6 +9957,50 @@ suite('CopilotAgentSession', () => {
  		assert.strictEqual((usageActions.at(-1)?.usage._meta as UsageInfoMeta | undefined)?.copilotUsage?.totalNanoAiu, 500_000_000);
  	});
  
@@ -127,3 +148,68 @@ Index: byok-4.150.0/lib/vscode/src/vs/platform/agentHost/test/node/copilotAgentS
  	test('`/compact` reports the compaction call credits on the post-compaction usage', async () => {
  		const { session, mockSession, signals } = await createAgentSession(disposables);
  		mockSession.compactResult = { success: true, tokensRemoved: 1200, messagesRemoved: 3, contextWindow: { currentTokens: 4500, tokenLimit: 128000, messagesLength: 7 } };
+@@ -10174,6 +10229,64 @@ suite('CopilotAgentSession', () => {
+ 		});
+ 	});
+ 
++	test('an older parent attribution read cannot replace a newer result', async () => {
++		const { session, mockSession, signals } = await createAgentSession(disposables);
++		session.resetTurnState('turn-attribution-order');
++
++		const olderAttribution: IContextAttributionData = {
++			totalTokens: 100,
++			entries: [{ kind: 'system', id: 'older', label: 'Older system prompt', tokens: 100 }],
++			compactions: { count: 0 },
++		};
++		const newerAttribution: IContextAttributionData = {
++			totalTokens: 200,
++			entries: [{ kind: 'system', id: 'newer', label: 'Newer system prompt', tokens: 200 }],
++			compactions: { count: 0 },
++		};
++		const olderRead = new DeferredPromise<IContextAttributionData | undefined>();
++		const newerRead = new DeferredPromise<IContextAttributionData | undefined>();
++		const readsStarted = new DeferredPromise<void>();
++		mockSession.contextAttributionReads.push(olderRead.p, newerRead.p);
++		mockSession.onContextAttributionRead = callCount => {
++			if (callCount === 2) {
++				readsStarted.complete();
++			}
++		};
++
++		const emitParentUsage = (inputTokens: number) => mockSession.fire('assistant.usage', {
++			model: 'claude-opus-4.6',
++			inputTokens,
++			outputTokens: 20,
++		} as unknown as SessionEventPayload<'assistant.usage'>['data']);
++		emitParentUsage(10);
++		emitParentUsage(15);
++		await readsStarted.p;
++
++		// 较新的读取先返回, 随后让较早的读取逆序完成.
++		newerRead.complete(newerAttribution);
++		await timeout(0);
++		olderRead.complete(olderAttribution);
++		await timeout(0);
++
++		mockSession.fire('subagent.started', {
++			toolCallId: 'task',
++			agentName: 'explore',
++			agentDisplayName: 'Explorer',
++			agentDescription: 'Explore',
++		} as unknown as SessionEventPayload<'subagent.started'>['data'], { agentId: 'child' });
++		mockSession.fire('assistant.usage', {
++			model: 'claude-opus-4.6',
++			inputTokens: 5,
++			outputTokens: 6,
++		} as unknown as SessionEventPayload<'assistant.usage'>['data'], { agentId: 'child' });
++		await timeout(0);
++
++		const parentUsages = signals
++			.filter((signal): signal is IAgentActionSignal => isAction(signal, ActionType.ChatUsage) && signal.parentToolCallId === undefined)
++			.map(signal => (signal.action as ChatUsageAction).usage);
++		assert.deepStrictEqual(parentUsages.at(-1)?._meta?.contextAttribution, newerAttribution);
++	});
++
+ 	test('a failed send releases the turn so the chat does not look busy forever', async () => {
+ 		// Nothing closes a turn whose send rejected: the SDK loop never starts,
+ 		// so no `session.idle` arrives. The host finalizes the protocol turn with

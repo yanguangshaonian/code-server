@@ -161,7 +161,7 @@ Agent Host 的文案跟随窗口的界面语言。Agent Host 没有窗口上下�
 
 Agent Host 协议里读取、解析或监听本地文件资源（`resourceRead`、`resourceResolve`、`createResourceWatch`）返回 `Resource not found` 时不再按请求失败告警，客户端和服务端日志都跳过。[文件探测未找到补丁](../patches/my_cloud_studio/agent-host-file-probe-notfound-1.150.0.diff)
 
-子代理的用量事件重发父轮次聚合时沿用父轮次最近一次取到的上下文归因，不再把「会话信息」里的分类明细清掉。主代理自己的用量事件仍等归因补报到达后才显示，轮次结束后归因不带到下一轮。[上下文归因保留补丁](../patches/my_cloud_studio/chat-context-attribution-keep-1.150.0.diff)
+子代理的用量事件重发父轮次聚合时沿用父轮次最近一次取到的上下文归因，不再把「会话信息」里的分类明细清掉。主代理自己的用量事件仍等归因补报到达后才显示；同一轮多个归因读取逆序完成时，只允许最新发起的读取更新缓存，避免旧结果覆盖新结果；轮次结束后归因不带到下一轮。[上下文归因保留补丁](../patches/my_cloud_studio/chat-context-attribution-keep-1.150.0.diff)
 
 `/compact` 的用量断言补上回合用量补丁加入的 `turnModelCalls`。压缩调用的完成时间是墙上时间，单独断言为数字，其余字段仍整体比较。[压缩用量断言补丁](../patches/my_cloud_studio/chat-compact-usage-assertion-1.150.0.diff)
 
@@ -170,6 +170,8 @@ code-server 的普通工作台也注册本机 Agent Host 的会话提供方，�
 服务器上由 code-server 启动的 Agent Host 也公布一次性自动化和已有会话跟进，可以定时向已有会话发送后续消息。桌面主进程启动的宿主原本就公布，未知启动形态仍然不公布。[服务器宿主定时会话补丁](../patches/my_cloud_studio/automation-server-host-conversations-1.150.0.diff)
 
 code-server 下一次性定时（Send Later）默认打开，可以在聊天里让智能体定时向已有会话发送后续消息，其它构建保持上游的默认关闭。在设置里把 `sessions.sendLater.enabled` 设为 `false` 可以关掉。[一次性定时默认补丁](../patches/my_cloud_studio/sessions-send-later-default-1.150.0.diff)
+
+code-server 普通 Web 工作台可以通过命令面板执行 `Chat: Manage Automations` 打开 Automations 弹窗目录，查看、新建、编辑和删除本机 Agent Host 上的自动化。`chat.automations.modal` 默认打开，可以在设置里关掉。普通工作台没有 Send Later 的定时请求列表，所以面板也显示一次性定时请求；Agents 窗口保持上游行为，这类请求仍只在聊天输入框的定时列表里管理。[工作台 Automations 面板补丁](../patches/my_cloud_studio/code-server-workbench-automations-panel-1.150.0.diff)
 
 启用 `--enable-remote-storage` 后，可以在同一实例的电脑版通过 `Manage Language Models` 配置 BYOK，并在手机版使用。选好项目后，点输入框旁的模型名称，在 `Configure Session` 的 `Model` 中选好首条消息使用的模型。
 
