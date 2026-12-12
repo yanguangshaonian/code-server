@@ -16,7 +16,7 @@ access it in the browser.
 
 当前基于 Coder `v4.150.0` 和微软 VS Code `1.150.0`。更新 VS Code 时，先对照目标版本的实现和测试，再迁移官方尚未覆盖的差异。
 
-本定制版只在浏览器中使用，覆盖电脑浏览器、浏览器安装的 PWA 和手机浏览器。补丁取舍以 code-server 的 Web 行为为准，发布目标为 `server-web` 和手机版的 `bundle-mobile`，功能验收以相关浏览器入口为准。排查构建依赖时，区分上游全量安装需要的编译依赖与 Web 发布包的运行依赖。
+本定制版只在浏览器中使用，覆盖电脑浏览器、浏览器安装的 PWA 和手机浏览器。补丁取舍以 code-server 的 Web 行为为准，发布目标为 `server-web` 和手机版的 `bundle-mobile`，功能验收以相关浏览器入口为准。未另行说明时，`build` 默认指 `server-web` Web 构建（`pnpm run build:vscode`），不构建 Electron/桌面版。VS Code 的部分 Node 单测可能用 Electron 作为测试宿主，这只是测试运行器；Web 功能应通过 Web 构建和浏览器入口验收。排查构建依赖时，区分上游全量安装需要的编译依赖与 Web 发布包的运行依赖。
 
 ### 向 GitHub 推送（网络受限环境）
 
