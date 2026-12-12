@@ -18,6 +18,40 @@ access it in the browser.
 
 本定制版只在浏览器中使用，覆盖电脑浏览器、浏览器安装的 PWA 和手机浏览器。补丁取舍以 code-server 的 Web 行为为准，发布目标为 `server-web` 和手机版的 `bundle-mobile`，功能验收以相关浏览器入口为准。排查构建依赖时，区分上游全量安装需要的编译依赖与 Web 发布包的运行依赖。
 
+### 向 GitHub 推送（网络受限环境）
+
+不要用 HTTPS `origin` 执行 `git push`：Git 可能转入交互式账号密码或登录提示。此仓库经 `ssh.github.com:443` 使用已有 SSH 凭据推送。命令设置 `BatchMode=yes` 和 `GIT_TERMINAL_PROMPT=0`，凭据不可用时直接失败，不要求用户输入。不要关闭主机校验、使用交互式重试或强制推送。
+
+推送前确认当前分支和提交正确。以下脚本拒绝 detached HEAD，通过显式 refspec 把当前 `HEAD` 推到当前分支；远端有新提交时，普通 `git push` 会拒绝非快进更新，不会覆盖远端。脚本临时创建 `known_hosts`，写入 GitHub 公开的 Ed25519 主机公钥并核对 SHA-256 指纹，退出时删除临时文件。该公钥用于验证服务器身份，不是账户私钥或访问令牌。若官方指纹变更，先对照 [GitHub SSH 主机密钥指纹文档](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints)核验并更新，不能跳过校验。
+
+```bash
+set -euo pipefail
+
+branch=$(git branch --show-current)
+test -n "$branch" || { printf '%s\n' '当前处于 detached HEAD, 停止推送' >&2; exit 1; }
+remote=ssh://git@ssh.github.com:443/yanguangshaonian/code-server.git
+commit=$(git rev-parse HEAD)
+known=$(mktemp)
+trap 'rm -f -- "$known"' EXIT
+
+printf '%s\n' '[ssh.github.com]:443 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$known"
+fingerprint=$(ssh-keygen -l -E sha256 -f "$known" | awk '{print $2}')
+test "$fingerprint" = 'SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU'
+
+export GIT_TERMINAL_PROMPT=0 GIT_PAGER=cat
+export GIT_SSH_COMMAND="ssh -o UserKnownHostsFile=$known -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o BatchMode=yes -o ConnectTimeout=9"
+git push --porcelain --no-follow-tags --recurse-submodules=no "$remote" "HEAD:refs/heads/$branch"
+
+actual=$(git ls-remote --exit-code "$remote" "refs/heads/$branch")
+remote_sha=${actual%%[[:space:]]*}
+test "$remote_sha" = "$commit"
+printf '已确认远端提交: %s\n' "$remote_sha"
+git fetch --no-tags "$remote" "refs/heads/$branch:refs/remotes/origin/$branch"
+git status --short --branch
+```
+
+脚本使用已有 SSH agent/密钥，不会请求账号密码。若 SSH 凭据不可用或主机指纹不匹配，命令会失败并停止；此时先检查现有 SSH 配置，不能改回 HTTPS 登录提示。
+
 ### 构建与部署
 
 前端静态资源的目录名是 `stable-<提交>-<构建时间>`。`ci/build/build-vscode.sh` 在提交之后附加构建时间，写入 `product.json` 的 `commit`；`lib/vscode/build/lib/getVersion.ts` 允许提交后带一段构建标识。[构建标识补丁](../patches/my_cloud_studio/build-version-build-stamp-1.150.0.diff)
