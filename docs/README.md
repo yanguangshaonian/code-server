@@ -207,6 +207,8 @@ code-server 下一次性定时（Send Later）默认打开，可以在聊天里�
 
 code-server 普通 Web 工作台可以通过命令面板执行 `Chat: Manage Automations` 打开 Automations 弹窗目录，查看、新建、编辑和删除本机 Agent Host 上的自动化。`chat.automations.modal` 默认打开，可以在设置里关掉。普通工作台没有 Send Later 的定时请求列表，所以面板也显示一次性定时请求；Agents 窗口保持上游行为，这类请求仍只在聊天输入框的定时列表里管理。[工作台 Automations 面板补丁](../patches/my_cloud_studio/code-server-workbench-automations-panel-1.150.0.diff)
 
+启用简体中文语言包并重新加载窗口后，在命令面板搜索“管理自动化”。自动化列表、创建和编辑表单、触发条件、高级设置、运行历史及操作确认使用项目补充的简体中文译文。任务名称、提示词和 Cron 表达式保留原内容，其他界面语言仍使用原语言包。[自动化简体中文补丁](../patches/my_cloud_studio/automations-zh-cn-1.150.0.diff)
+
 启用 `--enable-remote-storage` 后，可以在同一实例的电脑版通过 `Manage Language Models` 配置 BYOK，并在手机版使用。选好项目后，点输入框旁的模型名称，在 `Configure Session` 的 `Model` 中选好首条消息使用的模型。
 
 Linux x64 独立包复用微软的标准 `server-web` 构建和 Coder 的 pnpm 发布流程。使用 `.node-version` 所指定的 Node 版本：
