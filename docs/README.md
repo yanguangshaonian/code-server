@@ -165,6 +165,12 @@ Agent Host 协议里读取、解析或监听本地文件资源（`resourceRead`�
 
 `/compact` 的用量断言补上回合用量补丁加入的 `turnModelCalls`。压缩调用的完成时间是墙上时间，单独断言为数字，其余字段仍整体比较。[压缩用量断言补丁](../patches/my_cloud_studio/chat-compact-usage-assertion-1.150.0.diff)
 
+code-server 的普通工作台也注册本机 Agent Host 的会话提供方，会话列表和聊天里的自动化工具（`listAutomations`、`configureAutomation` 等）可以使用服务器上的 Agent Host。桌面窗口原本就注册，纯 Web 窗口仍然不注册。[编辑器窗口本地会话提供方补丁](../patches/my_cloud_studio/agents-editor-window-local-provider-1.150.0.diff)
+
+服务器上由 code-server 启动的 Agent Host 也公布一次性自动化和已有会话跟进，可以定时向已有会话发送后续消息。桌面主进程启动的宿主原本就公布，未知启动形态仍然不公布。[服务器宿主定时会话补丁](../patches/my_cloud_studio/automation-server-host-conversations-1.150.0.diff)
+
+code-server 下一次性定时（Send Later）默认打开，可以在聊天里让智能体定时向已有会话发送后续消息，其它构建保持上游的默认关闭。在设置里把 `sessions.sendLater.enabled` 设为 `false` 可以关掉。[一次性定时默认补丁](../patches/my_cloud_studio/sessions-send-later-default-1.150.0.diff)
+
 启用 `--enable-remote-storage` 后，可以在同一实例的电脑版通过 `Manage Language Models` 配置 BYOK，并在手机版使用。选好项目后，点输入框旁的模型名称，在 `Configure Session` 的 `Model` 中选好首条消息使用的模型。
 
 Linux x64 独立包复用微软的标准 `server-web` 构建和 Coder 的 pnpm 发布流程。使用 `.node-version` 所指定的 Node 版本：

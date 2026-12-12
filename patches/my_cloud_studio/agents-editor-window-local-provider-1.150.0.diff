@@ -1,0 +1,68 @@
+Index: byok-4.150.0/lib/vscode/src/vs/workbench/contrib/sessions/providers/agentsView/browser/agentsViewProviders.contribution.ts
+===================================================================
+--- byok-4.150.0.orig/lib/vscode/src/vs/workbench/contrib/sessions/providers/agentsView/browser/agentsViewProviders.contribution.ts
++++ byok-4.150.0/lib/vscode/src/vs/workbench/contrib/sessions/providers/agentsView/browser/agentsViewProviders.contribution.ts
+@@ -7,6 +7,7 @@ import { disposableTimeout } from '../..
+ import { Disposable, DisposableStore, IDisposable, MutableDisposable, toDisposable } from '../../../../../../base/common/lifecycle.js';
+ import { isWeb } from '../../../../../../base/common/platform.js';
+ import { InstantiationType } from '../../../../../../platform/instantiation/common/extensions.js';
++import { IProductService } from '../../../../../../platform/product/common/productService.js';
+ import { registerEditorWindowSessionsSingleton } from '../../../browser/editorWindow/editorWindowSessionsServices.js';
+ import { IInstantiationService, ServicesAccessor } from '../../../../../../platform/instantiation/common/instantiation.js';
+ import { IAgentsViewProvidersReleaseParticipant, IAgentsViewProvidersService } from '../../../browser/agentsView/agentsViewProviders.js';
+@@ -16,8 +17,16 @@ import { registerAgentsViewComposerContr
+ import '../../remoteAgentHost/browser/devContainerAgentHostService.contribution.js';
+ 
+ /**
++ * 桌面端始终注册本地 Agent Host 提供方; code-server 的 Web 工作台也注册, 因为它的本机就是服务器.
++ * 平台作为参数传入, 便于测试覆盖两种 Web 情形.
++ */
++export function shouldRegisterLocalAgentHostProvider(platform: { readonly isWeb: boolean }, codeServerVersion: string | undefined): boolean {
++	return !platform.isWeb || !!codeServerVersion;
++}
++
++/**
+  * Registers the sessions providers whose sessions an editor window shows, such as in a sessions list or the chat part: those of the local agent
+- * host, on desktop, and those of Copilot Cloud. As every provider of the window, they list only the sessions of its
++ * host, on desktop and in code-server's web workbench, and those of Copilot Cloud. As every provider of the window, they list only the sessions of its
+  * folders (see `EditorWindowSessionsProvidersService`). The pickers of the chat part's composers and session chats,
+  * which act on the sessions of these providers, come and go with them.
+  */
+@@ -25,7 +34,8 @@ function registerAgentsViewProviders(acc
+ 	const instantiationService = accessor.get(IInstantiationService);
+ 	const disposables = new DisposableStore();
+ 	disposables.add(instantiationService.invokeFunction(registerAgentsViewComposerControls));
+-	if (!isWeb) {
++	// 普通 Web 窗口没有本机 Agent Host; code-server 的工作台连着服务器, 按桌面端处理.
++	if (shouldRegisterLocalAgentHostProvider({ isWeb }, accessor.get(IProductService).codeServerVersion)) {
+ 		disposables.add(instantiationService.invokeFunction(registerLocalAgentHostSessionsProvider));
+ 	}
+ 	disposables.add(instantiationService.invokeFunction(registerCopilotChatSessionsProviders));
+Index: byok-4.150.0/lib/vscode/src/vs/workbench/contrib/sessions/providers/agentsView/test/browser/agentsViewProviders.contribution.test.ts
+===================================================================
+--- byok-4.150.0.orig/lib/vscode/src/vs/workbench/contrib/sessions/providers/agentsView/test/browser/agentsViewProviders.contribution.test.ts
++++ byok-4.150.0/lib/vscode/src/vs/workbench/contrib/sessions/providers/agentsView/test/browser/agentsViewProviders.contribution.test.ts
+@@ -9,7 +9,7 @@ import { isWeb } from '../../../../../..
+ import { upcastPartial } from '../../../../../../../base/test/common/mock.js';
+ import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../../../base/test/common/utils.js';
+ import { IInstantiationService, ServicesAccessor } from '../../../../../../../platform/instantiation/common/instantiation.js';
+-import { AGENTS_VIEW_PROVIDERS_RELEASE_DELAY, AgentsViewProvidersService } from '../../browser/agentsViewProviders.contribution.js';
++import { AGENTS_VIEW_PROVIDERS_RELEASE_DELAY, AgentsViewProvidersService, shouldRegisterLocalAgentHostProvider } from '../../browser/agentsViewProviders.contribution.js';
+ import { IEditorWindowComposerHolder } from '../../../../browser/editorWindow/editorWindowSessionsPresenter.js';
+ import { timeout } from '../../../../../../../base/common/async.js';
+ import { runWithFakedTimers } from '../../../../../../../base/test/common/virtualScheduling/index.js';
+@@ -53,6 +53,14 @@ suite('AgentsViewProvidersService', () =
+ 		return service;
+ 	}
+ 
++	test('registers the local agent host provider on desktop and in code-server web, but not in plain web', () => {
++		assert.deepStrictEqual([
++			shouldRegisterLocalAgentHostProvider({ isWeb: false }, undefined),
++			shouldRegisterLocalAgentHostProvider({ isWeb: true }, undefined),
++			shouldRegisterLocalAgentHostProvider({ isWeb: true }, '4.150.0'),
++		], [true, false, true]);
++	});
++
+ 	test('registers the providers while held, and releases them a while after nothing holds them', () => runWithFakedTimers({}, async () => {
+ 		const events: string[] = [];
+ 		const service = createService({ open: false, idle: false }, events);

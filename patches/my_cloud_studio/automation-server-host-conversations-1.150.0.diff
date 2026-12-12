@@ -1,0 +1,46 @@
+Index: byok-4.150.0/lib/vscode/src/vs/platform/agentHost/node/agentService.ts
+===================================================================
+--- byok-4.150.0.orig/lib/vscode/src/vs/platform/agentHost/node/agentService.ts
++++ byok-4.150.0/lib/vscode/src/vs/platform/agentHost/node/agentService.ts
+@@ -1382,9 +1382,11 @@ export class AgentService extends Dispos
+ 			this._logService,
+ 		);
+ 		this._catalogListReader = new AgentHostCatalogListReader(this._orchestratorDatabase);
++		// 一次性自动化与已有会话跟进只依赖宿主进程内的服务, 服务器启动的宿主同样支持.
++		const supportsScheduledConversations = this._hostLaunchKind === AgentHostLaunchKind.VSCodeMainProcess || this._hostLaunchKind === AgentHostLaunchKind.VSCodeCLI;
+ 		this._automationService = this._register(instantiationService.createInstance(AgentHostAutomationService, {
+-			supportsOneTimeAutomation: this._hostLaunchKind === AgentHostLaunchKind.VSCodeMainProcess,
+-			supportsExistingConversation: this._hostLaunchKind === AgentHostLaunchKind.VSCodeMainProcess,
++			supportsOneTimeAutomation: supportsScheduledConversations,
++			supportsExistingConversation: supportsScheduledConversations,
+ 			prepareConversation: async (conversation, message, messageId) => {
+ 				const session = URI.parse(conversation.session);
+ 				const registration = await this._orchestratorDatabase.getSessionV2Registration(conversation.session);
+Index: byok-4.150.0/lib/vscode/src/vs/platform/agentHost/test/node/agentService.test.ts
+===================================================================
+--- byok-4.150.0.orig/lib/vscode/src/vs/platform/agentHost/test/node/agentService.test.ts
++++ byok-4.150.0/lib/vscode/src/vs/platform/agentHost/test/node/agentService.test.ts
+@@ -1183,6 +1183,23 @@ suite('AgentService (node dispatcher)',
+ 	teardown(() => disposeTestSessionStateDatabases());
+ 	const testDisposables = ensureNoDisposablesAreLeakedInTestSuite();
+ 
++	// 一次性自动化与已有会话跟进只依赖宿主进程内的服务, 桌面主进程与服务器启动的宿主都应公布.
++	suite('automation host capabilities', () => {
++		for (const [hostLaunchKind, expected] of [
++			[AgentHostLaunchKind.VSCodeMainProcess, true],
++			[AgentHostLaunchKind.VSCodeCLI, true],
++			[AgentHostLaunchKind.Unknown, false],
++		] as const) {
++			test(`${hostLaunchKind} ${expected ? 'advertises' : 'does not advertise'} one-time automations and existing-conversation follow-ups`, () => {
++				const host = disposables.add(createTestAgentService(new NullLogService(), fileService, nullSessionDataService, { _serviceBrand: undefined } as IProductService, createNoopGitService(), undefined, undefined, undefined, undefined, undefined, undefined, hostLaunchKind));
++				assert.deepStrictEqual({
++					oneTime: host.automationCapabilities?.oneTime !== undefined,
++					existingConversation: host.automationsSupportExistingConversation,
++				}, { oneTime: expected, existingConversation: expected });
++			});
++		}
++	});
++
+ 	test('the default chat format follows the creating client capability', async () => {
+ 		registerTestAgentProvider(service, copilotAgent);
+ 		const opaque = await service.createSession({ legacyChatUris: false, provider: 'copilot' });
