@@ -181,6 +181,10 @@ Web 普通工作台和 Agents 通过远程 Agent Host 打开聊天时自动使�
 
 Agents 手机版复用 VS Code 的 `bundle-mobile`，构建时设 `VSCODE_BUILD_WEB_MOBILE=true` 随包发布。手机打开原网址并登录后自动进入手机版，可以打开同一个 Agent Host 上的会话。新建会话时，点 `Select Repository` 并选中服务器上的项目文件夹，按钮会显示所选目录名。[Agents 手机版补丁](../patches/my_cloud_studio/agents-mobile-1.150.0.diff)
 
+手机版的浅色主题使用奶油底和粉彩分组，深色和高对比度模式沿用工作台主题。会话列表保留 Agents 的分组和权限设置。支持无工作区聊天时，点 `Chats` 右侧的 `+` 新建普通聊天。点 `Automations` 进入任务列表，点右侧的 `+` 打开默认选中「无工作区」的新建表单。点项目或会话行尾的「更多」或长按该行可打开原有操作菜单。
+
+在手机浏览器通过 HTTPS 访问实例，使用浏览器或系统菜单添加到主屏幕。支持的系统会以独立窗口打开当前实例，名称和图标沿用 `app-name` 和 `app-icon`。手机专属样式随 `bundle-mobile` 加载，电脑普通工作台和 Agents 保留原来的样式与启动方式。[手机端样式补丁](../patches/my_cloud_studio/agents-mobile-pastel-1.150.0.diff)
+
 VS Code 的桌面 Agents Web 入口用于 CDN 构建，定制版将桌面 Agents 随 `server-web` 构建发布。在电脑浏览器或 PWA 的普通工作台顶部点 `Open Agents`，从 Agents 顶部点 `Back to Editor` 回到原编辑器。第一次打开时加载 Agents，之后在同一页面内切换，保留编辑器和终端状态。可从已启动的 Copilot 会话菜单选 `Open in Agents`，在 Agents 中继续同一条对话。在 Agents 会话列表中选 `Open in` → `Editor Window`，可在原工作台打开所选的 Copilot 对话。`Automations` 使用服务器 Agent Host 的调度功能。[Agents 电脑版补丁](../patches/my_cloud_studio/agents-desktop-web-1.150.0.diff)
 
 切回普通工作台后，桌面 Agents 连续隐藏两小时就会移除浏览器里的 Agents iframe，下一次打开时重新加载。卸载前最多等待五秒保存视图状态，提前打开会取消本次卸载。已保存的会话和聊天历史仍由 Agent Host 管理，未持久化的草稿或界面状态可能丢失。[Agents 清退补丁](../patches/my_cloud_studio/agents-idle-unload-1.150.0.diff)

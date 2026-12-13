@@ -46,6 +46,22 @@ describe("--app-icon", () => {
     ])
   })
 
+  it("keeps the instance name and icon in the standalone phone manifest without changing the desktop one", async () => {
+    const icon = path.join(iconDir, "phone.png")
+    await fs.writeFile(icon, pngHeader(512, 512))
+    codeServer = await integration.setup(["--auth=none", "--app-name=My Studio", `--app-icon=${icon}`], "")
+
+    const phone = await (await codeServer.fetch("/vscode/manifest.json?mobile=1")).json()
+    const desktop = await (await codeServer.fetch("/vscode/manifest.json")).json()
+    expect(phone).toMatchObject({ name: "My Studio", short_name: "My Studio", display: "standalone", scope: "./" })
+    expect(phone.display_override).toBeUndefined()
+    expect(phone.icons).toEqual(desktop.icons)
+    const base = "https://example.org/studio/vscode/manifest.json?mobile=1"
+    expect(new URL(phone.start_url, base).pathname).toBe("/studio/vscode/")
+    expect(new URL(phone.icons[0].src, base).pathname).toBe("/studio/_static/src/browser/media/pwa-icon-512.png")
+    expect(desktop).toMatchObject({ display: "fullscreen", display_override: ["window-controls-overlay"] })
+  })
+
   it("should declare an SVG icon for any size", async () => {
     const icon = path.join(iconDir, "icon.svg")
     const content = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1"/>'

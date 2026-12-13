@@ -211,8 +211,9 @@ router.get("/manifest.json", async (req, res) => {
           name: req.args["app-name"],
           short_name: req.args["app-name"],
           start_url: ".",
-          display: "fullscreen",
-          display_override: ["window-controls-overlay"],
+          ...(req.query.mobile === "1"
+            ? { display: "standalone", scope: "./", background_color: "#fff8f0", theme_color: "#fff8f0" }
+            : { display: "fullscreen", display_override: ["window-controls-overlay"] }),
           description: "Run Code on a remote server.",
           icons,
         },

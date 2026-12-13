@@ -1,0 +1,775 @@
+--- a/lib/vscode/src/vs/code/browser/workbench/workbench.html
++++ b/lib/vscode/src/vs/code/browser/workbench/workbench.html
+@@ -28,13 +28,24 @@
+ 		<!-- Workbench Icon/Manifest/CSS -->
+ 		<link rel="icon" href="{{BASE}}/_static/src/browser/media/favicon-dark-support.svg" />
+ 		<link rel="alternate icon" href="{{BASE}}/_static/src/browser/media/favicon.ico" type="image/x-icon" />
+-		<link rel="manifest" href="{{VS_BASE}}/manifest.json" crossorigin="use-credentials" />
++		<link rel="manifest" data-href="{{VS_BASE}}/manifest.json" crossorigin="use-credentials" />
+ 		<link id="vscode-workbench-stylesheet" rel="stylesheet">
+ 
+ 		<!-- Startup fallback: shown only if the scripts below never run, e.g. because a proxy,
+ 			extension or content filter blocked or rewrote them. Styles are inlined and hardcoded
+ 			because no theme or workbench CSS has loaded at that point. -->
+ 		<style>
++			/* 只在手机入口加载期间显示实例图标, 启动提示接管时随即消失. */
++			html.cloud-studio-mobile:has(#vscode-startup-fallback) {
++				background: #fff8f0 var(--mobile-app-icon) center / 72px 72px no-repeat;
++			}
++
++			@media (prefers-color-scheme: dark) {
++				html.cloud-studio-mobile:has(#vscode-startup-fallback) {
++					background-color: #1f1f1f;
++				}
++			}
++
+ 			#vscode-startup-fallback {
+ 				visibility: hidden;
+ 				animation: vscode-startup-fallback-reveal 0s linear 10s forwards;
+@@ -91,10 +102,25 @@
+ 		const baseUrl = new URL(document.getElementById('vscode-workbench-web-base-url').getAttribute('data-settings'), window.location).toString();
+ 		const mobile = document.getElementById('vscode-workbench-mobile');
+ 		const userAgent = navigator.userAgent;
++		// 仅为平板分屏和使用桌面 UA 的 iPad 保留窄屏判断, 触屏电脑缩窗仍使用桌面入口.
+ 		const isPhone = navigator.userAgentData?.mobile || /iPhone|iPod|Android.*Mobile/i.test(userAgent)
+-			|| (navigator.maxTouchPoints > 0 && matchMedia('(max-width: 640px) and (pointer: coarse)').matches);
++			|| (/iPad|Macintosh|Android/i.test(userAgent) && navigator.maxTouchPoints > 0 && matchMedia('(max-width: 640px) and (pointer: coarse)').matches);
+ 		const useAgents = new URL(window.location.href).searchParams.get('view') === 'agents';
+ 		const useMobile = !useAgents && mobile.dataset.available === 'true' && isPhone;
++		// 判断入口后再设置地址, 避免手机先读取桌面 Manifest.
++		const manifest = document.querySelector('link[rel="manifest"]');
++		manifest.href = manifest.dataset.href + (useMobile ? '?mobile=1' : '');
++		if (useMobile) {
++			// 只有手机入口使用独立窗口和四边安全区, 保留浏览器缩放.
++			document.querySelector('meta[name="viewport"]').content = 'width=device-width, initial-scale=1, viewport-fit=cover';
++			const { productConfiguration } = JSON.parse(document.getElementById('vscode-workbench-web-configuration').dataset.settings);
++			document.querySelector('meta[name="apple-mobile-web-app-title"]').content = productConfiguration.nameShort;
++
++			// 使用服务端提供的同源图标, 首屏与新对话页共用同一资源.
++			const icon = document.querySelector('link[rel="apple-touch-icon"][sizes="512x512"]');
++			document.documentElement.style.setProperty('--mobile-app-icon', `url(${JSON.stringify(icon.href)})`);
++			document.documentElement.classList.add('cloud-studio-mobile');
++		}
+ 		const output = baseUrl + (useMobile ? '/out-mobile/out/' : '/out/');
+ 		const entrypoint = useMobile ? 'vs/sessions/agents.web.mobile.main.internal'
+ 			: useAgents ? 'vs/code/browser/workbench/agents' : 'vs/code/browser/workbench/workbench';
+--- /dev/null
++++ b/lib/vscode/src/vs/sessions/browser/mobile/media/cloudStudioMobile.css
+@@ -0,0 +1,467 @@
++/* 手机入口独立加载. 保留编辑器的语法配色和高对比度主题. */
++.monaco-workbench.agent-sessions-workbench.mobile-workbench {
++	--vscode-fontSize-heading1: 21px;
++	--vscode-fontSize-heading2: 17px;
++	--vscode-cornerRadius-medium: 16px;
++	--vscode-cornerRadius-xLarge: 24px;
++	--mobile-line-height-body: 1.6;
++	--mobile-gutter: max(var(--vscode-spacing-size160), env(safe-area-inset-left), env(safe-area-inset-right));
++	--mobile-bottom: max(0px, env(safe-area-inset-bottom) - var(--vscode-keyboard-height, 0px));
++	font-family: system-ui, -apple-system, 'PingFang SC', sans-serif;
++	color: var(--vscode-foreground);
++
++	/* 共享选择器对部分输入胶囊和 Diff 顶栏显式使用 content-box. */
++	&, & *, &::before, &::after, & *::before, & *::after {
++		box-sizing: border-box !important;
++	}
++
++	/* 前景、状态色和表面统一走现有组件变量, 用户切换主题时随根类更新. */
++	&.vs {
++		--pastel-cream: #fff8f0;
++		--pastel-lilac: #d9c7ff;
++		--pastel-mint: #cbefdf;
++		--pastel-butter: #ffe49a;
++		--pastel-coral: #ffb5a7;
++		--pastel-ink: #332d3d;
++		--pastel-violet: #66508f;
++		--mobile-surface-page: var(--pastel-cream);
++		--mobile-surface-card: color-mix(in srgb, var(--pastel-cream) 45%, white);
++		--mobile-surface-raised: var(--pastel-cream);
++		--mobile-surface-pressed: color-mix(in srgb, var(--pastel-lilac) 55%, var(--pastel-cream));
++		--mobile-control-fill: color-mix(in srgb, var(--pastel-lilac) 30%, white);
++		--mobile-separator: color-mix(in srgb, var(--pastel-violet) 17%, transparent);
++		--vscode-agents-background: var(--pastel-cream);
++		--vscode-agentsPanel-background: var(--pastel-cream);
++		--vscode-activeSessionView-background: var(--pastel-cream);
++		--vscode-activeSessionView-foreground: var(--pastel-ink);
++		--vscode-sideBar-background: var(--pastel-cream);
++		--vscode-sideBar-foreground: var(--pastel-ink);
++		--vscode-foreground: var(--pastel-ink);
++		--vscode-descriptionForeground: #594e67;
++		--vscode-textLink-foreground: var(--pastel-violet);
++		--vscode-textLink-activeForeground: var(--pastel-ink);
++		--vscode-focusBorder: var(--pastel-violet);
++		--vscode-button-background: var(--pastel-violet);
++		--vscode-button-foreground: white;
++		--vscode-button-hoverBackground: #523d79;
++		--vscode-button-secondaryBackground: var(--mobile-control-fill);
++		--vscode-button-secondaryForeground: var(--pastel-ink);
++		--vscode-button-secondaryHoverBackground: var(--pastel-lilac);
++		--vscode-input-background: var(--mobile-surface-card);
++		--vscode-input-foreground: var(--pastel-ink);
++		--vscode-input-placeholderForeground: #665b72;
++		--vscode-input-border: #91819f;
++		--vscode-agentsChatInput-background: var(--mobile-surface-card);
++		--vscode-agentsChatInput-border: var(--vscode-input-border);
++		--vscode-agentsChatInput-focusBorder: var(--pastel-violet);
++		--vscode-chat-requestBubbleBackground: var(--mobile-control-fill);
++		--vscode-chat-requestBorder: var(--mobile-separator);
++		--vscode-list-activeSelectionBackground: var(--pastel-lilac);
++		--vscode-list-inactiveSelectionBackground: var(--pastel-lilac);
++		--vscode-list-activeSelectionForeground: var(--pastel-ink);
++		--vscode-list-inactiveSelectionForeground: var(--pastel-ink);
++		--vscode-list-hoverBackground: var(--mobile-control-fill);
++		--vscode-toolbar-hoverBackground: var(--mobile-control-fill);
++		--vscode-editorWidget-foreground: var(--pastel-ink);
++		--vscode-editorWidget-background: var(--mobile-surface-card);
++		--vscode-menu-foreground: var(--pastel-ink);
++		--vscode-menu-background: var(--pastel-cream);
++		--vscode-errorForeground: #922b34;
++
++		&.shell-gradient-background::before {
++			background: var(--mobile-surface-page);
++		}
++
++		& > .monaco-grid-view, .part.sessionspart, .chat-view-chat, .mobile-account-sheet {
++			background-color: var(--mobile-surface-page);
++		}
++
++		/* 会话视图会写入行内主题色. 只覆盖手机浅色的阅读背景和正文. */
++		.session-view.modern-ui-editor-tab-group-active {
++			--session-view-background: var(--pastel-cream) !important;
++			--session-view-foreground: var(--pastel-ink) !important;
++		}
++
++		/* 深紫在淡紫或珊瑚底上只适合图标, 小字和链接使用深灰. */
++		.sessions-list-control .monaco-list-row:is(.selected, .focused),
++		.mobile-picker-sheet-item.checked, .mobile-quick-input-validation.visible,
++		.automation-dialog-notification-center.error, .chat-confirmation-widget.error {
++			--vscode-textLink-foreground: var(--pastel-ink);
++		}
++
++		.mobile-top-bar-button, .mobile-session-title, .mobile-picker-sheet-title,
++		.session-section-icon, .session-group-icon, .chat-input-picker-label {
++			color: var(--pastel-violet);
++		}
++
++		.mobile-new-session-button, .mobile-picker-sheet-item.checked .mobile-picker-sheet-icon {
++			background-color: var(--pastel-violet);
++			color: white;
++		}
++
++		.host-drawer-header-row .host-drawer-header-tile, .mobile-account-sheet-avatar-placeholder {
++			background-color: var(--pastel-lilac);
++			color: var(--pastel-ink);
++		}
++
++		.session-item.needs-input .session-icon, .session-chat-item.needs-input .session-chat-icon,
++		.chat-confirmation-widget, .chat-question-carousel-container {
++			background-color: var(--pastel-butter);
++			color: var(--pastel-ink);
++		}
++
++		.mobile-quick-input-validation.visible, .automation-dialog-notification-center.error,
++		.chat-confirmation-widget.error {
++			background-color: var(--pastel-coral);
++			color: var(--pastel-ink);
++		}
++
++		.mobile-new-session-choices .sessions-workspace-category-picker-slot .action-label,
++		.mobile-changes-pill, .mobile-picker-sheet-item.checked .mobile-picker-sheet-badge {
++			background-color: var(--pastel-mint);
++			color: var(--pastel-ink);
++		}
++	}
++
++	/* 深色沿用用户主题, 以原有强调色区分按钮和选中项. */
++	&.vs-dark {
++		--mobile-control-fill: color-mix(in srgb, var(--vscode-textLink-foreground) 14%, var(--mobile-surface-card));
++		--mobile-surface-pressed: var(--vscode-list-hoverBackground);
++	}
++
++	/* 顶栏高度由工作台实测. 只增加横向安全区, 不重复扣除顶部高度. */
++	.mobile-top-bar {
++		padding-left: max(var(--vscode-spacing-size40), env(safe-area-inset-left));
++		padding-right: max(var(--vscode-spacing-size40), env(safe-area-inset-right));
++		box-shadow: inset 0 -1px var(--mobile-separator);
++		gap: var(--vscode-spacing-size40);
++	}
++
++	.mobile-top-bar .mobile-session-title {
++		font-size: var(--vscode-fontSize-heading3);
++	}
++
++	.mobile-top-bar .mobile-top-bar-button {
++		border-radius: var(--vscode-cornerRadius-large);
++	}
++
++	.mobile-top-bar .mobile-changes-pill {
++		border-radius: var(--vscode-cornerRadius-circle);
++		min-width: var(--mobile-target);
++	}
++
++	.mobile-new-session .mobile-new-session-content:not(.welcome-phrases-visible) .new-session-workspace-picker-container::before {
++		background-image: var(--mobile-app-icon);
++		border-radius: var(--vscode-cornerRadius-large);
++	}
++
++	.mobile-new-session .new-session-workspace-picker-container {
++		gap: var(--vscode-spacing-size120);
++	}
++
++	.new-chat-widget-container.mobile-new-session {
++		/* 保留窄屏输入框的最小留白, 横屏只在有遮挡的一侧增加间距. */
++		--composer-gutter: clamp(8px, (100% - 304px) / 2, 16px);
++		padding-left: max(var(--composer-gutter), env(safe-area-inset-left));
++		padding-right: max(var(--composer-gutter), env(safe-area-inset-right));
++	}
++
++	.mobile-new-session .mobile-new-session-choices .sessions-workspace-category-picker-slot .action-label {
++		border-radius: var(--vscode-cornerRadius-large);
++		font-size: var(--vscode-fontSize-body1);
++		font-weight: var(--vscode-fontWeight-semiBold);
++	}
++
++	/* 会话抽屉保留虚拟列表测量的行高, 只调整行内内容. */
++	.sessions-list-control .monaco-list-row .session-section:not(.session-section-shortcut) {
++		font-size: var(--vscode-fontSize-heading3);
++		letter-spacing: normal;
++		text-transform: none;
++		color: var(--vscode-foreground);
++		padding-inline: var(--mobile-gutter);
++	}
++
++	.sessions-list-control .session-section-label-container, .session-main, .session-chat-title-row {
++		min-width: 0;
++	}
++
++	.sessions-list-control .monaco-list-row .session-section .session-section-label {
++		font-weight: var(--vscode-fontWeight-semiBold);
++		color: inherit;
++		text-transform: none;
++		letter-spacing: normal;
++	}
++
++	.sessions-list-control .session-item,
++	.sessions-list-control .monaco-list-row .session-section-shortcut {
++		padding-inline: var(--mobile-gutter);
++	}
++
++	.sessions-list-control .session-chat-item {
++		padding-left: max(var(--vscode-spacing-size360), env(safe-area-inset-left));
++		padding-right: var(--mobile-gutter);
++	}
++
++	/* 标题只留一个触控入口. 聊天和自动化直接新建, 项目保留原菜单里的新建方式. */
++	.sessions-list-control .monaco-list-row .session-section:not(.renaming) .session-section-toolbar:has(.mobile-session-action) {
++		display: flex;
++		visibility: visible;
++		order: 2;
++		flex-shrink: 0;
++	}
++
++	.sessions-list-control .monaco-list-row .session-section[data-section-type="quickchats"] > .session-section-icon.codicon {
++		display: flex;
++	}
++
++	/* 快捷行渲染器用内联样式隐藏工具栏. 只在自动化新建命令可用时恢复它. */
++	.monaco-list-row .session-section.session-section-shortcut[data-section-type="automations"]:has(.mobile-session-action) {
++		.session-section-toolbar {
++			display: flex !important;
++			visibility: visible;
++		}
++
++		&::after {
++			content: none;
++		}
++	}
++
++	.sessions-list-control .monaco-list-row :is(.session-item, .session-chat-item):not(.renaming) .session-title-toolbar:has(.mobile-session-action) {
++		display: block;
++		position: absolute;
++		top: 50%;
++		right: max(var(--vscode-spacing-size40), env(safe-area-inset-right));
++		height: var(--mobile-target);
++		transform: translateY(-50%);
++	}
++
++	.sessions-list-control .session-item:not(.renaming):has(.mobile-session-action) .session-main,
++	.sessions-list-control .session-chat-item:not(.renaming):has(.mobile-session-action) .session-chat-title-row {
++		padding-right: var(--mobile-target);
++	}
++
++	:is(.session-title-toolbar, .session-section-toolbar):has(.mobile-session-action) .actions-container > .action-item:not(.mobile-session-action) {
++		display: none;
++	}
++
++	.monaco-list-row .action-item.mobile-session-action > .action-label {
++		width: var(--mobile-target);
++		height: var(--mobile-target);
++		color: var(--vscode-textLink-foreground);
++		border-radius: var(--vscode-cornerRadius-circle);
++	}
++
++	.sessions-list-control .monaco-list-row:is(.selected, .focused) > .monaco-tl-row {
++		background-color: var(--vscode-list-inactiveSelectionBackground);
++		color: var(--vscode-list-inactiveSelectionForeground);
++		box-shadow: inset 4px 0 var(--vscode-focusBorder);
++	}
++
++	.sessions-list-control .monaco-list-row .session-item.unread .session-title,
++	.sessions-list-control .monaco-list-row .session-chat-item.unread .session-chat-title {
++		font-weight: var(--vscode-fontWeight-semiBold);
++	}
++
++	.session-icon, .session-chat-icon, .host-drawer-header-tile {
++		border-radius: var(--vscode-cornerRadius-circle);
++	}
++
++	.host-drawer-header-row, .agent-sessions-header-row, .mobile-session-filter-chips,
++	.custom-view-node[data-view-id="sessions.customView.automations"] :is(.custom-view-header-band, .custom-view-content) {
++		padding-left: max(var(--vscode-spacing-size160), env(safe-area-inset-left));
++		padding-right: max(var(--vscode-spacing-size160), env(safe-area-inset-right));
++	}
++
++	.custom-view-node[data-view-id="sessions.customView.automations"] .custom-view-content {
++		padding-bottom: max(var(--vscode-spacing-size240), var(--mobile-bottom));
++	}
++
++	.agent-sessions-find-widget-container .monaco-inputbox input.input,
++	.mobile-picker-sheet .mobile-picker-sheet-search-input, .mobile-quick-input-field {
++		font-size: var(--vscode-fontSize-body1);
++	}
++
++	/* 消息文本可换行, 表格和代码保留各自的滚动范围. */
++	.session-view {
++		--session-view-content-horizontal-padding: var(--mobile-gutter);
++	}
++
++	.interactive-session .interactive-list .interactive-item-container {
++		padding-inline: var(--mobile-gutter);
++	}
++
++	.interactive-session .interactive-item-container .value .rendered-markdown {
++		overflow-wrap: anywhere;
++		line-height: var(--mobile-line-height-body);
++	}
++
++	.interactive-item-container.interactive-response .value > .chat-markdown-part {
++		color: var(--vscode-foreground);
++		user-select: text;
++		-webkit-user-select: text;
++	}
++
++	.interactive-item-container .rendered-markdown :is(h1, h2, h3) {
++		line-height: 1.35;
++		font-weight: var(--vscode-fontWeight-semiBold);
++	}
++
++	.interactive-item-container .rendered-markdown h1 {
++		font-size: var(--vscode-fontSize-heading1);
++	}
++
++	.interactive-item-container .rendered-markdown :is(h2, h3) {
++		font-size: var(--vscode-fontSize-heading3);
++	}
++
++	.rendered-markdown .rendered-markdown-table-scroll-wrapper, .rendered-markdown pre {
++		max-width: 100%;
++		overflow-x: auto;
++		overscroll-behavior-x: contain;
++		overflow-wrap: normal;
++	}
++
++	.rendered-markdown img {
++		max-width: 100%;
++		height: auto;
++	}
++
++	.interactive-session .interactive-item-container.interactive-request .value .rendered-markdown {
++		border-radius: var(--vscode-cornerRadius-large) var(--vscode-cornerRadius-large) var(--vscode-cornerRadius-xSmall) var(--vscode-cornerRadius-large);
++		color: var(--vscode-foreground);
++	}
++
++	.chat-confirmation-widget .chat-buttons-container .monaco-button, .mobile-quick-input-submit,
++	.mobile-content-sheet-actions .monaco-button, .mobile-quick-input-field {
++		border-radius: var(--vscode-cornerRadius-large);
++	}
++
++	.chat-scroll-down {
++		bottom: clamp(0px, var(--vscode-spacing-size120) + var(--vscode-chat-persistent-content-height, 0px), 100% - var(--mobile-target));
++		right: max(var(--vscode-spacing-size120), env(safe-area-inset-right));
++		background-color: var(--mobile-surface-raised);
++		color: var(--vscode-textLink-foreground);
++		box-shadow: var(--vscode-shadow-md);
++	}
++
++	/* 输入区由原控件测量多行内容和附件. 新会话只在最外层预留安全区. */
++	.part.sessionspart .chat-view-chat .interactive-session > .interactive-input-part,
++	.mobile-new-session > .mobile-new-session-content {
++		padding-bottom: max(var(--vscode-spacing-size120), var(--mobile-bottom));
++	}
++
++	.mobile-new-session .new-chat-input-container .interactive-session > .interactive-input-part,
++	.new-chat-widget-container.mobile-new-session .new-chat-bottom-container {
++		padding-bottom: 0;
++	}
++
++	.interactive-session .chat-input-container {
++		border-radius: var(--vscode-cornerRadius-large);
++	}
++
++	.interactive-session .chat-input-container.focused, .mobile-picker-sheet-search:focus-within {
++		outline: 2px solid var(--vscode-focusBorder);
++		outline-offset: 1px;
++	}
++
++	.chat-input-container .chat-attached-context .chat-attached-context-attachment {
++		max-width: 100%;
++	}
++
++	/* 弹层已依据 visualViewport 设置可见高度, 百分比以弹层为基准. */
++	.mobile-picker-sheet-overlay {
++		padding-top: env(safe-area-inset-top);
++	}
++
++	.mobile-picker-sheet {
++		max-height: 88%;
++		padding-left: env(safe-area-inset-left);
++		padding-right: env(safe-area-inset-right);
++		padding-bottom: var(--mobile-bottom);
++		border-radius: var(--vscode-cornerRadius-xLarge) var(--vscode-cornerRadius-xLarge) 0 0;
++		box-shadow: var(--vscode-shadow-lg);
++	}
++
++	.mobile-picker-sheet-handle {
++		height: 4px;
++		background-color: var(--mobile-separator);
++	}
++
++	.mobile-picker-sheet-search, .mobile-picker-sheet-item, .host-picker-row {
++		border-radius: var(--vscode-cornerRadius-large);
++	}
++
++	.mobile-picker-sheet-list, .mobile-content-sheet-body, .automation-phone-form .automation-form-pane {
++		min-height: 0;
++		overscroll-behavior: contain;
++	}
++
++	.mobile-content-sheet-body .mobile-quick-input-submit {
++		margin-bottom: var(--vscode-spacing-size160);
++	}
++
++	.mobile-overlay-view, .mobile-account-sheet, .automation-phone-form {
++		padding-left: env(safe-area-inset-left);
++		padding-right: env(safe-area-inset-right);
++	}
++
++	.mobile-overlay-header, .mobile-account-sheet-header {
++		height: calc(56px + env(safe-area-inset-top));
++		min-height: calc(56px + env(safe-area-inset-top));
++	}
++
++	.mobile-multi-diff-topbar {
++		height: calc(var(--mobile-target) + env(safe-area-inset-top));
++		min-height: calc(var(--mobile-target) + env(safe-area-inset-top));
++	}
++
++	.automation-phone-form {
++		bottom: var(--vscode-keyboard-height, 0px);
++		padding-bottom: var(--mobile-bottom);
++	}
++
++	.mobile-automations h2 {
++		font-size: var(--vscode-fontSize-heading3);
++		letter-spacing: normal;
++		text-transform: none;
++		color: var(--vscode-foreground);
++	}
++
++	.mobile-automations .mobile-automation-row {
++		padding-inline: var(--vscode-spacing-size120);
++		border-radius: var(--vscode-cornerRadius-large);
++		background-color: var(--mobile-surface-card);
++	}
++
++	.mobile-automation-detail {
++		font-size: var(--vscode-fontSize-label1);
++		color: var(--vscode-descriptionForeground);
++	}
++
++	.mobile-automations > .mobile-automations-create {
++		min-height: var(--mobile-target);
++		padding-inline: var(--vscode-spacing-size160);
++		border-radius: var(--vscode-cornerRadius-large);
++		background-color: var(--vscode-button-background);
++		color: var(--vscode-button-foreground);
++		font-weight: var(--vscode-fontWeight-semiBold);
++	}
++
++	:is(.mobile-automation-row, .mobile-picker-sheet-item, .host-drawer-header-row, .mobile-top-bar-button):active {
++		background-color: var(--mobile-surface-pressed);
++	}
++
++	@media (max-height: 420px) {
++		.mobile-picker-sheet {
++			max-height: 100%;
++		}
++	}
++
++	@media (prefers-reduced-motion: reduce) {
++		&, & *, &::before, &::after, & *::before, & *::after {
++			animation-duration: 0.01ms !important;
++			animation-iteration-count: 1 !important;
++			transition-duration: 0.01ms !important;
++		}
++	}
++}
+--- a/lib/vscode/src/vs/sessions/contrib/mobile/browser/mobile.contribution.ts
++++ b/lib/vscode/src/vs/sessions/contrib/mobile/browser/mobile.contribution.ts
+@@ -27,7 +27,11 @@
+ import { MobileQuickInputService } from './mobileQuickInputService.js';
+ import { ISessionsListPresentation } from '../../../../workbench/contrib/sessions/browser/sessionsListPresentation.js';
+ import { ISessionRepositoryPicker } from '../../../../workbench/contrib/sessions/browser/sessionRepositoryPicker.js';
+-import { MobileSessionsListPresentation } from './mobileSessionsListPresentation.js';
++import { MOBILE_NEW_AUTOMATION_ID, MobileSessionRowActions, MobileSessionsListPresentation } from './mobileSessionsListPresentation.js';
++import { Codicon } from '../../../../base/common/codicons.js';
++import { SessionSectionToolbarMenuId, SessionSectionTypeContext } from '../../../../workbench/contrib/sessions/browser/views/sessionsListCommon.js';
++import { AUTOMATIONS_SECTION_ID } from '../../../../workbench/contrib/sessions/browser/views/sessionsListHelpers.js';
++import { AutomationCommands } from '../../automations/browser/automationCommands.js';
+ import { MobileRepositoryPicker } from './mobileRepositoryPicker.js';
+ import { IChatViewFactory } from '../../../../workbench/contrib/sessions/browser/chatViewFactory.js';
+ import { MobileChatViewFactory } from './mobileChatViewFactory.js';
+@@ -41,7 +45,7 @@
+ import { Action2, registerAction2 } from '../../../../platform/actions/common/actions.js';
+ import { ServicesAccessor } from '../../../../platform/instantiation/common/instantiation.js';
+ import { ICommandService } from '../../../../platform/commands/common/commands.js';
+-import { IContextKeyService } from '../../../../platform/contextkey/common/contextkey.js';
++import { ContextKeyExpr, IContextKeyService } from '../../../../platform/contextkey/common/contextkey.js';
+ import { localize2 } from '../../../../nls.js';
+ import { registerWorkbenchContribution2, WorkbenchPhase } from '../../../../workbench/common/contributions.js';
+ import { ChatAutomationsEnabledContext } from '../../../../workbench/contrib/chat/common/automations/automationsEnabled.js';
+@@ -56,10 +60,11 @@
+ // Phone design language. Imported here, at the end of the mobile entry point,
+ // so these stylesheets are evaluated after every shared stylesheet: a phone rule
+ // then wins on source order at equal specificity instead of needing to outrank
+-// the desktop rule it adapts. The order within the three is page → chat → drawer.
++// the desktop rule it adapts. Load the phone palette after the component styles.
+ import '../../../browser/mobile/media/mobileWorkbench.css';
+ import '../../../browser/mobile/media/mobileChat.css';
+ import '../../../browser/mobile/media/mobileDrawer.css';
++import '../../../browser/mobile/media/cloudStudioMobile.css';
+ 
+ // Phone presentations of shared services. Imported by the mobile entry point
+ // after every other registration, so these descriptors win when the service
+@@ -100,9 +105,30 @@
+ AccessibleViewRegistry.register(new SessionsChatAccessibilityHelp(undefined, false));
+ AccessibleViewRegistry.register(new MobileAutomationsAccessibilityHelp());
+ AccessibleViewRegistry.register(new MobileAutomationsAccessibleView());
++registerWorkbenchContribution2('sessions.mobile.rowActions', MobileSessionRowActions, WorkbenchPhase.BlockStartup);
+ registerWorkbenchContribution2('sessions.mobile.automations', MobileAutomationsContribution, WorkbenchPhase.BlockRestore);
+ registerAction2(class extends Action2 {
+ 	constructor() {
++		super({
++			id: MOBILE_NEW_AUTOMATION_ID,
++			title: localize2('newAutomation', "New Automation"),
++			icon: Codicon.add,
++			precondition: ChatAutomationsEnabledContext,
++			menu: {
++				id: SessionSectionToolbarMenuId, group: 'navigation', order: 0,
++				when: ContextKeyExpr.and(ChatAutomationsEnabledContext, SessionSectionTypeContext.isEqualTo(AUTOMATIONS_SECTION_ID)),
++			},
++		});
++	}
++
++	override async run(accessor: ServicesAccessor): Promise<void> {
++		const commands = accessor.get(ICommandService);
++		await commands.executeCommand(CLOSE_MOBILE_SIDEBAR_DRAWER_COMMAND_ID);
++		await commands.executeCommand(AutomationCommands.createManually.id, { noWorkspace: true });
++	}
++});
++registerAction2(class extends Action2 {
++	constructor() {
+ 		super({ id: 'sessionsView.manageAutomations', title: localize2('manageAutomations', "Manage Automations"), precondition: ChatAutomationsEnabledContext });
+ 	}
+ 	override async run(accessor: ServicesAccessor): Promise<void> {
+--- a/lib/vscode/src/vs/sessions/contrib/mobile/browser/mobileSessionsListPresentation.ts
++++ b/lib/vscode/src/vs/sessions/contrib/mobile/browser/mobileSessionsListPresentation.ts
+@@ -3,17 +3,76 @@
+  *  Licensed under the MIT License. See License.txt in the project root for license information.
+  *--------------------------------------------------------------------------------------------*/
+ 
+-import { IDisposable } from '../../../../base/common/lifecycle.js';
++import * as dom from '../../../../base/browser/dom.js';
++import { Gesture } from '../../../../base/browser/touch.js';
++import { ActionViewItem } from '../../../../base/browser/ui/actionbar/actionViewItems.js';
++import { toAction } from '../../../../base/common/actions.js';
++import { Codicon } from '../../../../base/common/codicons.js';
+ import { onUnexpectedError } from '../../../../base/common/errors.js';
++import { Disposable, IDisposable } from '../../../../base/common/lifecycle.js';
+ import { localize } from '../../../../nls.js';
++import { IActionViewItemService } from '../../../../platform/actions/browser/actionViewItemService.js';
++import { MenuRegistry } from '../../../../platform/actions/common/actions.js';
++import { ContextKeyExpr } from '../../../../platform/contextkey/common/contextkey.js';
+ import { IInstantiationService } from '../../../../platform/instantiation/common/instantiation.js';
+ import { IQuickInputService } from '../../../../platform/quickinput/common/quickInput.js';
++import { NEW_QUICK_CHAT_COMMAND_ID } from '../../../../workbench/contrib/sessions/browser/chat/newQuickChatAction.js';
+ import { Menus } from '../../../../workbench/contrib/sessions/browser/menus.js';
+-import { installPullToRefresh } from '../../../browser/mobile/mobilePullToRefresh.js';
+-import { IAgentHostFilterService } from '../../../../workbench/contrib/sessions/common/agentHostFilter.js';
+ import { ISessionsListPresentation, SessionNameKind } from '../../../../workbench/contrib/sessions/browser/sessionsListPresentation.js';
++import { SessionGroupToolbarMenuId, SessionSectionToolbarMenuId, SessionSectionTypeContext } from '../../../../workbench/contrib/sessions/browser/views/sessionsListCommon.js';
++import { IAgentHostFilterService } from '../../../../workbench/contrib/sessions/common/agentHostFilter.js';
++import { installPullToRefresh } from '../../../browser/mobile/mobilePullToRefresh.js';
+ import { renderMobileSessionToolbar } from './mobileSessionToolbar.js';
+ 
++export const MOBILE_NEW_AUTOMATION_ID = 'sessions.mobile.newAutomation';
++
++class MobileSessionActionViewItem extends ActionViewItem {
++	override render(container: HTMLElement): void {
++		super.render(container);
++		container.classList.add('mobile-session-action');
++		// 分组标题本身可以展开或跳转. 按钮只接收原生点击和键盘激活.
++		this._register(Gesture.ignoreTarget(container));
++		for (const type of ['pointerdown', 'pointerup'] as const) {
++			this._register(dom.addDisposableListener(container, type, event => event.stopPropagation()));
++		}
++	}
++}
++
++/** 在手机行尾打开列表已有的长按菜单, 虚拟行复用时由列表解析当前会话. */
++export class MobileSessionRowActions extends Disposable {
++	constructor(@IActionViewItemService actionViews: IActionViewItemService) {
++		super();
++		for (const id of [NEW_QUICK_CHAT_COMMAND_ID, MOBILE_NEW_AUTOMATION_ID]) {
++			this._register(actionViews.register(SessionSectionToolbarMenuId, id, (action, options) =>
++				new MobileSessionActionViewItem(undefined, action, { ...options, icon: true, label: false })));
++		}
++
++		const command = { id: 'sessions.mobile.rowActions', title: localize('mobileRowActions', "More Actions"), icon: Codicon.more };
++		const project = ContextKeyExpr.or(...['workspace', 'repository', 'environment'].map(type => SessionSectionTypeContext.isEqualTo(type)));
++		for (const menu of [Menus.SessionItemToolbar, Menus.SessionChatItemToolbar, SessionGroupToolbarMenuId, SessionSectionToolbarMenuId]) {
++			this._register(actionViews.register(menu, command.id, (action, options) => {
++				const item: ActionViewItem = new MobileSessionActionViewItem(undefined, toAction({
++					id: action.id,
++					label: action.label,
++					class: action.class,
++					run: () => {
++						// 从行触发, 避开工具栏自身的自定义菜单.
++						const row = item.element?.closest<HTMLElement>('.monaco-list-row');
++						if (row) {
++							const win = dom.getWindow(row);
++							row.dispatchEvent(new win.MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2 }));
++						}
++					},
++				}), { ...options, icon: true, label: false });
++				return item;
++			}));
++			this._register(MenuRegistry.appendMenuItem(menu, {
++				command, group: 'navigation', order: -1, when: menu === SessionSectionToolbarMenuId ? project : undefined,
++			}));
++		}
++	}
++}
++
+ export class MobileSessionsListPresentation implements ISessionsListPresentation {
+ 	declare readonly _serviceBrand: undefined;
+ 	readonly sectionRowHeight = 44;
+--- a/lib/vscode/src/vs/sessions/contrib/mobile/test/browser/mobileComposerPresentation.test.ts
++++ b/lib/vscode/src/vs/sessions/contrib/mobile/test/browser/mobileComposerPresentation.test.ts
+@@ -19,6 +19,7 @@
+ import '../../../../../workbench/contrib/chat/browser/widget/media/chat.css';
+ import '../../../../browser/mobile/media/mobileWorkbench.css';
+ import '../../../../browser/mobile/media/mobileChat.css';
++import '../../../../browser/mobile/media/cloudStudioMobile.css';
+ 
+ suite('Mobile composer presentation', () => {
+ 	const store = ensureNoDisposablesAreLeakedInTestSuite();
+@@ -38,6 +39,36 @@
+ 		return root;
+ 	}
+ 
++	test('phone palette follows theme changes and stays out of narrow desktop windows', () => {
++		const root = createRoot('vs', 320);
++		const title = dom.append(root, dom.$('.mobile-top-bar'));
++		root.style.setProperty('--vscode-editor-background', 'rgb(19, 24, 32)');
++		root.style.setProperty('--vscode-agents-background', 'rgb(19, 24, 32)');
++		const background = () => mainWindow.getComputedStyle(title).backgroundColor;
++		const light = background();
++		root.classList.replace('vs', 'vs-dark');
++		const dark = background();
++		root.classList.replace('vs-dark', 'vs');
++		root.classList.remove('mobile-workbench');
++		assert.deepStrictEqual({ light, dark, desktop: background() }, {
++			light: 'rgb(255, 248, 240)', dark: 'rgb(19, 24, 32)', desktop: 'rgb(19, 24, 32)',
++		});
++	});
++
++	test('wide code scrolls inside a narrow response while long paths wrap', () => {
++		const root = createRoot('vs', 320);
++		const session = dom.append(root, dom.$('.interactive-session'));
++		const row = dom.append(session, dom.$('.interactive-item-container.interactive-response'));
++		const markdown = dom.append(dom.append(row, dom.$('.value')), dom.$('.chat-markdown-part.rendered-markdown'));
++		const path = dom.append(markdown, dom.$('p'));
++		path.textContent = 'longfilename'.repeat(20);
++		const code = dom.append(markdown, dom.$('pre'));
++		code.textContent = '    ' + 'identifier'.repeat(40);
++		assert.ok(path.scrollWidth <= root.clientWidth);
++		assert.ok(code.scrollWidth > code.clientWidth);
++		assert.ok(root.scrollWidth <= root.clientWidth);
++	});
++
+ 	for (const theme of ['vs', 'vs-dark', 'hc-light', 'hc-black']) {
+ 		test(`${theme}: shared composer actions respect visibility and retain touch targets`, () => {
+ 			const root = createRoot(theme);
+--- a/lib/vscode/src/vs/sessions/contrib/mobile/test/browser/mobilePresentation.test.ts
++++ b/lib/vscode/src/vs/sessions/contrib/mobile/test/browser/mobilePresentation.test.ts
+@@ -42,7 +42,11 @@
+ import { MobileChatViewFactory } from '../../browser/mobileChatViewFactory.js';
+ import { getDefaultHoverDelegate } from '../../../../../base/browser/ui/hover/hoverDelegateFactory.js';
+ import { NullChatWindowService } from '../../../../../workbench/contrib/chatWindow/browser/nullChatWindowService.js';
+-import { MobileSessionsListPresentation } from '../../browser/mobileSessionsListPresentation.js';
++import { MobileSessionRowActions, MobileSessionsListPresentation } from '../../browser/mobileSessionsListPresentation.js';
++import { IActionViewItemFactory, IActionViewItemService } from '../../../../../platform/actions/browser/actionViewItemService.js';
++import { MenuId } from '../../../../../platform/actions/common/actions.js';
++import { Menus } from '../../../../../workbench/contrib/sessions/browser/menus.js';
++import { toAction } from '../../../../../base/common/actions.js';
+ 
+ suite('Mobile presentation composition', () => {
+ 	const store = ensureNoDisposablesAreLeakedInTestSuite();
+@@ -164,6 +168,37 @@
+ 		});
+ 	});
+ 
++	test('the mobile menu button targets the current row without opening the session', () => {
++		let factory: IActionViewItemFactory | undefined;
++		store.add(new MobileSessionRowActions(upcastPartial<IActionViewItemService>({
++			register(menu: MenuId, _id: MenuId | string, provider: IActionViewItemFactory) {
++				if (menu === Menus.SessionItemToolbar) {
++					factory = provider;
++				}
++				return toDisposable(() => { });
++			},
++		})));
++		assert.ok(factory);
++		const action = toAction({ id: 'more', label: 'More', run: () => assert.fail('Expected the row context menu') });
++		const item = store.add(factory(action, {}, store.add(new TestInstantiationService()), 1)!);
++		const list = dom.$('.monaco-list');
++		const first = dom.append(list, dom.$('.monaco-list-row'));
++		const second = dom.append(list, dom.$('.monaco-list-row'));
++		const button = dom.append(first, dom.$('li.action-item'));
++		item.render(button);
++		const open = sinon.spy();
++		const targets: (EventTarget | null)[] = [];
++		store.add(dom.addDisposableListener(list, 'click', open));
++		store.add(dom.addDisposableListener(list, 'contextmenu', event => targets.push(event.target)));
++		button.click();
++		second.appendChild(button);
++		button.click();
++		assert.strictEqual(open.callCount, 0);
++		assert.strictEqual(targets.length, 2);
++		assert.strictEqual(targets[0], first);
++		assert.strictEqual(targets[1], second);
++	});
++
+ 	for (const kind of ['newGroup', 'group', 'session', 'chat'] satisfies SessionNameKind[]) {
+ 		for (const value of [undefined, '  New name  ']) {
+ 			test(`mobile ${kind} naming uses the prompt without inline fallback (${value})`, async () => {
