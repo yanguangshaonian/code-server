@@ -1,0 +1,444 @@
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsControl.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsControl.ts
+@@ -660,7 +660,8 @@
+ 		}
+ 
+ 		this._register(sessionDataSource.onDidGetChildren(count => {
+-			this.updateEmpty(count === 0 && !groups?.groups.length);
++			// 项目视图的两个系统组常驻, 筛选结果为空时也保留列表.
++			this.updateEmpty(count === 0 && !groups?.groups.length && this.options.filter.groupResults?.() !== AgentSessionsGrouping.Project);
+ 		}));
+ 
+ 		this._register(sessionDataSource.onDidExpandRepositoryGroup(() => {
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsViewer.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsViewer.ts
+@@ -50,7 +50,7 @@
+ import { URI } from '../../../../../base/common/uri.js';
+ import { parseRemoteAgentHostHarness, parseRemoteAgentHostSessionTypeAuthority } from '../../../../../platform/agentHost/common/agentHostSessionType.js';
+ import { getRepositoryRootFromWorktree } from '../../../../../platform/agentHost/common/worktreePaths.js';
+-import { CloudStudioSessionGroups, compareCloudStudioGroupOrder, getCloudStudioGroupDropReaction, getCloudStudioProjectPath, ICloudStudioConversation } from '../../../sessions/browser/cloudStudioSessionGroups.js';
++import { CloudStudioSessionGroups, CloudStudioSystemGroup, compareCloudStudioGroupOrder, getCloudStudioGroupDropReaction, getCloudStudioProjectPath, ICloudStudioConversation, isCloudStudioSystemGroup, sortCloudStudioRoots } from '../../../sessions/browser/cloudStudioSessionGroups.js';
+ import { Button } from '../../../../../base/browser/ui/button/button.js';
+ import { defaultButtonStyles } from '../../../../../platform/theme/browser/defaultStyles.js';
+ import { AgentSessionApprovalModel } from './agentSessionApprovalModel.js';
+@@ -1033,7 +1033,6 @@
+ 		}));
+ 
+ 		container.appendChild(elements.container);
+-		elements.icon.classList.add(...ThemeIcon.asClassNameArray(Codicon.folder));
+ 		elements.idle.classList.add(...ThemeIcon.asClassNameArray(Codicon.circleSmallFilled));
+ 
+ 		return {
+@@ -1061,6 +1060,9 @@
+ 		// 同层最后一个子分组, 父分组的竖线在它这里收成拐角.
+ 		row?.classList.toggle('last-subgroup', !!element.element.groupDepth && element.visibleChildIndex === element.visibleChildrenCount - 1);
+ 		row?.style.setProperty('--agent-session-group-depth', String(element.element.groupDepth ?? 0));
++		const icon = element.element.projectKey === CloudStudioSystemGroup.Chats ? Codicon.commentDiscussion
++			: element.element.projectKey === CloudStudioSystemGroup.Automations ? Codicon.calendar : Codicon.folder;
++		template.icon.className = `agent-session-project-icon ${ThemeIcon.asClassName(icon)}`;
+ 		template.icon.hidden = element.element.projectKey === undefined;
+ 		template.label.textContent = element.element.label;
+ 
+@@ -1745,12 +1747,9 @@
+ 			sessions,
+ 		}))];
+ 		result.sort((a, b) => compareCloudStudioGroupOrder(a.cloudStudioGroup, b.cloudStudioGroup) || compareIgnoreCase(a.label, b.label));
+-		if (chats.length > 0) {
+-			result.push({ section: AgentSessionSection.Project, projectKey: 'cloud-studio:chats', label: localize('agentSessions.folderlessChats', "Chats"), sessions: chats });
+-		}
+-		if (automations.length > 0) {
+-			result.push({ section: AgentSessionSection.Project, projectKey: 'cloud-studio:automations', label: localize('agentSessions.folderlessAutomations', "Automations"), sessions: automations });
+-		}
++		result.push({ section: AgentSessionSection.Project, projectKey: CloudStudioSystemGroup.Chats, label: localize('agentSessions.folderlessChats', "Chats"), sessions: chats });
++		result.push({ section: AgentSessionSection.Project, projectKey: CloudStudioSystemGroup.Automations, label: localize('agentSessions.folderlessAutomations', "Automations"), sessions: automations });
++		sortCloudStudioRoots(result, groups?.rootOrder, section => section.projectKey);
+ 		if (unassigned.length > 0) {
+ 			result.push({ section: AgentSessionSection.Project, label: AgentSessionSectionLabels[AgentSessionSection.Project], sessions: unassigned });
+ 		}
+@@ -2205,6 +2204,10 @@
+ 	sector: ListViewTargetSector;
+ }
+ 
++function getSortableGroupId(section: IAgentSessionSection): string | undefined {
++	return isCloudStudioSystemGroup(section.projectKey) ? section.projectKey : section.cloudStudioGroup?.id;
++}
++
+ export class AgentSessionsDragAndDrop extends Disposable implements ITreeDragAndDrop<AgentSessionListItem> {
+ 
+ 	private lastHit: IDragHit | undefined;
+@@ -2231,7 +2234,8 @@
+ 
+ 	getDragURI(element: AgentSessionListItem): string | null {
+ 		if (isAgentSessionSection(element)) {
+-			return element.cloudStudioGroup ? `sessionGroup:${element.cloudStudioGroup.id}` : null;
++			const id = this.groups && getSortableGroupId(element);
++			return id ? `sessionGroup:${id}` : null;
+ 		}
+ 		if (isAgentSessionShowMore(element) || isAgentSessionShowLess(element)) {
+ 			return null;
+@@ -2309,7 +2313,11 @@
+ 			return undefined;
+ 		}
+ 		const hit = this.resolveHit(target, targetIndex, targetSector, event);
+-		if (!hit || !isAgentSessionSection(hit.element) || !hit.element.cloudStudioGroup) {
++		if (!hit || !isAgentSessionSection(hit.element)) {
++			return undefined;
++		}
++		const groupId = getSortableGroupId(hit.element);
++		if (!groupId) {
+ 			return undefined;
+ 		}
+ 		const elements: unknown[] = data.getData();
+@@ -2317,11 +2325,13 @@
+ 			return undefined;
+ 		}
+ 		const source = elements[0];
+-		const groupId = hit.element.cloudStudioGroup.id;
+ 		// 吸附到上一行时, 列表仍按指针下的行画反馈, 这里指定反馈画在命中的那一行上.
+ 		const snapped = hit.index !== targetIndex;
+-		if (isAgentSessionSection(source) && source.cloudStudioGroup) {
+-			const sourceId = source.cloudStudioGroup.id;
++		if (isAgentSessionSection(source)) {
++			const sourceId = getSortableGroupId(source);
++			if (!sourceId) {
++				return undefined;
++			}
+ 			const drop = groups.getGroupDrop(sourceId, groupId, hit.sector);
+ 			if (!drop) {
+ 				return undefined;
+@@ -2333,7 +2343,7 @@
+ 				run: () => groups.run(groups.moveGroup(sourceId, drop)),
+ 			};
+ 		}
+-		if (isAgentSession(source)) {
++		if (hit.element.cloudStudioGroup && isAgentSession(source)) {
+ 			const id = groups.conversationId(source.resource);
+ 			if (id && groups.canMove(this.organizedRows(), id, groupId)) {
+ 				return {
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentSessionsDataSource.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentSessionsDataSource.test.ts
+@@ -6,7 +6,7 @@
+ import assert from 'assert';
+ import { URI } from '../../../../../../base/common/uri.js';
+ import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../../base/test/common/utils.js';
+-import { AgentSessionsDataSource, AgentSessionListItem, IAgentSessionsFilter, sessionDateFromNow, getRepositoryName, AgentSessionsSorter, groupAgentSessionsByDate, getAgentSessionStatusIcon, AgentSessionsIdentityProvider, getCloudStudioAgentSessionProjectPath } from '../../../browser/agentSessions/agentSessionsViewer.js';
++import { AgentSessionsDataSource, AgentSessionListItem, IAgentSessionsFilter, sessionDateFromNow, getRepositoryName, AgentSessionsSorter, groupAgentSessionsByDate, getAgentSessionStatusIcon, AgentSessionsIdentityProvider, getCloudStudioAgentSessionProjectPath, AgentSessionsDragAndDrop } from '../../../browser/agentSessions/agentSessionsViewer.js';
+ import { AgentSessionSection, IAgentSession, IAgentSessionSection, IAgentSessionsModel, isAgentSession, isAgentSessionSection, isAgentSessionShowLess, isAgentSessionShowMore } from '../../../browser/agentSessions/agentSessionsModel.js';
+ import { ChatSessionStatus } from '../../../common/chatSessionsService.js';
+ import { ITreeSorter } from '../../../../../../base/browser/ui/tree/tree.js';
+@@ -15,6 +15,9 @@
+ import { AgentSessionsGrouping, AgentSessionsSorting } from '../../../browser/agentSessions/agentSessionsFilter.js';
+ import { shouldShowSessionInPicker } from '../../../browser/agentSessions/agentSessionsPicker.js';
+ import { themeColorFromId } from '../../../../../../base/common/themables.js';
++import { ListViewTargetSector } from '../../../../../../base/browser/ui/list/listView.js';
++import { workbenchInstantiationService } from '../../../../../test/browser/workbenchTestServices.js';
++import { CloudStudioSessionGroups, CloudStudioSystemGroup } from '../../../../sessions/browser/cloudStudioSessionGroups.js';
+ 
+ suite('sessionDateFromNow', () => {
+ 
+@@ -199,6 +202,15 @@
+ 
+ 	suite('groupSessionsIntoSections', () => {
+ 
++		test('shows both system groups before any sessions exist', () => {
++			const source = disposables.add(new AgentSessionsDataSource(createMockFilter({ groupBy: AgentSessionsGrouping.Project }), createMockSorter()));
++			const sections = getSectionsFromResult(source.getChildren(createMockModel([])));
++			assert.deepStrictEqual(sections.map(section => [section.projectKey, source.hasChildren(section)]), [
++				[CloudStudioSystemGroup.Chats, false],
++				[CloudStudioSystemGroup.Automations, false],
++			]);
++		});
++
+ 		test('groups project worktrees together without merging same-named paths', () => {
+ 			const main = createMockSession({ id: 'main', metadata: { workingDirectoryPath: '/work/app' } });
+ 			const worktree = createMockSession({ id: 'worktree', metadata: { projectPath: '/work/app', workingDirectoryPath: '/checkouts/feature' } });
+@@ -212,6 +224,8 @@
+ 			assert.deepStrictEqual(groups.map(group => [group.label, [...dataSource.getChildren(group)].map(item => isAgentSession(item) ? item.label : undefined).sort()]), [
+ 				['app (/other/app)', ['Session other']],
+ 				['app (/work/app)', ['Session legacy', 'Session main', 'Session worktree']],
++				['Chats', []],
++				['Automations', []],
+ 				['No project', ['Session unassigned']],
+ 				['Archived', ['Session archived']],
+ 			]);
+@@ -243,6 +257,60 @@
+ 			assert.deepStrictEqual(sections().find(group => group.label === 'Automations')?.sessions, [other, old]);
+ 		});
+ 
++		async function createProjectGroups(paths: string[]) {
++			const services = workbenchInstantiationService(undefined, disposables);
++			const groups = disposables.add(services.createInstance(CloudStudioSessionGroups));
++			const changed = Event.toPromise(groups.onDidChange);
++			groups.ensureDefaults(paths.map(projectPath => ({ id: projectPath, projectPath, label: projectPath, value: undefined })));
++			await changed;
++			return { services, groups };
++		}
++
++		test('keeps system groups visible and sortable when all sessions are filtered out', async () => {
++			const { services, groups } = await createProjectGroups(['/a', '/b']);
++			const [a, b] = groups.getChildGroups(undefined);
++			const chats = CloudStudioSystemGroup.Chats;
++			const tasks = CloudStudioSystemGroup.Automations;
++			const manual = createMockSession({ id: 'manual', metadata: { workspaceless: true } });
++			const task = createMockSession({ id: 'task', metadata: { workspaceless: true, isAutomation: true, automationId: 'task' } });
++			const archived = createMockSession({ id: 'old', isArchived: true });
++			const model = createMockModel([task, manual, archived]);
++			let filterAll = false;
++			const filter = createMockFilter({ groupBy: AgentSessionsGrouping.Project, exclude: () => filterAll });
++			const source = disposables.add(new AgentSessionsDataSource(filter, createMockSorter(), undefined, undefined, groups));
++			const sections = () => getSectionsFromResult(source.getChildren(model));
++			const keys = () => sections().map(section => section.projectKey ?? section.section);
++			const dnd = disposables.add(services.createInstance(AgentSessionsDragAndDrop, groups, () => [], () => 1));
++			assert.deepStrictEqual(keys(), [a.id, b.id, chats, tasks, AgentSessionSection.Archived]);
++			assert.deepStrictEqual(sections().slice(2).map(section => dnd.getDragURI(section)), [`sessionGroup:${chats}`, `sessionGroup:${tasks}`, null]);
++
++			await groups.moveGroup(chats, groups.getGroupDrop(chats, a.id, ListViewTargetSector.TOP)!);
++			await groups.moveGroup(tasks, groups.getGroupDrop(tasks, chats, ListViewTargetSector.TOP)!);
++			filterAll = true;
++			assert.deepStrictEqual(sections().slice(0, 2).map(section => dnd.getDragURI(section)), [`sessionGroup:${tasks}`, `sessionGroup:${chats}`]);
++			await groups.moveGroup(b.id, groups.getGroupDrop(b.id, tasks, ListViewTargetSector.BOTTOM)!);
++			assert.deepStrictEqual(keys(), [tasks, b.id, chats, a.id]);
++			filterAll = false;
++			assert.deepStrictEqual(keys(), [tasks, b.id, chats, a.id, AgentSessionSection.Archived]);
++			await groups.deleteGroups([b.id]);
++			assert.deepStrictEqual(keys(), [tasks, chats, a.id, AgentSessionSection.Archived]);
++		});
++
++		test('keeps system headers out of project trees and preserves hidden scratch groups', async () => {
++			const { groups } = await createProjectGroups(['/app', '/child', '/scratch']);
++			const [app, child, scratch] = groups.getChildGroups(undefined);
++			const chats = CloudStudioSystemGroup.Chats;
++			const center = ListViewTargetSector.CENTER_TOP;
++			await groups.moveGroup(child.id, groups.getGroupDrop(child.id, app.id, center)!);
++			assert.strictEqual(groups.getGroupDrop(chats, child.id, ListViewTargetSector.TOP), undefined);
++			assert.strictEqual(groups.getGroupDrop(chats, app.id, center), undefined);
++			assert.strictEqual(groups.getGroupDrop(app.id, chats, center), undefined);
++			await groups.moveGroup(chats, groups.getGroupDrop(chats, app.id, ListViewTargetSector.TOP)!);
++			assert.strictEqual(groups.getGroup(chats), undefined);
++			assert.deepStrictEqual(groups.getChildGroups(app.id).map(group => group.id), [child.id]);
++			assert.ok(groups.getScratchGroupIds(new Map([['/scratch', '/scratch']])).has(scratch.id));
++		});
++
+ 		test('returns a session chat hierarchy', () => {
+ 			const children = [
+ 				createMockSession({ id: 'default-chat' }),
+--- a/lib/vscode/src/vs/workbench/contrib/sessions/browser/cloudStudioSessionGroups.ts
++++ b/lib/vscode/src/vs/workbench/contrib/sessions/browser/cloudStudioSessionGroups.ts
+@@ -52,6 +52,15 @@
+ 	return isWeb && storage instanceof RemoteWorkbenchStorageService;
+ }
+ 
++export const enum CloudStudioSystemGroup {
++	Chats = 'cloud-studio:chats',
++	Automations = 'cloud-studio:automations',
++}
++
++export function isCloudStudioSystemGroup(id: string | undefined): id is CloudStudioSystemGroup {
++	return id === CloudStudioSystemGroup.Chats || id === CloudStudioSystemGroup.Automations;
++}
++
+ export interface ICloudStudioSessionGroup extends ISessionGroup {
+ 	readonly projectPath: string;
+ 	readonly order?: number;
+@@ -84,6 +93,7 @@
+ interface IGroupsState {
+ 	readonly groups: readonly ICloudStudioSessionGroup[];
+ 	readonly placements: ReadonlyMap<string, IConversationPlacement>;
++	readonly rootOrder?: readonly string[];
+ }
+ 
+ type GroupAnchor = ReturnType<Parameters<IContextMenuService['showContextMenu']>[0]['getAnchor']>;
+@@ -110,7 +120,8 @@
+ 		return emptyState;
+ 	}
+ 	const value: unknown = JSON.parse(raw);
+-	if (!isRecord(value) || !Array.isArray(value.groups) || !value.groups.every(isStoredGroup) || !isRecord(value.placements)) {
++	if (!isRecord(value) || !Array.isArray(value.groups) || !value.groups.every(isStoredGroup) || !isRecord(value.placements)
++		|| (value.rootOrder !== undefined && (!Array.isArray(value.rootOrder) || !value.rootOrder.every(id => typeof id === 'string')))) {
+ 		throw new Error(localize('cloudStudio.invalidGroups', "The saved session groups could not be read."));
+ 	}
+ 	const placements = new Map<string, IConversationPlacement>();
+@@ -120,7 +131,7 @@
+ 		}
+ 		placements.set(id, placement);
+ 	}
+-	return { groups: value.groups, placements };
++	return { groups: value.groups, placements, rootOrder: value.rootOrder };
+ }
+ 
+ export function getCloudStudioProjectPath(folder: URI | undefined): string | undefined {
+@@ -147,6 +158,16 @@
+ 	return (a?.order ?? Number.MAX_SAFE_INTEGER) - (b?.order ?? Number.MAX_SAFE_INTEGER);
+ }
+ 
++// 已保存的位置优先, 其余项目维持原来的顺序和名称排序.
++export function sortCloudStudioRoots<T>(items: T[], order: readonly string[] | undefined, key: (item: T) => string | undefined): void {
++	if (!order?.length) {
++		return;
++	}
++	const ranks = new Map(order.map((id, index) => [id, index]));
++	const rank = (item: T) => ranks.get(key(item) ?? '') ?? order.length;
++	items.sort((a, b) => rank(a) - rank(b));
++}
++
+ function orderedChildGroups(groups: readonly ICloudStudioSessionGroup[], parentId: string | undefined): ICloudStudioSessionGroup[] {
+ 	return groups.filter(group => group.parentId === parentId)
+ 		.sort((a, b) => compareCloudStudioGroupOrder(a, b) || compareIgnoreCase(a.name, b.name));
+@@ -248,9 +269,14 @@
+ 	}
+ 
+ 	get groups(): readonly ICloudStudioSessionGroup[] { return this.state.groups; }
++	get rootOrder(): readonly string[] | undefined { return this.state.rootOrder; }
+ 
+ 	getChildGroups(parentId: string | undefined): ICloudStudioSessionGroup[] {
+-		return orderedChildGroups(this.state.groups, parentId);
++		const groups = orderedChildGroups(this.state.groups, parentId);
++		if (parentId === undefined) {
++			sortCloudStudioRoots(groups, this.rootOrder, group => group.id);
++		}
++		return groups;
+ 	}
+ 
+ 	getGroup(id: string): ICloudStudioSessionGroup | undefined {
+@@ -328,7 +354,7 @@
+ 					placements.set(row.id, { groupId: appendDefaultGroup(groups, row.projectPath), parentId: null });
+ 				}
+ 			}
+-			return placements.size === state.placements.size ? state : { groups, placements };
++			return placements.size === state.placements.size ? state : { ...state, groups, placements };
+ 		}));
+ 	}
+ 
+@@ -367,7 +393,7 @@
+ 			}
+ 			const placements = new Map(state.placements);
+ 			placements.set(id, { groupId: target, parentId: null });
+-			return { groups, placements };
++			return { ...state, groups, placements };
+ 		}).finally(() => this.committing.delete(id)));
+ 	}
+ 
+@@ -427,36 +453,46 @@
+ 
+ 	getGroupDrop(id: string, targetId: string, sector: ListViewTargetSector | undefined): ICloudStudioGroupDrop | undefined {
+ 		const target = this.getGroup(targetId);
+-		if (!target || id === targetId) {
++		if ((!target && !isCloudStudioSystemGroup(targetId)) || id === targetId) {
+ 			return undefined;
+ 		}
+ 
+ 		const position = sector === ListViewTargetSector.TOP ? 'before' : sector === ListViewTargetSector.BOTTOM ? 'after' : undefined;
+ 		const drop: ICloudStudioGroupDrop = position
+-			? { parentId: target.parentId, placement: { siblingId: target.id, position } }
+-			: { parentId: target.id };
+-		return this.getMovableGroup(this.state, id, drop) ? drop : undefined;
++			? { parentId: target?.parentId, placement: { siblingId: targetId, position } }
++			: { parentId: targetId };
++		return this.canMoveGroup(this.state, id, drop) ? drop : undefined;
+ 	}
+ 
+ 	moveGroup(id: string, drop: ICloudStudioGroupDrop): Promise<void> {
+ 		return this.update(state => {
+-			const group = this.getMovableGroup(state, id, drop);
+-			if (!group) {
++			if (!this.canMoveGroup(state, id, drop)) {
+ 				throw new Error(localize('cloudStudio.groupMoveChanged', "The group or its destination changed. Start the move again."));
+ 			}
+ 
+ 			const { parentId, placement } = drop;
+-			const siblings = orderedChildGroups(state.groups, parentId).filter(item => item.id !== id);
+-			let insertIndex = siblings.length;
++			const siblings = orderedChildGroups(state.groups, parentId).map(group => group.id);
++			if (parentId === undefined) {
++				// 即使暂时没有对话, 系统组也保留位置, 但不成为可管理的项目组.
++				siblings.push(CloudStudioSystemGroup.Chats, CloudStudioSystemGroup.Automations);
++				sortCloudStudioRoots(siblings, state.rootOrder, key => key);
++			}
++			const order = siblings.filter(key => key !== id);
++			let insertIndex = order.length;
+ 			if (placement) {
+-				const siblingIndex = siblings.findIndex(item => item.id === placement.siblingId);
++				const siblingIndex = order.indexOf(placement.siblingId);
+ 				insertIndex = siblingIndex + (placement.position === 'after' ? 1 : 0);
+ 			}
+-			siblings.splice(insertIndex, 0, { ...group, parentId });
++			order.splice(insertIndex, 0, id);
+ 
+-			// 一次保存这一级的顺序, 新增分组按名称排在已排序的分组之后.
+-			const reordered = new Map(siblings.map((item, order) => [item.id, { ...item, order }]));
+-			return { ...state, groups: state.groups.map(item => reordered.get(item.id) ?? item) };
++			if (parentId === undefined) {
++				// 不给其他顶层项目写入 order, 以免旧临时目录被误判成手动调整过的项目.
++				const groups = state.groups.map(group => group.id === id && group.parentId !== undefined ? { ...group, parentId, order: undefined } : group);
++				return { ...state, groups, rootOrder: order };
++			}
++			const ranks = new Map(order.map((key, index) => [key, index]));
++			const groups = state.groups.map(group => ranks.has(group.id) ? { ...group, parentId, order: ranks.get(group.id) } : group);
++			return { ...state, groups, rootOrder: state.rootOrder?.filter(key => key !== id) };
+ 		});
+ 	}
+ 
+@@ -527,33 +563,42 @@
+ 		return this.update(state => {
+ 			const removed = this.collectSubtree(state.groups, groupIds);
+ 			const placements = new Map([...state.placements].filter(([, placement]) => !removed.has(placement.groupId)));
+-			return { groups: state.groups.filter(group => !removed.has(group.id)), placements };
++			const rootOrder = state.rootOrder?.filter(id => !removed.has(id));
++			return { groups: state.groups.filter(group => !removed.has(group.id)), placements, rootOrder };
+ 		});
+ 	}
+ 
+-	private getMovableGroup(state: IGroupsState, id: string, { parentId, placement }: ICloudStudioGroupDrop): ICloudStudioSessionGroup | undefined {
+-		const group = state.groups.find(item => item.id === id);
+-		if (!group || this.nameError(state, group.name, parentId, id)) {
+-			return undefined;
++	private canMoveGroup(state: IGroupsState, id: string, { parentId, placement }: ICloudStudioGroupDrop): boolean {
++		// 系统组只能放在顶层标题的上、下边缘.
++		if (isCloudStudioSystemGroup(id)) {
++			if (parentId !== undefined || !placement) {
++				return false;
++			}
++		} else {
++			const group = state.groups.find(item => item.id === id);
++			if (!group || this.nameError(state, group.name, parentId, id) || (!placement && group.parentId === parentId)) {
++				return false;
++			}
+ 		}
+ 		if (placement) {
+-			const sibling = state.groups.find(item => item.id === placement.siblingId);
+-			if (!sibling || sibling.id === id || sibling.parentId !== parentId) {
+-				return undefined;
++			const { siblingId } = placement;
++			if (isCloudStudioSystemGroup(siblingId)) {
++				return parentId === undefined && siblingId !== id;
++			}
++			if (siblingId === id || !state.groups.some(item => item.id === siblingId && item.parentId === parentId)) {
++				return false;
+ 			}
+-		} else if (group.parentId === parentId) {
+-			return undefined;
+ 		}
+ 
+ 		// 拒绝把分组放进自己或它的子树.
+ 		for (let ancestorId = parentId; ancestorId !== undefined;) {
+ 			const ancestor = state.groups.find(item => item.id === ancestorId);
+ 			if (!ancestor || ancestor.id === id) {
+-				return undefined;
++				return false;
+ 			}
+ 			ancestorId = ancestor.parentId;
+ 		}
+-		return group;
++		return true;
+ 	}
+ 
+ 	canMove(rows: readonly ICloudStudioConversation<unknown>[], id: string, groupId: string): boolean {
+@@ -698,7 +743,7 @@
+ 					this.read(raw);
+ 					return;
+ 				}
+-				const serialized = JSON.stringify({ groups: next.groups, placements: Object.fromEntries(next.placements) });
++				const serialized = JSON.stringify({ ...next, placements: Object.fromEntries(next.placements) });
+ 				const result = await this.storage.compareAndSwapApplicationSharedValue(GROUPS_KEY, raw, serialized);
+ 				if (result.swapped) {
+ 					this.read(serialized);

@@ -1,0 +1,453 @@
+--- a/lib/vscode/src/vs/base/node/automationsZhCn.ts
++++ b/lib/vscode/src/vs/base/node/automationsZhCn.ts
+@@ -261,6 +261,7 @@
+ 		"automation.form.nameRequired": "请输入名称。",
+ 		"automation.form.noGitRepositories": "没有已知的 Git 仓库",
+ 		"automation.form.noWorkspace.description": "不使用工作区运行",
++		"automation.form.noWorkspace.label": "无工作区",
+ 		"automation.form.pickEndDate": "结束日期",
+ 		"automation.form.privateRepositoriesOnly": "只有私有仓库支持云端自动化。",
+ 		"automation.form.prompt": "提示词",
+@@ -529,6 +530,12 @@
+ 	"vs/workbench/contrib/chat/browser/tools/clientToolSetsContribution": {
+ 		"clientToolSet.automations.detail": "管理自动化。用于稍后提醒和周期任务；不要用 Shell 等待代替定时任务。"
+ 	},
++	"vs/workbench/contrib/chat/browser/actions/chatNewActions": {
++		"cloudStudio.newAutomation": "新建自动化任务"
++	},
++	"vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostFolderPickerActionItem": {
++		"agentHost.folderPicker.noWorkspace": "无工作区"
++	},
+ 	"vs/workbench/contrib/chat/browser/agentSessions/agentSessionsViewer": {
+ 		"agentSessions.folderlessChats": "聊天",
+ 		"agentSessions.folderlessAutomations": "自动化"
+--- a/lib/vscode/src/vs/sessions/contrib/automations/browser/automationCommands.ts
++++ b/lib/vscode/src/vs/sessions/contrib/automations/browser/automationCommands.ts
+@@ -578,7 +578,7 @@
+ 	constructor() {
+ 		super(AutomationCommands.createManually);
+ 	}
+-	override async run(accessor: ServicesAccessor, options?: { readonly initialValues?: AutomationDialogCreateInitialValues }): Promise<void> {
++	override async run(accessor: ServicesAccessor, options?: { readonly initialValues?: AutomationDialogCreateInitialValues; readonly noWorkspace?: boolean }): Promise<void> {
+ 		const automationDialogService = accessor.get(IAutomationDialogService);
+ 		const automationService = accessor.get(IAutomationService);
+ 		const configurationService = accessor.get(IConfigurationService);
+@@ -590,6 +590,7 @@
+ 			return;
+ 		}
+ 		await automationDialogService.showAutomationDialog({
++			...(options?.noWorkspace && { noWorkspace: true }),
+ 			...(options?.initialValues && { initialValues: options.initialValues }),
+ 			commit: async result => {
+ 				if (result.kind === 'create') {
+--- a/lib/vscode/src/vs/sessions/contrib/automations/browser/automationDialog.ts
++++ b/lib/vscode/src/vs/sessions/contrib/automations/browser/automationDialog.ts
+@@ -2773,6 +2773,10 @@
+ 	onSelectionError: (error: Error) => void = onUnexpectedError;
+ 	onWillSelectWorkspace: () => Promise<boolean> = async () => true;
+ 
++	protected override _getNoWorkspaceLabel(): string {
++		return localize('automation.form.noWorkspace.label', "No Workspace");
++	}
++
+ 	setCloudMode(mode: IObservable<boolean>): void {
+ 		this.cloudMode = mode;
+ 		// A repository selection still pending from the previous execution mode must not apply after a switch.
+--- a/lib/vscode/src/vs/sessions/contrib/automations/browser/automationDialogService.ts
++++ b/lib/vscode/src/vs/sessions/contrib/automations/browser/automationDialogService.ts
+@@ -204,7 +204,7 @@
+ 		const isEdit = !!existing;
+ 		const dialogTelemetry = new AutomationDialogTelemetry(this.telemetryService, isEdit ? 'update' : 'create');
+ 		// 仅普通 Web 工作台新建任务时预选当前项目, 编辑和 Agents 窗口保留原目标.
+-		const defaultFolder = !initial && isWeb ? this.instantiationService.invokeFunction(accessor => {
++		const defaultFolder = !initial && !options.noWorkspace && isWeb ? this.instantiationService.invokeFunction(accessor => {
+ 			const environment = accessor.get(IWorkbenchEnvironmentService);
+ 			if (environment.isSessionsWindow || !environment.remoteAuthority) {
+ 				return undefined;
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/actions/chatNewActions.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/actions/chatNewActions.ts
+@@ -30,6 +30,9 @@
+ import { IChatViewHostService } from '../chatViewHost.js';
+ import { clearChatEditor } from './chatClear.js';
+ import { AgentSessionProviders, AgentSessionsViewerOrientation } from '../agentSessions/agentSessions.js';
++import { CloudStudioSystemGroup } from '../../../sessions/browser/cloudStudioSessionGroups.js';
++import { getNewChatSessionResource } from '../../common/model/chatUri.js';
++import { IAgentHostNewSessionFolderService } from '../agentSessions/agentHost/agentHostNewSessionFolderService.js';
+ 
+ export interface INewEditSessionActionContext {
+ 
+@@ -175,6 +178,53 @@
+ 
+ export function registerNewChatActions() {
+ 
++	registerAction2(class NewFolderlessChat extends Action2 {
++		constructor() {
++			super({
++				id: 'cloudStudio.newFolderlessChat',
++				title: localize2('chat.newEdits.label', "New Chat"),
++				icon: Codicon.add,
++				menu: { id: MenuId.AgentSessionSectionToolbar, group: 'navigation', order: 2, when: ChatContextKeys.agentSessionSystemGroup.isEqualTo(CloudStudioSystemGroup.Chats) },
++			});
++		}
++
++		async run(accessor: ServicesAccessor): Promise<void> {
++			const view = accessor.get(IViewsService).getActiveViewWithId<ChatViewPane>(ChatViewId);
++			if (!view) {
++				return;
++			}
++			const folders = accessor.get(IAgentHostNewSessionFolderService);
++			const context = getEditingSessionContext(accessor, [view.getActionsContext()]);
++			await runNewChatAction(accessor, context, undefined, async () => {
++				// 在加载草稿和预热配置之前声明无工作区, 避免继承当前编辑器所在的项目.
++				const draft = getNewChatSessionResource(AgentSessionProviders.AgentHostCopilot);
++				folders.setNoWorkspace(draft);
++				try {
++					await view.loadSession(draft);
++				} finally {
++					if (!isEqual(view.getActionsContext()?.sessionResource, draft)) {
++						folders.clear(draft);
++					}
++				}
++			});
++		}
++	});
++
++	registerAction2(class NewFolderlessAutomation extends Action2 {
++		constructor() {
++			super({
++				id: 'cloudStudio.newFolderlessAutomation',
++				title: localize2('cloudStudio.newAutomation', "New Automation"),
++				icon: Codicon.add,
++				menu: { id: MenuId.AgentSessionSectionToolbar, group: 'navigation', order: 2, when: ChatContextKeys.agentSessionSystemGroup.isEqualTo(CloudStudioSystemGroup.Automations) },
++			});
++		}
++
++		async run(accessor: ServicesAccessor): Promise<void> {
++			await accessor.get(ICommandService).executeCommand('sessionsView.newAutomation', { noWorkspace: true });
++		}
++	});
++
+ 	// Add "New Chat" submenu to Chat view menu, unless an editor window's title shows the New menu of the shared sessions list
+ 	MenuRegistry.appendMenuItem(MenuId.ViewTitle, {
+ 		submenu: MenuId.ChatNewMenu,
+@@ -360,7 +410,7 @@
+ 	accessor: ServicesAccessor,
+ 	context: EditingSessionActionContext | undefined,
+ 	executeCommandContext?: INewEditSessionActionContext,
+-	sessionType?: AgentSessionProviders
++	target?: AgentSessionProviders | (() => Promise<void>)
+ ) {
+ 	const accessibilityService = accessor.get(IAccessibilityService);
+ 	const instantiationService = accessor.get(IInstantiationService);
+@@ -382,8 +432,11 @@
+ 
+ 	await editingSession?.stop();
+ 
+-	// Create a new session, preserving the session type (or using the specified one)
+-	await instantiationService.invokeFunction(clearChatSessionPreservingType, widget, sessionType);
++	if (typeof target === 'function') {
++		await target();
++	} else {
++		await instantiationService.invokeFunction(clearChatSessionPreservingType, widget, target);
++	}
+ 
+ 	const newSession = widget.viewModel?.sessionResource;
+ 	if ((voiceSessionController.isConnected.get() || voiceSessionController.isConnecting.get())
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostChatInputPicker.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostChatInputPicker.ts
+@@ -1401,6 +1401,9 @@
+ 			return typeof cwd === 'string' ? URI.parse(cwd) : cwd;
+ 		}
+ 		const sessionResource = this._widget.viewModel?.sessionResource;
++		if (sessionResource && this._newSessionFolderService.isNoWorkspace(sessionResource)) {
++			return undefined;
++		}
+ 		return (sessionResource && this._newSessionFolderService.getFolder(sessionResource))
+ 			?? (sessionResource && this._workingDirectoryResolver.resolve(sessionResource))
+ 			?? this._newSessionFolderService.getDefaultFolder()
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostFolderPickerActionItem.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostFolderPickerActionItem.ts
+@@ -195,6 +195,9 @@
+ 	private _selectedFolder(): URI | undefined {
+ 		const folders = this._workspaceContextService.getWorkspace().folders;
+ 		const sessionResource = this._sessionResource();
++		if (sessionResource && this._newSessionFolderService.isNoWorkspace(sessionResource)) {
++			return undefined;
++		}
+ 		const stored = sessionResource ? this._newSessionFolderService.getFolder(sessionResource) : undefined;
+ 		// Stale workspace selections are cleared by the folder service; standalone selections remain valid.
+ 		if (stored) {
+@@ -289,6 +292,11 @@
+ 
+ 	/** With worktree support, the chip by its icon and name: a folder, a worktree or New Worktree, also while compact. */
+ 	private _chip(selected: URI | undefined): { readonly icon: ThemeIcon; readonly label: string; readonly description: string } | undefined {
++		const resource = this._sessionResource();
++		if (resource && this._newSessionFolderService.isNoWorkspace(resource)) {
++			const label = localize('agentHost.folderPicker.noWorkspace', "No Workspace");
++			return { icon: Codicon.comment, label, description: label };
++		}
+ 		if (!this._worktree?.isActive()) {
+ 			return undefined;
+ 		}
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostGenericConfigChips.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostGenericConfigChips.ts
+@@ -214,6 +214,9 @@
+ 			return typeof cwd === 'string' ? URI.parse(cwd) : cwd;
+ 		}
+ 		const sessionResource = this._widget.viewModel?.sessionResource;
++		if (sessionResource && this._newSessionFolderService.isNoWorkspace(sessionResource)) {
++			return undefined;
++		}
+ 		return (sessionResource && this._newSessionFolderService.getFolder(sessionResource))
+ 			?? (sessionResource && this._workingDirectoryResolver.resolve(sessionResource))
+ 			?? this._newSessionFolderService.getDefaultFolder()
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostNewSessionFolderService.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostNewSessionFolderService.ts
+@@ -229,6 +229,9 @@
+ 	 */
+ 	getFolder(sessionResource: URI): URI | undefined;
+ 
++	setNoWorkspace(sessionResource: URI): void;
++	isNoWorkspace(sessionResource: URI): boolean;
++
+ 	/**
+ 	 * Record the folder chosen for the given session resource. Fires
+ 	 * {@link onDidChangeFolder} when the value actually changes. The choice also
+@@ -351,6 +354,19 @@
+ 		return this._folders.get(sessionResource);
+ 	}
+ 
++	setNoWorkspace(sessionResource: URI): void {
++		// 显式选择且没有目录, 区别于尚未选择、应跟随当前项目的草稿.
++		this._explicitFolders.add(sessionResource);
++		this._folders.delete(sessionResource);
++		this._outsideWorkspace.delete(sessionResource);
++		this._newWorktree.delete(sessionResource);
++		this._onDidChangeFolder.fire(sessionResource);
++	}
++
++	isNoWorkspace(sessionResource: URI): boolean {
++		return this._explicitFolders.has(sessionResource) && !this._folders.has(sessionResource);
++	}
++
+ 	setFolder(sessionResource: URI, folder: URI, options?: { readonly updateDefault?: boolean; readonly outsideWorkspace?: boolean }): void {
+ 		this._explicitFolders.add(sessionResource);
+ 		if (options?.outsideWorkspace) {
+@@ -417,6 +433,9 @@
+ 	}
+ 
+ 	resolveNewSessionPrimary(sessionResource: URI): URI | undefined {
++		if (this.isNoWorkspace(sessionResource)) {
++			return undefined;
++		}
+ 		const folders = this._workspaceContextService.getWorkspace().folders;
+ 		// Skip a folder whose containing workspace root was removed, even before
+ 		// the workspace-change listener clears it.
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSessionHandler.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSessionHandler.ts
+@@ -8452,7 +8452,7 @@
+ 
+ 	private _resolveRequestedWorkingDirectory(sessionResource: URI): URI | undefined {
+ 		const configured = this._config.resolveWorkingDirectory?.(sessionResource);
+-		if (configured === null) {
++		if (configured === null || this._newSessionFolderService?.isNoWorkspace(sessionResource)) {
+ 			return undefined;
+ 		}
+ 		return configured
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSessionListController.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSessionListController.ts
+@@ -183,7 +183,8 @@
+ 
+ 		// Graduate the draft's backend and chip selections without recreating a matching session.
+ 		if (request.untitledResource) {
+-			const workingDirectory = this._newSessionFolderService.getFolder(request.untitledResource)
++			const noWorkspace = this._newSessionFolderService.isNoWorkspace(request.untitledResource);
++			const workingDirectory = noWorkspace ? undefined : this._newSessionFolderService.getFolder(request.untitledResource)
+ 				?? this._newSessionFolderService.getDefaultFolder()
+ 				?? this._workspaceContextService.getWorkspace().folders[0]?.uri;
+ 			// Carry the chosen folder forward onto the real resource so the
+@@ -194,7 +195,9 @@
+ 			// resource, flickering the chip back to the first folder. Carrying a
+ 			// folder forward is not a new choice, so the window's default stays as
+ 			// it is (a folder chosen on the user's behalf must not become it).
+-			if (workingDirectory) {
++			if (noWorkspace) {
++				this._newSessionFolderService.setNoWorkspace(item.resource);
++			} else if (workingDirectory) {
+ 				this._newSessionFolderService.setFolder(item.resource, workingDirectory, { updateDefault: false });
+ 			}
+ 			// Carry any imported ("Continue in…") conversation snapshot from the
+@@ -225,7 +228,9 @@
+ 					: this._newSessionFolderService.getFolder(request.untitledResource)
+ 					?? this._newSessionFolderService.getDefaultFolder()
+ 					?? this._workspaceContextService.getWorkspace().folders[0]?.uri;
+-				if (currentDirectory) {
++				if (noWorkspace) {
++					this._newSessionFolderService.setNoWorkspace(nextResource);
++				} else if (currentDirectory) {
+ 					this._newSessionFolderService.setFolder(nextResource, currentDirectory, { updateDefault: false });
+ 				}
+ 				this._newSessionFolderService.clear(previousResource);
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsViewer.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsViewer.ts
+@@ -1090,6 +1090,9 @@
+ 
+ 		// Toolbar
+ 		ChatContextKeys.agentSessionSection.bindTo(template.contextKeyService).set(element.element.section);
++		const systemGroup = isCloudStudioSystemGroup(element.element.projectKey) ? element.element.projectKey : '';
++		ChatContextKeys.agentSessionSystemGroup.bindTo(template.contextKeyService).set(systemGroup);
++		template.container.classList.toggle('agent-session-system-group', !!systemGroup);
+ 		template.toolbar.context = element.element;
+ 	}
+ 
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/media/agentsessionsviewer.css
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/media/agentsessionsviewer.css
+@@ -757,6 +757,22 @@
+ 		}
+ 	}
+ 
++	.agent-session-system-group .agent-session-section-toolbar {
++		flex: 0 0 48px;
++		height: 22px;
++	}
++
++	.monaco-list-row.focused .agent-session-system-group .agent-session-section-toolbar .monaco-toolbar,
++	.agent-session-system-group:focus-within .agent-session-section-toolbar .monaco-toolbar {
++		display: block;
++	}
++
++	@media (hover: none), (pointer: coarse) {
++		.agent-session-system-group .agent-session-section-toolbar .monaco-toolbar {
++			display: block;
++		}
++	}
++
+ 	.monaco-list:focus .monaco-list-row.focused.selected .agent-session-section-label,
+ 	.monaco-list:focus .monaco-list-row.selected .agent-session-section-label {
+ 		color: var(--vscode-list-activeSelectionForeground);
+--- a/lib/vscode/src/vs/workbench/contrib/chat/common/actions/chatContextKeys.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/common/actions/chatContextKeys.ts
+@@ -206,6 +206,7 @@
+ 	export const sideChatsInSidePane = new RawContextKey<boolean>('chatSideChatsInSidePane', false, { type: 'boolean', description: localize('chatSideChatsInSidePane', "True when side chats open as tabs of the side panel of the Agents window.") });
+ 	export const chatSessionSupportsRename = new RawContextKey<boolean>('chatSessionSupportsRename', false, { type: 'boolean', description: localize('chatSessionSupportsRename', "True when the current chat session supports renaming.") });
+ 	export const agentSessionSection = new RawContextKey<string>('agentSessionSection', '', { type: 'string', description: localize('agentSessionSection', "The section of the current agent session section item.") });
++	export const agentSessionSystemGroup = new RawContextKey<string>('agentSessionSystemGroup', '');
+ 	export const isArchivedAgentSession = new RawContextKey<boolean>('agentSessionIsArchived', false, { type: 'boolean', description: localize('agentSessionIsArchived', "True when the agent session item is archived.") });
+ 	export const isPinnedAgentSession = new RawContextKey<boolean>('agentSessionIsPinned', false, { type: 'boolean', description: localize('agentSessionIsPinned', "True when the agent session item is pinned.") });
+ 	export const isReadAgentSession = new RawContextKey<boolean>('agentSessionIsRead', false, { type: 'boolean', description: localize('agentSessionIsRead', "True when the agent session item is read.") });
+--- a/lib/vscode/src/vs/workbench/contrib/chat/common/automations/automationDialogService.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/common/automations/automationDialogService.ts
+@@ -13,6 +13,7 @@
+ 	| { readonly existing: IAutomationDescriptor; readonly initialValues?: never }
+ 	| { readonly existing?: never; readonly initialValues?: AutomationDialogCreateInitialValues }
+ ) & {
++	readonly noWorkspace?: boolean;
+ 	/**
+ 	 * Persists the result while the dialog stays open and shows progress. A rejection
+ 	 * is shown in the dialog so the user can retry or cancel; the dialog resolves
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentHost/agentHostFolderPickerActionItem.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentHost/agentHostFolderPickerActionItem.test.ts
+@@ -73,7 +73,7 @@
+ 			getLocation: () => undefined,
+ 			resolveLocation: async () => undefined,
+ 		}));
+-		instantiationService.stub(IAgentHostNewSessionFolderService, upcastPartial<IAgentHostNewSessionFolderService>({ onDidChangeFolder: Event.None, getFolder: () => folder, getDefaultFolder: () => undefined }));
++		instantiationService.stub(IAgentHostNewSessionFolderService, upcastPartial<IAgentHostNewSessionFolderService>({ onDidChangeFolder: Event.None, isNoWorkspace: () => false, getFolder: () => folder, getDefaultFolder: () => undefined }));
+ 		instantiationService.stub(IAgentHostUntitledProvisionalSessionService, upcastPartial<IAgentHostUntitledProvisionalSessionService>({ onDidChange: Event.None, getResolvedConfig: () => undefined, getPreparedSessionConfig: () => undefined }));
+ 		instantiationService.stub(IAgentSessionsService, upcastPartial<IAgentSessionsService>({ model: upcastPartial<IAgentSessionsService['model']>({ onDidChangeSessions: Event.None }) }));
+ 		instantiationService.stub(IAgentHostWorktreeLocationsCache, store.add(instantiationService.createInstance(AgentHostWorktreeLocationsCache)));
+@@ -156,7 +156,7 @@
+ 			getLocation: () => undefined,
+ 			resolveLocation: async () => undefined,
+ 		}));
+-		instantiationService.stub(IAgentHostNewSessionFolderService, upcastPartial<IAgentHostNewSessionFolderService>({ onDidChangeFolder: onDidChangeFolder.event, getFolder: () => selected, getDefaultFolder: () => undefined }));
++		instantiationService.stub(IAgentHostNewSessionFolderService, upcastPartial<IAgentHostNewSessionFolderService>({ onDidChangeFolder: onDidChangeFolder.event, isNoWorkspace: () => false, getFolder: () => selected, getDefaultFolder: () => undefined }));
+ 		instantiationService.stub(IAgentHostUntitledProvisionalSessionService, upcastPartial<IAgentHostUntitledProvisionalSessionService>({ onDidChange: Event.None, getResolvedConfig: () => undefined, getPreparedSessionConfig: () => undefined }));
+ 		instantiationService.stub(IAgentSessionsService, upcastPartial<IAgentSessionsService>({ model: upcastPartial<IAgentSessionsService['model']>({ onDidChangeSessions: Event.None }) }));
+ 		instantiationService.stub(IAgentHostWorktreeLocationsCache, store.add(instantiationService.createInstance(AgentHostWorktreeLocationsCache)));
+@@ -385,7 +385,7 @@
+ 			resolveLocation: async () => undefined,
+ 		}));
+ 		// The folder chosen for the session stays its folder, the one the new worktree is made of, also after it started
+-		instantiationService.stub(IAgentHostNewSessionFolderService, upcastPartial<IAgentHostNewSessionFolderService>({ onDidChangeFolder: Event.None, getFolder: () => primary, getDefaultFolder: () => undefined }));
++		instantiationService.stub(IAgentHostNewSessionFolderService, upcastPartial<IAgentHostNewSessionFolderService>({ onDidChangeFolder: Event.None, isNoWorkspace: () => false, getFolder: () => primary, getDefaultFolder: () => undefined }));
+ 		// The session's configuration keeps its isolation in a new worktree after it started
+ 		instantiationService.stub(IAgentHostUntitledProvisionalSessionService, upcastPartial<IAgentHostUntitledProvisionalSessionService>({
+ 			onDidChange: Event.None,
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentHostChatContribution.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentHostChatContribution.test.ts
+@@ -8851,6 +8851,13 @@
+ 			const moved = URI.from({ scheme: 'agent-host-copilot', path: '/untitled-moved' });
+ 			folders.setFolder(moved, folderB, { updateDefault: false });
+ 			const item = await listController.newChatSessionItem({ prompt: '', untitledResource: moved }, CancellationToken.None);
++
++			const manual = URI.from({ scheme: 'agent-host-copilot', path: '/untitled-no-workspace' });
++			folders.setNoWorkspace(manual);
++			const chat = await listController.newChatSessionItem({ prompt: 'hello', untitledResource: manual }, CancellationToken.None);
++			assert.ok(chat);
++			assert.strictEqual(folders.resolveNewSessionPrimary(chat.resource), undefined);
++
+ 			rebind = 'failed';
+ 			const failed = URI.from({ scheme: 'agent-host-copilot', path: '/untitled-failed' });
+ 			folders.setFolder(failed, folderB, { updateDefault: false });
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentHostChatInputPicker.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentHostChatInputPicker.test.ts
+@@ -300,7 +300,7 @@
+ 		instantiationService.stub(IAgentHostSessionWorkingDirectoryResolver, { resolve: () => undefined });
+ 		instantiationService.stub(IWorkspaceContextService, { getWorkspace: () => (testIWorkspace({ id: 'test', folders: [] })) });
+ 		instantiationService.set(IWorkspaceTrustManagementService, store.add(new TestWorkspaceTrustManagementService()));
+-		instantiationService.stub(IAgentHostNewSessionFolderService, { getFolder: () => undefined, getDefaultFolder: () => undefined });
++		instantiationService.stub(IAgentHostNewSessionFolderService, { isNoWorkspace: () => false, getFolder: () => undefined, getDefaultFolder: () => undefined });
+ 		const resolvedRefreshes: Record<string, unknown>[] = [];
+ 		instantiationService.stub(IAgentHostUntitledProvisionalSessionService, { onDidChange: Event.None, get: () => undefined, getResolvedConfig: () => undefined, refreshResolvedConfig: async (_resource, _provider, _directory, values) => { resolvedRefreshes.push(values ?? {}); } });
+ 		const managedSandboxEnforced = observableValue('managedSandboxEnforced', false);
+@@ -2086,6 +2086,7 @@
+ 			}(),
+ 			configurationService,
+ 			new class extends mock<IAgentHostNewSessionFolderService>() {
++				override isNoWorkspace() { return false; }
+ 				override getFolder() { return URI.file('/workspace'); }
+ 			}(),
+ 			new class extends mock<IDialogService>() { }(),
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentHostGenericConfigChips.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentHostGenericConfigChips.test.ts
+@@ -139,7 +139,7 @@
+ 			getOrCreate: async (...args) => { provisionalRequests.push(args); return undefined; },
+ 		});
+ 		instantiation.stub(IAgentHostSessionWorkingDirectoryResolver, { resolve: () => URI.file('/workspace') });
+-		instantiation.stub(IAgentHostNewSessionFolderService, { getFolder: () => folder, onDidChangeFolder: folderChanged.event });
++		instantiation.stub(IAgentHostNewSessionFolderService, { isNoWorkspace: () => false, getFolder: () => folder, onDidChangeFolder: folderChanged.event });
+ 		instantiation.stub(IWorkspaceContextService, { onDidChangeWorkspaceFolders: Event.None });
+ 		instantiation.set(IWorkspaceTrustManagementService, trustService ?? disposables.add(new TestWorkspaceTrustManagementService(true, new ResourceSet([URI.file('/workspace')]))));
+ 		disposables.add(configuration.onDidChangeConfigurationEmitter);
+@@ -951,7 +951,7 @@
+ 		instantiationService.stub(IAgentHostSessionWorkingDirectoryResolver, { resolve: () => undefined });
+ 		instantiationService.stub(IWorkspaceContextService, { getWorkspace: () => (testIWorkspace({ id: 'test', folders: [] })) });
+ 		instantiationService.set(IWorkspaceTrustManagementService, store.add(new TestWorkspaceTrustManagementService()));
+-		instantiationService.stub(IAgentHostNewSessionFolderService, { getFolder: () => undefined, getDefaultFolder: () => undefined });
++		instantiationService.stub(IAgentHostNewSessionFolderService, { isNoWorkspace: () => false, getFolder: () => undefined, getDefaultFolder: () => undefined });
+ 		instantiationService.stub(IAgentHostUntitledProvisionalSessionService, {
+ 			onDidChange: Event.None, get: () => undefined, getResolvedConfig: () => undefined,
+ 			refreshResolvedConfig: async (...args) => { refreshes.push(args); },
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentHostNewSessionFolderService.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentHostNewSessionFolderService.test.ts
+@@ -168,6 +168,19 @@
+ 		assert.strictEqual(service.getFolder(sessionA)?.toString(), external.toString());
+ 	});
+ 
++	test('a no-workspace draft ignores editor preselection and leaves the window default intact', () => {
++		service.setFolder(sessionA, folderB);
++		service.setNoWorkspace(sessionB);
++		service.setContextFolder(sessionB, folderA);
++		assert.strictEqual(service.resolveNewSessionPrimary(sessionB), undefined);
++
++		service.setFolder(sessionB, folderA, { updateDefault: false });
++		assert.strictEqual(service.resolveNewSessionPrimary(sessionB), folderA);
++		service.setNoWorkspace(sessionB);
++		onDidDisposeSession.fire({ sessionResources: [sessionB], reason: 'cleared' });
++		assert.strictEqual(service.resolveNewSessionPrimary(sessionB), folderB);
++	});
++
+ 	test('resolveNewSessionPrimary applies new-session precedence', () => {
+ 		workspaceFolders = [folderA, folderB, folderC];
+ 		// sessionA has a valid explicit choice; setting it also makes folderB the sticky default.
