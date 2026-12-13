@@ -1,0 +1,441 @@
+--- a/lib/vscode/src/vs/platform/agentHost/common/meta/vscode/agentSystemNotificationMeta.ts
++++ b/lib/vscode/src/vs/platform/agentHost/common/meta/vscode/agentSystemNotificationMeta.ts
+@@ -29,6 +29,8 @@
+ 	AgentMergeBlocked = 'agentMergeBlocked',
+ 	/** A model response round ended; clients settle any open thinking section and render nothing. */
+ 	ResponseRoundEnded = 'responseRoundEnded',
++	/** A background completion immediately following a committed root answer in the same turn. */
++	BackgroundAfterAnswer = 'backgroundAfterAnswer',
+ 	/** More tools were enabled than a bring-your-own-key model accepts, so some were not sent to it. */
+ 	ByokToolLimitExceeded = 'byokToolLimitExceeded',
+ 	/** Plugins required by the organization could not be checked or prepared; the turn continues without them. */
+@@ -124,6 +126,7 @@
+ 	AgentSystemNotificationKind.AgentMergePullRequestMerged,
+ 	AgentSystemNotificationKind.AgentMergeBlocked,
+ 	AgentSystemNotificationKind.ResponseRoundEnded,
++	AgentSystemNotificationKind.BackgroundAfterAnswer,
+ 	AgentSystemNotificationKind.ByokToolLimitExceeded,
+ 	AgentSystemNotificationKind.ManagedPluginPreparationFailure,
+ 	AgentSystemNotificationKind.ModelRouterSuggestion,
+--- a/lib/vscode/src/vs/platform/agentHost/node/copilot/copilotAgentSession.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/copilot/copilotAgentSession.ts
+@@ -110,7 +110,7 @@
+ import { AgentHostRepoInfoTelemetry, resolveRepoInfoRemote } from '../agentHostRepoInfoTelemetry.js';
+ import { IAgentHostGitHubEndpointService } from '../agentHostGitHubEndpointService.js';
+ import { PendingRequestRegistry } from '../../common/pendingRequestRegistry.js';
+-import { buildCopilotSystemNotification, getCopilotSubagentDisplayNames } from './copilotSystemNotification.js';
++import { buildCopilotSystemNotification, CopilotAnswerBoundary, getCopilotSubagentDisplayNames } from './copilotSystemNotification.js';
+ import { parseLeadingSlashCommand } from '../../common/agentHostSlashCommand.js';
+ import type { IUnsandboxedCommandConfirmationRequest, ShellManager } from './copilotShellTools.js';
+ import { NonPtyShellTerminalStreams, type INonPtyShellToolCompletion } from './copilotNonPtyShellTerminals.js';
+@@ -1201,6 +1201,7 @@
+ 
+ 	/** Current markdown response part IDs for this root turn and its Fusion phase scopes. */
+ 	readonly markdownPartIds = new Map<string, string>();
++	readonly answerBoundary = new CopilotAnswerBoundary();
+ 
+ 
+ 	readonly toolTitles = new Map<string, string>();
+@@ -4020,6 +4021,9 @@
+ 	}
+ 
+ 	private _beginToolCallRound(parentToolCallId: string | undefined): void {
++		if (!parentToolCallId) {
++			this._currentTurn.value?.answerBoundary.reset();
++		}
+ 		const scope = parentToolCallId ?? '';
+ 		const state = this._getResponsePartState(parentToolCallId);
+ 		state?.markdownPartIds.delete(scope);
+@@ -4512,6 +4516,9 @@
+ 			this._logService.error(`[Copilot:${this.sessionId}] Markdown delta emitted with no active turn; dropping`);
+ 			return;
+ 		}
++		if (!parentToolCallId && content) {
++			this._currentTurn.value?.answerBoundary.beginStream();
++		}
+ 		const markdownScope = parentToolCallId ?? '';
+ 		let partId = state.markdownPartIds.get(markdownScope);
+ 		if (!partId) {
+@@ -4558,6 +4565,9 @@
+ 			this._logService.error(`[Copilot:${this.sessionId}] Reasoning delta emitted with no active turn; dropping`);
+ 			return;
+ 		}
++		if (!parentToolCallId) {
++			this._currentTurn.value?.answerBoundary.beginStream();
++		}
+ 		const reasoningScope = parentToolCallId ?? '';
+ 		const timingTurnId = parentToolCallId ? this._subagents.getRootTurnId(parentToolCallId) ?? this._turnId : this._turnId;
+ 		let partId = this._reasoningTiming.activePartId(timingTurnId, parentToolCallId);
+@@ -12040,12 +12050,19 @@
+ 
+ 			this._logService.info(`[Copilot:${sessionId}] System notification received: kind=${e.data.kind.type}`);
+ 			if (this._turnId) {
++				const turn = this._currentTurn.value;
++				const followsAnswer = !e.agentId && turn?.answerBoundary.take(e.data.kind.type);
++				if (followsAnswer) {
++					// The follow-up can stream before any tool call starts a new Markdown part.
++					turn.markdownPartIds.delete('');
++				}
+ 				this._emitAction({
+ 					type: ActionType.ChatResponsePart,
+ 					turnId: this._turnId,
+ 					part: {
+ 						kind: ResponsePartKind.SystemNotification,
+ 						content: notification.messageText,
++						...(followsAnswer ? { _meta: toAgentSystemNotificationMeta({ kind: AgentSystemNotificationKind.BackgroundAfterAnswer }) } : {}),
+ 					},
+ 				});
+ 				return;
+@@ -12223,6 +12240,9 @@
+ 				// Wait for the full message boundary; clearing on an earlier tool delta would duplicate assembled markdown.
+ 				this._beginToolCallRound(contentParentToolCallId);
+ 			}
++			if (!e.agentId && !contentParentToolCallId) {
++				this._currentTurn.value?.answerBoundary.observeMessage(e);
++			}
+ 			if (isLastMessageChunk) {
+ 				const recorded = this._reasoningTiming.completeMessage(e.id, e.data.reasoningText, e.data.content ?? '', contentParentToolCallId);
+ 				if (!recorded && e.data.reasoningText) {
+@@ -13354,6 +13374,9 @@
+ 		}));
+ 
+ 		store.add(wrapper.onTurnStart(e => {
++			if (!e.agentId) {
++				this._currentTurn.value?.answerBoundary.reset();
++			}
+ 			if (!e.agentId || !e.data.model) {
+ 				return;
+ 			}
+--- a/lib/vscode/src/vs/platform/agentHost/node/copilot/copilotSystemNotification.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/copilot/copilotSystemNotification.ts
+@@ -9,6 +9,42 @@
+ import { localize } from '../../../../nls.js';
+ import { subagentChatTitle } from '../../common/agent.js';
+ import { formatSubagentChatLink, getSubagentMetadata, getToolKind, type ToolAgentNameResolver } from './copilotToolDisplay.js';
++import { isLastAssistantMessageChunk } from './copilotFusionMessageChunks.js';
++
++/** Shared by live delivery and replay. Finishing a message does not finish its host turn. */
++export class CopilotAnswerBoundary {
++	private hasText = false;
++	private hasTools = false;
++	private ready = false;
++
++	reset(): void {
++		this.hasText = false;
++		this.hasTools = false;
++		this.ready = false;
++	}
++
++	observeMessage(event: SessionEventPayload<'assistant.message'>): void {
++		const data = event.data;
++		if (!data.chunkIndex) {
++			this.reset();
++		}
++		this.hasText ||= !!data.content?.trim();
++		this.hasTools ||= !!data.toolRequests?.length;
++		this.ready = isLastAssistantMessageChunk(event) && data.phase === 'final_answer' && this.hasText && !this.hasTools;
++	}
++
++	// A new root stream invalidates a completed answer, but not an unfinished multi-chunk message.
++	beginStream(): void {
++		this.ready = false;
++	}
++
++	take(kind: SystemNotification['type']): boolean {
++		const ready = this.ready;
++		this.ready = false;
++		return ready && (kind === 'shell_completed' || kind === 'shell_detached_completed'
++			|| kind === 'agent_completed' || kind === 'agent_idle' || kind === 'workflow_completed');
++	}
++}
+ 
+ export interface ICopilotSystemNotification {
+ 	/** Text for a new system-origin AHP turn; derived from SDK `data.kind` metadata, e.g. shell completion `description`. */
+--- a/lib/vscode/src/vs/platform/agentHost/node/copilot/mapSessionEvents.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/copilot/mapSessionEvents.ts
+@@ -23,7 +23,7 @@
+ import { AgentSystemNotificationKind, toAgentSystemNotificationMeta } from '../../common/meta/agentSystemNotificationMeta.js';
+ import { buildSessionDbUri } from '../../common/sessionDbUri.js';
+ import { getMediaMime } from '../../../../base/common/mime.js';
+-import { buildCopilotSystemNotification, getCopilotSubagentDisplayNames } from './copilotSystemNotification.js';
++import { buildCopilotSystemNotification, CopilotAnswerBoundary, getCopilotSubagentDisplayNames } from './copilotSystemNotification.js';
+ import { COPILOT_FUSION_PHASE_AGENT_NAME, formatFusionReviewContent, getFusionPhaseToolCallId, isCopilotFusionEvent, getFusionPhasePresentation, isProvisionalFusionConversationEvent } from './copilotFusionProgress.js';
+ import { FusionReplayState } from './copilotFusionReplay.js';
+ import { isInterAgentUserMessage, isSyntheticUserMessage } from './copilotFusionEventIdentity.js';
+@@ -687,6 +687,7 @@
+ 	let pendingSkillBuilder: ITurnBuilder | undefined;
+ 	let parentTurnState = TurnState.Cancelled;
+ 	let parentTurnTerminated = false;
++	const answerBoundary = new CopilotAnswerBoundary();
+ 	let rootAssistantTurnActive = false;
+ 	let rootRequestActive = false;
+ 	let pendingAutoModeResolved: Extract<SessionEvent, { type: 'session.auto_mode_resolved' }>['data'] | undefined;
+@@ -725,6 +726,7 @@
+ 	};
+ 
+ 	const flushParent = (): void => {
++		answerBoundary.reset();
+ 		if (!parentBuilder) {
+ 			return;
+ 		}
+@@ -815,6 +817,7 @@
+ 				if (e.agentId) {
+ 					recordSubagentModel(resolveParentToolCallId(e.agentId, undefined), e.data.model);
+ 				} else {
++					answerBoundary.reset();
+ 					if (parentBuilder && parentTurnState === TurnState.Error) {
+ 						const waitingStartedAt = parentBuilder.waitingStartedAt === undefined ? undefined : Date.parse(parentBuilder.waitingStartedAt);
+ 						const resumedAt = currentEventTimestamp === undefined ? undefined : Date.parse(currentEventTimestamp);
+@@ -965,6 +968,9 @@
+ 					|| (parentToolCallId && terminatedSubagentTurns.has(parentToolCallId) && subagentTurnStates.get(parentToolCallId) === TurnState.Error)) {
+ 					break;
+ 				}
++				if (!e.agentId && !parentToolCallId) {
++					answerBoundary.observeMessage(e);
++				}
+ 				if (!content && !reasoningText && !hasToolRequests) {
+ 					if (!parentToolCallId && parentBuilder && !parentTurnTerminated) {
+ 						parentTurnState = TurnState.Complete;
+@@ -1026,9 +1032,11 @@
+ 				}
+ 				if (parentBuilder && (rootAssistantTurnActive || (notification.startsTurn && !(parentTurnTerminated && parentTurnState === TurnState.Error)))) {
+ 					rootRequestActive ||= notification.startsTurn;
++					const followsAnswer = !e.agentId && answerBoundary.take(e.data.kind.type);
+ 					parentBuilder.responseParts.push({
+ 						kind: ResponsePartKind.SystemNotification,
+ 						content: notification.messageText,
++						...(followsAnswer ? { _meta: toAgentSystemNotificationMeta({ kind: AgentSystemNotificationKind.BackgroundAfterAnswer }) } : {}),
+ 					});
+ 					touch(parentBuilder);
+ 				} else if (notification.startsTurn) {
+@@ -1079,6 +1087,7 @@
+ 			case 'tool.execution_start': {
+ 				const parentToolCallId = resolveParentToolCallId(e.agentId, readStringProperty(e.data, 'parentToolCallId')) ?? resolveFusionPhaseToolCallId(e.agentId, e.data.fusion);
+ 				if (!parentToolCallId && parentBuilder && !parentTurnTerminated) {
++					answerBoundary.reset();
+ 					parentTurnState = TurnState.Cancelled;
+ 					touch(parentBuilder);
+ 				}
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/copilotAgentSession.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/copilotAgentSession.test.ts
+@@ -13161,6 +13161,39 @@
+ 		});
+ 	}
+ 
++	test('a background completion separates a streamed answer from a continuation in the same turn', async () => {
++		const { session, mockSession, signals } = await createAgentSession(disposables);
++		session.resetTurnState('turn-parent');
++		mockSession.fire('assistant.turn_start', { turnId: 'sdk-parent' });
++		mockSession.fire('assistant.message_delta', { messageId: 'answer', deltaContent: 'Result' });
++		mockSession.fire('assistant.message', { messageId: 'answer', content: 'Result', phase: 'final_answer' });
++		mockSession.fire('assistant.turn_end', { turnId: 'sdk-parent' });
++		mockSession.fire('system.notification', { content: 'Done', kind: { type: 'shell_detached_completed', shellId: 'preview' } });
++		mockSession.fire('assistant.message_delta', { messageId: 'update', deltaContent: 'Preview stopped' });
++
++		const actions = getActions(signals);
++		const parts = actions.flatMap(action => action.type === ActionType.ChatResponsePart ? [action.part] : []);
++		assert.deepStrictEqual(parts.map(part => part.kind === ResponsePartKind.Markdown ? part.content
++			: part.kind === ResponsePartKind.SystemNotification ? readAgentSystemNotificationMeta(part).kind : part.kind),
++			['Result', AgentSystemNotificationKind.BackgroundAfterAnswer, 'Preview stopped']);
++		assert.ok(!actions.some(action => action.type === ActionType.ChatTurnComplete || action.type === ActionType.ChatTurnStarted));
++	});
++
++	test('an empty answer or a new root stream does not protect earlier work', async () => {
++		const { session, mockSession, signals } = await createAgentSession(disposables);
++		session.resetTurnState('turn-parent');
++		mockSession.fire('assistant.turn_start', { turnId: 'sdk-parent' });
++		mockSession.fire('assistant.message', { messageId: 'empty', content: '', phase: 'final_answer' });
++		mockSession.fire('system.notification', { content: 'Done', kind: { type: 'shell_detached_completed', shellId: 'one' } });
++		mockSession.fire('assistant.message', { messageId: 'answer', content: 'Result', phase: 'final_answer' });
++		mockSession.fire('assistant.message_delta', { messageId: 'work', deltaContent: 'Checking again' });
++		mockSession.fire('system.notification', { content: 'Done', kind: { type: 'shell_detached_completed', shellId: 'two' } });
++		const notices = getActions(signals).flatMap(action => action.type === ActionType.ChatResponsePart
++			&& action.part.kind === ResponsePartKind.SystemNotification && action.part.content
++			? [readAgentSystemNotificationMeta(action.part).kind] : []);
++		assert.deepStrictEqual(notices, [undefined, undefined]);
++	});
++
+ 	test('does not treat an empty intermediate message chunk as a section boundary', async () => {
+ 		const { session, mockSession, signals } = await createAgentSession(disposables);
+ 		session.resetTurnState('turn-parent');
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/mapSessionEvents.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/mapSessionEvents.test.ts
+@@ -2398,6 +2398,30 @@
+ 		}]);
+ 	});
+ 
++	test('replay marks only the first completion after a nonempty chunked final answer', async () => {
++		const answer = { interactionId: 'first', phase: 'final_answer' as const, chunkCount: 2, toolRequests: [] };
++		const events: ISessionEvent[] = [
++			{ type: 'user.message', id: 'request', data: { interactionId: 'first', content: 'Check' } },
++			{ type: 'assistant.turn_start', data: { turnId: '0', interactionId: 'first' } },
++			{ type: 'assistant.message', data: { interactionId: 'first', content: 'Checking', toolRequests: [] } },
++			{ type: 'system.notification', data: { content: 'Done', kind: { type: 'shell_detached_completed', shellId: 'first' } } },
++			{ type: 'assistant.message', data: { ...answer, content: 'Result', ...{ chunkIndex: 0 } } },
++			{ type: 'assistant.message', data: { ...answer, content: '', ...{ chunkIndex: 1 } } },
++			{ type: 'assistant.turn_end', data: { turnId: '0', interactionId: 'first' } },
++			{ type: 'system.notification', data: { content: 'Done', kind: { type: 'shell_detached_completed', shellId: 'preview' } } },
++			{ type: 'system.notification', data: { content: 'Done', kind: { type: 'shell_detached_completed', shellId: 'other' } } },
++			{ type: 'assistant.turn_start', data: { turnId: '0', interactionId: 'second' } },
++			{ type: 'assistant.message', data: { interactionId: 'second', content: 'Preview stopped', toolRequests: [] } },
++			{ type: 'assistant.turn_end', data: { turnId: '0', interactionId: 'second' } },
++		];
++		const { turns } = await mapSessionEvents(session, undefined, toSessionEvents(events));
++		assert.strictEqual(turns.length, 1);
++		const parts = turns[0].responseParts;
++		assert.deepStrictEqual(parts.flatMap(part => part.kind === ResponsePartKind.SystemNotification ? [readAgentSystemNotificationMeta(part).kind] : []),
++			[undefined, AgentSystemNotificationKind.BackgroundAfterAnswer, undefined]);
++		assert.deepStrictEqual(parts.flatMap(part => part.kind === ResponsePartKind.Markdown ? [part.content] : []), ['Checking', 'Result', 'Preview stopped']);
++	});
++
+ 	test('restores an idle system notification and resumed response in the preceding turn', async () => {
+ 		const events: ISessionEvent[] = [
+ 			{ type: 'user.message', id: 'user-event', data: { interactionId: 'interaction-1', content: 'Start the background agent' } },
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/stateToProgressAdapter.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/stateToProgressAdapter.ts
+@@ -879,6 +879,8 @@
+ 			return { kind: 'systemNotification', content: markdown, icon: Codicon.gitMerge, renderInlineTiming: true };
+ 		case AgentSystemNotificationKind.AgentMergeBlocked:
+ 			return { kind: 'systemNotification', content: markdown, icon: Codicon.warning, renderInlineTiming: true };
++		case AgentSystemNotificationKind.BackgroundAfterAnswer:
++			return { kind: 'systemNotification', content: markdown, followsFinalAnswer: true };
+ 		default:
+ 			return { kind: 'systemNotification', content: markdown };
+ 	}
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/chatListRenderer.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/chatListRenderer.ts
+@@ -557,6 +557,10 @@
+ 	}
+ 	for (let index = 0; index < finalResponseStartIndex; index++) {
+ 		const part = content[index];
++		// Keep the answer and the later update in order, outside the collapsed prefix.
++		if (part.kind === 'systemNotification' && part.followsFinalAnswer) {
++			return getFinalResponseStartIndex(content.slice(0, index)) ?? index;
++		}
+ 		// Descendant tools share their root subagent's rendered card.
+ 		const hasActiveSubagent = (part.kind === 'toolInvocation' || part.kind === 'toolInvocationSerialized')
+ 			&& !part.subAgentInvocationId && activeSubagentGroups.has(part.toolCallId);
+--- a/lib/vscode/src/vs/workbench/contrib/chat/common/chatService/chatService.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/common/chatService/chatService.ts
+@@ -314,6 +314,8 @@
+ export interface IChatSystemNotificationPart {
+ 	content: IMarkdownString;
+ 	kind: 'systemNotification';
++	/** A background update follows an already completed answer in this same request. */
++	readonly followsFinalAnswer?: boolean;
+ 	/**
+ 	 * Icon shown beside the notification. Defaults to a check, which only suits
+ 	 * notifications that report something completing.
+--- a/lib/vscode/src/vs/workbench/contrib/chat/common/model/chatModel.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/common/model/chatModel.ts
+@@ -642,16 +642,26 @@
+ 		return this._markdownContent;
+ 	}
+ 
+-	/**
+-	 * The trailing contiguous markdown/inline-reference content of the response,
+-	 * skipping any trailing tool calls or empty markdown parts.
+-	 */
+ 	getFinalResponse(): string {
++		const answers: string[] = [];
++		let start = 0;
++		for (const [index, part] of this._responseParts.entries()) {
++			if (part.kind === 'systemNotification' && part.followsFinalAnswer) {
++				answers.push(this.getFinalResponseBlock(start, index));
++				start = index + 1;
++			}
++		}
++		answers.push(this.getFinalResponseBlock(start, this._responseParts.length));
++		return answers.filter(Boolean).join('\n\n');
++	}
++
++	/** Collect only the trailing markdown and inline references in each answer. */
++	private getFinalResponseBlock(from: number, to: number): string {
+ 		const parts = this._responseParts;
+ 		// Walk backwards to find where the last contiguous markdown block starts.
+ 		// Phase 1: skip trailing non-markdown parts and empty markdown.
+-		let i = parts.length - 1;
+-		while (i >= 0) {
++		let i = to - 1;
++		while (i >= from) {
+ 			const part = parts[i];
+ 			if (part.kind === 'markdownContent' || part.kind === 'markdownVuln') {
+ 				if (part.content.value.length > 0) {
+@@ -663,13 +673,13 @@
+ 			i--;
+ 		}
+ 
+-		if (i < 0) {
++		if (i < from) {
+ 			return '';
+ 		}
+ 
+ 		// Phase 2: collect contiguous markdown/inline-reference parts going backwards.
+ 		const end = i;
+-		while (i >= 0) {
++		while (i >= from) {
+ 			const part = parts[i];
+ 			if (part.kind === 'markdownContent' || part.kind === 'markdownVuln' || part.kind === 'inlineReference') {
+ 				i--;
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/stateToProgressAdapter.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/stateToProgressAdapter.test.ts
+@@ -273,6 +273,13 @@
+ 		});
+ 	});
+ 
++	test('only a marked background completion separates answers', () => {
++		const marked = systemNotificationToChatPart('Shell completed', 'local', toAgentSystemNotificationMeta({ kind: AgentSystemNotificationKind.BackgroundAfterAnswer }));
++		const ordinary = systemNotificationToChatPart('Shell completed', 'local');
++		assert.ok(marked?.kind === 'systemNotification' && marked.followsFinalAnswer);
++		assert.ok(ordinary?.kind === 'systemNotification' && !ordinary.followsFinalAnswer);
++	});
++
+ 	test('Fusion milestones hide workflow selections and render terminal statuses with specific icons', () => {
+ 		assert.deepStrictEqual((['selected', 'completed', 'failed', 'cancelled', 'degraded'] as const).map(fusionStatus => {
+ 			const part = systemNotificationToChatPart('Fusion milestone', 'local', toAgentSystemNotificationMeta({
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widget/chatListRenderer.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widget/chatListRenderer.test.ts
+@@ -218,6 +218,17 @@
+ 			]);
+ 		});
+ 
++		test('a marked completion keeps the complete preceding answer outside the collapsed steps', () => {
++			const text = (value: string) => ({ kind: 'markdownContent', content: new MarkdownString(value) } as const);
++			const notice = { kind: 'systemNotification', content: new MarkdownString('Shell completed') } as const;
++			const steps = [text('Working'), { kind: 'thinking', value: 'Checking' } as const];
++			const answer = [text('Result'), text('Details')];
++			const update = [{ kind: 'thinking', value: 'Reading' } as const, text('Preview stopped')];
++			const content = [...steps, ...answer, { ...notice, followsFinalAnswer: true }, ...update];
++			assert.strictEqual(getCompletedResponseCollapseEndIndex(content, content.length - 1), steps.length);
++			assert.strictEqual(getCompletedResponseCollapseEndIndex([...steps, ...answer, notice, ...update], content.length - 1), content.length - 1);
++		});
++
+ 		suite('getFinalResponseStartIndex', () => {
+ 			for (const serialized of [false, true]) {
+ 				test(`completed response folding crosses only one trailing single-tool gap and its reasoning (serialized=${serialized})`, async () => {
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/common/model/chatModel.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/common/model/chatModel.test.ts
+@@ -2166,6 +2166,23 @@
+ 		assert.ok(!responseString.includes('python -c "print(1)"'));
+ 	});
+ 
++	test('copy final response keeps the answer and updates but not steps or notifications', () => {
++		const response = store.add(new Response([]));
++		const text = (value: string) => response.updateContent({ kind: 'markdownContent', content: new MarkdownString(value) });
++		const notice = { kind: 'systemNotification', content: new MarkdownString('Shell completed') } as const;
++		text('Progress');
++		response.updateContent(notice);
++		text('Result');
++		response.updateContent({ ...notice, followsFinalAnswer: true });
++		assert.strictEqual(response.getFinalResponse(), 'Result');
++		response.updateContent({ kind: 'externalToolInvocationUpdate', toolCallId: 'read', toolName: 'read_bash', isComplete: true, invocationMessage: 'Read output' });
++		text('Preview stopped');
++		assert.strictEqual(response.getFinalResponse(), 'Result\n\nPreview stopped');
++		response.updateContent({ ...notice, followsFinalAnswer: true });
++		text('Correction');
++		assert.strictEqual(response.getFinalResponse(), 'Result\n\nPreview stopped\n\nCorrection');
++	});
++
+ 	test('getFinalResponse returns last contiguous markdown after tool call', () => {
+ 		const response = store.add(new Response([]));
+ 		response.updateContent({ content: new MarkdownString('Early text'), kind: 'markdownContent' });

@@ -1,0 +1,1557 @@
+--- a/lib/vscode/src/vs/base/node/automationsZhCn.ts
++++ b/lib/vscode/src/vs/base/node/automationsZhCn.ts
+@@ -90,7 +90,6 @@
+ 		"automationDispatchPending": "已有一个针对 {0} 的运行请求正在等待处理。",
+ 		"automationDropFailed": "无法导入自动化。",
+ 		"automationDropUnsupported": "只能导入 .automation.md 文件。",
+-		"automationDuplicatedStatus": "已创建自动化副本“{0}”",
+ 		"automationDuplicateFailed": "复制自动化失败。",
+ 		"automationEditUnavailable": "此自动化已无法编辑。",
+ 		"automationEnabledStatus": "已启用自动化“{0}”",
+@@ -135,6 +134,8 @@
+ 		"confirmCancelScheduledChat": "是否取消定时聊天“{0}”？",
+ 		"confirmDeleteAutomation": "是否删除自动化“{0}”？",
+ 		"confirmDeleteDetail": "这将永久删除此自动化、其运行历史及关联的会话。此操作无法撤销。",
++		"confirmDeleteOriginal": "删除此任务及其运行历史？原对话和已投递的消息会保留。",
++		"automationDuplicatedPausedStatus": "已创建并暂停自动化副本“{0}”",
+ 		"confirmDisableSharedAutomation": "是否禁用自动化“{0}”？",
+ 		"createManually": "手动创建",
+ 		"createWithAgent": "使用智能体创建",
+@@ -231,9 +232,12 @@
+ 		"automation.form.cloudUnavailableRetry": "云端自动化不可用。请稍后重试，或关闭“在云端运行”。",
+ 		"automation.form.cloudWeekdays": "只有本地自动化支持“周一至周五”。请选择云端支持的运行计划。",
+ 		"automation.form.connectingCloud": "正在连接云端自动化...",
+-		"automation.form.continueSession": "沿用同一对话",
++		"automation.form.originalChat": "发送到原对话",
++		"automation.form.originalChatNamed": "发送到：{0}",
++		"automation.form.originalChatDescription": "每次运行都会发送到创建此任务的那条对话。",
++		"automation.form.continueSession": "复用任务对话",
+ 		"automation.form.continueSessionCloud": "云端不可用",
+-		"automation.form.continueSessionDescription": "每次运行都延续上次的聊天，不再新建聊天。",
++		"automation.form.continueSessionDescription": "开启后复用首次运行创建的对话；关闭后每次运行都会新建对话。",
+ 		"automation.form.day": "星期",
+ 		"automation.form.disableAfter": "到期后禁用",
+ 		"automation.form.disableAfterAria": "到期后禁用：{0}",
+@@ -342,6 +346,8 @@
+ 		"automationDropUnsupported": "只能导入 .automation.md 文件。"
+ 	},
+ 	"vs/sessions/contrib/automations/browser/automationRunHistory": {
++		"automationRunDelivered": "已投递",
++		"automationOriginalChatUnavailable": "原对话已不可用。",
+ 		"automationHistoryDeletedStatus": "已删除“{0}”的运行历史",
+ 		"automationHistoryDeleteFailed": "删除运行历史失败。",
+ 		"automationHistoryDeleteUnsupported": "此自动化提供程序不支持删除保留的运行历史。",
+@@ -432,15 +438,16 @@
+ 	},
+ 	"vs/sessions/contrib/automations/browser/automationsModalHistory": {
+ 		"automations.modal.history": "运行历史",
++		"automations.modal.delivered": "已投递",
+ 		"automations.modal.historyEmpty": "暂无运行记录。",
+ 		"automations.modal.historyError": "无法刷新运行历史，当前仅显示可用记录。",
+ 		"automations.modal.historyFor": "“{0}”的运行历史",
+ 		"automations.modal.historyLoading": "正在加载运行历史…",
+ 		"automations.modal.historyRun": "{0}。{1}。{2}。",
+-		"automations.modal.historySessionsUnavailable": "运行会话暂不可用。",
+ 		"automations.modal.historyUnavailable": "部分运行历史可能无法显示。"
+ 	},
+ 	"vs/sessions/contrib/automations/browser/automationsModalWidget": {
++		"automations.modal.delivered": "已投递",
+ 		"automations.modal.actions": "自动化操作",
+ 		"automations.modal.all": "全部自动化",
+ 		"automations.modal.session": "本会话",
+@@ -519,6 +526,13 @@
+ 		"automation.trigger.selectEventsPlaceholder": "请至少选择一个事件",
+ 		"automation.trigger.unavailable": "所选触发条件不可用。请先重新加载触发条件列表，再保存。"
+ 	},
++	"vs/workbench/contrib/chat/browser/tools/clientToolSetsContribution": {
++		"clientToolSet.automations.detail": "管理自动化。用于稍后提醒和周期任务；不要用 Shell 等待代替定时任务。"
++	},
++	"vs/workbench/contrib/chat/browser/agentSessions/agentSessionsViewer": {
++		"agentSessions.folderlessChats": "聊天",
++		"agentSessions.folderlessAutomations": "自动化"
++	},
+ 	"vs/workbench/contrib/sessions/browser/automations/sessionAutomationIndicator": {
+ 		"sessionAutomations": "管理本会话的自动化（已启用 {0}/{1}）"
+ 	},
+--- a/lib/vscode/src/vs/sessions/contrib/automations/browser/automationCommands.ts
++++ b/lib/vscode/src/vs/sessions/contrib/automations/browser/automationCommands.ts
+@@ -378,7 +378,9 @@
+ 		await showAutomationsDisabled(dialogService);
+ 		return;
+ 	}
+-	const deleteDetail = localize('confirmDeleteDetail', "This will permanently delete the automation, its run history, and the associated sessions. This cannot be undone.");
++	const deleteDetail = automation.conversation
++		? localize('confirmDeleteOriginal', "Delete this automation and its run history? The original chat and already delivered messages will be kept.")
++		: localize('confirmDeleteDetail', "This will permanently delete the automation, its run history, and the associated sessions. This cannot be undone.");
+ 	const shared = automation.ownership === 'repository';
+ 	const confirmed = await dialogService.confirm({
+ 		type: 'warning',
+@@ -745,6 +747,7 @@
+ 					schedule: automation.schedule,
+ 					...(automation.disableConditions !== undefined ? { disableConditions: automation.disableConditions } : {}),
+ 					target: automation.target,
++					...(!automation.conversation && automation.continueSession ? { continueSession: true } : {}),
+ 					...(automation.sessionTemplate
+ 						? { sessionTemplate: automation.sessionTemplate }
+ 						: {
+@@ -752,7 +755,7 @@
+ 							mode: automation.mode,
+ 							permissionLevel: automation.permissionLevel,
+ 						}),
+-					enabled: automation.enabled,
++					enabled: false,
+ 				},
+ 				commit: async result => {
+ 					if (result.kind === 'create') {
+@@ -768,7 +771,7 @@
+ 			if (!result || !duplicate) {
+ 				return;
+ 			}
+-			status(localize('automationDuplicatedStatus', "Created duplicate automation {0}", duplicate.name));
++			status(localize('automationDuplicatedPausedStatus', "Created duplicate automation {0} paused", duplicate.name));
+ 		} catch (error) {
+ 			logService.error('[Automations] Failed to duplicate automation', error);
+ 			await dialogService.error(
+--- a/lib/vscode/src/vs/sessions/contrib/automations/browser/automationDialog.ts
++++ b/lib/vscode/src/vs/sessions/contrib/automations/browser/automationDialog.ts
+@@ -251,6 +251,7 @@
+ 	readonly enabled: boolean;
+ 	endDate?: string;
+ 	continueSession?: boolean;
++	readonly conversation?: IAutomationDescriptor['conversation'];
+ 	timeZone?: 'UTC';
+ 	timezoneOffset?: number;
+ 	resolvedFolderUri?: URI;
+@@ -1193,10 +1194,18 @@
+ 		}), loadingHoverLifecycleOptions));
+ 	}
+ 
++	const originalSession = state.conversation ? sessionsManagementService.getSession(state.conversation.sessionResource) : undefined;
++	const originalChatTitle = state.conversation
++		? originalSession?.chats.get().find(chat => isEqual(chat.resource, state.conversation?.chatResource))?.title.get() ?? originalSession?.title.get()
++		: undefined;
+ 	const continueSessionRow = DOM.append(runOptionsRow, $('.automation-continue-session-row'));
+-	DOM.append(continueSessionRow, renderIcon(Codicon.history)).setAttribute('aria-hidden', 'true');
+-	const continueSessionLabel = DOM.append(continueSessionRow, $('span.automation-cloud-label', { id: 'automation-continue-session-label' }, localize('automation.form.continueSession', "Same Chat")));
+-	const continueSessionDescription = localize('automation.form.continueSessionDescription', "Each run continues the previous run's chat instead of starting a new one.");
++	DOM.append(continueSessionRow, renderIcon(state.conversation ? Codicon.commentDiscussion : Codicon.history)).setAttribute('aria-hidden', 'true');
++	const continueSessionLabel = DOM.append(continueSessionRow, $('span.automation-cloud-label', { id: 'automation-continue-session-label' }, state.conversation
++		? originalChatTitle ? localize('automation.form.originalChatNamed', "Send to {0}", originalChatTitle) : localize('automation.form.originalChat', "Send to original chat")
++		: localize('automation.form.continueSession', "Reuse task chat")));
++	const continueSessionDescription = state.conversation
++		? localize('automation.form.originalChatDescription', "Each run is delivered to the chat that created this automation.")
++		: localize('automation.form.continueSessionDescription', "Reuse the chat created by the first run. Turn off to start a new chat on every run.");
+ 	const continueSessionSwitch = disposables.add(new Switch({ ariaLabel: continueSessionLabel.textContent!, title: continueSessionDescription }));
+ 	continueSessionSwitch.domNode.setAttribute('aria-labelledby', 'automation-continue-session-label');
+ 	activateOnSpace(continueSessionSwitch);
+@@ -1218,8 +1227,11 @@
+ 	const intervalGroup = DOM.append(scheduleRow, $('.automation-form-schedule-group'));
+ 	DOM.append(intervalGroup, $('span.automation-form-label', undefined, localize('automation.form.trigger', "Trigger")));
+ 	let intervals: { readonly value: AutomationInterval | AutomationTriggerFamily; readonly label: string }[] = INTERVALS;
++	if (state.conversation) {
++		intervals = intervals.filter(item => item.value !== 'manual');
++	}
+ 	const intervalOptions: ISelectOptionItem[] = intervals.map(item => ({ text: item.label }));
+-	const intervalIndex = Math.max(0, INTERVALS.findIndex(item => item.value === state.interval));
++	const intervalIndex = Math.max(0, intervals.findIndex(item => item.value === state.interval));
+ 	const intervalSelect = scheduleSelect(intervalOptions, intervalIndex, localize('automation.form.trigger', "Trigger"));
+ 	const intervalSelectContainer = DOM.append(intervalGroup, $('.automation-form-schedule-select-container'));
+ 	intervalSelect.render(intervalSelectContainer);
+@@ -1288,14 +1300,14 @@
+ 		updateCronDescription();
+ 	};
+ 	const updateIntervalOptions = (cloud: boolean) => {
+-		intervals = INTERVALS.filter(item => !cloud || (item.value !== 'weekdays' && item.value !== 'cron'));
++		intervals = INTERVALS.filter(item => (!state.conversation || item.value !== 'manual') && (!cloud || (item.value !== 'weekdays' && item.value !== 'cron')));
+ 		if (cloud) {
+ 			intervals = ['weekly', 'daily', 'hourly'].flatMap(value => INTERVALS.filter(item => item.value === value));
+ 			const families = triggerEditor.families;
+ 			intervals.push(
+ 				...(families.includes('issue') ? [{ value: 'issue' as const, label: localize('automation.trigger.issue', "Issue") }] : []),
+ 				...(families.includes('pullRequest') ? [{ value: 'pullRequest' as const, label: localize('automation.trigger.pr', "Pull Request") }] : []),
+-				...INTERVALS.filter(item => item.value === 'manual'),
++				...(!state.conversation ? INTERVALS.filter(item => item.value === 'manual') : []),
+ 			);
+ 		}
+ 		const selected = cloud && state.cloudTrigger ? automationTriggerFamily(state.cloudTrigger.triggers) ?? state.interval : state.interval;
+@@ -1364,7 +1376,7 @@
+ 		}, () => cloudConfiguration.get()?.loadTriggers?.()));
+ 	// 普通工作台不提供切换到云端的入口. 已在云端运行或从云端复制的任务仍标明运行位置.
+ 	const isWorkbench = contextKeyService.getContextKeyValue<boolean>(IsSessionsWindowContext.key) === false;
+-	const showCloudSwitch = initialProviderConfiguration !== undefined || (!isWorkbench && !isEdit && cloudProvider.get() !== undefined);
++	const showCloudSwitch = !state.conversation && (initialProviderConfiguration !== undefined || (!isWorkbench && !isEdit && cloudProvider.get() !== undefined));
+ 	setAutomationControlVisible(cloudRow, showCloudSwitch);
+ 	cloudSwitch.disabled = isEdit;
+ 	disposables.add(autorun(reader => {
+@@ -1427,7 +1439,7 @@
+ 		onDidChangeActiveSessionProvider: onDidChangeSessionType.event,
+ 	};
+ 	const syncStateFromPicker = () => {
+-		if (switchingTarget) {
++		if (state.conversation || switchingTarget) {
+ 			return;
+ 		}
+ 		const pick = sessionTypePicker.selectedPick;
+@@ -1513,7 +1525,7 @@
+ 	let lastDraftTargetDiagnostic: string | undefined;
+ 	const updateAutomationSessionTarget = () => {
+ 		// While connecting, the local draft must survive until the switch captures its configuration.
+-		if (switchingTarget || connectingCloud) {
++		if (state.conversation || switchingTarget || connectingCloud) {
+ 			return;
+ 		}
+ 		const folderUri = runInCloud.get() ? state.resolvedFolderUri : isolationModel.folderUriObs.get();
+@@ -1755,6 +1767,7 @@
+ 	}));
+ 
+ 	const targetRow = DOM.append(sessionSection, $('.automation-form-row.automation-target-row'));
++	setAutomationControlVisible(targetRow, !state.conversation);
+ 	const targetContainer = DOM.append(targetRow, $('.automation-target-toolbar', {
+ 		role: 'group',
+ 		'aria-label': localize('automation.form.target', "Target"),
+@@ -1947,7 +1960,7 @@
+ 		'aria-atomic': 'true',
+ 	}));
+ 	disposables.add(autorun(reader => {
+-		const hasTarget = isolationModel.isQuickChatObs.read(reader) || isolationModel.folderUriObs.read(reader) !== undefined;
++		const hasTarget = !state.conversation && (isolationModel.isQuickChatObs.read(reader) || isolationModel.folderUriObs.read(reader) !== undefined);
+ 		const cloud = runInCloud.read(reader);
+ 		setAutomationControlVisible(sessionConfigContainer, hasTarget);
+ 		setAutomationControlVisible(sessionControlsContainer, hasTarget && !cloud);
+@@ -2267,6 +2280,12 @@
+ 		updateToolsControls();
+ 	}));
+ 	reloadCustomizations = () => {
++		if (state.conversation) {
++			setAutomationControlVisible(continueSessionRow, true);
++			setAutomationControlVisible(continueSessionSwitch.domNode, false);
++			setAutomationControlVisible(continueSessionReason, false);
++			return;
++		}
+ 		customizationSelection?.updateTarget(
+ 			state.providerId && state.sessionTypeId && allowedProviders.get().includes(state.providerId)
+ 				? createAutomationTarget(state, isolationModel.persistedBranch)
+@@ -2297,6 +2316,9 @@
+ 	return {
+ 		getPrompt: () => chatInput.inputEditor.getValue(),
+ 		getSessionConfiguration: async token => {
++			if (state.conversation) {
++				return { kind: 'preserved', configuration: undefined };
++			}
+ 			const captured = await automationSessionDraftSynchronizer.getSessionConfiguration(token);
+ 			const configuration = cloudConfiguration.get();
+ 			if (captured.kind === 'failed' || !configuration) {
+@@ -2679,11 +2701,14 @@
+ 	validation.promptError = getPrompt().trim() === ''
+ 		? localize('automation.form.promptRequired', "Prompt is required.")
+ 		: undefined;
+-	validation.folderError = !state.folderUri
++	validation.folderError = !state.conversation && !state.folderUri
+ 		&& !state.isQuickChat
+ 		? localize('automation.form.folderRequired', "Workspace folder is required.")
+ 		: undefined;
+-	if (originalProviderId !== undefined && state.providerId !== originalProviderId) {
++	// 原对话沿用已有宿主与会话, 不重新校验新会话目标.
++	if (state.conversation) {
++		validation.sessionTypeError = undefined;
++	} else if (originalProviderId !== undefined && state.providerId !== originalProviderId) {
+ 		validation.sessionTypeError = localize('automation.form.hostChanged', "To use another Agent Host, duplicate this automation. The original keeps its schedule until you disable it.");
+ 	} else if (state.targetPending) {
+ 		validation.sessionTypeError = undefined;
+@@ -2703,7 +2728,7 @@
+ 			validation.sessionTypeError = undefined;
+ 		}
+ 	}
+-	validation.branchError = !state.isQuickChat && state.isolationMode === 'worktree' && !getBranch()
++	validation.branchError = !state.conversation && !state.isQuickChat && state.isolationMode === 'worktree' && !getBranch()
+ 		? localize('automation.form.branchRequired', "A branch is required for Worktree isolation.")
+ 		: undefined;
+ 
+@@ -2712,7 +2737,7 @@
+ 	}, state.timezoneOffset) : undefined;
+ 	validation.scheduleError = state.timeZone === 'UTC' && state.cloudTrigger
+ 		? state.triggerError
+-		: !INTERVALS.some(item => item.value === state.interval)
++		: !INTERVALS.some(item => item.value === state.interval) || (state.conversation && state.interval === 'manual')
+ 			? localize('automation.form.scheduleRequired', "Choose a supported schedule.")
+ 			: utcSchedule && state.interval === 'weekdays'
+ 				? localize('automation.form.cloudWeekdays', "Weekdays is only available for local automations. Choose a supported schedule for Cloud.")
+--- a/lib/vscode/src/vs/sessions/contrib/automations/browser/automationDialogService.ts
++++ b/lib/vscode/src/vs/sessions/contrib/automations/browser/automationDialogService.ts
+@@ -12,6 +12,7 @@
+ import { CancellationToken, CancellationTokenSource } from '../../../../base/common/cancellation.js';
+ import { Codicon } from '../../../../base/common/codicons.js';
+ import { getErrorMessage, isCancellationError } from '../../../../base/common/errors.js';
++import { isWeb } from '../../../../base/common/platform.js';
+ import { DisposableStore, IDisposable, MutableDisposable, toDisposable } from '../../../../base/common/lifecycle.js';
+ import { equals } from '../../../../base/common/objects.js';
+ import { localize } from '../../../../nls.js';
+@@ -24,7 +25,10 @@
+ import { ILogService } from '../../../../platform/log/common/log.js';
+ import { IQuickInputService } from '../../../../platform/quickinput/common/quickInput.js';
+ import { ITelemetryService } from '../../../../platform/telemetry/common/telemetry.js';
++import { IWorkspaceContextService } from '../../../../platform/workspace/common/workspace.js';
+ import { IWorkspaceTrustRequestService } from '../../../../platform/workspace/common/workspaceTrust.js';
++import { IWorkbenchEnvironmentService } from '../../../../workbench/services/environment/common/environmentService.js';
++import { getNewSessionContextFolder } from '../../../../workbench/contrib/chat/browser/agentSessions/agentHost/agentHostNewSessionFolderService.js';
+ import { getAutomationAfterDate } from '../../../../platform/agentHost/common/automationDisableConditions.js';
+ import { AutomationDisableConditionKind } from '../../../../platform/agentHost/common/state/protocol/channels-automation/state.js';
+ import { defaultButtonStyles, defaultProgressBarStyles } from '../../../../platform/theme/browser/defaultStyles.js';
+@@ -199,6 +203,15 @@
+ 		const initialSchedule = initial && automationScheduleToLocal(initial.schedule, timezoneOffset);
+ 		const isEdit = !!existing;
+ 		const dialogTelemetry = new AutomationDialogTelemetry(this.telemetryService, isEdit ? 'update' : 'create');
++		// 仅普通 Web 工作台新建任务时预选当前项目, 编辑和 Agents 窗口保留原目标.
++		const defaultFolder = !initial && isWeb ? this.instantiationService.invokeFunction(accessor => {
++			const environment = accessor.get(IWorkbenchEnvironmentService);
++			if (environment.isSessionsWindow || !environment.remoteAuthority) {
++				return undefined;
++			}
++			const workspace = accessor.get(IWorkspaceContextService).getWorkspace();
++			return getNewSessionContextFolder(accessor) ?? (workspace.folders.length === 1 ? workspace.folders[0].uri : undefined);
++		}) : undefined;
+ 		const initialTarget = initial?.target;
+ 		const initialWorkspaceTarget = initialTarget?.kind === 'workspace' ? initialTarget : undefined;
+ 		const initialSessionConfiguration: IAutomationSessionConfiguration | undefined = initial ? {
+@@ -217,8 +230,8 @@
+ 			hour: initialSchedule?.scheduleHour ?? 9,
+ 			minute: initialSchedule?.scheduleMinute ?? 0,
+ 			day: initialSchedule?.scheduleDay ?? 1,
+-			isQuickChat: initialTarget === undefined || initialTarget.kind === 'quickChat',
+-			folderUri: initialWorkspaceTarget?.folderUri,
++			isQuickChat: initialTarget ? initialTarget.kind === 'quickChat' : !defaultFolder,
++			folderUri: initialWorkspaceTarget?.folderUri ?? defaultFolder,
+ 			providerId: initialTarget?.providerId,
+ 			sessionTypeId: initialTarget?.sessionTypeId,
+ 			isolationMode: initialWorkspaceTarget?.isolation.kind === 'default'
+@@ -227,7 +240,9 @@
+ 			branch: initialWorkspaceTarget?.isolation.kind === 'worktree' ? initialWorkspaceTarget.isolation.branch : undefined,
+ 			enabled: initial?.enabled ?? true,
+ 			endDate: getAutomationAfterDate(initial?.disableConditions),
+-			continueSession: initial?.continueSession === true,
++			// 旧任务未保存复用标记时表示每次新建, 只有空白新建表单默认复用.
++			continueSession: !initial || initial.continueSession === true,
++			conversation: existing?.conversation,
+ 			timeZone: initial?.schedule.timeZone,
+ 			timezoneOffset,
+ 			cloudTrigger: existing?.schedule.interval === 'custom' ? existing.cloudTrigger : undefined,
+@@ -334,13 +349,14 @@
+ 			const prompt = getPrompt();
+ 			const sessionConfiguration = sessionConfigurationCapture.configuration;
+ 			const sessionTemplate = sessionConfiguration?.sessionTemplate;
+-			const target = createAutomationTarget(state, getBranch());
+-			const customizationIds = getCustomizationIds();
++			const target = existing?.conversation ? existing.target : createAutomationTarget(state, getBranch());
++			const customizationIds = existing?.conversation ? undefined : getCustomizationIds();
+ 			if (!target) {
+ 				return undefined;
+ 			}
+ 			const disableConditions = buildAutomationDisableConditions(state.endDate);
+-			const continueSession = target.providerId && this.automationService.supportsContinueSession?.(target.providerId) ? { continueSession: state.continueSession === true } : {};
++			// 原对话任务编辑时保留绑定的目标与会话配置.
++			const continueSession = !existing?.conversation && target.providerId && this.automationService.supportsContinueSession?.(target.providerId) ? { continueSession: state.continueSession === true } : {};
+ 			if (existing) {
+ 				const patch: IUpdateAutomationOptions = {
+ 					name: state.name,
+@@ -348,13 +364,13 @@
+ 					...(!state.cloudTrigger && (existing.schedule.timeZone !== 'UTC' || state.interval !== initialSchedule?.interval || state.hour !== initialSchedule?.scheduleHour
+ 						|| state.minute !== initialSchedule?.scheduleMinute || state.day !== initialSchedule?.scheduleDay) ? { schedule } : {}),
+ 					...(state.cloudTrigger && !state.triggerReadOnly && !equals(state.cloudTrigger, existing.cloudTrigger) ? { cloudTrigger: state.cloudTrigger } : {}),
+-					target,
+-					...(sessionConfigurationCapture.kind === 'captured' ? {
+-						sessionTemplate: sessionTemplate ?? null,
++					...(!existing.conversation ? {
++						target,
++						...(sessionConfigurationCapture.kind === 'captured' ? { sessionTemplate: sessionTemplate ?? null } : {}),
++						...continueSession,
++						...(customizationIds !== undefined ? { customizationIds } : {}),
+ 					} : {}),
+ 					...(state.endDate !== getAutomationAfterDate(existing.disableConditions) ? { disableConditions } : {}),
+-					...continueSession,
+-					...(customizationIds !== undefined ? { customizationIds } : {}),
+ 				};
+ 				return { kind: 'update', id: existing.id, value: patch };
+ 			}
+@@ -407,7 +423,7 @@
+ 				dialogTelemetry.validationFailed();
+ 				return;
+ 			}
+-			if ((!state.isQuickChat && !state.folderUri) || !state.sessionTypeId || (state.isQuickChat && !state.providerId)) {
++			if (!state.conversation && ((!state.isQuickChat && !state.folderUri) || !state.sessionTypeId || (state.isQuickChat && !state.providerId))) {
+ 				dialogTelemetry.validationFailed();
+ 				return;
+ 			}
+--- a/lib/vscode/src/vs/sessions/contrib/automations/browser/automationRunHistory.ts
++++ b/lib/vscode/src/vs/sessions/contrib/automations/browser/automationRunHistory.ts
+@@ -14,7 +14,7 @@
+ import { MarkdownString } from '../../../../base/common/htmlContent.js';
+ import { combinedDisposable, Disposable, DisposableMap, DisposableStore, IDisposable, MutableDisposable, toDisposable } from '../../../../base/common/lifecycle.js';
+ import { autorun, derived, IObservable, IReader, ISettableObservable, observableValue, transaction } from '../../../../base/common/observable.js';
+-import { isEqual } from '../../../../base/common/resources.js';
++import { basename, isEqual } from '../../../../base/common/resources.js';
+ import { ThemeIcon } from '../../../../base/common/themables.js';
+ import { URI } from '../../../../base/common/uri.js';
+ import { localize, localize2 } from '../../../../nls.js';
+@@ -33,7 +33,7 @@
+ import { IUriIdentityService } from '../../../../platform/uriIdentity/common/uriIdentity.js';
+ import { AgentSessionApprovalModel } from '../../../../workbench/contrib/chat/browser/agentSessions/agentSessionApprovalModel.js';
+ import { ChatContextKeys } from '../../../../workbench/contrib/chat/common/actions/chatContextKeys.js';
+-import type { IAutomationRun } from '../../../../workbench/contrib/chat/common/automations/automation.js';
++import type { IAutomationDescriptor, IAutomationRun } from '../../../../workbench/contrib/chat/common/automations/automation.js';
+ import { type AutomationHistoryState, IAutomationService } from '../../../../workbench/contrib/chat/common/automations/automationService.js';
+ import { getShowSharedAutomationsByOthers } from '../../../../workbench/contrib/chat/common/automations/automationViewState.js';
+ import { ChatAutomationsEnabledContext } from '../../../../workbench/contrib/chat/common/automations/automationsEnabled.js';
+@@ -51,7 +51,7 @@
+ import { ISessionsManagementService } from '../../../../workbench/contrib/sessions/common/sessionsManagement.js';
+ import { isActiveSessionStatus, ISession, SessionStatus } from '../../../../workbench/services/sessions/common/session.js';
+ import { AgentsWindowMenus } from '../../../browser/agentsWindowMenus.js';
+-import { getAutomationsViewContent } from '../../sessions/browser/views/automationCataloguePresentation.js';
++import { formatAutomationRunStatus, getAutomationsViewContent } from '../../sessions/browser/views/automationCataloguePresentation.js';
+ import { getErrorMessage } from './automationCommands.js';
+ import { automationRunWithLocalProgress } from '../../sessions/browser/views/automationRunProgress.js';
+ 
+@@ -62,7 +62,7 @@
+ 	readonly contextMenuId?: MenuId;
+ 	readonly toolbarTelemetrySource?: string;
+ 	readonly showHeader?: boolean;
+-	readonly openSession?: (resource: URI) => Promise<void>;
++	readonly openSession?: (resource: URI, chatResource?: URI) => Promise<void>;
+ }
+ 
+ export function resolveAutomationRunSessions(runs: readonly IAutomationRun[], sessions: readonly ISession[], uriIdentityService: IUriIdentityService): ReadonlyMap<string, ISession> {
+@@ -156,6 +156,7 @@
+ 
+ interface IAutomationTemporaryRunRow extends IDisposable {
+ 	readonly element: HTMLElement;
++	readonly sessionResource?: URI;
+ 	readonly title: HTMLElement;
+ 	focus(): void;
+ 	update(run: IAutomationRun, title: string): void;
+@@ -301,19 +302,24 @@
+ 		}));
+ 	}
+ 
+-	render(allRuns: readonly IAutomationRun[], sessions: ReadonlyMap<string, ISession>, reader: IReader): void {
++	render(allRuns: readonly IAutomationRun[], sessions: ReadonlyMap<string, ISession>, reader: IReader, automation?: IAutomationDescriptor): void {
+ 		const activeElement = DOM.getActiveElement();
+ 		const historyOwnedFocus = DOM.isHTMLElement(activeElement) && this.groupsContainer.contains(activeElement);
+ 		const focusedList = historyOwnedFocus ? [...this.runFocusTargets.values()].find(target => target.container.contains(activeElement))?.list : undefined;
+ 		const focusedSession = focusedList?.getFocusedSession();
+ 		const focused = focusedSession ? [...this.runFocusTargets].find(([, target]) =>
+ 			target.list === focusedList && target.session === focusedSession) : undefined;
+-		// Runs that continue a session share it: show the session once, for its newest run.
++		// 原生列表按会话标识去重. 任务详情把同一对话的较早运行单独展示, 使用当次结果.
+ 		const shownSessions = new Set<ISession>();
++		const previousRuns = new Map<string, ISession>();
+ 		const runs = allRuns.filter(run => {
+ 			const session = sessions.get(run.id);
+ 			if (session && shownSessions.has(session)) {
+-				return false;
++				if (!automation || run.externalResource) {
++					return false;
++				}
++				previousRuns.set(run.id, session);
++				return true;
+ 			}
+ 			if (session) {
+ 				shownSessions.add(session);
+@@ -326,21 +332,21 @@
+ 				this.cloudSessions.delete(id);
+ 			}
+ 		}
++		const sessionRuns = runs.filter(run => sessions.has(run.id) && !previousRuns.has(run.id));
++		const historySessions = new Map(this.resolveSessionItems(sessionRuns, sessions).map(item => [item.run.id, item.session]));
+ 		let focusedTemporaryRunId: string | undefined;
+ 		for (const group of this.persistentGroups.values()) {
+ 			for (const [id, row] of group.temporaryRows) {
+ 				if (DOM.isAncestorOfActiveElement(row.element)) {
+ 					focusedTemporaryRunId = id;
+-					if (sessions.has(id) || !runIds.has(id)) {
++					if (historySessions.has(id) || !runIds.has(id)) {
+ 						this.pendingFocusRunId = id;
+ 						this.shouldRestoreFocus = true;
+ 					}
+ 				}
+ 			}
+ 		}
+-		const sessionRuns = runs.filter(run => sessions.has(run.id));
+-		const historySessions = new Map(this.resolveSessionItems(sessionRuns, sessions).map(item => [item.run.id, item.session]));
+-		const visibleRuns = runs.filter(run =>
++		const visibleRuns = automation ? runs : runs.filter(run =>
+ 			sessions.has(run.id)
+ 			|| !!run.externalResource
+ 		);
+@@ -416,7 +422,7 @@
+ 			} else {
+ 				entry = this.createGroup(group.key, group.label);
+ 			}
+-			this.updateGroupRuns(entry, group.runs, historySessions);
++			this.updateGroupRuns(entry, group.runs, historySessions, previousRuns, automation);
+ 
+ 			const currentElement = this.groupsContainer.children.item(index);
+ 			if (currentElement !== entry.element) {
+@@ -631,7 +637,7 @@
+ 		};
+ 	}
+ 
+-	private updateGroupRuns(entry: IAutomationHistoryGroup, runs: readonly IAutomationRun[], sessions: ReadonlyMap<string, ISession>): void {
++	private updateGroupRuns(entry: IAutomationHistoryGroup, runs: readonly IAutomationRun[], sessions: ReadonlyMap<string, ISession>, previousRuns: ReadonlyMap<string, ISession>, automation?: IAutomationDescriptor): void {
+ 		const activeRunIds = new Set(runs.filter(run => !sessions.has(run.id)).map(run => run.id));
+ 		for (const runId of entry.temporaryRows.keys()) {
+ 			if (!activeRunIds.has(runId)) {
+@@ -667,10 +673,12 @@
+ 					this.runFocusTargets.set(item.run.id, { list: block.list, container: block.listContainer, session: item.session });
+ 				}
+ 			} else {
+-				const title = this.getAutomationName(run);
++				const previous = previousRuns.get(run.id);
++				const title = previous?.title.get() ?? automation?.name ?? this.getAutomationName(run);
++				const sessionResource = automation?.conversation?.sessionResource ?? previous?.resource;
+ 				let row = entry.temporaryRows.get(run.id);
+-				if (!row) {
+-					row = this.createTemporaryRunRow(run, title);
++				if (!row || !isEqual(row.sessionResource, sessionResource)) {
++					row = this.createTemporaryRunRow(run, title, sessionResource, automation);
+ 					entry.temporaryRows.set(run.id, row);
+ 				}
+ 				row.update(run, title);
+@@ -690,11 +698,13 @@
+ 		}
+ 	}
+ 
+-	private createTemporaryRunRow(run: IAutomationRun, title: string): IAutomationTemporaryRunRow {
++	private createTemporaryRunRow(run: IAutomationRun, title: string, sessionResource: URI | undefined, automation?: IAutomationDescriptor): IAutomationTemporaryRunRow {
+ 		let currentRun = run;
+ 		const disposables = new DisposableStore();
+-		const element = $('.automations-temporary-run.session-item');
+-		element.setAttribute('role', 'group');
++		const conversation = automation?.conversation;
++		const element = sessionResource
++			? $('button.automations-temporary-run.session-item.automation-delivery.can-open', { type: 'button' })
++			: $('.automations-temporary-run.session-item', { role: 'group' });
+ 		const icon = DOM.append(element, $('.session-icon'));
+ 		const statusIcon = disposables.add(this.instantiationService.createInstance(SessionStatusIcon, icon));
+ 		statusIcon.setStatus(SessionStatus.InProgress, true, false);
+@@ -703,6 +713,41 @@
+ 		const titleElement = DOM.append(titleRow, $('span.session-title'));
+ 		titleElement.textContent = title;
+ 		const detailsRow = DOM.append(main, $('.session-details-row'));
++		if (conversation || !run.externalResource) {
++			const folder = automation?.target.kind === 'workspace' ? basename(automation.target.folderUri)
++				: sessionResource && this.sessionsManagementService.getSession(sessionResource)?.workspace.get()?.label;
++			if (folder) {
++				const folderIcon = DOM.append(detailsRow, $('span.session-details-icon', { 'aria-hidden': 'true' }));
++				DOM.append(folderIcon, $('span' + ThemeIcon.asCSSSelector(Codicon.folder)));
++				DOM.append(detailsRow, $('span.session-badge')).textContent = folder;
++				DOM.append(detailsRow, $('span.session-separator.has-separator', { 'aria-hidden': 'true' }));
++			}
++			const description = DOM.append(detailsRow, $('span.session-description'));
++			DOM.append(detailsRow, $('span.session-separator.has-separator', { 'aria-hidden': 'true' }));
++			const timestamp = DOM.append(detailsRow, $('span.session-time'));
++			if (sessionResource) {
++				disposables.add(DOM.addDisposableListener(element, DOM.EventType.CLICK, () => void this.openRunSession(sessionResource, conversation?.chatResource)));
++			}
++			return {
++				element, sessionResource, title: titleElement, focus: () => element.focus(),
++				update: (run, name) => {
++					const date = new Date(run.startedAt);
++					const label = conversation && run.status === 'completed' ? localize('automationRunDelivered', "Delivered") : formatAutomationRunStatus(run);
++					titleElement.textContent = name;
++					description.textContent = run.errorMessage ? label + ': ' + run.errorMessage : label;
++					timestamp.textContent = date.toLocaleTimeString();
++					statusIcon.setStatus(run.status === 'completed' ? SessionStatus.Completed : run.status === 'failed' ? SessionStatus.Error : run.needsInput ? SessionStatus.NeedsInput : SessionStatus.InProgress, true, false);
++					const details = [folder, description.textContent, date.toLocaleString()].filter(Boolean).join(' · ');
++					element.title = name + '\n' + details;
++					element.setAttribute('aria-label', sessionResource ? localize('automationOpenRunSession', "Open session: {0}, {1}", name, details)
++						: localize('automationRunState', "{0}, {1}", name, details));
++				},
++				dispose: () => {
++					disposables.dispose();
++					element.remove();
++				},
++			};
++		}
+ 		const repositoryLabel = run.externalResource ? DOM.append(detailsRow, $('span.session-details-icon')) : undefined;
+ 		if (repositoryLabel) {
+ 			DOM.append(repositoryLabel, $(`span${ThemeIcon.asCSSSelector(Codicon.cloudCompact)}`, { 'aria-hidden': 'true' }));
+@@ -953,14 +998,18 @@
+ 			?? localize('unknownAutomation', "Unknown");
+ 	}
+ 
+-	private async openRunSession(resource: URI): Promise<void> {
++	private async openRunSession(resource: URI, chatResource?: URI): Promise<void> {
+ 		try {
+ 			const resolved = await this.sessionsManagementService.resolveSessionResource(resource, 'automationHistory');
+-			if (!this.sessionsManagementService.getSession(resolved)) {
+-				throw new Error(localize('automationRunSessionUnavailable', "The cloud session is not available yet. Try again or open it on GitHub."));
++			const session = this.sessionsManagementService.getSession(resolved);
++			if (!session) {
++				throw new Error(chatResource ? localize('automationOriginalChatUnavailable', "The original chat is no longer available.")
++					: localize('automationRunSessionUnavailable', "The cloud session is not available yet. Try again or open it on GitHub."));
+ 			}
+ 			if (this.options.openSession) {
+-				await this.options.openSession(resolved);
++				await this.options.openSession(resolved, chatResource);
++			} else if (chatResource) {
++				await this.sessionsService.openChat(session, chatResource, { preserveFocus: false, source: 'automation' });
+ 			} else {
+ 				await this.sessionsService.openSession(resolved, { preserveFocus: false, source: 'automation' });
+ 			}
+--- a/lib/vscode/src/vs/sessions/contrib/automations/browser/automationsEditor.ts
++++ b/lib/vscode/src/vs/sessions/contrib/automations/browser/automationsEditor.ts
+@@ -30,6 +30,7 @@
+ import { IEditorGroup } from '../../../../workbench/services/editor/common/editorGroupsService.js';
+ import { IEditorService } from '../../../../workbench/services/editor/common/editorService.js';
+ import { ISessionsService } from '../../../../workbench/contrib/sessions/browser/sessionsService.js';
++import { ISessionsManagementService } from '../../../../workbench/contrib/sessions/common/sessionsManagement.js';
+ import { AUTOMATIONS_MODAL_SETTING, AutomationsEditorInput } from './automationsEditorInput.js';
+ import { AutomationCommands } from './automationCommands.js';
+ import { AutomationsModalWidget } from './automationsModalWidget.js';
+@@ -121,11 +122,16 @@
+ 					await this.editorService.closeEditor({ editor: this.input, groupId: this.group.id });
+ 				}
+ 				await this.commandService.executeCommand(AutomationCommands.createWithAgent.id, { skipIntroduction: true });
+-			}, async resource => {
++			}, async (resource, chatResource) => {
++				const session = chatResource && this.instantiationService.invokeFunction(accessor => accessor.get(ISessionsManagementService).getSession(resource));
+ 				if (this.input) {
+ 					await this.editorService.closeEditor({ editor: this.input, groupId: this.group.id });
+ 				}
+-				await this.sessionsService.openSession(resource, { preserveFocus: false, source: 'automation' });
++				if (session && chatResource) {
++					await this.sessionsService.openChat(session, chatResource, { preserveFocus: false, source: 'automation' });
++				} else {
++					await this.sessionsService.openSession(resource, { preserveFocus: false, source: 'automation' });
++				}
+ 			});
+ 		}
+ 		this.widget.value.setSessionFilter((this.options as IAutomationsEditorOptions | undefined)?.automationSession);
+--- a/lib/vscode/src/vs/sessions/contrib/automations/browser/automationsModalHistory.ts
++++ b/lib/vscode/src/vs/sessions/contrib/automations/browser/automationsModalHistory.ts
+@@ -10,13 +10,13 @@
+ import { URI } from '../../../../base/common/uri.js';
+ import { localize } from '../../../../nls.js';
+ import { IInstantiationService } from '../../../../platform/instantiation/common/instantiation.js';
+-import { IUriIdentityService } from '../../../../platform/uriIdentity/common/uriIdentity.js';
+ import { IAutomationService } from '../../../../workbench/contrib/chat/common/automations/automationService.js';
+ import { IChatService } from '../../../../workbench/contrib/chat/common/chatService/chatService.js';
+ import { ISessionsManagementService } from '../../../../workbench/contrib/sessions/common/sessionsManagement.js';
++import { ISession } from '../../../../workbench/services/sessions/common/session.js';
+ import { AgentsWindowMenus } from '../../../browser/agentsWindowMenus.js';
+ import { formatAutomationRunStatus } from '../../sessions/browser/views/automationCataloguePresentation.js';
+-import { AutomationHistorySection, resolveAutomationRunSessions } from './automationRunHistory.js';
++import { AutomationHistorySection } from './automationRunHistory.js';
+ import { automationRunWithLocalProgress } from '../../sessions/browser/views/automationRunProgress.js';
+ 
+ export class AutomationsModalHistory extends Disposable {
+@@ -27,11 +27,10 @@
+ 	constructor(
+ 		container: HTMLElement,
+ 		focusFallback: HTMLElement,
+-		openSession: (resource: URI) => Promise<void>,
++		openSession: (resource: URI, chatResource?: URI) => Promise<void>,
+ 		@IInstantiationService instantiationService: IInstantiationService,
+ 		@IAutomationService automationService: IAutomationService,
+ 		@ISessionsManagementService sessionsManagementService: ISessionsManagementService,
+-		@IUriIdentityService uriIdentityService: IUriIdentityService,
+ 		@IChatService chatService: IChatService,
+ 	) {
+ 		super();
+@@ -46,7 +45,7 @@
+ 			showHeader: false,
+ 			openSession,
+ 		}));
+-		const sessionsChanged = observableSignalFromEvent(this, Event.any(sessionsManagementService.onDidChangeSessions, sessionsManagementService.onDidDeleteSession));
++		const sessionsChanged = observableSignalFromEvent(this, Event.any(sessionsManagementService.onDidChangeSession, sessionsManagementService.onDidDeleteSession));
+ 		this._register(autorun(reader => {
+ 			const id = this.automationId.read(reader);
+ 			sessionsChanged.read(reader);
+@@ -55,27 +54,35 @@
+ 			const catalogueState = automationService.catalogueState.read(reader);
+ 			const historyState = automationService.historyState?.read(reader);
+ 			automationService.availableProviders.read(reader);
+-			const sessions = resolveAutomationRunSessions(runs, sessionsManagementService.getSessions(), uriIdentityService);
+-			this.history.render(runs, sessions, reader);
+-			message.textContent = historyState === 'error'
++			// 仅查当前任务记录指向的会话, 包括工作区列表之外的无项目对话.
++			const sessions = new Map<string, ISession>();
++			if (!automation?.conversation) {
++				for (const run of runs) {
++					const session = run.sessionResource && sessionsManagementService.getSession(run.sessionResource);
++					if (session) {
++						sessions.set(run.id, session);
++					}
++				}
++			}
++			const chatModels = [...chatService.chatModels.read(reader)];
++			this.history.render(runs, sessions, reader, automation);
++			const hasLocalDeliveryHistory = !!automation?.conversation && runs.length > 0;
++			message.textContent = !hasLocalDeliveryHistory && historyState === 'error'
+ 				? localize('automations.modal.historyError', "Run history could not be refreshed. Showing available runs.")
+-				: historyState === 'loading' || catalogueState === 'loading'
++				: !hasLocalDeliveryHistory && (historyState === 'loading' || catalogueState === 'loading')
+ 					? localize('automations.modal.historyLoading', "Loading run history...")
+-					: catalogueState !== 'ready' || historyState === 'unavailable'
++					: !hasLocalDeliveryHistory && runs.length === 0 && (catalogueState !== 'ready' || historyState === 'unavailable')
+ 						? localize('automations.modal.historyUnavailable', "Some run history may be unavailable.")
+ 						: runs.length === 0
+ 							? localize('automations.modal.historyEmpty', "No runs yet.")
+-							: runs.every(run => !sessions.has(run.id) && !run.externalResource)
+-								? localize('automations.modal.historySessionsUnavailable', "Run sessions are not available yet.")
+-								: '';
++							: '';
+ 			message.hidden = !message.textContent;
+-			const chatModels = [...chatService.chatModels.read(reader)];
+ 			this.accessibleContent = [
+ 				localize('automations.modal.historyFor', "Run history for {0}", automation?.name ?? ''),
+ 				message.textContent,
+ 				...runs.map(run => localize('automations.modal.historyRun', "{0}. {1}. {2}.",
+ 					sessions.get(run.id)?.title.read(reader) ?? automation?.name ?? '',
+-					formatAutomationRunStatus(automationRunWithLocalProgress(run, chatModels, reader)),
++					automation?.conversation && run.status === 'completed' ? localize('automations.modal.delivered', "Delivered") : formatAutomationRunStatus(automationRunWithLocalProgress(run, chatModels, reader)),
+ 					new Date(run.startedAt).toLocaleString())),
+ 			].filter(Boolean).join('\n');
+ 			this.history.layout();
+--- a/lib/vscode/src/vs/sessions/contrib/automations/browser/automationsModalWidget.ts
++++ b/lib/vscode/src/vs/sessions/contrib/automations/browser/automationsModalWidget.ts
+@@ -41,7 +41,7 @@
+ import { AccessibilityVerbositySettingId } from '../../../../workbench/contrib/accessibility/browser/accessibilityConfiguration.js';
+ import { IAutomationDescriptor, IAutomationRun } from '../../../../workbench/contrib/chat/common/automations/automation.js';
+ import { IAutomationService } from '../../../../workbench/contrib/chat/common/automations/automationService.js';
+-import { scheduledSessionKey } from '../../../../workbench/contrib/sessions/browser/automations/sessionAutomationIndicator.js';
++import { getSessionAutomations } from '../../../../workbench/contrib/sessions/browser/automations/sessionAutomationIndicator.js';
+ import { observableShowSharedAutomationsByOthers } from '../../../../workbench/contrib/chat/common/automations/automationViewState.js';
+ import { IChatService } from '../../../../workbench/contrib/chat/common/chatService/chatService.js';
+ import { automationTriggerSummary, hasAutomationEventTrigger } from '../../../../workbench/contrib/chat/common/automations/automationTriggers.js';
+@@ -91,6 +91,7 @@
+ 	private readonly heading: HTMLElement;
+ 	private readonly categories = new Map<ModalCategory, Button>();
+ 	private sessionKey: string | undefined;
++	private sessionAutomations = new Map<string, Map<string, boolean>>();
+ 	private rows: AutomationRow[] = [];
+ 	private allRows: AutomationRow[] = [];
+ 	private category: ModalCategory = 'all';
+@@ -104,7 +105,7 @@
+ 	constructor(
+ 		container: HTMLElement,
+ 		openWithAgent: () => Promise<void>,
+-		private readonly openRunSession: (resource: URI) => Promise<void>,
++		private readonly openRunSession: (resource: URI, chatResource?: URI) => Promise<void>,
+ 		@IInstantiationService instantiationService: IInstantiationService,
+ 		@IContextKeyService contextKeyService: IContextKeyService,
+ 		@IAutomationService private readonly automationService: IAutomationService,
+@@ -327,12 +328,17 @@
+ 					latestRuns.set(run.automationId, run);
+ 				}
+ 			}
++			this.sessionAutomations = getSessionAutomations(automations, runs);
+ 			this.allRows = automations.map(automation => {
+ 				const provider = providers.find(provider => provider.id === automation.target.providerId);
+ 				const last = latestRuns.get(automation.id);
+ 				const time = last?.startedAt ?? automation.lastRunAt ?? '';
+ 				const requesting = this.startingRuns.read(reader).has(automation.id);
+-				const label = last ? formatAutomationRunStatus(automationRunWithLocalProgress(last, chatModels, reader)) : '';
++				const label = last
++					? automation.conversation && last.status === 'completed'
++						? localize('automations.modal.delivered', "Delivered")
++						: formatAutomationRunStatus(automationRunWithLocalProgress(last, chatModels, reader))
++					: '';
+ 				return {
+ 					automation,
+ 					category: automation.ownership === 'repository' ? 'repository' : automationService.getProviderConfiguration?.(automation.target.providerId) ? 'cloud' : 'personal',
+@@ -461,7 +467,7 @@
+ 	}
+ 
+ 	private matchesCategory(row: AutomationRow, category: ModalCategory): boolean {
+-		return category === 'session' ? scheduledSessionKey(row.automation) === this.sessionKey
++		return category === 'session' ? this.sessionKey !== undefined && this.sessionAutomations.get(this.sessionKey)?.has(row.automation.id) === true
+ 			: category === 'all' || row.category === category;
+ 	}
+ 
+--- a/lib/vscode/src/vs/sessions/contrib/automations/browser/media/automationsModal.css
++++ b/lib/vscode/src/vs/sessions/contrib/automations/browser/media/automationsModal.css
+@@ -274,6 +274,27 @@
+ 	width: 100%;
+ }
+ 
++.automations-modal-history .automation-delivery {
++	border: 0;
++	background: transparent;
++	color: inherit;
++	font: inherit;
++	text-align: start;
++}
++
++.automations-modal-history .automation-delivery:not(:first-child) {
++	border-top: var(--vscode-strokeThickness) solid var(--vscode-editorWidget-border);
++}
++
++.automations-modal-history .automation-delivery .session-badge {
++	flex: 0 1 auto;
++	min-width: 0;
++}
++
++.automations-modal-history .automation-delivery .session-time {
++	flex-shrink: 0;
++}
++
+ .automations-modal-history .automations-temporary-run.can-open {
+ 	cursor: pointer;
+ }
+--- a/lib/vscode/src/vs/sessions/contrib/automations/test/browser/automationDialog.test.ts
++++ b/lib/vscode/src/vs/sessions/contrib/automations/test/browser/automationDialog.test.ts
+@@ -2690,7 +2690,19 @@
+ 		});
+ 	});
+ 
+-	test('Same Chat sits beside Run in the Cloud, starts off and is disabled with its reason for cloud runs', async () => {
++	test('editing a local task without a reuse flag keeps a separate chat per run', async () => {
++		const existing: IAutomationDescriptor = {
++			id: 'local', name: 'Review', prompt: 'Review changes', enabled: true, createdAt: '', updatedAt: '',
++			target: { kind: 'quickChat', providerId: 'host', sessionTypeId: 'copilotcli' },
++			schedule: { interval: 'daily', timeZone: 'UTC', scheduleHour: 9, scheduleMinute: 0, scheduleDay: 1 },
++		};
++		const dialog = openDialog({ existing }, cloudConfiguration(), undefined, undefined, true, true, true, undefined, { supportsContinueSession: id => id === 'host' });
++		assert.strictEqual(dialog.container.querySelector('.automation-continue-session-row [role="switch"]')?.getAttribute('aria-checked'), 'false');
++		dialog.saveButton.click();
++		assert.strictEqual((await dialog.result)?.value.continueSession, false);
++	});
++
++	test('new local tasks default to reuse and preserve an explicit opt-out across cloud switches', async () => {
+ 		const dialog = openDialog({}, cloudConfiguration(), undefined, undefined, true, true, true, undefined, { supportsContinueSession: id => id === 'host' });
+ 		dialog.setPrompt('Review changes');
+ 		const row = dialog.container.querySelector<HTMLElement>('.automation-continue-session-row')!;
+@@ -2712,14 +2724,14 @@
+ 		const restored = snapshot();
+ 		dialog.saveButton.click();
+ 		const result = await dialog.result;
+-		const label = 'Same Chat';
+-		const description = 'Each run continues the previous run\'s chat instead of starting a new one.';
++		const label = 'Reuse task chat';
++		const description = 'Reuse the chat created by the first run. Turn off to start a new chat on every run.';
+ 		assert.deepStrictEqual({ sameRow, local, cloud, restored, continueSession: result?.value.continueSession }, {
+ 			sameRow: true,
+-			local: { visible: true, checked: 'false', disabled: false, label, description },
++			local: { visible: true, checked: 'true', disabled: false, label, description },
+ 			cloud: { visible: true, checked: 'false', disabled: true, label, description: 'Not available in the cloud' },
+-			restored: { visible: true, checked: 'true', disabled: false, label, description },
+-			continueSession: true,
++			restored: { visible: true, checked: 'false', disabled: false, label, description },
++			continueSession: false,
+ 		});
+ 	});
+ 
+--- a/lib/vscode/src/vs/sessions/contrib/automations/test/browser/automationsTable.test.ts
++++ b/lib/vscode/src/vs/sessions/contrib/automations/test/browser/automationsTable.test.ts
+@@ -141,8 +141,8 @@
+ 		let agentDrafts = 0;
+ 		const openedRuns: string[] = [];
+ 		const runOpened = new DeferredPromise<void>();
+-		const widget = store.add(services.createInstance(TestAutomationsModalWidget, container, async () => { agentDrafts++; }, async resource => {
+-			openedRuns.push(resource.toString());
++		const widget = store.add(services.createInstance(TestAutomationsModalWidget, container, async () => { agentDrafts++; }, async (resource, chatResource?: URI) => {
++			openedRuns.push((chatResource ?? resource).toString());
+ 			await runOpened.complete();
+ 		}));
+ 		widget.layout();
+@@ -246,13 +246,36 @@
+ 		assert.deepStrictEqual({ shown, hiddenAfterRemoval: detail.hidden }, { shown: { visible: true, name: 'Bravo daily', otherHidden: true }, hiddenAfterRemoval: true });
+ 	});
+ 
++	test('original chat history keeps individual deliveries and opens the exact chat', async () => {
++		const session = createTestSession('Original', { status: SessionStatus.Completed }).session;
++		const chatResource = session.resource.with({ fragment: 'peer' });
++		const automation = tableAutomation('reminder', 'Reminder', { conversation: { sessionResource: session.resource, chatResource } });
++		const { container, automations, historyServices, openedRuns, runOpened } = setup(false, [automation]);
++		historyServices.sessions.sessions = [session];
++		automations.runs.set([
++			{ id: 'first', automationId: automation.id, status: 'completed', trigger: 'schedule', startedAt: '2026-02-01T10:00:00Z' },
++			{ id: 'second', automationId: automation.id, status: 'failed', trigger: 'schedule', startedAt: '2026-02-01T10:01:00Z', errorMessage: 'Offline' },
++		], undefined);
++		container.querySelector<HTMLElement>('.automations-modal-table .monaco-list-row')!.click();
++		const history = container.querySelector<HTMLElement>('.automations-modal-history')!;
++		const cards = history.querySelectorAll<HTMLElement>('.automations-history-group-runs .session-item');
++		assert.strictEqual(cards.length, 2);
++		assert.match(cards[0].textContent!, /Offline/);
++		assert.match(cards[1].textContent!, /Delivered/);
++		assert.strictEqual(cards[1].querySelector('.session-title')?.textContent, 'Reminder');
++		cards[1].querySelector<HTMLElement>('.session-main')!.click();
++		await runOpened;
++		assert.deepStrictEqual(openedRuns, [chatResource.toString()]);
++	});
++
+ 	test('details history filters exact automation identity, switches scope and opens the exact run session', async () => {
+ 		const { container, automations, historyServices, openedRuns, runOpened, widget } = setup();
+ 		const first = createTestSession('Alpha run', { resourceId: 'local/run', status: SessionStatus.Completed }).session;
+ 		const other = createTestSession('Bravo run', { resourceId: 'remote/run', status: SessionStatus.Completed }).session;
+-		historyServices.sessions.sessions = [first, other];
++		historyServices.sessions.sessions = [other];
++		historyServices.sessions.unlistedSessions = [first];
+ 		automations.runs.set([
+-			{ id: 'one', automationId: 'alpha', sessionResource: first.resource, status: 'completed', trigger: 'manual', startedAt: '2026-02-01T10:00:00Z' },
++			{ id: 'one', automationId: 'alpha', sessionResource: first.resource, status: 'failed', errorMessage: 'Offline', trigger: 'manual', startedAt: '2026-02-01T10:00:00Z' },
+ 			{ id: 'one-continued', automationId: 'alpha', sessionResource: first.resource, status: 'completed', trigger: 'manual', startedAt: '2026-02-01T12:00:00Z' },
+ 			{ id: 'two', automationId: 'bravo', sessionResource: other.resource, status: 'completed', trigger: 'manual', startedAt: '2026-02-01T11:00:00Z' },
+ 		], undefined);
+@@ -260,6 +283,7 @@
+ 		rows()[0].click();
+ 		const history = () => [...container.querySelectorAll('.automations-modal-history .session-title')].map(element => element.textContent);
+ 		const firstScope = history();
++		assert.strictEqual(container.querySelector('.automations-modal-history button.automations-temporary-run .session-description')?.textContent, 'Failed: Offline');
+ 		const accessible = widget.getAccessibilityContent();
+ 		rows()[1].click();
+ 		const secondScope = history();
+@@ -275,7 +299,7 @@
+ 			globalMarkAllRead,
+ 			historyRemoved: container.querySelector('.automations-modal-history') === null,
+ 			focusRestored: dom.getActiveElement() === container.querySelector('input'),
+-		}, { firstScope: ['Alpha run'], secondScope: ['Bravo run'], openedRuns: [other.resource.toString()], accessibleSelected: true, accessibleOther: false, globalMarkAllRead: null, historyRemoved: true, focusRestored: true });
++		}, { firstScope: ['Alpha run', 'Alpha run'], secondScope: ['Bravo run'], openedRuns: [other.resource.toString()], accessibleSelected: true, accessibleOther: false, globalMarkAllRead: null, historyRemoved: true, focusRestored: true });
+ 	});
+ 
+ 	test('selected history reveals pages reactively and resets when switching or reopening details', () => {
+@@ -427,20 +451,24 @@
+ 			narrow: { stacked: true, noHorizontalClipping: true, tableVisible: true }, restored: true,
+ 		});
+ 	});
+-	test('history updates when its session hydrates and is disposed when details close', () => {
++	test('history retains the run until its unlisted session hydrates and is disposed when details close', () => {
+ 		const { container, automations, historyServices, click } = setup();
+ 		const session = createTestSession('Hydrated run', { status: SessionStatus.Completed }).session;
+ 		automations.runs.set([{ id: 'new', automationId: 'alpha', sessionResource: session.resource, status: 'completed', trigger: 'manual', startedAt: '2026-02-01T10:00:00Z' }], undefined);
+ 		container.querySelector<HTMLElement>('.automations-modal-table .monaco-list-row')!.click();
+-		const before = container.querySelector('.automations-modal-history-message')?.textContent;
+-		historyServices.sessions.sessions = [session];
+-		historyServices.sessionsChanged.fire({ added: [session], removed: [], changed: [] });
++		const pending = container.querySelector('.automations-modal-history .automations-temporary-run')!;
++		assert.strictEqual(pending.querySelector('.session-description')?.textContent, 'Completed');
++		assert.strictEqual(pending.querySelector('.session-time')?.textContent, new Date('2026-02-01T10:00:00Z').toLocaleTimeString());
++		assert.ok(!pending.matches('button, .can-open'));
++		historyServices.sessions.unlistedSessions = [session];
++		historyServices.sessionChanged.fire([{ session, kind: 'added' }]);
++		assert.ok(!pending.isConnected);
+ 		const hydrated = container.querySelector('.automations-modal-history .session-title')?.textContent;
+ 		click('Close Details');
+ 		automations.runs.set([], undefined);
+-		historyServices.sessionsChanged.fire({ added: [], removed: [session], changed: [] });
+-		assert.deepStrictEqual({ before, hydrated, historyAfterClose: container.querySelector('.automations-modal-history') }, {
+-			before: 'Run sessions are not available yet.', hydrated: 'Hydrated run', historyAfterClose: null,
++		historyServices.sessionChanged.fire([{ session, kind: 'removed' }]);
++		assert.deepStrictEqual({ hydrated, historyAfterClose: container.querySelector('.automations-modal-history') }, {
++			hydrated: 'Hydrated run', historyAfterClose: null,
+ 		});
+ 	});
+ 
+@@ -705,6 +733,22 @@
+ 		assert.deepStrictEqual(names(), ['Daily', 'Daily', 'Weekly']);
+ 	});
+ 
++	test('session filter follows generated sessions once per task even after a later run elsewhere', () => {
++		const sessionResource = URI.parse('agent-host:/first');
++		const other = URI.parse('agent-host:/second');
++		const { widget, automations, names } = setup(false, [tableAutomation('daily', 'Daily', { enabled: false }), tableAutomation('other', 'Other')]);
++		widget.setSessionFilter(sessionResource.toString());
++		const run = { automationId: 'daily', status: 'completed', trigger: 'manual', startedAt: '2026-02-01T10:00:00Z' } as const;
++		automations.runs.set([
++			{ ...run, id: 'new', sessionResource: other, startedAt: '2026-02-02T10:00:00Z' },
++			{ ...run, id: 'one', sessionResource }, { ...run, id: 'two', sessionResource },
++			{ ...run, id: 'unrelated', automationId: 'other', sessionResource: other },
++		], undefined);
++		assert.deepStrictEqual(names(), ['Daily']);
++		automations.runs.set([], undefined);
++		assert.deepStrictEqual(names(), []);
++	});
++
+ 	test('session filter drops consumed and cancelled one-time requests', () => {
+ 		const sessionResource = URI.parse('agent-host:/first');
+ 		const pending = tableAutomation('pending', 'Pending', {
+--- a/lib/vscode/src/vs/sessions/contrib/automations/test/browser/automationsTableTestUtils.ts
++++ b/lib/vscode/src/vs/sessions/contrib/automations/test/browser/automationsTableTestUtils.ts
+@@ -27,7 +27,7 @@
+ import { ISessionsListModelService } from '../../../../../workbench/contrib/sessions/browser/sessionsListModelService.js';
+ import { ISessionsProvidersService } from '../../../../../workbench/contrib/sessions/browser/sessionsProvidersService.js';
+ import { ISessionsService } from '../../../../../workbench/contrib/sessions/browser/sessionsService.js';
+-import { ISessionsChangeEvent, ISessionsManagementService } from '../../../../../workbench/contrib/sessions/common/sessionsManagement.js';
++import { ISessionChange, ISessionsChangeEvent, ISessionsManagementService } from '../../../../../workbench/contrib/sessions/common/sessionsManagement.js';
+ import { stubSessionsService } from '../../../../../workbench/contrib/sessions/test/browser/sessionHostTestUtils.js';
+ import { ISession } from '../../../../../workbench/services/sessions/common/session.js';
+ import { AgentsWindowMenus } from '../../../../browser/agentsWindowMenus.js';
+@@ -47,8 +47,10 @@
+ 
+ export function setupModalHistoryServices(instantiationService: TestInstantiationService, store: Pick<DisposableStore, 'add'>) {
+ 	const sessionsChanged = store.add(new Emitter<ISessionsChangeEvent>());
++	const sessionChanged = store.add(new Emitter<readonly ISessionChange[]>());
+ 	const sessions = new class extends TestSessionsManagementService {
+ 		override readonly onDidChangeSessions = sessionsChanged.event;
++		override readonly onDidChangeSession = sessionChanged.event;
+ 		override async resolveSessionResource(resource: URI): Promise<URI> { return resource; }
+ 	}([]);
+ 	instantiationService.stub(ISessionsManagementService, sessions);
+@@ -80,7 +82,7 @@
+ 	}());
+ 	instantiationService.stub(IAgentHostConnectionsService, new class extends mock<IAgentHostConnectionsService>() { }());
+ 	instantiationService.stub(createDecorator<object>('agentSessions'), { model: { observeSession: () => constObservable(undefined) } });
+-	return { sessions, sessionsChanged, chatModels };
++	return { sessions, sessionsChanged, sessionChanged, chatModels };
+ }
+ 
+ export function tableAutomation(id: string, name: string, overrides: Partial<IAutomationDescriptor> = {}): IAutomationDescriptor {
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSessionListContribution.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSessionListContribution.ts
+@@ -3,6 +3,7 @@
+  *  Licensed under the MIT License. See License.txt in the project root for license information.
+  *--------------------------------------------------------------------------------------------*/
+ 
++import { isWeb } from '../../../../../../base/common/platform.js';
+ import { CancellationToken } from '../../../../../../base/common/cancellation.js';
+ import { onUnexpectedError } from '../../../../../../base/common/errors.js';
+ import { Disposable, DisposableMap, DisposableStore } from '../../../../../../base/common/lifecycle.js';
+@@ -38,6 +39,7 @@
+ 	/** Whether it lists every agent's sessions, as the Agents window does, rather than only the agents editor windows show. */
+ 	private readonly _surfacesAllAgents: IObservable<boolean>;
+ 	private readonly _listAllSessions: IObservable<boolean>;
++	private readonly _includeFolderlessSessions: boolean;
+ 	private readonly _movedChatEditors: MovedChatEditorRetargeter;
+ 	private _initialized = false;
+ 	private _sessionListStore: AgentHostSessionListStore | undefined;
+@@ -59,6 +61,7 @@
+ 		this._movedChatEditors = new MovedChatEditorRetargeter(editorGroupsService, editorService);
+ 
+ 		this._isSessionsWindow = environmentService.isSessionsWindow;
++		this._includeFolderlessSessions = isWeb && !!environmentService.remoteAuthority && !this._isSessionsWindow;
+ 		this._surfacesAllAgents = chatViewSessionsListService.surfacesAllLocalAgentHostAgents;
+ 		this._listAllSessions = chatViewSessionsListService.listsAllSessions;
+ 
+@@ -87,7 +90,7 @@
+ 		this._initialized = true;
+ 		// With worktree support, also the sessions whose project is a folder of the window, such as those in its worktrees
+ 		const matchProjectRoot = observeOnInAgentsMode(ChatConfiguration.EditorWindowEnableWorktree, this._configurationService, this._agentsModeService);
+-		const sessionListStore = this._register(this._instantiationService.createInstance(AgentHostSessionListStore, this._agentHostService, { retainUnlistedProvider: provider => isLocalAgentHostProviderDisabledByPolicy(provider, this._configurationService), matchProjectRoot, listAllSessions: this._listAllSessions }));
++		const sessionListStore = this._register(this._instantiationService.createInstance(AgentHostSessionListStore, this._agentHostService, { retainUnlistedProvider: provider => isLocalAgentHostProviderDisabledByPolicy(provider, this._configurationService), matchProjectRoot, listAllSessions: this._listAllSessions, includeFolderlessSessions: this._includeFolderlessSessions }));
+ 		this._sessionListStore = sessionListStore;
+ 
+ 		this._register(this._agentHostService.rootState.onDidChange(rootState => {
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSessionListController.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSessionListController.ts
+@@ -15,7 +15,7 @@
+ import { withEphemeralSessionMeta } from '../../../../../../platform/agentHost/common/meta/agentEphemeralSessionMeta.js';
+ import { readSessionDeletedForkParents, resolveForkListParent } from '../../../../../../platform/agentHost/common/meta/cloudStudioForkTreeMeta.js';
+ import { ChatInteractivity, SessionOriginKind, type ChangesSummary, type SessionChatSummary } from '../../../../../../platform/agentHost/common/state/protocol/state.js';
+-import { ChatOriginKind, SessionStatus, readFolderScopeGitState, readSessionEhcliAdoptable, readSessionGitState, readWorkingDirectoryScopeId, SESSION_META_EHCLI_ADOPTABLE_KEY, type SessionSummary } from '../../../../../../platform/agentHost/common/state/sessionState.js';
++import { ChatOriginKind, SessionStatus, readFolderScopeGitState, readSessionEhcliAdoptable, readSessionGitState, readSessionWorkspaceless, readWorkingDirectoryScopeId, SESSION_META_EHCLI_ADOPTABLE_KEY, type SessionSummary } from '../../../../../../platform/agentHost/common/state/sessionState.js';
+ import { IWorkspaceContextService } from '../../../../../../platform/workspace/common/workspace.js';
+ import { IChatService } from '../../../common/chatService/chatService.js';
+ import { ChatSessionStatus, IChatNewSessionRequest, IChatSessionItem, IChatSessionItemController, IChatSessionItemsDelta } from '../../../common/chatSessionsService.js';
+@@ -347,7 +347,8 @@
+ 			modifiedAt: Date.parse(summary.modifiedAt),
+ 			changesSummary: summary.changes,
+ 			adoptable: readSessionEhcliAdoptable(summary._meta),
+-			isAutomation: summary.origin?.kind === SessionOriginKind.Automation,
++			origin: summary.origin,
++			workspaceless: readSessionWorkspaceless(summary._meta),
+ 			project: summary.project && URI.parse(summary.project.uri),
+ 			branchName: readSessionSummaryBranchName(summary),
+ 		};
+@@ -424,7 +425,8 @@
+ 		changesSummary?: ChangesSummary;
+ 		/** Un-adopted legacy Copilot CLI session surfaced as adoptable; must not be passively restored. */
+ 		adoptable?: boolean;
+-		isAutomation?: boolean;
++		origin?: SessionSummary['origin'];
++		workspaceless?: boolean;
+ 		/** The session's project, as the agent host resolves it: for a git working directory, its primary worktree's root. */
+ 		project?: URI;
+ 		branchName?: string;
+@@ -433,7 +435,7 @@
+ 	}): IChatSessionItem {
+ 		const inProgress = opts.status !== undefined && (opts.status & SessionStatus.InProgress) !== 0;
+ 		const description = inProgress && opts.activity ? opts.activity : this._description;
+-		const metadata = this._buildMetadata(opts.workingDirectory, opts.isAutomation, opts.project, opts.branchName);
++		const metadata = this._buildMetadata(opts.workingDirectory, opts.origin, opts.workspaceless, opts.project, opts.branchName);
+ 		const itemMetadata = opts.adoptable
+ 			? { ...metadata, [SESSION_META_EHCLI_ADOPTABLE_KEY]: true }
+ 			: metadata;
+@@ -508,8 +510,8 @@
+ 		return URI.from({ scheme: this._sessionType, path: `/${rawId}` });
+ 	}
+ 
+-	private _buildMetadata(workingDirectory: URI | undefined, isAutomation: boolean | undefined, project: URI | undefined, branchName: string | undefined): { readonly [key: string]: unknown } | undefined {
+-		if (!this._description && !workingDirectory && !isAutomation && !project && !branchName) {
++	private _buildMetadata(workingDirectory: URI | undefined, origin: SessionSummary['origin'], workspaceless: boolean | undefined, project: URI | undefined, branchName: string | undefined): { readonly [key: string]: unknown } | undefined {
++		if (!this._description && !workingDirectory && !workspaceless && origin?.kind !== SessionOriginKind.Automation && !project && !branchName) {
+ 			return undefined;
+ 		}
+ 		const result: { [key: string]: unknown } = {};
+@@ -519,8 +521,12 @@
+ 		if (workingDirectory) {
+ 			result.workingDirectoryPath = workingDirectory.fsPath;
+ 		}
+-		if (isAutomation) {
++		if (workspaceless) {
++			result.workspaceless = true;
++		}
++		if (origin?.kind === SessionOriginKind.Automation) {
+ 			result.isAutomation = true;
++			result.automationId = origin.automation;
+ 		}
+ 		// Where the session's local project is, such as to tell its worktrees apart from the folder they are of
+ 		if (project?.scheme === Schemas.file) {
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSessionListStore.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSessionListStore.ts
+@@ -12,6 +12,7 @@
+ import { IAgentHostConnectionsService, IAgentHostSessionSchemeAlias } from '../../../../../../platform/agentHost/common/agentHostConnectionsService.js';
+ import type { IAgentHostResourceUriMapper } from '../../../../../../platform/agentHost/common/agentHostUri.js';
+ import { ActionType, type IIsArchivedChangedAction, type IIsReadChangedAction, type INotification, type SessionAction } from '../../../../../../platform/agentHost/common/state/sessionActions.js';
++import { SessionOriginKind } from '../../../../../../platform/agentHost/common/state/protocol/state.js';
+ import { readSessionMatchesByProjectRoot, readSessionMultiRootMetadata, readSessionWorkspaceless, SessionStatus, type SessionSummary } from '../../../../../../platform/agentHost/common/state/sessionState.js';
+ import { IWorkspaceContextService, type IWorkspaceFolder } from '../../../../../../platform/workspace/common/workspace.js';
+ import { ILogService } from '../../../../../../platform/log/common/log.js';
+@@ -115,6 +116,7 @@
+ 		private readonly _connection: IAgentHostSessionListConnection,
+ 		private readonly _options: {
+ 			readonly filterToWorkspace?: boolean;
++			readonly includeFolderlessSessions?: boolean;
+ 			readonly listAllSessions?: IObservable<boolean>;
+ 			readonly sessionSchemeAlias?: IAgentHostSessionSchemeAlias;
+ 			readonly connectionAuthority?: string;
+@@ -554,6 +556,11 @@
+ 		if (this._listsAllSessions()) {
+ 			return true;
+ 		}
++		// 普通 Web 窗口也列出无项目聊天, 有工作区文件归属的手动对话仍走原匹配规则.
++		if (this._options.includeFolderlessSessions && readSessionWorkspaceless(entry.summary._meta)
++			&& (entry.summary.origin?.kind === SessionOriginKind.Automation || !readSessionMultiRootMetadata(entry.summary._meta))) {
++			return true;
++		}
+ 		const inWorkspace = this._computeSessionInWorkspace(entry) || this._matchesProjectRoot(entry.summary);
+ 		// A legacy session is matched by its repository root, which must be a local
+ 		// path; a remote project (e.g. an `https://` repo URL) silently matches
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsFilter.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsFilter.ts
+@@ -38,6 +38,7 @@
+ export interface IAgentSessionsFilterOptions extends Partial<IAgentSessionsFilter> {
+ 
+ 	readonly filterMenuId?: MenuId;
++	readonly showAutomationsByDefault?: boolean;
+ 
+ 	/**
+ 	 * When set, only these providers appear in the filter menu (opt-in).
+@@ -96,7 +97,8 @@
+ 	readonly groupResults = () => this.options.groupResults?.();
+ 	readonly sortResults = (): AgentSessionsSorting | undefined => this.options.sortResults?.() ?? this.currentSorting;
+ 
+-	private excludes = DEFAULT_EXCLUDES;
++	private readonly defaultExcludes: IAgentSessionsFilterExcludes;
++	private excludes: IAgentSessionsFilterExcludes;
+ 	private isStoringExcludes = false;
+ 	private currentSorting: AgentSessionsSorting = AgentSessionsSorting.Created;
+ 
+@@ -116,6 +118,8 @@
+ 	) {
+ 		super();
+ 
++		this.defaultExcludes = options.showAutomationsByDefault ? { ...DEFAULT_EXCLUDES, automation: false } : DEFAULT_EXCLUDES;
++		this.excludes = this.defaultExcludes;
+ 		this.restoreSorting();
+ 		this.worktreeOptions = this.getWorktreeOptions();
+ 		this.updateExcludes(false);
+@@ -160,12 +164,12 @@
+ 				try {
+ 					// Earlier builds stored the hidden worktree folders (`worktrees`): those show all folders again
+ 					const { worktrees: _hiddenWorktrees, worktree, ...stored } = JSON.parse(excludedTypesRaw) as Partial<IAgentSessionsFilterExcludes> & { readonly worktrees?: unknown };
+-					this.excludes = withWorktree({ ...DEFAULT_EXCLUDES, ...stored }, typeof worktree === 'string' ? worktree : undefined);
++					this.excludes = withWorktree({ ...this.defaultExcludes, ...stored }, typeof worktree === 'string' ? worktree : undefined);
+ 				} catch {
+-					this.excludes = { ...DEFAULT_EXCLUDES };
++					this.excludes = { ...this.defaultExcludes };
+ 				}
+ 			} else {
+-				this.excludes = { ...DEFAULT_EXCLUDES };
++				this.excludes = { ...this.defaultExcludes };
+ 			}
+ 		}
+ 
+@@ -183,7 +187,7 @@
+ 		// re-triggering updateExcludes which would re-register actions mid-click
+ 		this.isStoringExcludes = true;
+ 		try {
+-			if (equals(this.excludes, DEFAULT_EXCLUDES)) {
++			if (equals(this.excludes, this.defaultExcludes)) {
+ 				this.storageService.remove(this.STORAGE_KEY, StorageScope.PROFILE);
+ 			} else {
+ 				this.storageService.store(this.STORAGE_KEY, JSON.stringify(this.excludes), StorageScope.PROFILE, StorageTarget.USER);
+@@ -508,7 +512,7 @@
+ 	}
+ 
+ 	isDefault(): boolean {
+-		return equals(withWorktree(this.excludes, this.getSelectedWorktree()), DEFAULT_EXCLUDES) && this.currentSorting === AgentSessionsSorting.Created;
++		return equals(withWorktree(this.excludes, this.getSelectedWorktree()), this.defaultExcludes) && this.currentSorting === AgentSessionsSorting.Created;
+ 	}
+ 
+ 	getExcludes(): IAgentSessionsFilterExcludes {
+@@ -562,7 +566,7 @@
+ 	}
+ 
+ 	reset(): void {
+-		this.storeExcludes({ ...DEFAULT_EXCLUDES });
++		this.storeExcludes({ ...this.defaultExcludes });
+ 		if (this.currentSorting !== AgentSessionsSorting.Created) {
+ 			this.setSorting(AgentSessionsSorting.Created);
+ 		}
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsViewer.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsViewer.ts
+@@ -1370,10 +1370,37 @@
+ 
+ export function getCloudStudioAgentSessionProjectPath(session: IAgentSession | undefined): string | undefined {
+ 	const metadata = session?.metadata;
++	if (metadata?.workspaceless === true) {
++		return undefined;
++	}
+ 	const path = metadata?.projectPath ?? metadata?.repositoryPath ?? metadata?.worktreePath ?? metadata?.workingDirectoryPath;
+ 	return typeof path === 'string' && path ? getCloudStudioProjectPath(URI.file(path)) : undefined;
+ }
+ 
++// 按创建时间选出任务的最新可见对话, 不让排序、置顶或旧对话的新回复改变任务入口.
++function latestFolderlessAutomationSessions(sessions: IAgentSession[]): IAgentSession[] {
++	const latest = new Map<string, IAgentSession>();
++	const older = new Set<IAgentSession>();
++	for (const session of sessions) {
++		const metadata = session.metadata;
++		if (metadata?.workspaceless !== true || metadata.isAutomation !== true || session.isArchived()
++			|| typeof metadata.automationId !== 'string' || !metadata.automationId) {
++			continue;
++		}
++		const key = JSON.stringify([session.providerType, metadata.automationId]);
++		const current = latest.get(key);
++		if (current && current.timing.created >= session.timing.created) {
++			older.add(session);
++		} else {
++			if (current) {
++				older.add(current);
++			}
++			latest.set(key, session);
++		}
++	}
++	return older.size ? sessions.filter(session => !older.has(session)) : sessions;
++}
++
+ export class AgentSessionsDataSource extends Disposable implements IAsyncDataSource<IAgentSessionsModel, AgentSessionListItem> {
+ 
+ 	private static readonly CAPPED_SESSIONS_LIMIT = 3;
+@@ -1454,7 +1481,10 @@
+ 
+ 			// Apply filter if configured
+ 			const revealed = sessions.find(session => session.resource.toString() === this.revealedSession?.toString());
+-			const filteredSessions = sessions.filter(session => session === revealed || !this.filter?.exclude(session));
++			let filteredSessions = sessions.filter(session => session === revealed || !this.filter?.exclude(session));
++			if (this.filter?.groupResults?.() === AgentSessionsGrouping.Project) {
++				filteredSessions = latestFolderlessAutomationSessions(filteredSessions);
++			}
+ 
+ 			// Apply sorter unless we group into sections
+ 			if (!this.filter?.groupResults?.()) {
+@@ -1595,6 +1625,7 @@
+ 		const sharedSections: IAgentSessionSection[] = [];
+ 		const groups = this.cloudStudioGroups;
+ 		if (groups) {
++			const scratchPaths = new Map<string, string>();
+ 			const collect = (sessions: readonly IAgentSession[], visible: boolean): ICloudStudioConversation<IAgentSession>[] => {
+ 				const rows: ICloudStudioConversation<IAgentSession>[] = [];
+ 				const add = (session: IAgentSession, projectPath: string, sourceParent?: string) => {
+@@ -1607,6 +1638,13 @@
+ 					}
+ 				};
+ 				for (const session of sessions) {
++					if (!visible && session.metadata?.workspaceless === true && typeof session.metadata.workingDirectoryPath === 'string') {
++						const id = groups.conversationId(session.resource);
++						const path = getCloudStudioProjectPath(URI.file(session.metadata.workingDirectoryPath));
++						if (id && path) {
++							scratchPaths.set(id, path);
++						}
++					}
+ 					const projectPath = getCloudStudioAgentSessionProjectPath(session);
+ 					if (projectPath && !session.isArchived()) {
+ 						add(session, projectPath);
+@@ -1647,16 +1685,26 @@
+ 						subtreeSessions: [...(sessionsByGroup.get(group.id) ?? []), ...subgroups.flatMap(subgroup => subgroup.subtreeSessions ?? [])],
+ 					};
+ 				});
+-			sharedSections.push(...build(undefined, 0));
++			const scratchGroups = scratchPaths.size ? groups.getScratchGroupIds(scratchPaths) : undefined;
++			sharedSections.push(...build(undefined, 0).filter(section => !section.projectKey || !scratchGroups?.has(section.projectKey)
++				|| section.subgroups?.length || section.subtreeSessions?.length));
+ 		}
+ 		const projects = new Map<string, { root: URI; label: string; sessions: IAgentSession[] }>();
+ 		const unassigned: IAgentSession[] = [];
++		const chats: IAgentSession[] = [];
++		const automations: IAgentSession[] = [];
+ 		const archived: IAgentSession[] = [];
+ 		for (const session of sortedSessions) {
+ 			if (session.isArchived()) {
+ 				archived.push(session);
+ 				continue;
+ 			}
++			// 无项目对话的工作目录只是临时目录, 不参与项目分组.
++			if (session.metadata?.workspaceless === true) {
++				const bucket = session.metadata.isAutomation === true ? automations : chats;
++				bucket.push(session);
++				continue;
++			}
+ 			const projectPath = session.metadata?.projectPath ?? session.metadata?.repositoryPath;
+ 			const workingPath = session.metadata?.worktreePath ?? session.metadata?.workingDirectoryPath;
+ 			const workingFolder = typeof workingPath === 'string' && workingPath ? URI.file(workingPath) : undefined;
+@@ -1665,7 +1713,11 @@
+ 				? URI.file(projectPath)
+ 				: workingFolder && (getRepositoryRootFromWorktree(workingFolder) ?? workingFolder);
+ 			if (!folder) {
+-				unassigned.push(session);
++				if (session.metadata?.isAutomation === true) {
++					automations.push(session);
++				} else {
++					unassigned.push(session);
++				}
+ 				continue;
+ 			}
+ 			const root = extUri.removeTrailingPathSeparator(folder);
+@@ -1693,6 +1745,12 @@
+ 			sessions,
+ 		}))];
+ 		result.sort((a, b) => compareCloudStudioGroupOrder(a.cloudStudioGroup, b.cloudStudioGroup) || compareIgnoreCase(a.label, b.label));
++		if (chats.length > 0) {
++			result.push({ section: AgentSessionSection.Project, projectKey: 'cloud-studio:chats', label: localize('agentSessions.folderlessChats', "Chats"), sessions: chats });
++		}
++		if (automations.length > 0) {
++			result.push({ section: AgentSessionSection.Project, projectKey: 'cloud-studio:automations', label: localize('agentSessions.folderlessAutomations', "Automations"), sessions: automations });
++		}
+ 		if (unassigned.length > 0) {
+ 			result.push({ section: AgentSessionSection.Project, label: AgentSessionSectionLabels[AgentSessionSection.Project], sessions: unassigned });
+ 		}
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/tools/clientToolSetsContribution.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/tools/clientToolSetsContribution.ts
+@@ -100,7 +100,7 @@
+ 			referenceName: 'vscodeAutomations',
+ 			icon: Codicon.calendar,
+ 			description: localize('clientToolSet.automations.description', "Automations"),
+-			detail: localize('clientToolSet.automations.detail', "List, configure, run, and delete scheduled agent automations."),
++			detail: localize('clientToolSet.automations.detail', "Manage automations. Use for future reminders and recurring work; do not wait with shell commands."),
+ 			members: [
+ 				'listAutomations',
+ 				'configureAutomation',
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/chatViewPane.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/chatViewPane.ts
+@@ -1009,6 +1009,7 @@
+ 		const groups = groupService?.enabled ? groupService : undefined;
+ 		const sessionsFilter = this._register(this.instantiationService.createInstance(AgentSessionsFilter, {
+ 			filterMenuId: MenuId.AgentSessionsViewerFilterSubMenu,
++			showAutomationsByDefault: groupByProject,
+ 			onDidPickWorktree: worktree => worktreeOpener.open(worktree).catch(onUnexpectedError),
+ 			groupResults: () => groupByProject ? AgentSessionsGrouping.Project
+ 				: this.sessionsViewerOrientation === AgentSessionsViewerOrientation.Stacked ? AgentSessionsGrouping.Capped : AgentSessionsGrouping.Date
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentHost/agentHostSessionListStoreProjectRoot.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentHost/agentHostSessionListStoreProjectRoot.test.ts
+@@ -34,7 +34,7 @@
+ 	});
+ 
+ 	/** The sessions list of a window on `folders`, of the workspace file `configuration` if any, while matching by project root as `matchProjectRoot` says. */
+-	function createList(sessions: readonly IAgentSessionMetadata[], options?: { readonly folders?: readonly string[]; readonly configuration?: string }) {
++	function createList(sessions: readonly IAgentSessionMetadata[], options?: { readonly folders?: readonly string[]; readonly configuration?: string; readonly includeFolderlessSessions?: boolean }) {
+ 		const matchProjectRoot = observableValue('matchProjectRoot', false);
+ 		const listAllSessions = observableValue('listAllSessions', false);
+ 		let calls = 0;
+@@ -56,7 +56,7 @@
+ 			disposeSession: async () => { },
+ 			dispatch: () => { },
+ 		};
+-		const list = store.add(instantiationService.createInstance(AgentHostSessionListStore, connection, { matchProjectRoot, listAllSessions }));
++		const list = store.add(instantiationService.createInstance(AgentHostSessionListStore, connection, { matchProjectRoot, listAllSessions, includeFolderlessSessions: options?.includeFolderlessSessions }));
+ 		return {
+ 			matchProjectRoot,
+ 			listAllSessions,
+@@ -171,6 +171,16 @@
+ 		});
+ 	});
+ 
++	test('the Web sidebar includes manual quick chats but keeps sessions of other folders and workspace files out', async () => {
++		const { shown, settle } = createList([
++			{ ...session('manual', '/scratch/one', '/scratch/one'), _meta: withSessionWorkspaceless(undefined, true) },
++			session('other-project', '/work/other', '/work/other'),
++			{ ...session('other-window', '/scratch/two', '/scratch/two'), _meta: withSessionWorkspaceless(withSessionMultiRootMetadata(undefined, { workspaceFile: URI.file('/other.code-workspace').toString() }), true) },
++		], { includeFolderlessSessions: true });
++		await settle();
++		assert.deepStrictEqual(shown(), ['manual']);
++	});
++
+ 	test('in a window of a workspace file, a session of another workspace file whose project is one of its folders is not listed by its project', async () => {
+ 		const { matchProjectRoot, shown, settle } = createList([
+ 			session('this-workspace', '/work/vscode.worktrees/a', '/work/vscode', '/work/this.code-workspace'),
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentSessionsDataSource.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentSessionsDataSource.test.ts
+@@ -6,7 +6,7 @@
+ import assert from 'assert';
+ import { URI } from '../../../../../../base/common/uri.js';
+ import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../../base/test/common/utils.js';
+-import { AgentSessionsDataSource, AgentSessionListItem, IAgentSessionsFilter, sessionDateFromNow, getRepositoryName, AgentSessionsSorter, groupAgentSessionsByDate, getAgentSessionStatusIcon, AgentSessionsIdentityProvider } from '../../../browser/agentSessions/agentSessionsViewer.js';
++import { AgentSessionsDataSource, AgentSessionListItem, IAgentSessionsFilter, sessionDateFromNow, getRepositoryName, AgentSessionsSorter, groupAgentSessionsByDate, getAgentSessionStatusIcon, AgentSessionsIdentityProvider, getCloudStudioAgentSessionProjectPath } from '../../../browser/agentSessions/agentSessionsViewer.js';
+ import { AgentSessionSection, IAgentSession, IAgentSessionSection, IAgentSessionsModel, isAgentSession, isAgentSessionSection, isAgentSessionShowLess, isAgentSessionShowMore } from '../../../browser/agentSessions/agentSessionsModel.js';
+ import { ChatSessionStatus } from '../../../common/chatSessionsService.js';
+ import { ITreeSorter } from '../../../../../../base/browser/ui/tree/tree.js';
+@@ -221,6 +221,28 @@
+ 			assert.strictEqual(identity.getId(groups[1]), identity.getId(singleGroup));
+ 		});
+ 
++		test('keeps the newest visible chat per folderless task without grouping scratch folders as projects', () => {
++			const task = { isAutomation: true, workspaceless: true, automationId: 'task-a' };
++			const old = createMockSession({ id: 'old', startTime: 1, isPinned: true, metadata: { ...task, workingDirectoryPath: '/scratch/one' } });
++			const recent = createMockSession({ id: 'recent', label: 'Reminder', startTime: 2, metadata: { ...task, workingDirectoryPath: '/scratch/two' } });
++			const other = createMockSession({ id: 'other', label: 'Reminder', startTime: 3, metadata: { ...task, automationId: 'task-b', workingDirectoryPath: '/scratch/three' } });
++			const manual = createMockSession({ id: 'manual', metadata: { workspaceless: true, workingDirectoryPath: '/scratch/manual' } });
++			const project = createMockSession({ id: 'project', metadata: { isAutomation: true, automationId: 'task-a', workingDirectoryPath: '/work/app' } });
++			const archived = createMockSession({ id: 'archived', startTime: 4, isArchived: true, metadata: task });
++			const model = createMockModel([old, manual, other, recent, archived, project]);
++			let hidden: IAgentSession | undefined;
++			const filter = createMockFilter({ groupBy: AgentSessionsGrouping.Project, exclude: session => session === hidden });
++			const dataSource = disposables.add(new AgentSessionsDataSource(filter, createMockSorter()));
++			const sections = () => getSectionsFromResult(dataSource.getChildren(model));
++			assert.strictEqual(getCloudStudioAgentSessionProjectPath(recent), undefined);
++			assert.strictEqual(getCloudStudioAgentSessionProjectPath(manual), undefined);
++			assert.deepStrictEqual(sections().map(group => [group.label, group.sessions.map(session => session.resource.path)]), [
++				['app', ['/project']], ['Chats', ['/manual']], ['Automations', ['/other', '/recent']], ['Archived', ['/archived']],
++			]);
++			hidden = recent;
++			assert.deepStrictEqual(sections().find(group => group.label === 'Automations')?.sessions, [other, old]);
++		});
++
+ 		test('returns a session chat hierarchy', () => {
+ 			const children = [
+ 				createMockSession({ id: 'default-chat' }),
+--- a/lib/vscode/src/vs/workbench/contrib/sessions/browser/automations/sessionAutomationIndicator.ts
++++ b/lib/vscode/src/vs/workbench/contrib/sessions/browser/automations/sessionAutomationIndicator.ts
+@@ -13,19 +13,41 @@
+ import { IInstantiationService } from '../../../../../platform/instantiation/common/instantiation.js';
+ import { IViewsService } from '../../../../services/views/common/viewsService.js';
+ import { ChatViewId } from '../../../chat/browser/chat.js';
+-import { IAutomationDescriptor } from '../../../chat/common/automations/automation.js';
++import { IAutomationDescriptor, IAutomationRun } from '../../../chat/common/automations/automation.js';
+ import { IAutomationService } from '../../../chat/common/automations/automationService.js';
+ import { CHAT_AUTOMATIONS_ENABLED_SETTING } from '../../../chat/common/automations/automationsEnabled.js';
+ import { IAgentsViewProvidersService } from '../agentsView/agentsViewProviders.js';
+ 
+ export const manageWorkbenchAutomations = 'workbench.action.chat.manageAutomations';
+ 
+-// 只依据投递目标匹配, 不把历史运行创建的会话当成下一次投递的目标.
+-export function scheduledSessionKey(automation: IAutomationDescriptor): string | undefined {
+-	if (automation.schedule.interval === 'once' && (!automation.enabled || automation.oneTimeRunId || automation.oneTimeDispatchedAt)) {
+-		return undefined;
++// 按任务 ID 去重. 独立任务生成的会话可管理来源任务, 但不是下次投递的目标.
++export function getSessionAutomations(automations: readonly IAutomationDescriptor[], runs: readonly IAutomationRun[], hasScheduledClock = false) {
++	const result = new Map<string, Map<string, boolean>>();
++	const standalone = new Map<string, IAutomationDescriptor>();
++	const add = (resource: URI, automation: IAutomationDescriptor) => {
++		const key = resource.toString();
++		const tasks = result.get(key) ?? new Map<string, boolean>();
++		tasks.set(automation.id, automation.enabled);
++		result.set(key, tasks);
++	};
++	for (const automation of automations) {
++		const once = automation.schedule.interval === 'once';
++		if (once && (hasScheduledClock || !automation.enabled || automation.oneTimeRunId || automation.oneTimeDispatchedAt)) {
++			continue;
++		}
++		if (automation.conversation) {
++			add(automation.conversation.sessionResource, automation);
++		} else if (!once) {
++			standalone.set(automation.id, automation);
++		}
++	}
++	for (const run of runs) {
++		const automation = standalone.get(run.automationId);
++		if (automation && run.sessionResource) {
++			add(run.sessionResource, automation);
++		}
+ 	}
+-	return automation.conversation?.sessionResource.toString();
++	return result;
+ }
+ 
+ export class SessionAutomationIndicators {
+@@ -48,25 +70,15 @@
+ 			}
+ 			reader.store.add(accessor.get(IAgentsViewProvidersService).acquire());
+ 		}
+-		return accessor.get(IAutomationService).automations;
++		return accessor.get(IAutomationService);
+ 	}));
+ 
+ 	private readonly bySession = derived(this, reader => {
+-		const result = new Map<string, { total: number; enabled: number }>();
+-		for (const automation of this.source.read(reader)?.read(reader) ?? []) {
+-			const key = scheduledSessionKey(automation);
+-			if (!key || this.hasScheduledClock && automation.schedule.interval === 'once') {
+-				continue;
+-			}
+-			const counts = result.get(key) ?? { total: 0, enabled: 0 };
+-			counts.total += 1;
+-			counts.enabled += Number(automation.enabled);
+-			result.set(key, counts);
+-		}
+-		return result;
++		const service = this.source.read(reader);
++		return service && getSessionAutomations(service.automations.read(reader), service.runs.read(reader), this.hasScheduledClock);
+ 	});
+ 
+-	render(store: DisposableStore, before: HTMLElement, session: URI): void {
++	render(store: DisposableStore, anchor: HTMLElement, session: URI): void {
+ 		// Agents 窗口没有普通工作台的管理命令.
+ 		if (!CommandsRegistry.getCommand(manageWorkbenchAutomations)) {
+ 			return;
+@@ -74,17 +86,19 @@
+ 		const key = session.toString();
+ 		let button: HTMLButtonElement | undefined;
+ 		store.add(autorun(reader => {
+-			const counts = this.bySession.read(reader).get(key);
+-			if (!counts) {
++			const tasks = this.bySession.read(reader)?.get(key);
++			if (!tasks) {
+ 				button?.remove();
+ 				return;
+ 			}
+ 			button ??= this.createButton(store, session);
+-			button.style.color = counts.enabled ? 'inherit' : 'var(--vscode-disabledForeground)';
+-			button.title = localize('sessionAutomations', "Manage session automations ({0} of {1} enabled)", counts.enabled, counts.total);
++			const enabled = [...tasks.values()].filter(Boolean).length;
++			button.style.color = enabled ? 'inherit' : 'var(--vscode-disabledForeground)';
++			button.title = localize('sessionAutomations', "Manage session automations ({0} of {1} enabled)", enabled, tasks.size);
+ 			button.setAttribute('aria-label', button.title);
+ 			if (!button.parentElement) {
+-				before.before(button);
++				// 固定在标题行末尾, 悬停时操作栏只向左展开.
++				anchor.parentElement?.append(button);
+ 			}
+ 		}));
+ 	}
+--- a/lib/vscode/src/vs/workbench/contrib/sessions/browser/cloudStudioSessionGroups.ts
++++ b/lib/vscode/src/vs/workbench/contrib/sessions/browser/cloudStudioSessionGroups.ts
+@@ -264,6 +264,23 @@
+ 			: undefined;
+ 	}
+ 
++	// 旧版曾将无项目对话的临时目录保存为默认组. 仅隐藏归属明确的空组, 不改动存储.
++	getScratchGroupIds(scratchPaths: ReadonlyMap<string, string>): ReadonlySet<string> {
++		const candidates = new Map<string, string>();
++		const retained = new Set<string>();
++		for (const [id, { groupId }] of this.state.placements) {
++			const path = scratchPaths.get(id);
++			if (!path || (candidates.has(groupId) && candidates.get(groupId) !== path)) {
++				retained.add(groupId);
++			} else {
++				candidates.set(groupId, path);
++			}
++		}
++		return new Set(this.groups.filter(group => !group.parentId && group.order === undefined
++			&& !retained.has(group.id) && candidates.get(group.id) === group.projectPath
++			&& group.name === projectName(group.projectPath)).map(group => group.id));
++	}
++
+ 	folderUri(projectPath: string): URI {
+ 		return URI.from({ scheme: Schemas.vscodeRemote, authority: this.environment.remoteAuthority, path: projectPath });
+ 	}

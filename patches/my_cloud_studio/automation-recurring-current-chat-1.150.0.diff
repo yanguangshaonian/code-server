@@ -1,0 +1,581 @@
+--- a/lib/vscode/src/vs/base/node/automationsZhCn.ts
++++ b/lib/vscode/src/vs/base/node/automationsZhCn.ts
+@@ -792,6 +792,7 @@
+ 		"automation.tool.configure.created": "已创建自动化“{0}”",
+ 		"automation.tool.configure.displayName": "配置自动化",
+ 		"automation.tool.configure.existingChat": "原对话",
++		"automation.tool.configure.recurringChat": "每次触发时，将以下请求发送到当前对话：{0}",
+ 		"automation.tool.configure.newSession": "新会话",
+ 		"automation.tool.configure.scheduleConfirmation": "{0}\n\n发送时间：{1}（{2}）\n\n发送目标：{3}\n\n{4}\n\n本地智能体宿主将在可用时发送。此次确认不会批准后续的工具操作。",
+ 		"automation.tool.configure.scheduled": "已安排在 {1} 发送“{0}”",
+--- a/lib/vscode/src/vs/platform/agentHost/common/meta/agentHostAutomationsMeta.ts
++++ b/lib/vscode/src/vs/platform/agentHost/common/meta/agentHostAutomationsMeta.ts
+@@ -5,4 +5,4 @@
+ 
+ export { AgentHostAutomationHistoryCapabilityMetaKey, AgentHostAutomationHistoryDeletionStateCapabilityMetaKey, AgentHostAutomationHistoryReceiptsCapabilityMetaKey, AgentHostAutonomousAutomationsCapabilityMetaKey, getAgentHostAutomationHistoryState, getAgentHostAutomationScheduleKind, supportsAgentHostAutomationHistory, supportsAgentHostAutomationHistoryDeletionState, supportsAgentHostAutomationHistoryReceipts, supportsAgentHostAutonomousAutomations, withAgentHostAutomationHistoryState, withAgentHostAutomationScheduleKind, type AgentHostAutomationHistoryState } from './vscode/agentHostAutomationsMeta.js';
+ export { getAgentHostAutomationCreationId, withAgentHostAutomationCreationId } from './vscode/agentHostAutomationsMeta.js';
+-export { agentHostAutomationSessionOrigin, AgentHostScheduledChatExistingConversationCapabilityMetaKey, getAgentHostOneTimeRun, getAgentHostScheduledChat, isAgentHostScheduledChatOrigin, supportsAgentHostScheduledChatExistingConversation, withAgentHostOneTimeRun, withAgentHostScheduledChat, type IAgentHostScheduledChat, type IAgentHostScheduledChatConversation } from './vscode/agentHostAutomationsMeta.js';
++export { agentHostAutomationSessionOrigin, AgentHostScheduledChatExistingConversationCapabilityMetaKey, getAgentHostOneTimeRun, getAgentHostScheduledChat, isAgentHostOneTimeChat, isAgentHostScheduledChatOrigin, supportsAgentHostScheduledChatExistingConversation, withAgentHostOneTimeRun, withAgentHostScheduledChat, type IAgentHostScheduledChat, type IAgentHostScheduledChatConversation } from './vscode/agentHostAutomationsMeta.js';
+--- a/lib/vscode/src/vs/platform/agentHost/common/meta/vscode/agentHostAutomationsMeta.ts
++++ b/lib/vscode/src/vs/platform/agentHost/common/meta/vscode/agentHostAutomationsMeta.ts
+@@ -4,7 +4,7 @@
+  *--------------------------------------------------------------------------------------------*/
+ 
+ import type { InitializeResult } from '../../state/protocol/common/commands.js';
+-import type { AutomationDefinition, AutomationEntry } from '../../state/protocol/channels-automation/state.js';
++import { AutomationTriggerKind, type AutomationDefinition, type AutomationEntry } from '../../state/protocol/channels-automation/state.js';
+ import { SessionOriginKind, type AutomationSessionOrigin, type SessionOrigin } from '../../state/protocol/channels-session/state.js';
+ import { isUUID } from '../../../../../base/common/uuid.js';
+ 
+@@ -117,6 +117,11 @@
+ 	return typeof session === 'string' && typeof chat === 'string' ? { conversation: { session, chat } } : null;
+ }
+ 
++/** 原对话投递共用同一个地址标记, 只有一次性请求使用 Send Later 的生命周期. */
++export function isAgentHostOneTimeChat(definition: AutomationDefinition | undefined): boolean {
++	return !!definition && !!getAgentHostScheduledChat(definition) && definition.triggers.some(trigger => trigger.kind === AutomationTriggerKind.OneTime);
++}
++
+ /** Sets or clears the scheduled-chat marker while preserving unrelated metadata. */
+ export function withAgentHostScheduledChat(meta: Record<string, unknown> | undefined, scheduledChat: IAgentHostScheduledChat | undefined): Record<string, unknown> {
+ 	const result = { ...meta };
+--- a/lib/vscode/src/vs/platform/agentHost/node/agentHostAutomationService.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/agentHostAutomationService.ts
+@@ -47,7 +47,7 @@
+ import { getMcpServerCustomizations } from './shared/mcpCustomizationController.js';
+ import { McpServerStatus, type AutomationSessionOrigin, type McpAuthRequirement } from '../common/state/protocol/channels-session/state.js';
+ import type { IAgentHostMcpAuthenticationRequest } from '../common/agentHostExtensionProtocol.js';
+-import { agentHostAutomationSessionOrigin, getAgentHostAutomationHistoryState, getAgentHostOneTimeRun, getAgentHostScheduledChat, withAgentHostAutomationHistoryState, withAgentHostOneTimeRun, withAgentHostScheduledChat, type IAgentHostScheduledChat, type IAgentHostScheduledChatConversation } from '../common/meta/agentHostAutomationsMeta.js';
++import { agentHostAutomationSessionOrigin, getAgentHostAutomationHistoryState, getAgentHostOneTimeRun, getAgentHostScheduledChat, isAgentHostOneTimeChat, withAgentHostAutomationHistoryState, withAgentHostOneTimeRun, withAgentHostScheduledChat, type IAgentHostScheduledChat, type IAgentHostScheduledChatConversation } from '../common/meta/agentHostAutomationsMeta.js';
+ import { readMcpServerConnectorName } from '../common/meta/mcpCustomizationMeta.js';
+ 
+ const STORAGE_KEY = 'automations';
+@@ -321,7 +321,7 @@
+ 		if (historyState) {
+ 			return historyState === 'retained' ? [AutomationOperation.Remove] : [];
+ 		}
+-		if (getAgentHostScheduledChat(automation.definition) && !automation.definition.enabled) {
++		if (!automation.definition.enabled && isAgentHostOneTimeChat(automation.definition)) {
+ 			return [AutomationOperation.Remove];
+ 		}
+ 		return [
+@@ -394,7 +394,7 @@
+ 		if (this._oneTimeCreationResources.has(action.resource)) {
+ 			throw new Error(`One-time automation identity has already been used: ${action.resource}`);
+ 		}
+-		if (getAgentHostScheduledChat(definition) && !definition.enabled) {
++		if (!definition.enabled && isAgentHostOneTimeChat(definition)) {
+ 			throw new Error('A scheduled chat must be enabled when created.');
+ 		}
+ 
+@@ -446,7 +446,8 @@
+ 			definition,
+ 			modifiedAt: new Date(Math.max(Date.now(), Date.parse(existing.modifiedAt) + 1)).toISOString(),
+ 		};
+-		if (!equals(getAgentHostScheduledChat(existing.definition), getAgentHostScheduledChat(automation.definition))) {
++		if (!equals(getAgentHostScheduledChat(existing.definition), getAgentHostScheduledChat(automation.definition))
++			|| isAgentHostOneTimeChat(existing.definition) !== isAgentHostOneTimeChat(automation.definition)) {
+ 			throw new Error('An automation cannot change its scheduled-chat purpose or existing conversation target.');
+ 		}
+ 		this._validateDefinition(automation.definition);
+@@ -1038,9 +1039,12 @@
+ 			}
+ 			const cursors = { ...readScheduleCursors(current._meta) };
+ 			let automation = current;
+-			// A previous-session run still waiting for its turn covers this occurrence; another would only repeat its message after it.
+-			let claimedForAutomation = current.definition.target?.kind === AutomationTargetKind.PreviousSession
+-				&& Iterable.some(this._runs.values(), run => run.automation === current.resource && run.lifecycle.status === AutomationRunStatus.Pending);
++			// 原对话中已排队的请求或仍在准备的投递覆盖本次触发, 仍推进下一次触发时间.
++			const conversation = getAgentHostScheduledChat(current.definition)?.conversation;
++			let claimedForAutomation = conversation
++				? current.runs.some(run => !isTerminalLifecycle(run.lifecycle)) || !!this._queuedConversationRun(current.resource, conversation.chat)
++				: current.definition.target?.kind === AutomationTargetKind.PreviousSession
++					&& Iterable.some(this._runs.values(), run => run.automation === current.resource && run.lifecycle.status === AutomationRunStatus.Pending);
+ 			for (const trigger of current.definition.triggers) {
+ 				if (trigger.kind === AutomationTriggerKind.OneTime) {
+ 					const runAt = Date.parse(trigger.runAt);
+@@ -1176,6 +1180,17 @@
+ 		}
+ 	}
+ 
++	// 投递成功后运行记录已完成, 是否还在排队由原对话的消息队列决定.
++	private _queuedConversationRun(automation: string, chat: string): AutomationRunState | undefined {
++		for (const message of this._stateManager.getChatState(chat)?.queuedMessages ?? []) {
++			const run = this._runs.get(message.id);
++			if (run?.automation === automation) {
++				return run;
++			}
++		}
++		return undefined;
++	}
++
+ 	private async _createManualRun(params: RunAutomationParams): Promise<{ readonly run: AutomationRunState; readonly definition?: AutomationDefinition }> {
+ 		const catalog = this._requireAvailableCatalog();
+ 		if (params.requestId.trim().length === 0) {
+@@ -1210,6 +1225,11 @@
+ 			}
+ 			return { run };
+ 		}
++		const conversation = getAgentHostScheduledChat(automation.definition)?.conversation;
++		const queued = conversation && this._queuedConversationRun(automation.resource, conversation.chat);
++		if (queued) {
++			return { run: queued };
++		}
+ 		const activeRun = this._activeRunFor(automation.resource);
+ 		if (activeRun) {
+ 			if (activeRun.lifecycle.status !== AutomationRunStatus.Pending) {
+@@ -1245,7 +1265,7 @@
+ 			resource: URI.from({ scheme: 'ahp-automation-run', path: `/${generateUuid()}` }).toString(),
+ 			automation,
+ 			origin,
+-			...(getAgentHostScheduledChat(this._catalog?.entries.find(entry => entry.resource === automation)?.definition) ? { _meta: withAgentHostScheduledChat(undefined, {}) } : {}),
++			...(isAgentHostOneTimeChat(this._catalog?.entries.find(entry => entry.resource === automation)?.definition) ? { _meta: withAgentHostScheduledChat(undefined, {}) } : {}),
+ 			lifecycle: { status: AutomationRunStatus.Pending, createdAt },
+ 			sessions: [],
+ 		};
+@@ -1278,6 +1298,16 @@
+ 					if (isTerminalLifecycle(this._runs.get(running.resource)!.lifecycle)) {
+ 						return;
+ 					}
++					// 恢复原对话期间可能加载出之前的队列, 也可能已暂停本次周期计划.
++					if (!isAgentHostOneTimeChat(definition)) {
++						const isScheduled = running.origin.kind === AutomationRunOriginKind.Trigger && !this._manuallyRequestedRuns.has(running.resource);
++						const latest = this._catalog?.entries.find(candidate => candidate.resource === running.automation);
++						const isStopped = isScheduled && (!latest?.definition.enabled || isAutomationDisabledByCondition(latest));
++						if (isStopped || this._queuedConversationRun(running.automation, conversation.chat)) {
++							await this._cancelRun(running.resource);
++							return;
++						}
++					}
+ 					submit();
+ 					const current = this._runs.get(running.resource)!;
+ 					if (!isTerminalLifecycle(current.lifecycle)) {
+@@ -1531,6 +1561,11 @@
+ 			void this._enqueueMutation(() => this._cancelRun(action.id)).catch(error => this._logService.error(`[AgentHostAutomationService] Failed to cancel automation run after its message was withdrawn: run=${action.id}, error=${toErrorMessage(error)}`));
+ 			return;
+ 		}
++		if (action.type === ActionType.SessionChatRemoved) {
++			// 删除或移出原会话都会解除原绑定, 不跟随对话迁移.
++			this._disableConversationSchedules(envelope.channel, action.chat);
++			return;
++		}
+ 		if (action.type === ActionType.SessionIsArchivedChanged && action.isArchived) {
+ 			this._endRunsOfUnusableSession(envelope.channel, false);
+ 			return;
+@@ -1644,11 +1679,28 @@
+ 		}
+ 	}
+ 
++	// 仅处理已删除的会话或从原会话移除的对话. 缓存逐出和暂时无法加载都保留计划.
++	private _disableConversationSchedules(session: string, chat?: string): void {
++		void this._enqueueMutation(async () => {
++			for (const entry of this._catalog?.entries ?? []) {
++				const target = getAgentHostScheduledChat(entry.definition)?.conversation;
++				if (target?.session !== session || chat !== undefined && target.chat !== chat
++					|| !entry.definition.enabled || isAgentHostOneTimeChat(entry.definition) || getAgentHostAutomationHistoryState(entry)) {
++					continue;
++				}
++				await this._handleUpdate({ type: ActionType.AutomationUpdateRequested, resource: entry.resource, changes: { enabled: false } });
++			}
++		}).catch(error => this._logService.error(`[AgentHostAutomationService] Failed to disable schedules after conversation removal: ${toErrorMessage(error)}`));
++	}
++
+ 	/**
+ 	 * A run whose message waits in a deleted or archived session fails, as no turn will start from it. A deleted session can
+ 	 * no longer report a terminal turn either, so its other runs are cancelled rather than remain active forever.
+ 	 */
+ 	private _endRunsOfUnusableSession(session: string, deleted: boolean): void {
++		if (deleted) {
++			this._disableConversationSchedules(session);
++		}
+ 		for (const run of this._runs.values()) {
+ 			if (isTerminalLifecycle(run.lifecycle) || !run.sessions.includes(session) || (!deleted && run.lifecycle.status !== AutomationRunStatus.Pending)) {
+ 				continue;
+@@ -1862,14 +1914,14 @@
+ 			throw new Error('A one-time automation must have exactly one trigger.');
+ 		}
+ 		const scheduledChat = getAgentHostScheduledChat(definition);
+-		if (scheduledChat && !oneTime) {
+-			throw new Error('A scheduled chat requires a one-time trigger.');
+-		}
+ 		const conversation = scheduledChat?.conversation;
++		if (scheduledChat && !oneTime && (!conversation || target !== undefined || definition.triggers.length !== 1 || definition.triggers[0].kind !== AutomationTriggerKind.Schedule)) {
++			throw new Error('A recurring follow-up requires one schedule and an exact conversation as its only target.');
++		}
+ 		if (scheduledChat === null || conversation && (!this._execution.supportsExistingConversation || !conversation.session || !conversation.chat)) {
+-			throw new Error('An existing conversation requires supported one-time scheduled-chat execution and exact session and chat resources.');
++			throw new Error('An existing conversation requires supported scheduled-chat execution and exact session and chat resources.');
+ 		}
+-		if (oneTime) {
++		if (oneTime || conversation) {
+ 			validateDurableAutomationMessage(definition.message);
+ 		}
+ 		const triggerIds = new Set<string>();
+--- a/lib/vscode/src/vs/platform/agentHost/node/agentHostAutomationTelemetry.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/agentHostAutomationTelemetry.ts
+@@ -5,7 +5,7 @@
+ 
+ import { StringSHA1 } from '../../../base/common/hash.js';
+ import type { ITelemetryService } from '../../telemetry/common/telemetry.js';
+-import { getAgentHostScheduledChat } from '../common/meta/agentHostAutomationsMeta.js';
++import { isAgentHostOneTimeChat } from '../common/meta/agentHostAutomationsMeta.js';
+ import type { AutomationDefinition } from '../common/state/protocol/channels-automation/state.js';
+ import type { IAgentHostCopilotSkuClassification, IAgentHostCopilotSkuTelemetry, toTelemetryModel } from './agentHostTelemetryReporter.js';
+ 
+@@ -170,7 +170,7 @@
+ }
+ 
+ export function getScheduleKind(definition: AutomationDefinition): AutomationScheduleKind {
+-	return getAgentHostScheduledChat(definition) ? 'scheduledChat' : definition.triggers.length === 0 ? 'manual' : 'scheduled';
++	return isAgentHostOneTimeChat(definition) ? 'scheduledChat' : definition.triggers.length === 0 ? 'manual' : 'scheduled';
+ }
+ 
+ export function getAutomationTelemetryProvider(provider: string | undefined): IAutomationConfigurationTelemetry['provider'] {
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/agentHostAutomationService.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/agentHostAutomationService.test.ts
+@@ -2801,6 +2801,74 @@
+ 		assert.ok(stateManager.getChatState(conversation.chat));
+ 	});
+ 
++	test('recurring follow-ups coalesce in the original peer chat, resume after restart and stop when it is removed', () => runWithFakedTimers({ useFakeTimers: true, startTime: Date.UTC(2026, 0, 1), maxTaskCount: 200 }, async () => {
++		const conversation = { session: 'mock:/existing', chat: 'ahp-chat:/peer' };
++		const mainChat = 'ahp-chat:/main';
++		stateManager.createSession({
++			resource: conversation.session, provider: 'mock', title: 'Existing', defaultChat: mainChat,
++			status: SessionStatus.Idle, createdAt: new Date().toISOString(), modifiedAt: new Date().toISOString(),
++		});
++		stateManager.addChat(conversation.session, conversation.chat, conversation.session);
++		const start = () => createService({
++			supportsExistingConversation: true,
++			isSessionTemplateAvailable: () => false,
++			prepareConversation: async (target, message, id) => () => enqueueAutomationConversation(stateManager, createTestChatOwnershipService(stateManager), target, message, id),
++		});
++		const service = start();
++		const { resource } = createAction();
++		await service.handleCreate({ ...createAction(), definition: { ...scheduledDefinition(), _meta: scheduledChatMeta(conversation) } });
++		const entry = () => stateManager.getAutomationCatalogState()!.entries[0];
++		const queued = () => stateManager.getChatState(conversation.chat)?.queuedMessages ?? [];
++		await timeout(121_000);
++		assert.strictEqual(queued().length, 1);
++		assert.strictEqual(stateManager.getChatState(mainChat)?.queuedMessages, undefined);
++		assert.strictEqual(getAgentHostOneTimeRun(entry()), undefined);
++		assert.strictEqual(entry().runs.length, 1);
++		const manual = await service.runAutomation({ channel: AUTOMATION_CATALOG_URI, automation: resource, requestId: 'run-now' });
++		assert.strictEqual(manual.resource, queued()[0].id);
++		await service.handleUpdate({ type: ActionType.AutomationUpdateRequested, resource, changes: { enabled: false } });
++		service.dispose();
++		const restarted = start();
++		await timeout(60_000);
++		assert.strictEqual(entry().nextRunAt, undefined);
++		stateManager.dispatchServerAction(conversation.chat, { type: ActionType.ChatPendingMessageRemoved, kind: PendingMessageKind.Queued, id: queued()[0].id });
++		await restarted.handleUpdate({ type: ActionType.AutomationUpdateRequested, resource, changes: { enabled: true } });
++		await timeout(60_000);
++		assert.strictEqual(queued().length, 1);
++		assert.strictEqual(entry().runs.length, 2);
++		stateManager.removeChat(conversation.session, conversation.chat);
++		await restarted.whenIdle();
++		assert.strictEqual(entry().definition.enabled, false);
++		assert.strictEqual(entry().nextRunAt, undefined);
++		await restarted.deleteAutomation(resource, true, [URI.parse(conversation.session)]);
++		assert.ok(stateManager.getChatState(mainChat));
++	}));
++
++	test('two schedules in one conversation queue independently and stop only on permanent session deletion', () => runWithFakedTimers({ useFakeTimers: true, startTime: Date.UTC(2026, 0, 1), maxTaskCount: 200 }, async () => {
++		const conversation = { session: 'mock:/existing', chat: 'ahp-chat:/main' };
++		stateManager.createSession({
++			resource: conversation.session, provider: 'mock', title: 'Existing', defaultChat: conversation.chat,
++			status: SessionStatus.Idle, createdAt: new Date().toISOString(), modifiedAt: new Date().toISOString(),
++		});
++		const service = createService({
++			supportsExistingConversation: true,
++			prepareConversation: async (target, message, id) => () => enqueueAutomationConversation(stateManager, createTestChatOwnershipService(stateManager), target, message, id),
++		});
++		for (const name of ['first', 'second']) {
++			await service.handleCreate({ ...createAction(`ahp-automation:/${name}`), definition: { ...scheduledDefinition(), _meta: scheduledChatMeta(conversation) } });
++		}
++		await timeout(121_000);
++		const entries = () => stateManager.getAutomationCatalogState()!.entries;
++		const queue = stateManager.getChatState(conversation.chat)!.queuedMessages!;
++		assert.deepStrictEqual(queue.map(item => item.id).sort(), entries().map(entry => entry.runs[0].resource).sort());
++		stateManager.removeSession(conversation.session);
++		await service.whenIdle();
++		assert.ok(entries().every(entry => entry.definition.enabled));
++		stateManager.deleteSession(conversation.session);
++		await service.whenIdle();
++		assert.ok(entries().every(entry => !entry.definition.enabled && !entry.nextRunAt));
++	}));
++
+ 	test('timer-driven follow-up does not wait for new-session template readiness', () => runWithFakedTimers({ useFakeTimers: true, startTime: Date.UTC(2026, 0, 1), maxTaskCount: 100 }, async () => {
+ 		// Mirrors a signed-out provider: a follow-up has no model, so new-session readiness reports unavailable.
+ 		const conversation = { session: 'mock:/existing', chat: 'ahp-chat:/peer' };
+@@ -3287,6 +3355,7 @@
+ 			...createAction(),
+ 			definition: { ...definition(), _meta: scheduledChatMeta(conversation), triggers: [{ id: 'once', kind: AutomationTriggerKind.OneTime, runAt: '2027-01-01T10:00:00.000Z' }] },
+ 		});
++		await assert.rejects(service.handleUpdate({ type: ActionType.AutomationUpdateRequested, resource: createAction().resource, changes: { triggers: scheduledDefinition().triggers } }), /scheduled-chat purpose/);
+ 		await assert.rejects(service.handleUpdate({ type: ActionType.AutomationUpdateRequested, resource: createAction().resource, changes: { _meta: scheduledChatMeta() } }), /existing conversation target/);
+ 		await assert.rejects(service.handleUpdate({ type: ActionType.AutomationUpdateRequested, resource: createAction().resource, changes: { _meta: {} } }), /existing conversation target/);
+ 		const entry = stateManager.getAutomationCatalogState()!.entries[0];
+--- a/lib/vscode/src/vs/sessions/contrib/automations/test/browser/automationTools.test.ts
++++ b/lib/vscode/src/vs/sessions/contrib/automations/test/browser/automationTools.test.ts
+@@ -1283,6 +1283,27 @@
+ 		});
+ 	});
+ 
++	test('a recurring currentChat request binds the originating chat without creating a Send Later handoff', async () => {
++		const service = new FakeAutomationService();
++		const sessions = new FakeSessionsManagementService(createSession({ quickChat: true }), true);
++		const scheduled = new FakeScheduledChatsService(service);
++		const tool = createConfigureAutomationTool(service, sessions, createConfigurationService(), NullTelemetryService, scheduled);
++		const parameters = { name: 'Greeting', prompt: 'Reply hello', schedule: { interval: 'cron', cronExpression: '* * * * *' }, target: { kind: 'currentChat' } };
++		const presentation = URI.parse('other:/presentation');
++		const send = (input: typeof parameters & Record<string, unknown>, origin?: URI) => invoke(tool, input, presentation, CancellationToken.None, undefined, undefined, origin);
++		assert.ok((await send(parameters)).toolResultError);
++		assert.ok((await send({ ...parameters, continueSession: true }, CHAT_RESOURCE)).toolResultError);
++		assert.ok((await send({ ...parameters, modelId: 'override' }, CHAT_RESOURCE)).toolResultError);
++		const result = await send(parameters, CHAT_RESOURCE);
++		assert.deepStrictEqual(JSON.parse(getText(result)).automation.conversation, { sessionResource: SESSION_RESOURCE.toString(), chatResource: CHAT_RESOURCE.toString() });
++		assert.strictEqual(service.created.length, 1);
++		assert.strictEqual(service.created[0].purpose, undefined);
++		assert.strictEqual(scheduled.operations.length, 0);
++		service.availableProviders.set([], undefined);
++		assert.ok((await send(parameters, CHAT_RESOURCE)).toolResultError);
++		assert.strictEqual(service.created.length, 1);
++	});
++
+ 	test('listing separates scheduling availability, exact destinations and unresolved handoffs', async () => {
+ 		const existing = createAutomation({
+ 			purpose: 'scheduledChat', conversation: { sessionResource: SESSION_RESOURCE, chatResource: CHAT_RESOURCE },
+@@ -1363,7 +1384,7 @@
+ 			{ ...valid, sessionTemplate: { modelId: 'override' } },
+ 			{ ...valid, permissionLevel: 'autopilot' },
+ 			{ ...valid, target: { kind: 'currentChat', providerId: 'other' } },
+-			{ ...valid, schedule: { interval: 'daily' }, target: { kind: 'currentChat' } },
++			{ ...valid, schedule: { interval: 'manual' }, target: { kind: 'currentChat' } },
+ 		];
+ 		const blocked = await Promise.all(inputs.map(parameters => invoke(tool, parameters, SESSION_RESOURCE, CancellationToken.None, undefined, undefined, CHAT_RESOURCE)));
+ 		blocked.push(await invoke(tool, valid));
+--- a/lib/vscode/src/vs/sessions/contrib/providers/agentHost/test/browser/agentHostAutomationStore.test.ts
++++ b/lib/vscode/src/vs/sessions/contrib/providers/agentHost/test/browser/agentHostAutomationStore.test.ts
+@@ -539,6 +539,17 @@
+ 				target: { session: backend.session.toString(), chat: backend.chat.toString() },
+ 				model: undefined, config: undefined, customizations: undefined, request,
+ 			});
++			const recurring = await store.createAutomation({
++				...createOptions(), conversation,
++				schedule: { interval: 'daily', scheduleHour: 9, scheduleMinute: 0, scheduleDay: 0 },
++			});
++			assert.deepStrictEqual(recurring.conversation, conversation);
++			assert.strictEqual(recurring.purpose, undefined);
++			assert.strictEqual(recurring.schedule.interval, 'daily');
++			const paused = await store.updateAutomation(recurring.id, { enabled: false });
++			assert.strictEqual(paused.enabled, false);
++			assert.deepStrictEqual((await store.updateAutomation(recurring.id, { enabled: true })).conversation, conversation);
++
+ 			const run = 'ahp-automation-run:/followup';
+ 			const queuedAt = '2027-01-01T10:00:01.000Z';
+ 			const delivery = (lifecycle: AutomationRunSummary['lifecycle']) => {
+--- a/lib/vscode/src/vs/workbench/contrib/sessions/browser/automations/automationTools.ts
++++ b/lib/vscode/src/vs/workbench/contrib/sessions/browser/automations/automationTools.ts
+@@ -541,7 +541,9 @@
+ 
+ Create a new automation when the user explicitly asks for an automation, a recurring prompt, or a one-time request at a specified future time. Do not infer scheduling from requests merely to monitor, watch, follow, or keep something (such as a pull request) green. Do not schedule autonomous follow-ups or self-rescheduling without an explicit user request.
+ 
+-Omit "automationId" to create an automation; "name", "prompt", and "schedule.interval" are then required. Call listAutomations first to obtain stable IDs, current values, supported session types, scheduling availability, and provider configuration. One-time creation defaults to "currentChat": the exact calling conversation, including peer chats. Other schedules default to the current session's environment but create new sessions. Explicit "currentSession", "workspace", and "quickChat" targets also create new sessions; "currentSession" copies the environment, not the conversation. The target must be an available Automation provider; there is no fallback. Include "automationId" to update only the fields that should change. An existing automation cannot move between providers; cloud repositories are also immutable.
++Omit "automationId" to create an automation; "name", "prompt", and "schedule.interval" are then required. Call listAutomations first to obtain stable IDs, current values, supported session types, scheduling availability, and provider configuration. One-time creation defaults to "currentChat": the exact calling conversation, including peer chats. For recurring reminders, messages or reports to the user here, explicitly set target={kind:"currentChat"} on a provider with scheduling.supportsExistingChat. Put the frequency in the schedule and only the work for one occurrence in the prompt, e.g. "Reply with hello only." Each occurrence queues in the original chat with its current configuration. Do not specify continueSession or a session template for this target.
++
++Other recurring tasks with no target default to new sessions in the current environment. Explicit "currentSession", "workspace", and "quickChat" targets also create new sessions; "currentSession" copies the environment, not the conversation. The target must be an available Automation provider; there is no fallback. Include "automationId" to update only the fields that should change. An existing automation cannot move between providers; cloud repositories are also immutable.
+ 
+ For "once", supply a future absolute UTC "runAt" (YYYY-MM-DDTHH:mm:ss[.SSS]Z), using the clock/time zone from listAutomations. Ask about ambiguous times, prompts, or destinations. A clear explicit one-time request needs no separate "Create it" message, but normal tool approval still applies. One-time requests are text-only, require Send Later and a supported local desktop Agent Host, and are enabled on creation. They do not wake a sleeping computer or start a stopped host; missed instants catch up once when available. Existing-chat requests join the normal queue and use that conversation's current configuration; do not supply session configuration overrides. New-session prompts must be self-contained: history and unsent input are not copied.
+ 
+@@ -627,12 +629,12 @@
+ 					target: {
+ 						type: 'object',
+ 						additionalProperties: false,
+-						description: 'Run target. Omit for once to send into the calling chat; other schedules create new sessions in the current environment. Omit when updating to preserve the target.',
++						description: 'Run target. Use currentChat for recurring messages in this chat. Omit for once to use this chat, for other schedules to start new sessions, or on updates to preserve the target.',
+ 						properties: {
+ 							kind: {
+ 								type: 'string',
+ 								enum: ['currentChat', 'currentSession', 'workspace', 'quickChat'],
+-								description: 'currentChat sends once into the exact calling conversation. currentSession creates a new session using the current environment. workspace and quickChat also create new sessions.',
++								description: 'currentChat sends each scheduled request to the exact calling conversation. currentSession creates a new session using the current environment. workspace and quickChat also create new sessions.',
+ 							},
+ 							folderUri: {
+ 								type: 'string',
+@@ -720,7 +722,7 @@
+ 					},
+ 					continueSession: {
+ 						type: 'boolean',
+-						description: 'Whether every run sends its prompt in the session of the previous run, keeping the conversation, instead of a new session. Defaults to false. Supported by local and remote Agent Host automations, not Cloud automations.',
++						description: 'Create a new session on the first run and reuse it later. To deliver to the calling conversation from the first run, use target.kind=currentChat and omit this option. Defaults to false. Supported by local and remote Agent Host automations, not Cloud automations.',
+ 					},
+ 				},
+ 			},
+@@ -868,6 +870,18 @@
+ 		if (!this.automationService.canCreateAutomation(options.target.providerId)) {
+ 			return automationToolError('The selected provider is unavailable or does not support automations. Connect to an Agent Host that supports automations.');
+ 		}
++		const guard = this.createMutationGuard(token);
++		const checkDestination = () => {
++			guard();
++			if (options.conversation) {
++				const origin = invocation.originatingChatResource;
++				const current = origin && this.sessionsManagementService.getSessionForChatResource(origin);
++				if (!current || !isEqual(current.session.resource, options.conversation.sessionResource)
++					|| !isEqual(current.chat.resource, options.conversation.chatResource) || current.session.providerId !== options.target.providerId) {
++					throw new AutomationToolInputError('The original conversation is no longer available. No new conversation will be created.');
++				}
++			}
++		};
+ 		let created: IAutomationDescriptor;
+ 		if (options.schedule.interval === 'once') {
+ 			const origin = invocation.originatingChatResource;
+@@ -875,22 +889,15 @@
+ 				throw new AutomationToolInputError('One-time scheduling requires an authoritative originating chat.');
+ 			}
+ 			const operationId = scheduledRequestOperationId(origin, invocation.callId);
+-			const guard = () => {
+-				this.createMutationGuard(token)();
++			const checkSchedule = () => {
++				checkDestination();
+ 				this.assertSchedulingAvailable(options.target, options.conversation);
+ 				if (Date.parse(options.schedule.runAt!) <= Date.now() && !this.scheduledChatsService.hasRequest(operationId)) {
+ 					throw new AutomationToolInputError('Choose a future send time.');
+ 				}
+-				if (options.conversation) {
+-					const current = this.sessionsManagementService.getSessionForChatResource(origin);
+-					if (!current || !isEqual(current.session.resource, options.conversation.sessionResource)
+-						|| !isEqual(current.chat.resource, options.conversation.chatResource) || current.session.providerId !== options.target.providerId) {
+-						throw new AutomationToolInputError('The original conversation is no longer available. No new conversation will be created.');
+-					}
+-				}
+ 			};
+-			guard();
+-			const submission = await this.scheduledChatsService.scheduleRequest(options, operationId, guard, captureSession ? async () => {
++			checkSchedule();
++			const submission = await this.scheduledChatsService.scheduleRequest(options, operationId, checkSchedule, captureSession ? async () => {
+ 				const configuration = await this.sessionsManagementService.getAutomationSessionConfiguration(captureSession);
+ 				if (!configuration) {
+ 					throw new AutomationToolInputError('The current session configuration is not ready. No request was scheduled.');
+@@ -907,7 +914,7 @@
+ 			}
+ 			created = submission.automation;
+ 		} else {
+-			created = await this.automationService.createAutomation(options, this.createMutationGuard(token));
++			created = await this.automationService.createAutomation(options, checkDestination);
+ 		}
+ 		const result = automationToolResult(JSON.stringify({ status: 'created', automation: toAutomationToolOutput(created) }, undefined, 2));
+ 		result.toolSpecificData = toAutomationConfiguredData(created, 'created');
+@@ -1096,6 +1103,17 @@
+ 			throw new AutomationToolInputError('Create a separate one-time request instead of converting a recurring automation.');
+ 		}
+ 		const continueSession = readOptionalBoolean(input, 'continueSession');
++		if (conversation && (schedule ?? existing?.schedule)?.interval !== 'once') {
++			if (continueSession || schedule?.interval === 'manual') {
++				throw new AutomationToolInputError('A recurring request in the original chat requires a schedule and cannot reuse a previous run’s session.');
++			}
++			assertPropertiesAbsent(input, ['sessionTemplate', 'modelId', 'mode', 'permissionLevel'], 'A recurring request in the original chat');
++			if (existing) {
++				assertPropertiesAbsent(input, ['target'], 'A recurring request in the original chat');
++			} else if (!this.automationService.availableProviders.get().some(provider => provider.id === target?.providerId && provider.supportsExistingChatAutomation)) {
++				throw new AutomationToolInputError('This provider does not support recurring requests in the current chat.');
++			}
++		}
+ 
+ 		const proposedValues: IUpdateAutomationOptions = {
+ 			...(name !== undefined ? { name } : {}),
+@@ -1139,7 +1157,8 @@
+ 				...(sessionTemplate ? { sessionTemplate } : {}),
+ 				...(enabled !== undefined ? { enabled } : {}),
+ 				...(disableConditions !== undefined ? { disableConditions } : {}),
+-				...(schedule.interval === 'once' ? { purpose: 'scheduledChat', conversation } : {}),
++				...(schedule.interval === 'once' ? { purpose: 'scheduledChat' } : {}),
++				...(conversation ? { conversation } : {}),
+ 				...(continueSession ? { continueSession } : {}),
+ 			},
+ 			validateTargetAvailability,
+@@ -1155,6 +1174,9 @@
+ 			"Create the automation **{0}**?",
+ 			options.name,
+ 		));
++		if (options.conversation) {
++			message.appendText('\n\n' + localize('automation.tool.configure.recurringChat', "Send the following request to this conversation on each occurrence: {0}", options.prompt));
++		}
+ 		return appendDisableConditionsConfirmation(message, options.disableConditions, options.enabled ?? true);
+ 	}
+ 
+@@ -1178,8 +1200,8 @@
+ 		if (!isRecord(parameters) || parameters.automationId !== undefined) {
+ 			return undefined;
+ 		}
+-		const interval = isRecord(parameters.schedule) && parameters.schedule.interval === 'once' ? 'once' : undefined;
+ 		try {
++			const interval = isRecord(parameters.schedule) ? readOptionalEnum(parameters.schedule, 'interval', automationIntervals) : undefined;
+ 			return { providerId: this.resolveDestination(parameters, undefined, interval, sessionResource, originatingChatResource).target?.providerId };
+ 		} catch (error) {
+ 			return error instanceof AutomationContextUnresolvedError ? 'unresolvedContext' : undefined;
+@@ -1188,16 +1210,18 @@
+ 
+ 	private resolveDestination(input: Record<string, unknown>, existing: IAutomationDescriptor | undefined, interval: AutomationInterval | undefined, sessionResource: URI | undefined, originatingChatResource: URI | undefined) {
+ 		const currentChat = originatingChatResource ? this.sessionsManagementService.getSessionForChatResource(originatingChatResource) : undefined;
+-		const contextResource = interval === 'once' ? originatingChatResource : sessionResource;
++		// 周期任务只在明确指定 currentChat 时绑定发起对话, 不使用当前显示的会话替代.
++		const requestedChat = isRecord(input.target) && input.target.kind === 'currentChat';
++		const useCurrentChat = !existing && (interval === 'once' && input.target === undefined || requestedChat && interval !== undefined && interval !== 'manual');
++		const contextResource = interval === 'once' || useCurrentChat ? originatingChatResource : sessionResource;
+ 		const currentTarget = this.getCurrentSessionTarget(contextResource);
+-		const useCurrentChat = !existing && interval === 'once' && (input.target === undefined || isRecord(input.target) && input.target.kind === 'currentChat');
+ 		if (useCurrentChat && !currentChat) {
+ 			const message = 'The exact calling conversation could not be resolved. No new conversation will be created.';
+ 			throw originatingChatResource ? new AutomationContextUnresolvedError(message) : new AutomationToolInputError(message);
+ 		}
+ 		const parsedTarget = parseTarget(input, existing, currentTarget, !!contextResource);
+-		if (isRecord(input.target) && input.target.kind === 'currentChat' && !useCurrentChat) {
+-			throw new AutomationToolInputError('"currentChat" is only supported when creating a one-time request.');
++		if (requestedChat && !useCurrentChat) {
++			throw new AutomationToolInputError('"currentChat" requires a new one-time or recurring schedule.');
+ 		}
+ 		return {
+ 			currentChat,
+--- a/lib/vscode/src/vs/workbench/contrib/sessions/providers/agentHost/browser/agentHostAutomationStore.ts
++++ b/lib/vscode/src/vs/workbench/contrib/sessions/providers/agentHost/browser/agentHostAutomationStore.ts
+@@ -609,7 +609,8 @@
+ 			...(getAgentHostAutomationCreationId(state.definition) ? { creationId: getAgentHostAutomationCreationId(state.definition) } : {}),
+ 			name: state.definition.title,
+ 			prompt: state.definition.message.text,
+-			...(scheduledChat ? { purpose: 'scheduledChat' as const } : {}),
++			// 只有一次性请求属于 Send Later. 绑定原对话的周期任务仍在自动化列表里管理.
++			...(scheduledChat && schedule.interval === 'once' ? { purpose: 'scheduledChat' as const } : {}),
+ 			request: this._mapMessage(state.definition.message, false, state.definition.session.provider),
+ 			...(conversation ? { conversation } : {}),
+ 			...(oneTimeRun ? { oneTimeRunId: this._resourceId(oneTimeRun) } : {}),
+@@ -879,7 +880,9 @@
+ 		if (descriptor.purpose !== undefined && descriptor.schedule.interval !== 'once') {
+ 			throw new Error(localize('agentHostAutomation.purposeRequiresOnce', "A scheduled chat must use a one-time schedule."));
+ 		}
+-		if (descriptor.conversation && (!this.supportsExistingChatAutomation.get() || descriptor.schedule.interval !== 'once' || descriptor.purpose !== 'scheduledChat')) {
++		if (descriptor.conversation && (!this.supportsExistingChatAutomation.get() || descriptor.continueSession
++			|| descriptor.schedule.interval === 'manual' || descriptor.schedule.interval === 'custom'
++			|| descriptor.schedule.interval === 'once' && descriptor.purpose !== 'scheduledChat')) {
+ 			throw new AutomationUnavailableError(localize('agentHostAutomation.followupUnsupported', "This provider does not support scheduling a follow-up in this conversation."));
+ 		}
+ 		if (descriptor.request && descriptor.request.text !== descriptor.prompt) {
+@@ -890,7 +893,7 @@
+ 		const modelId = sessionTemplate ? sessionTemplate.modelId : descriptor.modelId;
+ 		const provider = descriptor.target.sessionTypeId ?? this._providerFromModelId(modelId);
+ 		const message = this._mapMessage(descriptor.request ?? { text: descriptor.prompt, origin: { kind: MessageKind.Automation } }, true, provider);
+-		if (descriptor.request || descriptor.schedule.interval === 'once') {
++		if (descriptor.request || descriptor.conversation || descriptor.schedule.interval === 'once') {
+ 			validateDurableAutomationMessage(message);
+ 		}
+ 		const existingSession = existing && existing.session.provider === provider ? existing.session : undefined;
+@@ -940,7 +943,7 @@
+ 				throw new Error(localize('agentHostAutomation.followupImmutable', "A scheduled follow-up cannot change its conversation."));
+ 			}
+ 		}
+-		meta = withAgentHostScheduledChat(meta, descriptor.purpose === 'scheduledChat' ? { ...(conversation ? { conversation } : {}) } : undefined);
++		meta = withAgentHostScheduledChat(meta, conversation ? { conversation } : descriptor.purpose === 'scheduledChat' ? {} : undefined);
+ 		// Turning Same Chat off must replace the host's target, as an omitted one keeps it; other targets stay.
+ 		const target = descriptor.continueSession ? { kind: AutomationTargetKind.PreviousSession } as const
+ 			: existing?.target?.kind === AutomationTargetKind.PreviousSession ? { kind: AutomationTargetKind.NewSession } as const : existing?.target;

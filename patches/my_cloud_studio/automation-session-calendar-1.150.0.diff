@@ -1,0 +1,421 @@
+--- a/lib/vscode/src/vs/base/node/automationsZhCn.ts
++++ b/lib/vscode/src/vs/base/node/automationsZhCn.ts
+@@ -443,6 +443,7 @@
+ 	"vs/sessions/contrib/automations/browser/automationsModalWidget": {
+ 		"automations.modal.actions": "自动化操作",
+ 		"automations.modal.all": "全部自动化",
++		"automations.modal.session": "本会话",
+ 		"automations.modal.anyState": "全部状态",
+ 		"automations.modal.categories": "自动化分类",
+ 		"automations.modal.chat": "聊天",
+@@ -518,6 +519,9 @@
+ 		"automation.trigger.selectEventsPlaceholder": "请至少选择一个事件",
+ 		"automation.trigger.unavailable": "所选触发条件不可用。请先重新加载触发条件列表，再保存。"
+ 	},
++	"vs/workbench/contrib/sessions/browser/automations/sessionAutomationIndicator": {
++		"sessionAutomations": "管理本会话的自动化（已启用 {0}/{1}）"
++	},
+ 	"vs/sessions/contrib/automations/browser/codeServerWorkbenchAutomations.contribution": {
+ 		"automationsModalDisabled": "请先启用 chat.automations.modal 设置，再在此窗口中打开自动化。",
+ 		"chat.automations.modal": "在弹窗中打开自动化列表。",
+--- a/lib/vscode/src/vs/sessions/contrib/automations/browser/automationsEditor.ts
++++ b/lib/vscode/src/vs/sessions/contrib/automations/browser/automationsEditor.ts
+@@ -36,6 +36,10 @@
+ 
+ const AutomationsEditorFocusedContext = new RawContextKey<boolean>('automationsEditorFocused', false);
+ 
++export interface IAutomationsEditorOptions extends IEditorOptions {
++	readonly automationSession?: string;
++}
++
+ export class AutomationsEditor extends EditorPane {
+ 	static readonly ID = 'sessions.editor.automations';
+ 	private container: HTMLElement | undefined;
+@@ -85,6 +89,11 @@
+ 		}
+ 	}
+ 
++	override setOptions(options: IAutomationsEditorOptions | undefined): void {
++		super.setOptions(options);
++		this.widget.value?.setSessionFilter(options?.automationSession);
++	}
++
+ 	protected override setEditorVisible(visible: boolean): void {
+ 		if (visible) {
+ 			this.updateWidget();
+@@ -119,6 +128,7 @@
+ 				await this.sessionsService.openSession(resource, { preserveFocus: false, source: 'automation' });
+ 			});
+ 		}
++		this.widget.value.setSessionFilter((this.options as IAutomationsEditorOptions | undefined)?.automationSession);
+ 		this.widget.value.layout();
+ 	}
+ 
+--- a/lib/vscode/src/vs/sessions/contrib/automations/browser/automationsModalWidget.ts
++++ b/lib/vscode/src/vs/sessions/contrib/automations/browser/automationsModalWidget.ts
+@@ -41,6 +41,7 @@
+ import { AccessibilityVerbositySettingId } from '../../../../workbench/contrib/accessibility/browser/accessibilityConfiguration.js';
+ import { IAutomationDescriptor, IAutomationRun } from '../../../../workbench/contrib/chat/common/automations/automation.js';
+ import { IAutomationService } from '../../../../workbench/contrib/chat/common/automations/automationService.js';
++import { scheduledSessionKey } from '../../../../workbench/contrib/sessions/browser/automations/sessionAutomationIndicator.js';
+ import { observableShowSharedAutomationsByOthers } from '../../../../workbench/contrib/chat/common/automations/automationViewState.js';
+ import { IChatService } from '../../../../workbench/contrib/chat/common/chatService/chatService.js';
+ import { automationTriggerSummary, hasAutomationEventTrigger } from '../../../../workbench/contrib/chat/common/automations/automationTriggers.js';
+@@ -61,6 +62,16 @@
+ import { AutomationsModalHistory } from './automationsModalHistory.js';
+ import './media/automationsModal.css';
+ 
++type ModalCategory = AutomationCategory | 'session';
++
++const categoryLabels: Record<ModalCategory, string> = {
++	all: localize('automations.modal.all', "All automations"),
++	session: localize('automations.modal.session', "This session"),
++	personal: localize('automations.modal.personal', "Personal"),
++	cloud: localize('automations.modal.cloud', "Cloud"),
++	repository: localize('automations.modal.repository', "Repository"),
++};
++
+ export class AutomationsModalWidget extends Disposable {
+ 	readonly domNode: HTMLElement;
+ 	protected readonly table: WorkbenchTable<AutomationRow>;
+@@ -78,10 +89,11 @@
+ 	private readonly history = this._register(new MutableDisposable<AutomationsModalHistory>());
+ 	private readonly scopedInstantiationService: IInstantiationService;
+ 	private readonly heading: HTMLElement;
+-	private readonly categories = new Map<AutomationCategory, Button>();
++	private readonly categories = new Map<ModalCategory, Button>();
++	private sessionKey: string | undefined;
+ 	private rows: AutomationRow[] = [];
+ 	private allRows: AutomationRow[] = [];
+-	private category: AutomationCategory = 'all';
++	private category: ModalCategory = 'all';
+ 	private enabledFilter = 0;
+ 	private sort: AutomationColumn = 'name';
+ 	private descending = false;
+@@ -128,13 +140,7 @@
+ 			}
+ 		}));
+ 		const navigation = dom.append(this.domNode, dom.$('nav.automations-modal-categories', { 'aria-label': localize('automations.modal.categories', "Automation categories") }));
+-		const categoryLabels: Record<AutomationCategory, string> = {
+-			all: localize('automations.modal.all', "All automations"),
+-			personal: localize('automations.modal.personal', "Personal"),
+-			cloud: localize('automations.modal.cloud', "Cloud"),
+-			repository: localize('automations.modal.repository', "Repository"),
+-		};
+-		for (const category of ['all', 'personal', 'cloud', 'repository'] as const) {
++		for (const category of ['all', 'session', 'personal', 'cloud', 'repository'] as const) {
+ 			const button = this._register(new Button(navigation, {
+ 				...defaultButtonStyles, secondary: true,
+ 				buttonSecondaryBorder: undefined, buttonSecondaryBackground: undefined, buttonSecondaryForeground: undefined,
+@@ -444,13 +450,28 @@
+ 		}
+ 	}
+ 
++	setSessionFilter(sessionKey: string | undefined): void {
++		if (sessionKey === this.sessionKey) {
++			return;
++		}
++		this.sessionKey = sessionKey;
++		this.category = sessionKey ? 'session' : 'all';
++		this.heading.textContent = categoryLabels[this.category];
++		this.renderRows();
++	}
++
++	private matchesCategory(row: AutomationRow, category: ModalCategory): boolean {
++		return category === 'session' ? scheduledSessionKey(row.automation) === this.sessionKey
++			: category === 'all' || row.category === category;
++	}
++
+ 	private renderRows(): void {
+ 		const query = this.search.value.trim().toLocaleLowerCase();
+ 		const activeElement = dom.getActiveElement();
+ 		const hadFocus = !!activeElement && this.table.getHTMLElement().contains(activeElement);
+ 		const toggleId = dom.isHTMLElement(activeElement) ? activeElement.dataset.automationId : undefined;
+ 		const focusedId = toggleId ?? this.table.getFocusedElements()[0]?.automation.id;
+-		this.rows = this.allRows.filter(row => (this.category === 'all' || row.category === this.category)
++		this.rows = this.allRows.filter(row => this.matchesCategory(row, this.category)
+ 			&& (this.enabledFilter === 0 || row.automation.enabled === (this.enabledFilter === 1))
+ 			&& [row.name, row.automation.prompt, row.schedule, row.target].some(value => value.toLocaleLowerCase().includes(query)));
+ 		this.rows.sort((first, second) => {
+@@ -480,8 +501,13 @@
+ 			}
+ 		}
+ 		for (const [category, button] of this.categories) {
+-			const label = category === 'all' ? localize('automations.modal.all', "All automations") : category === 'personal' ? localize('automations.modal.personal', "Personal") : category === 'cloud' ? localize('automations.modal.cloud', "Cloud") : localize('automations.modal.repository', "Repository");
+-			button.label = localize('automations.modal.categoryCount', "{0} ({1})", label, this.allRows.filter(row => category === 'all' || row.category === category).length);
++			if (category === 'session') {
++				button.element.style.display = this.sessionKey ? '' : 'none';
++				if (!this.sessionKey) {
++					continue;
++				}
++			}
++			button.label = localize('automations.modal.categoryCount', "{0} ({1})", categoryLabels[category], this.allRows.filter(row => this.matchesCategory(row, category)).length);
+ 			button.element.setAttribute('aria-pressed', String(category === this.category));
+ 		}
+ 		const state = this.automationService.catalogueState.get();
+--- a/lib/vscode/src/vs/sessions/contrib/automations/browser/codeServerWorkbenchAutomations.contribution.ts
++++ b/lib/vscode/src/vs/sessions/contrib/automations/browser/codeServerWorkbenchAutomations.contribution.ts
+@@ -6,6 +6,7 @@
+ import { Codicon } from '../../../../base/common/codicons.js';
+ import { Event } from '../../../../base/common/event.js';
+ import { Disposable } from '../../../../base/common/lifecycle.js';
++import { URI } from '../../../../base/common/uri.js';
+ import { localize, localize2 } from '../../../../nls.js';
+ import { Action2, MenuId, registerAction2 } from '../../../../platform/actions/common/actions.js';
+ import { ChatAIDisabledSettingId } from '../../../../platform/chat/common/chatSettings.js';
+@@ -21,8 +22,10 @@
+ import { ChatContextKeys } from '../../../../workbench/contrib/chat/common/actions/chatContextKeys.js';
+ import { ChatAutomationsEnabledContext, CHAT_AUTOMATIONS_ENABLED_SETTING } from '../../../../workbench/contrib/chat/common/automations/automationsEnabled.js';
+ import { IAgentsViewProvidersService } from '../../../../workbench/contrib/sessions/browser/agentsView/agentsViewProviders.js';
++import { manageWorkbenchAutomations } from '../../../../workbench/contrib/sessions/browser/automations/sessionAutomationIndicator.js';
+ import { IEditorGroupsService } from '../../../../workbench/services/editor/common/editorGroupsService.js';
+ import { IEditorService } from '../../../../workbench/services/editor/common/editorService.js';
++import type { IAutomationsEditorOptions } from './automationsEditor.js';
+ import { AUTOMATIONS_MODAL_SETTING, AutomationsEditorInput } from './automationsEditorInput.js';
+ // 桌面 Agents 的自动化界面: 弹窗目录, 对话框服务和它的命令. 侧栏的卡片视图在普通工作台不会显示.
+ import './automations.desktop.contribution.js';
+@@ -75,7 +78,7 @@
+ registerAction2(class ManageAutomationsInWorkbenchAction extends Action2 {
+ 	constructor() {
+ 		super({
+-			id: 'workbench.action.chat.manageAutomations',
++			id: manageWorkbenchAutomations,
+ 			title: localize2('manageAutomationsInWorkbench', "Manage Automations"),
+ 			category: CHAT_CATEGORY,
+ 			f1: true,
+@@ -90,7 +93,7 @@
+ 		});
+ 	}
+ 
+-	override async run(accessor: ServicesAccessor): Promise<void> {
++	override async run(accessor: ServicesAccessor, session?: unknown): Promise<void> {
+ 		const configurationService = accessor.get(IConfigurationService);
+ 		// 与 Agents 窗口的入口一致: 自动化被关掉时不打开.
+ 		if (configurationService.getValue<boolean>(CHAT_AUTOMATIONS_ENABLED_SETTING) !== true || configurationService.getValue<boolean>(ChatAIDisabledSettingId)) {
+@@ -108,7 +111,8 @@
+ 		// 模态编辑器的组不在 editorService.visibleEditors 里, 所以在命令里持有, 等模态窗口关闭后释放.
+ 		const hold = accessor.get(IAgentsViewProvidersService).acquire();
+ 		try {
+-			await editorService.openEditor(input, { pinned: true });
++			const options: IAutomationsEditorOptions = { pinned: true, automationSession: URI.isUri(session) ? session.toString() : undefined };
++			await editorService.openEditor(input, options);
+ 			const modalPart = editorGroupsService.activeModalEditorPart;
+ 			if (modalPart?.groups.some(group => group.contains(input))) {
+ 				await Event.toPromise(modalPart.onWillClose);
+--- a/lib/vscode/src/vs/sessions/contrib/automations/test/browser/automationsTable.test.ts
++++ b/lib/vscode/src/vs/sessions/contrib/automations/test/browser/automationsTable.test.ts
+@@ -685,6 +685,39 @@
+ 		assert.deepStrictEqual(options.actions.map(action => action.id), ['test.localViewOption']);
+ 	});
+ 
++	test('session filter groups peer chats by target and keeps paused plans available', () => {
++		const sessionResource = URI.parse('agent-host:/first');
++		const conversation = { sessionResource, chatResource: sessionResource };
++		const other = URI.parse('agent-host:/second');
++		const main = tableAutomation('main', 'Daily', { conversation });
++		const peer = tableAutomation('peer', 'Weekly', { conversation: { sessionResource, chatResource: sessionResource.with({ fragment: 'peer' }) }, enabled: false });
++		const unrelated = tableAutomation('other', 'Daily', { conversation: { sessionResource: other, chatResource: other } });
++		const { widget, names, click, automations } = setup(false, [main, peer, unrelated]);
++		widget.setSessionFilter(sessionResource.toString());
++		assert.deepStrictEqual(names(), ['Daily', 'Weekly']);
++		automations.automations.set([{ ...main, enabled: false }, peer, unrelated], undefined);
++		assert.deepStrictEqual(names(), ['Daily', 'Weekly']);
++		click('All automations (3)');
++		assert.deepStrictEqual(names(), ['Daily', 'Daily', 'Weekly']);
++		click('This session (2)');
++		assert.deepStrictEqual(names(), ['Daily', 'Weekly']);
++		widget.setSessionFilter(undefined);
++		assert.deepStrictEqual(names(), ['Daily', 'Daily', 'Weekly']);
++	});
++
++	test('session filter drops consumed and cancelled one-time requests', () => {
++		const sessionResource = URI.parse('agent-host:/first');
++		const pending = tableAutomation('pending', 'Pending', {
++			purpose: 'scheduledChat', conversation: { sessionResource, chatResource: sessionResource },
++			schedule: { interval: 'once', runAt: '2030-01-01T00:00:00Z', scheduleHour: 0, scheduleMinute: 0, scheduleDay: 0 },
++		});
++		const { widget, names, automations } = setup(false, [pending, tableAutomation('unbound', 'Unbound')]);
++		widget.setSessionFilter(sessionResource.toString());
++		assert.deepStrictEqual(names(), ['Pending']);
++		automations.automations.set([{ ...pending, oneTimeRunId: 'consumed' }, { ...pending, id: 'cancelled', enabled: false }], undefined);
++		assert.deepStrictEqual(names(), []);
++	});
++
+ 	test('three definitions share real metadata, stable sorting and text/category filters', () => {
+ 		const { container, widget, click, names } = setup();
+ 		const initial = names();
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsViewer.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsViewer.ts
+@@ -43,6 +43,7 @@
+ import { AgentSessionHoverWidget } from './agentSessionHoverWidget.js';
+ import { AgentSessionChatToolbar, AgentSessionProviders, getAgentSessionProvider, getAgentSessionProviderIcon } from './agentSessions.js';
+ import { agentSessionNeedsInputForeground } from '../../../../common/agentsColors.js';
++import { SessionAutomationIndicators } from '../../../sessions/browser/automations/sessionAutomationIndicator.js';
+ import { AgentSessionsGrouping, AgentSessionsSorting } from './agentSessionsFilter.js';
+ import { autorun, IObservable } from '../../../../../base/common/observable.js';
+ import { basename, extUri } from '../../../../../base/common/resources.js';
+@@ -277,8 +278,11 @@
+ 		@IVoicePlaybackService private readonly voicePlaybackService: IVoicePlaybackService,
+ 	) {
+ 		super();
++		this.automationIndicators = new SessionAutomationIndicators(instantiationService, false);
+ 	}
+ 
++	private readonly automationIndicators: SessionAutomationIndicators;
++
+ 	renderTemplate(container: HTMLElement): IAgentSessionItemTemplate {
+ 		const disposables = new DisposableStore();
+ 		const elementDisposable = disposables.add(new DisposableStore());
+@@ -418,6 +422,7 @@
+ 		const isPinned = session.element.isPinned();
+ 		template.pinnedIndicator.className = 'agent-session-pinned-indicator ' + (ThemeIcon.asClassName(Codicon.pinned));
+ 		template.pinnedIndicator.classList.toggle('visible', isPinned);
++		this.automationIndicators.render(template.elementDisposable, template.pinnedIndicator, session.element.resource);
+ 
+ 		// Pending voice response indicator - shown when a voice response arrived
+ 		// while this session wasn't focused and is being held until it is.
+--- a/lib/vscode/src/vs/workbench/contrib/sessions/browser/views/sessionsListRenderers.ts
++++ b/lib/vscode/src/vs/workbench/contrib/sessions/browser/views/sessionsListRenderers.ts
+@@ -100,6 +100,7 @@
+ import { INotificationService } from '../../../../../platform/notification/common/notification.js';
+ import { ISessionsProvidersService } from '../sessionsProvidersService.js';
+ import { createSessionSummaryHover, getSessionDiffStats, getSessionSummaryHoverData } from '../sessionHoverContent.js';
++import { SessionAutomationIndicators } from '../automations/sessionAutomationIndicator.js';
+ import { ScheduledRequestsIndicatorRenderer } from './sessionScheduledRequestsCard.js';
+ import { IChatScheduledRequest } from '../../../chat/common/model/chatViewModel.js';
+ import { SessionStatusIcon } from '../sessionStatusIcon.js';
+@@ -1376,6 +1377,7 @@
+ 	readonly rowClassName = 'session-list-inset-row';
+ 
+ 	readonly scheduledIndicatorRenderer: ScheduledRequestsIndicatorRenderer;
++	private readonly automationIndicators: SessionAutomationIndicators;
+ 
+ 	private static readonly _APPROVAL_ROW_LINE_HEIGHT = 18;
+ 	private static readonly _APPROVAL_ROW_OVERHEAD = 14;
+@@ -1417,6 +1419,7 @@
+ 		@ISessionAgentMergeService private readonly sessionAgentMergeService: ISessionAgentMergeService,
+ 		@INotificationService notificationService: INotificationService,
+ 	) {
++		this.automationIndicators = new SessionAutomationIndicators(instantiationService, true);
+ 		this.scheduledIndicatorRenderer = new ScheduledRequestsIndicatorRenderer(hoverService, notificationService, rowConfig.scheduledRequests);
+ 	}
+ 
+@@ -1561,6 +1564,9 @@
+ 
+ 	private renderSession(element: ISession, template: ISessionItemTemplate, matches?: IMatch[]): void {
+ 		template.elementDisposables.clear();
++		if (this.rowConfig.scheduledRequests) {
++			this.automationIndicators.render(template.elementDisposables, template.externalApplicationBadge, element.resource);
++		}
+ 		const scheduledSessionResources = this.rowConfig.scheduledSessionResources;
+ 		this.scheduledIndicatorRenderer.render(reader => element.mainChat.read(reader).resource, template, () => this.options.focusSession?.(element),
+ 			scheduledSessionResources ? reader => scheduledSessionResources.read(reader).has(element.resource.toString()) : undefined);
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/sessions/browser/automations/sessionAutomationIndicator.ts
+@@ -0,0 +1,106 @@
++import { $, addDisposableListener, EventType } from '../../../../../base/browser/dom.js';
++import { Gesture } from '../../../../../base/browser/touch.js';
++import { Codicon } from '../../../../../base/common/codicons.js';
++import { Event } from '../../../../../base/common/event.js';
++import { DisposableStore, toDisposable } from '../../../../../base/common/lifecycle.js';
++import { autorun, derived, observableSignalFromEvent } from '../../../../../base/common/observable.js';
++import { ThemeIcon } from '../../../../../base/common/themables.js';
++import { URI } from '../../../../../base/common/uri.js';
++import { localize } from '../../../../../nls.js';
++import { ChatAIDisabledSettingId } from '../../../../../platform/chat/common/chatSettings.js';
++import { CommandsRegistry, ICommandService } from '../../../../../platform/commands/common/commands.js';
++import { IConfigurationService } from '../../../../../platform/configuration/common/configuration.js';
++import { IInstantiationService } from '../../../../../platform/instantiation/common/instantiation.js';
++import { IViewsService } from '../../../../services/views/common/viewsService.js';
++import { ChatViewId } from '../../../chat/browser/chat.js';
++import { IAutomationDescriptor } from '../../../chat/common/automations/automation.js';
++import { IAutomationService } from '../../../chat/common/automations/automationService.js';
++import { CHAT_AUTOMATIONS_ENABLED_SETTING } from '../../../chat/common/automations/automationsEnabled.js';
++import { IAgentsViewProvidersService } from '../agentsView/agentsViewProviders.js';
++
++export const manageWorkbenchAutomations = 'workbench.action.chat.manageAutomations';
++
++// 只依据投递目标匹配, 不把历史运行创建的会话当成下一次投递的目标.
++export function scheduledSessionKey(automation: IAutomationDescriptor): string | undefined {
++	if (automation.schedule.interval === 'once' && (!automation.enabled || automation.oneTimeRunId || automation.oneTimeDispatchedAt)) {
++		return undefined;
++	}
++	return automation.conversation?.sessionResource.toString();
++}
++
++export class SessionAutomationIndicators {
++	constructor(private readonly instantiationService: IInstantiationService, private readonly hasScheduledClock: boolean) { }
++
++	private readonly source = derived(this, reader => this.instantiationService.invokeFunction(accessor => {
++		const configuration = accessor.get(IConfigurationService);
++		const settings = [CHAT_AUTOMATIONS_ENABLED_SETTING, 'chat.automations.modal', ChatAIDisabledSettingId];
++		observableSignalFromEvent(this, Event.filter(configuration.onDidChangeConfiguration, e => settings.some(key => e.affectsConfiguration(key)))).read(reader);
++		if (!configuration.getValue(CHAT_AUTOMATIONS_ENABLED_SETTING) || !configuration.getValue('chat.automations.modal') || configuration.getValue(ChatAIDisabledSettingId)) {
++			return undefined;
++		}
++
++		// 共享列表由工作台持有提供方. 传统列表仅在 Chat 可见时为所有行持有一份.
++		if (!this.hasScheduledClock) {
++			const views = accessor.get(IViewsService);
++			observableSignalFromEvent(this, Event.filter(views.onDidChangeViewVisibility, e => e.id === ChatViewId)).read(reader);
++			if (!views.isViewVisible(ChatViewId)) {
++				return undefined;
++			}
++			reader.store.add(accessor.get(IAgentsViewProvidersService).acquire());
++		}
++		return accessor.get(IAutomationService).automations;
++	}));
++
++	private readonly bySession = derived(this, reader => {
++		const result = new Map<string, { total: number; enabled: number }>();
++		for (const automation of this.source.read(reader)?.read(reader) ?? []) {
++			const key = scheduledSessionKey(automation);
++			if (!key || this.hasScheduledClock && automation.schedule.interval === 'once') {
++				continue;
++			}
++			const counts = result.get(key) ?? { total: 0, enabled: 0 };
++			counts.total += 1;
++			counts.enabled += Number(automation.enabled);
++			result.set(key, counts);
++		}
++		return result;
++	});
++
++	render(store: DisposableStore, before: HTMLElement, session: URI): void {
++		// Agents 窗口没有普通工作台的管理命令.
++		if (!CommandsRegistry.getCommand(manageWorkbenchAutomations)) {
++			return;
++		}
++		const key = session.toString();
++		let button: HTMLButtonElement | undefined;
++		store.add(autorun(reader => {
++			const counts = this.bySession.read(reader).get(key);
++			if (!counts) {
++				button?.remove();
++				return;
++			}
++			button ??= this.createButton(store, session);
++			button.style.color = counts.enabled ? 'inherit' : 'var(--vscode-disabledForeground)';
++			button.title = localize('sessionAutomations', "Manage session automations ({0} of {1} enabled)", counts.enabled, counts.total);
++			button.setAttribute('aria-label', button.title);
++			if (!button.parentElement) {
++				before.before(button);
++			}
++		}));
++	}
++
++	private createButton(store: DisposableStore, session: URI): HTMLButtonElement {
++		const button = $<HTMLButtonElement>('button' + ThemeIcon.asCSSSelector(Codicon.calendar), { type: 'button' });
++		button.style.cssText = 'flex:none;margin-inline:3px;padding:2px;border:0;background:transparent;cursor:pointer;font-size:var(--vscode-codiconFontSize-compact, 14px)';
++		store.add(toDisposable(() => button.remove()));
++		store.add(Gesture.ignoreTarget(button));
++		for (const type of [EventType.MOUSE_OVER, EventType.POINTER_DOWN, EventType.MOUSE_DOWN, EventType.POINTER_UP, EventType.MOUSE_UP, EventType.DBLCLICK, EventType.KEY_DOWN]) {
++			store.add(addDisposableListener(button, type, event => event.stopPropagation()));
++		}
++		store.add(addDisposableListener(button, EventType.CLICK, event => {
++			event.stopPropagation();
++			void this.instantiationService.invokeFunction(accessor => accessor.get(ICommandService).executeCommand(manageWorkbenchAutomations, session));
++		}));
++		return button;
++	}
++}
