@@ -1,0 +1,144 @@
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/chatContentParts/chatProgressContentPart.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/chatContentParts/chatProgressContentPart.ts
+@@ -143,6 +143,11 @@
+ 		}
+ 	}
+ 
++	/** 带 id 的进度消息被删除后, 渲染器据此把它从已渲染部件里摘掉. */
++	get progressMessageId(): string | undefined {
++		return this.progressId;
++	}
++
+ 	tryUpdateProgress(progress: IChatProgressMessage, followingContent: IChatRendererContent[], element: ChatTreeItem): boolean {
+ 		if (!this.progressAction?.get() || !this.progressId || progress.id !== this.progressId
+ 			|| followingContent.some(part => part.kind !== 'progressMessage') || this.isHidden
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/chatListRenderer.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/chatListRenderer.ts
+@@ -4894,7 +4894,8 @@
+ 		};
+ 	}
+ 
+-	private diff(renderedParts: ReadonlyArray<IChatContentPart>, contentToRender: ReadonlyArray<IChatRendererContent>, element: ChatTreeItem): ReadonlyArray<IChatRendererContent | null> {
++	private diff(renderedParts: IChatContentPart[], contentToRender: ReadonlyArray<IChatRendererContent>, element: ChatTreeItem): ReadonlyArray<IChatRendererContent | null> {
++		this.dropRemovedProgressParts(renderedParts, contentToRender);
+ 		const diff: (IChatRendererContent | null)[] = [];
+ 		const imageContent = isResponseVM(element) ? element.response.value : contentToRender;
+ 		for (let i = 0; i < contentToRender.length; i++) {
+@@ -4925,6 +4926,33 @@
+ 		return diff;
+ 	}
+ 
++	/**
++	 * 带 id 的进度消息被删除后, 它后面的内容下标会前移. 先摘掉对应的已渲染部件, 让下标重新对齐,
++	 * 否则按索引比较会把后续内容错位到已渲染列表的末尾.
++	 */
++	private dropRemovedProgressParts(renderedParts: IChatContentPart[], contentToRender: ReadonlyArray<IChatRendererContent>): void {
++		const progressIds = new Set<string>();
++		for (const part of contentToRender) {
++			if (part.kind === 'progressMessage' && part.id !== undefined) {
++				progressIds.add(part.id);
++			}
++		}
++		let dropped = false;
++		for (let i = renderedParts.length - 1; i >= 0; i--) {
++			const part = renderedParts[i];
++			if (part instanceof ChatProgressContentPart && part.progressMessageId !== undefined && !progressIds.has(part.progressMessageId)) {
++				part.dispose();
++				part.domNode?.remove();
++				renderedParts.splice(i, 1);
++				dropped = true;
++			}
++		}
++		if (dropped) {
++			// 下标已经变化, 上一轮记录的思考部件缓存不再可信.
++			this.thinkingRenderPasses.delete(renderedParts);
++		}
++	}
++
+ 	private getThinkingPartOwner(part: IChatContentPart | undefined): ChatThinkingContentPart | undefined {
+ 		return part instanceof ChatThinkingContentPart ? part : part && this.thinkingPartOwners.get(part);
+ 	}
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widget/chatListRenderer.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widget/chatListRenderer.test.ts
+@@ -18564,4 +18564,81 @@
+ 		disposables.dispose();
+ 	});
+ 
++	test('removing a leading progress message keeps completed steps ahead of the final answer', async () => {
++		const stepSelector = '.chat-tool-chain, .chat-thinking-box, .chat-tool-invocation-part';
++		const labelOf = (el: Element) => (el.textContent ?? '').replace(/\s+/g, ' ').trim();
++		// 读取调用者可见的最终布局: 步骤与正文在文档中的先后顺序, 以及落在正文之后的步骤.
++		const readLayout = (root: HTMLElement) => {
++			const answers = [...root.querySelectorAll('.chat-markdown-part')].filter(el => labelOf(el).includes('Final answer'));
++			const answer = answers[answers.length - 1];
++			assert.ok(answer, '最终回答应已渲染');
++			const steps = [...root.querySelectorAll(stepSelector)];
++			return {
++				order: [...root.querySelectorAll(stepSelector + ', .chat-markdown-part')].map(el => (el.classList.contains('chat-markdown-part') ? 'answer: ' : 'step: ') + labelOf(el)),
++				stepsAfterAnswer: steps.filter(el => !!(answer.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING)).map(labelOf),
++			};
++		};
++		// 对照组不产生回执; 实验组在开头产生回执并在轮次结束时删除, 两者的最终布局必须一致.
++		const runTurn = async (withReceipt: boolean) => {
++			const { disposables, configurationService, model, request, renderer, template, node, container } = createPersistentProgressRenderer({
++				chatMode: ChatModeKind.Agent,
++				progressVerbosity: ChatProgressVerbosity.Compact,
++				collapsedTools: CollapsedToolsDisplayMode.Always,
++			});
++			configurationService.setUserConfiguration(ChatConfiguration.ThinkingGenerateTitles, false);
++			const nextFrame = () => new Promise<void>(resolve => mainWindow.requestAnimationFrame(() => resolve()));
++			// 渲染器按帧分批渲染, 动画期间新内容暂存在离屏片段里: 等到连续两帧布局不再变化, 并让有限时长的动画立即结束.
++			const advance = async () => {
++				renderer.renderElement(node, 0, template);
++				let previous = '';
++				let stable = 0;
++				for (let i = 0; i < 120 && stable < 2; i++) {
++					await nextFrame();
++					await timeout(0);
++					for (const animation of container.getAnimations({ subtree: true })) {
++						if (animation.effect?.getComputedTiming().iterations !== Infinity) {
++							animation.finish();
++						}
++					}
++					const state = (template.renderedParts?.length ?? 0) + '/' + template.value.childElementCount + '/' + renderer.hasPendingProgressContent(node.element);
++					stable = state === previous ? stable + 1 : 0;
++					previous = state;
++				}
++			};
++			if (withReceipt) {
++				model.acceptResponseProgress(request, { kind: 'progressMessage', id: 'agentHost.turnReceipt', content: new MarkdownString('正在发送, 等待服务器确认…'), shimmer: true });
++				await advance();
++				model.acceptResponseProgress(request, { kind: 'progressMessage', id: 'agentHost.turnReceipt', content: new MarkdownString('服务器已接收, 可以关闭页面') });
++				await advance();
++			}
++			for (let i = 0; i < 3; i++) {
++				const tool = new ChatToolInvocation(
++					{ invocationMessage: `Read file ${i}`, pastTenseMessage: `Read file ${i}` },
++					{ id: 'read_file', displayName: 'Read file', modelDescription: 'Read file', source: ToolDataSource.Internal },
++					`tool-${i}`, undefined, {},
++				);
++				await tool.didExecuteTool({ content: [] });
++				model.acceptResponseProgress(request, tool);
++				await advance();
++			}
++			model.acceptResponseProgress(request, { kind: 'thinking', id: 'verify', value: '**Verifying**\nDetails.' });
++			await advance();
++			model.acceptResponseProgress(request, { kind: 'markdownContent', content: new MarkdownString('Final answer: the mapping is complete.') });
++			await advance();
++			if (withReceipt) {
++				// 与真实流程一致: 先删除回执, 再完成回答, 之后只渲染一次.
++				model.acceptResponseProgress(request, { kind: 'progressMessage', id: 'agentHost.turnReceipt', content: new MarkdownString(), remove: true });
++			}
++			request.response?.complete();
++			await advance();
++			const layout = readLayout(template.value);
++			disposables.dispose();
++			return layout;
++		};
++		const control = await runTurn(false);
++		const removed = await runTurn(true);
++		assert.deepStrictEqual(control.stepsAfterAnswer, []);
++		assert.deepStrictEqual(removed, control);
++	});
++
+ });
