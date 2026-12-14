@@ -1,0 +1,400 @@
+--- a/lib/vscode/src/vs/platform/agentHost/node/agentService.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/agentService.ts
+@@ -82,7 +82,8 @@
+ import { IAgentHostWorktreeCleanupService } from './agentHostWorktreeCleanupService.js';
+ import type { IScratchFolder } from './agentHostScratchFolderDatabase.js';
+ import type { WorktreeRemovalMode } from './agentHostWorktreeRemovalDatabase.js';
+-import { AgentHostAutomationService, enqueueAutomationConversation } from './agentHostAutomationService.js';
++import { AgentHostAutomationService, enqueueAutomationConversation, type IAgentHostAutomationService } from './agentHostAutomationService.js';
++import { AGENT_HOST_AUTOMATIONS_ENABLED_CONFIG_KEY } from '../common/automationConfig.js';
+ import { agentHostAutomationSessionOrigin, getAgentHostScheduledChat } from '../common/meta/agentHostAutomationsMeta.js';
+ import { createAgentChatContext, createAgentChatCreationContext, inheritedChatFolders } from './agentChatContext.js';
+ import { captureCredentialSource, parseCredentialPrincipal, type IAgentHostAuthenticationScope, type IAgentHostCredentialSource } from '../common/agentHostCredentials.js';
+@@ -12022,6 +12023,16 @@
+ 		return this._completions.completions(params);
+ 	}
+ 
++	getAutomationToolService(session?: string): IAgentHostAutomationService | undefined {
++		// 只向本机服务器的普通会话开放, 远端委托身份不能访问本机调度目录.
++		if (this._hostLaunchKind !== AgentHostLaunchKind.VSCodeCLI || !this._automationService.isAvailable
++			|| this._stateManager.rootState.config?.values[AGENT_HOST_AUTOMATIONS_ENABLED_CONFIG_KEY] !== true
++			|| (session && this._authService.getSessionCredentialPrincipal(session))) {
++			return undefined;
++		}
++		return this._automationService;
++	}
++
+ 	get automationCapabilities(): AutomationCapabilities | undefined {
+ 		return this._automationService.capabilities;
+ 	}
+--- a/lib/vscode/src/vs/platform/agentHost/node/agentServiceComposition.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/agentServiceComposition.ts
+@@ -367,17 +367,21 @@
+ 						{ pullRequestUrl, ...(checkOutInPlace ? { prepareFolder: checkOutInPlace } : {}) }),
+ 					linkPullRequest: (chat, pullRequestUrl, baseBranch) => agentService!.linkChatPullRequest(URI.parse(chatOwnership.requireChatOwner(chat.toString())), chat, pullRequestUrl, callbackAdapter.sessionServerToolAccessor.getCredentialSource(chat), baseBranch),
+ 				},
++				session => agentService?.getAutomationToolService(session),
+ 			),
+ 		);
+ 		services.set(IAgentHostServerToolService, serverToolHost);
+ 		let chatMovesEnabled = configurationService.getRootValue(chatMoveRootConfigSchema, ChatMoveConfigKey.Enabled) === true;
+ 		let artifactIntegrationsEnabled = isArtifactIntegrationsEnabled();
+ 		let workPresentationEnabled = isWorkPresentationEnabled();
++		let automationToolsEnabled = false;
+ 		owned.add(configurationService.onDidRootConfigChange(() => {
+ 			const enabled = configurationService.getRootValue(chatMoveRootConfigSchema, ChatMoveConfigKey.Enabled) === true;
+ 			const integrationsEnabled = isArtifactIntegrationsEnabled();
+ 			const presentationEnabled = isWorkPresentationEnabled();
+-			if (enabled !== chatMovesEnabled || integrationsEnabled !== artifactIntegrationsEnabled || presentationEnabled !== workPresentationEnabled) {
++			const automationsEnabled = !!agentService?.getAutomationToolService();
++			if (enabled !== chatMovesEnabled || integrationsEnabled !== artifactIntegrationsEnabled || presentationEnabled !== workPresentationEnabled || automationsEnabled !== automationToolsEnabled) {
++				automationToolsEnabled = automationsEnabled;
+ 				chatMovesEnabled = enabled;
+ 				artifactIntegrationsEnabled = integrationsEnabled;
+ 				workPresentationEnabled = presentationEnabled;
+@@ -466,6 +470,7 @@
+ 			serverToolHost,
+ 		};
+ 		agentService = instantiationService.createInstance(AgentService, core, collaborators, options);
++		automationToolsEnabled = !!agentService.getAutomationToolService();
+ 		owned.add(new AgentHostSessionLifecycle(
+ 			createSessionLifecycleAccessor(() => agentService!, sessionStateStore),
+ 			configurationService,
+--- /dev/null
++++ b/lib/vscode/src/vs/platform/agentHost/node/shared/automationServerTools.ts
+@@ -0,0 +1,154 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import { createHash } from 'node:crypto';
++import { getAutomationAfterDate, getAutomationDisableConditionsError, isAutomationDisableConditions } from '../../common/automationDisableConditions.js';
++import { getAgentHostAutomationHistoryState, getAgentHostScheduledChat, withAgentHostScheduledChat } from '../../common/meta/agentHostAutomationsMeta.js';
++import { ActionType } from '../../common/state/sessionActions.js';
++import { AUTOMATION_CATALOG_URI, MessageKind } from '../../common/state/sessionState.js';
++import { AutomationTriggerKind, type AutomationTrigger } from '../../common/state/protocol/channels-automation/state.js';
++import type { IAgentHostAutomationService } from '../agentHostAutomationService.js';
++import type { IServerToolGroup } from './agentServerToolHost.js';
++
++export type AutomationServiceAccessor = (session?: string) => IAgentHostAutomationService | undefined;
++
++const fields = {
++	title: { type: 'string', minLength: 1 },
++	prompt: { type: 'string', minLength: 1 },
++	cron: { type: 'string', description: 'Five-field cron expression. Supply timeZone too.' },
++	timeZone: { type: 'string', description: 'IANA time zone for cron.' },
++	runAt: { type: 'string', description: 'One-time ISO 8601 timestamp with offset, instead of cron.' },
++	disableConditions: {
++		type: 'array', maxItems: 1,
++		description: 'Stop recurring runs at a future ISO 8601 timestamp with time zone. Omit to preserve the deadline or pass [] to clear it. Clearing does not resume a disabled task.',
++		items: {
++			type: 'object', required: ['kind', 'date'], additionalProperties: false,
++			properties: { kind: { type: 'string', enum: ['afterDate'] }, date: { type: 'string' } },
++		},
++	},
++	enabled: { type: 'boolean' },
++};
++const id = { type: 'string', description: 'Stable id from list_host_automations.' };
++const tools: { name: string; label: string; description: string; properties: Record<string, object>; required: string[] }[] = [
++	{ name: 'list_host_automations', label: '查看本机自动化', description: 'List automations on this server and follow-ups for this chat. Use for local tasks even when the workbench is closed. Excludes other hosts, cloud and other chats’ follow-ups.', properties: {}, required: [] },
++	{ name: 'create_host_automation', label: '创建本机自动化', description: 'Schedule reminders or recurring tasks on this server, even with all windows closed. Use currentChat for follow-ups here, newSession for independent work. For a limited duration, get currentTime from list_host_automations and set cron, timeZone and an afterDate deadline. Put only the single action in prompt. Use runAt for a one-time request.', properties: { ...fields, target: { type: 'string', enum: ['currentChat', 'newSession'] } }, required: ['title', 'prompt', 'target'] },
++	{ name: 'update_host_automation', label: '修改本机自动化', description: 'Change the supplied fields of a local automation without changing its target. Use enabled to pause or resume.', properties: { id, ...fields }, required: ['id'] },
++	{ name: 'run_host_automation', label: '运行本机自动化', description: 'Request one run of a local automation. The returned run resource indicates acceptance. Do not repeat an accepted or uncertain request.', properties: { id }, required: ['id'] },
++	{ name: 'delete_host_automation', label: '删除本机自动化并保留历史', description: 'Remove a local automation and keep its history and conversations.', properties: { id }, required: ['id'] },
++];
++
++export function createAutomationServerToolGroup(accessor?: AutomationServiceAccessor): IServerToolGroup {
++	return {
++		definitions: tools.map(({ name, description, properties, required }) => ({
++			name, description, topLevelChatOnly: true,
++			inputSchema: { type: 'object', properties, required, additionalProperties: false },
++		})),
++		isEnabled: () => !!accessor?.(),
++		isEnabledForSession: (_name, session) => !!accessor?.(session),
++		canRequireConfirmation: name => name !== 'list_host_automations',
++		getDisplay: name => {
++			const label = tools.find(tool => tool.name === name)?.label;
++			return { displayName: label, invocationMessage: label, confirmationTitle: label };
++		},
++		async execute(state, { sessionUri, chatUri, turnId, toolCallId }, name, raw) {
++			const service = accessor?.(sessionUri);
++			const catalog = state.getAutomationCatalogState();
++			const chat = state.getChatState(chatUri);
++			const session = state.getSessionSummary(sessionUri);
++			if (!service || !catalog || !chat || !session || state.getChatOwner(chatUri) !== sessionUri) {
++				throw new Error('Host automations are unavailable for this chat.');
++			}
++			// 已删除的历史条目和发往其他对话的跟进不能作为当前对话的操作目标.
++			const entries = catalog.entries.filter(entry => {
++				const scheduled = getAgentHostScheduledChat(entry.definition);
++				const target = scheduled?.conversation;
++				return !getAgentHostAutomationHistoryState(entry) && scheduled !== null && (!target || (target.session === sessionUri && target.chat === chatUri));
++			});
++			if (name === 'list_host_automations') {
++				return JSON.stringify({ scope: 'currentHost', currentTime: new Date().toISOString(), timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
++					automations: entries.map(({ resource, definition, operations, nextRunAt, runs }) => ({
++						id: resource, title: definition.title, enabled: definition.enabled, triggers: definition.triggers, disableConditions: definition.disableConditions,
++						target: getAgentHostScheduledChat(definition)?.conversation ? 'currentChat' : definition.target?.kind ?? 'newSession', operations, nextRunAt, lastRun: runs[0],
++					})),
++				});
++			}
++			if (!turnId || !toolCallId || chat.activeTurn?.id !== turnId) {
++				throw new Error('An active host tool call is required.');
++			}
++			const tool = tools.find(tool => tool.name === name)!;
++			if (!raw || typeof raw !== 'object' || Array.isArray(raw) || Object.keys(raw).some(key => !Object.hasOwn(tool.properties, key))) {
++				throw new Error('Invalid automation parameters.');
++			}
++			const args = raw as Record<string, unknown>;
++			for (const key of Object.keys(tool.properties)) {
++				const value = args[key];
++				if (key === 'disableConditions' || (value === undefined && !tool.required.includes(key))) {
++					continue;
++				}
++				if (key === 'enabled' ? typeof value !== 'boolean' : typeof value !== 'string' || !value.trim()) {
++					throw new Error(`Invalid automation parameter: ${key}`);
++				}
++			}
++			// 同一 SDK 调用重放时保持资源和手动运行请求的身份不变.
++			const requestId = createHash('sha256').update(JSON.stringify([sessionUri, chatUri, turnId, toolCallId])).digest('hex');
++			const creating = name === 'create_host_automation';
++			const resource = creating ? `ahp-automation:/${requestId}` : args.id as string;
++			const existing = entries.find(entry => entry.resource === resource);
++			if (!creating && !existing) {
++				throw new Error('Automation not found on this host or in this chat.');
++			}
++			if (name === 'run_host_automation') {
++				return JSON.stringify(await service.runAutomation({ channel: AUTOMATION_CATALOG_URI, automation: resource, requestId }));
++			}
++			if (name === 'delete_host_automation') {
++				await service.deleteAutomation(resource, false);
++				return JSON.stringify({ id: resource, historyRetained: true });
++			}
++			const { title, prompt, cron, timeZone, runAt, enabled, target } = args as { title?: string; prompt?: string; cron?: string; timeZone?: string; runAt?: string; enabled?: boolean; target?: string };
++			if (!!cron !== !!timeZone || (cron && runAt) || (creating && !cron && !runAt)) {
++				throw new Error('Supply either runAt or a cron expression with timeZone.');
++			}
++			const { disableConditions } = args;
++			if (disableConditions !== undefined) {
++				if (!isAutomationDisableConditions(disableConditions)) {
++					throw new Error(getAutomationDisableConditionsError(disableConditions));
++				}
++				if (disableConditions.some(condition => Object.keys(condition).some(key => key !== 'kind' && key !== 'date'))) {
++					throw new Error('Expected only kind and date in an end condition.');
++				}
++				// 审批期间可能已过截止时间. 保留原日期或清空限制时不重新启用任务.
++				const date = getAutomationAfterDate(disableConditions);
++				if (date !== undefined && date !== getAutomationAfterDate(existing?.definition.disableConditions) && Date.parse(date) <= Date.now()) {
++					throw new Error('The final date must be in the future.');
++				}
++			}
++			const triggers: AutomationTrigger[] = runAt ? [{ id: 'once', kind: AutomationTriggerKind.OneTime, runAt }]
++				: cron && timeZone ? [{ id: 'schedule', kind: AutomationTriggerKind.Schedule, schedule: { expression: cron, timeZone } }] : [];
++			if (creating) {
++				if (target !== 'currentChat' && target !== 'newSession') {
++					throw new Error('Choose currentChat or newSession.');
++				}
++				const conversation = target === 'currentChat' ? { session: sessionUri, chat: chatUri } : undefined;
++				await service.handleCreate({ type: ActionType.AutomationCreateRequested, resource, definition: {
++					title: title!, message: { text: prompt!, origin: { kind: MessageKind.Automation } }, enabled: enabled ?? true, triggers,
++					...(disableConditions !== undefined ? { disableConditions } : {}),
++					session: conversation ? {} : { provider: chat.provider ?? session.provider, model: chat.activeTurn.message.model, workingDirectories: chat.workingDirectories ?? session.workingDirectories },
++					...(conversation || runAt ? { _meta: withAgentHostScheduledChat(undefined, { conversation }) } : {}),
++				} });
++			} else {
++				if (title === undefined && prompt === undefined && enabled === undefined && !triggers.length && disableConditions === undefined) {
++					throw new Error('Specify at least one change.');
++				}
++				await service.handleUpdate({ type: ActionType.AutomationUpdateRequested, resource, changes: {
++					...(title !== undefined ? { title } : {}), ...(enabled !== undefined ? { enabled } : {}),
++					...(prompt !== undefined ? { message: { ...existing!.definition.message, text: prompt } } : {}),
++					...(triggers.length ? { triggers } : {}),
++					...(disableConditions !== undefined ? { disableConditions } : {}),
++				} });
++			}
++			return JSON.stringify({ id: resource });
++		},
++	};
++}
+--- a/lib/vscode/src/vs/platform/agentHost/node/shared/serverToolGroups.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/shared/serverToolGroups.ts
+@@ -4,6 +4,7 @@
+  *--------------------------------------------------------------------------------------------*/
+ 
+ import { feedbackServerToolGroup } from './agentFeedbackServerTools.js';
++import { createAutomationServerToolGroup, type AutomationServiceAccessor } from './automationServerTools.js';
+ import { createSessionServerToolGroup, type ISessionServerToolAccessor } from './sessionServerTools.js';
+ import type { IServerToolDisplay, IServerToolDisplayResult, IServerToolDisplaySource, IServerToolGroup } from './agentServerToolHost.js';
+ import { createAgentMergeServerToolGroup, type IAgentMergeToolAccessor } from './agentMergeServerTools.js';
+@@ -32,7 +33,7 @@
+  * runs only with both `sessionAccessor` and `areAgentOrchestrationLimitsEnabled`,
+  * as the host provides them, and is otherwise left out.
+  */
+-export function buildServerToolGroups(sessionAccessor?: ISessionServerToolAccessor, agentMergeAccessor?: IAgentMergeToolAccessor, artifactAccessor?: IArtifactServerToolAccessor, areAgentOrchestrationLimitsEnabled?: () => boolean, isolationAccessor?: ISessionIsolationToolAccessor, artifactIntegrationAccessor?: IArtifactIntegrationToolAccessor, workPresentationAccessor?: IWorkPresentationToolAccessor, pullRequestCheckoutAccessor?: IPullRequestCheckoutToolAccessor): readonly IServerToolGroup[] {
++export function buildServerToolGroups(sessionAccessor?: ISessionServerToolAccessor, agentMergeAccessor?: IAgentMergeToolAccessor, artifactAccessor?: IArtifactServerToolAccessor, areAgentOrchestrationLimitsEnabled?: () => boolean, isolationAccessor?: ISessionIsolationToolAccessor, artifactIntegrationAccessor?: IArtifactIntegrationToolAccessor, workPresentationAccessor?: IWorkPresentationToolAccessor, pullRequestCheckoutAccessor?: IPullRequestCheckoutToolAccessor, automationAccessor?: AutomationServiceAccessor): readonly IServerToolGroup[] {
+ 	return [
+ 		feedbackServerToolGroup,
+ 		createSessionServerToolGroup(sessionAccessor, areAgentOrchestrationLimitsEnabled),
+@@ -42,6 +43,7 @@
+ 		createSessionIsolationToolGroup(isolationAccessor),
+ 		createWorkPresentationServerToolGroup(workPresentationAccessor),
+ 		createPullRequestCheckoutToolGroup(pullRequestCheckoutAccessor),
++		createAutomationServerToolGroup(automationAccessor),
+ 		// Only where it can run, which takes the host's limits too: the pure display path below displays it through `moveSessionToolDisplay`.
+ 		...(sessionAccessor && areAgentOrchestrationLimitsEnabled ? [createSessionMoveToolGroup(sessionAccessor, areAgentOrchestrationLimitsEnabled)] : []),
+ 	];
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/agentHostAutomationService.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/agentHostAutomationService.test.ts
+@@ -24,7 +24,9 @@
+ import { AGENT_HOST_AUTOMATIONS_ENABLED_CONFIG_KEY, AGENT_HOST_AUTOMATIONS_RUN_IN_BACKGROUND_CONFIG_KEY } from '../../common/automationConfig.js';
+ import { SessionConfigKey } from '../../common/sessionConfigKeys.js';
+ import { ActionType } from '../../common/state/sessionActions.js';
+-import { chatTurnComplete } from '../common/chatActionBuilders.js';
++import { chatTurnComplete, chatTurnStarted } from '../common/chatActionBuilders.js';
++import { AgentServerToolHost } from '../../node/shared/agentServerToolHost.js';
++import { buildServerToolGroups } from '../../node/shared/serverToolGroups.js';
+ import { AuthenticateTargetKind } from '../../common/state/sessionProtocol.js';
+ import { AutomationDisableConditionKind, AutomationMisfirePolicy, AutomationOperation, AutomationTargetKind, AutomationTriggerKind, type AutomationDefinition, type AutomationEntry } from '../../common/state/protocol/channels-automation/state.js';
+ import { AutomationRunOriginKind, AutomationRunStatus, type AutomationRunState } from '../../common/state/protocol/channels-automation-run/state.js';
+@@ -2801,6 +2803,117 @@
+ 		assert.ok(stateManager.getChatState(conversation.chat));
+ 	});
+ 
++	test('host automation tools schedule an independent run with the sending model and folders', () => runWithFakedTimers({ useFakeTimers: true, startTime: Date.UTC(2026, 0, 1) }, async () => {
++		const session = 'mock:/source';
++		const chat = buildDefaultChatUri(session);
++		const workingDirectories = ['file:///workspace/project'];
++		stateManager.createSession({ resource: session, provider: 'mock', title: 'Source', defaultChat: chat, workingDirectories, status: SessionStatus.Idle, createdAt: new Date().toISOString(), modifiedAt: new Date().toISOString() });
++		const start = chatTurnStarted('turn', 'schedule a new session');
++		start.message.model = { id: 'private-byok-model' };
++		stateManager.dispatchServerAction(chat, start);
++		const delivered: Message[] = [];
++		const service = createService({
++			createSession: async (template, _run, allocated) => {
++				assert.deepStrictEqual(template.workingDirectories, workingDirectories);
++				assert.strictEqual(template.provider, 'mock');
++				return allocated;
++			},
++			startSession: async (_session, message) => { delivered.push(message); },
++		});
++		const host = new AgentServerToolHost(stateManager, buildServerToolGroups(undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, () => service));
++		await host.executeTool(chat, 'create_host_automation', { title: 'Check', target: 'newSession', prompt: 'check changes', runAt: '2026-01-01T00:01:00Z' }, 'create');
++		stateManager.dispatchServerAction(chat, chatTurnComplete('turn', 1));
++		await timeout(121_000);
++		assert.deepStrictEqual(delivered.map(message => [message.text, message.model?.id]), [['check changes', 'private-byok-model']]);
++	}));
++
++	test('host automation tools stop minute follow-ups at the deadline without a workbench', () => runWithFakedTimers({ useFakeTimers: true, startTime: Date.UTC(2026, 0, 1, 0, 0, 15), maxTaskCount: 500 }, async () => {
++		const session = 'mock:/existing';
++		const chat = buildDefaultChatUri(session);
++		stateManager.createSession({ resource: session, provider: 'mock', title: 'Test', defaultChat: chat, status: SessionStatus.Idle, createdAt: new Date().toISOString(), modifiedAt: new Date().toISOString() });
++		stateManager.dispatchServerAction(chat, chatTurnStarted('turn', 'schedule greetings'));
++		const delivered: string[] = [];
++		const service = createService({
++			supportsExistingConversation: true,
++			prepareConversation: async target => () => { delivered.push(target.chat); },
++		});
++		const host = new AgentServerToolHost(stateManager, buildServerToolGroups(undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, () => service));
++		const disableConditions = [{ kind: 'afterDate', date: '2026-01-01T08:10:15+08:00' }];
++		const args = { title: 'Greeting', prompt: '你好', cron: '* * * * *', timeZone: 'Asia/Shanghai', target: 'currentChat', disableConditions };
++		const { id } = JSON.parse(await host.executeTool(chat, 'create_host_automation', args, 'create'));
++		await host.executeTool(chat, 'update_host_automation', { id, title: 'Renamed' }, 'rename');
++		assert.deepStrictEqual(JSON.parse(await host.executeTool(chat, 'list_host_automations', {})).automations[0].disableConditions, disableConditions);
++		stateManager.dispatchServerAction(chat, chatTurnComplete('turn', 1));
++		await timeout(12 * 60_000);
++		assert.deepStrictEqual(delivered, Array(10).fill(chat));
++		const entry = stateManager.getAutomationCatalogState()!.entries[0];
++		assert.strictEqual(entry.definition.enabled, false);
++		assert.strictEqual(entry.nextRunAt, undefined);
++	}));
++
++	test('host automation tools change and clear deadlines and reject invalid conditions without changing saved tasks', () => runWithFakedTimers({ useFakeTimers: true, startTime: Date.UTC(2026, 0, 1) }, async () => {
++		const session = 'mock:/source';
++		const chat = buildDefaultChatUri(session);
++		stateManager.createSession({ resource: session, provider: 'mock', title: 'Test', defaultChat: chat, status: SessionStatus.Idle, createdAt: new Date().toISOString(), modifiedAt: new Date().toISOString() });
++		stateManager.dispatchServerAction(chat, chatTurnStarted('turn', 'schedule a check'));
++		const service = createService();
++		const host = new AgentServerToolHost(stateManager, buildServerToolGroups(undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, () => service));
++		const fields = { title: 'Check', prompt: 'review', target: 'newSession' };
++		const end = { kind: 'afterDate', date: '2026-01-01T00:03:00Z' };
++		await assert.rejects(async () => host.executeTool(chat, 'create_host_automation', { ...fields, runAt: '2026-01-01T00:01:00Z', disableConditions: [end] }, 'once'), /one-time/i);
++		const { id } = JSON.parse(await host.executeTool(chat, 'create_host_automation', { ...fields, cron: '* * * * *', timeZone: 'UTC' }, 'create'));
++		const update = async (disableConditions: unknown) => host.executeTool(chat, 'update_host_automation', { id, disableConditions }, 'update');
++		await update([end]);
++		for (const invalid of [null, [end, end], [{ ...end, date: '2026-01-01T00:00:00Z' }], [{ ...end, date: '2026-02-30T00:00:00Z' }], [{ ...end, extra: true }]]) {
++			await assert.rejects(update(invalid));
++		}
++		const entry = () => stateManager.getAutomationCatalogState()!.entries[0];
++		assert.deepStrictEqual(entry().definition.disableConditions, [end]);
++		await update([]);
++		assert.deepStrictEqual(entry().definition.disableConditions, []);
++		await update([{ ...end, date: '2026-01-01T00:01:00Z' }]);
++		await timeout(61_000);
++		assert.strictEqual(entry().definition.enabled, false);
++		assert.deepStrictEqual(entry().runs, []);
++	}));
++
++	test('host automation tools manage and deliver a follow-up without a workbench', () => runWithFakedTimers({ useFakeTimers: true, startTime: Date.UTC(2026, 0, 1) }, async () => {
++		const session = 'mock:/existing';
++		const chat = 'ahp-chat:/peer';
++		const main = 'ahp-chat:/main';
++		stateManager.createSession({ resource: session, provider: 'mock', title: 'Test', defaultChat: main, status: SessionStatus.Idle, createdAt: new Date().toISOString(), modifiedAt: new Date().toISOString() });
++		stateManager.addChat(session, chat, session);
++		stateManager.dispatchServerAction(chat, chatTurnStarted('turn', 'schedule a follow-up'));
++		stateManager.dispatchServerAction(main, chatTurnStarted('other-turn', 'manage tasks'));
++		const service = createService({
++			supportsExistingConversation: true,
++			prepareConversation: async (target, message, id) => () => enqueueAutomationConversation(stateManager, createTestChatOwnershipService(stateManager), target, message, id),
++		});
++		const host = new AgentServerToolHost(stateManager, buildServerToolGroups(undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, () => service));
++		const invoke = async (name: string, args: object, from = chat) => JSON.parse(await host.executeTool(from, name, args, `call-${name}`));
++		assert.strictEqual(host.requiresConfirmation(chat, 'list_host_automations'), false);
++		for (const name of ['create_host_automation', 'update_host_automation', 'run_host_automation', 'delete_host_automation']) {
++			assert.ok(host.requiresConfirmation(chat, name), name);
++		}
++		const args = { title: 'Review', prompt: 'review changes', cron: '* * * * *', timeZone: 'UTC', target: 'currentChat' };
++		await assert.rejects(invoke('create_host_automation', { ...args, cron: 'invalid' }), /cron|schedule/i);
++		const { id } = await invoke('create_host_automation', args);
++		assert.strictEqual((await invoke('create_host_automation', args)).id, id);
++		assert.deepStrictEqual((await invoke('list_host_automations', {})).automations.map((a: { id: string }) => a.id), [id]);
++		assert.deepStrictEqual((await invoke('list_host_automations', {}, main)).automations, []);
++		await assert.rejects(invoke('delete_host_automation', { id }, main), /not found/i);
++		await invoke('update_host_automation', { id, prompt: 'updated', enabled: false });
++		const run = await invoke('run_host_automation', { id });
++		assert.ok(run.resource);
++		assert.deepStrictEqual(await invoke('run_host_automation', { id }), run);
++		await timeout(1);
++		assert.deepStrictEqual(stateManager.getChatState(chat)?.queuedMessages?.map(item => item.message.text), ['updated']);
++		assert.strictEqual(stateManager.getChatState(main)?.queuedMessages, undefined);
++		await invoke('delete_host_automation', { id });
++		assert.deepStrictEqual((await invoke('list_host_automations', {})).automations, []);
++		assert.ok(stateManager.getChatState(chat));
++	}));
++
+ 	test('recurring follow-ups coalesce in the original peer chat, resume after restart and stop when it is removed', () => runWithFakedTimers({ useFakeTimers: true, startTime: Date.UTC(2026, 0, 1), maxTaskCount: 200 }, async () => {
+ 		const conversation = { session: 'mock:/existing', chat: 'ahp-chat:/peer' };
+ 		const mainChat = 'ahp-chat:/main';
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/agentService.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/agentService.test.ts
+@@ -1185,6 +1185,20 @@
+ 
+ 	// 一次性自动化与已有会话跟进只依赖宿主进程内的服务, 桌面主进程与服务器启动的宿主都应公布.
+ 	suite('automation host capabilities', () => {
++		test('host automation tools follow the server switch for an open session', async () => {
++			const host = disposables.add(createTestAgentService(new NullLogService(), fileService, nullSessionDataService, { _serviceBrand: undefined } as IProductService, createNoopGitService(), undefined, undefined, undefined, undefined, undefined, undefined, AgentHostLaunchKind.VSCodeCLI));
++			registerTestAgentProvider(host, copilotAgent);
++			const session = await host.createSession({ provider: 'copilot', legacyChatUris: false });
++			const available = () => getStateManager(host).getSessionState(session.toString())?.serverTools?.some(tool => tool.name === 'list_host_automations') ?? false;
++			const config = getConfigurationService(host);
++			config.updateRootConfig({ automationsEnabled: false });
++			assert.strictEqual(available(), false);
++			config.updateRootConfig({ automationsEnabled: true });
++			assert.strictEqual(available(), true);
++			config.updateRootConfig({ automationsEnabled: false });
++			assert.strictEqual(available(), false);
++		});
++
+ 		for (const [hostLaunchKind, expected] of [
+ 			[AgentHostLaunchKind.VSCodeMainProcess, true],
+ 			[AgentHostLaunchKind.VSCodeCLI, true],

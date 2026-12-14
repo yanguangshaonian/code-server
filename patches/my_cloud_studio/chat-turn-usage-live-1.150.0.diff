@@ -1,0 +1,384 @@
+--- a/lib/vscode/src/vs/platform/agentHost/node/copilot/copilotAgentSession.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/copilot/copilotAgentSession.ts
+@@ -1138,7 +1138,6 @@
+ 	readonly directUsage = new DirectUsageAccumulator();
+ 	readonly observedTokenUsage = new ObservedTokenUsage();
+ 	readonly modelCalls = new Map<string, IAgentTurnModelCallUsage>();
+-	latestUsage: UsageInfo | undefined;
+ 
+ 	/**
+ 	 * Whole-turn token consumption keyed by model id. Every model call in the
+@@ -2940,8 +2939,13 @@
+ 		}
+ 		if (action.type === ActionType.ChatUsage && !parentToolCallId) {
+ 			const turn = this._currentTurn.value;
+-			if (turn?.id === action.turnId) {
+-				turn.latestUsage = action.usage;
++			// 客户端可以先结束轮次. 每次根用量替换时都带上当前快照, 包括异步归因补报.
++			if (turn?.id === action.turnId && turn.modelCalls.size > 0) {
++				const usage = action.usage;
++				action = {
++					...action,
++					usage: { ...usage, _meta: { ...usage._meta, turnModelCalls: [...turn.modelCalls.values()] } },
++				};
+ 			}
+ 			if (this._launchPlan.localModelProvider) {
+ 				this._lastRootUsage = { turnId: action.turnId, usage: action.usage };
+@@ -2957,18 +2961,6 @@
+ 			const timingTurnId = parentToolCallId ? this._subagents.getRootTurnId(parentToolCallId) ?? action.turnId : action.turnId;
+ 			this._reasoningTiming.toolCall(timingTurnId, action.toolCallId, parentToolCallId);
+ 		} else if (action.type === ActionType.ChatTurnComplete || action.type === ActionType.ChatTurnCancelled || action.type === ActionType.ChatError) {
+-			const turn = this._currentTurn.value;
+-			// 结束前一次性保存明细, 避免在每个用量事件中重复传输整轮调用.
+-			if (!parentToolCallId && turn?.id === action.turnId && turn.modelCalls.size > 0) {
+-				this._emitAction({
+-					type: ActionType.ChatUsage,
+-					turnId: turn.id,
+-					usage: {
+-						...turn.latestUsage,
+-						_meta: { ...turn.latestUsage?._meta, turnModelCalls: [...turn.modelCalls.values()] },
+-					},
+-				}, undefined, trustedRootTurn);
+-			}
+ 			this._reasoningTiming.finish(parentToolCallId);
+ 			this._reasoningTiming.clear(parentToolCallId);
+ 		}
+@@ -13888,14 +13880,20 @@
+ 				const observedParentToolCallId = this._parentToolCallIdForSubagentEvent(e);
+ 				if ((!e.agentId || observedParentToolCallId) && !this._dropLateRootTurnEvents) {
+ 					const tokens = e.data.compactionTokensUsed;
+-					if (tokens || e.data.success !== false) {
+-						this._owningRootTurn(observedParentToolCallId)?.modelCalls.set(e.id, {
++					const turn = this._owningRootTurn(observedParentToolCallId);
++					if (turn && (tokens || e.data.success !== false)) {
++						turn.modelCalls.set(e.id, {
+ 							model: tokens?.model,
+ 							inputTokens: tokens?.inputTokens,
+ 							cacheReadTokens: tokens?.cacheReadTokens,
+ 							endedAt: readEventWallClock(e),
+ 							kind: 'compaction',
+ 						});
++						// 失败的压缩不会进入下方计费流程, 仅更新已上报的明细.
++						if (e.data.success === false) {
++							const base = lastParentUsageTurnId === turn.id ? lastParentUsage : undefined;
++							this._emitAction({ type: ActionType.ChatUsage, turnId: turn.id, usage: base ?? {} });
++						}
+ 					}
+ 					this._observeTokenUsage(observedParentToolCallId, e.id, e.data.compactionTokensUsed?.model, 'compaction', {
+ 						inputTokens: e.data.compactionTokensUsed?.inputTokens,
+@@ -13940,7 +13938,7 @@
+ 				const turnTokenTotals = this._currentTurn.value?.tokenTotals;
+ 				const directTurnTokenTotals = this._currentTurn.value?.directUsage.tokenTotals;
+ 				const directNanoAiu = this._currentTurn.value?.directUsage.copilotNanoAiu;
+-				if (!turnId || (!parentCopilotUsage && !turnTokenTotals && !directTurnTokenTotals && directNanoAiu === undefined)) {
++				if (!turnId || (!turn?.modelCalls.size && !parentCopilotUsage && !turnTokenTotals && !directTurnTokenTotals && directNanoAiu === undefined)) {
+ 					return undefined;
+ 				}
+ 				// Preserve the parent turn's own model/context tokens: the compaction call's tokens describe
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/copilotAgentSession.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/copilotAgentSession.test.ts
+@@ -1357,6 +1357,14 @@
+ 	}
+ 	const metadata = { ...usage._meta };
+ 	delete metadata[agentModelCallMetaKey];
++	// 模拟事件的时间戳随运行变化, 其余明细参与完整对象比较.
++	const calls = (usage._meta as UsageInfoMeta).turnModelCalls;
++	if (calls) {
++		metadata.turnModelCalls = calls.map(({ endedAt, ...call }) => {
++			assert.strictEqual(typeof endedAt, 'number');
++			return call;
++		});
++	}
+ 	return { ...usage, _meta: metadata };
+ }
+ 
+@@ -9931,6 +9939,26 @@
+ 		);
+ 	});
+ 
++	test('publishes snapshots before idle and retains the latest calls on client cancellation', async () => {
++		const { session, mockSession, signals } = await createAgentSession(disposables);
++		const turnId = 'live-turn';
++		session.resetTurnState(turnId);
++		const call = { model: 'gpt-5', apiCallId: 'first', inputTokens: 100, outputTokens: 10 };
++		mockSession.fire('assistant.usage', call, { id: 'first-event' });
++		mockSession.fire('assistant.usage', { ...call, cacheReadTokens: 80 }, { id: 'refinement' });
++		mockSession.fire('assistant.usage', { ...call, apiCallId: 'second', inputTokens: 50, cacheReadTokens: 20 }, { id: 'second-event' });
++
++		const snapshots = getActions(signals).filter(action => action.type === ActionType.ChatUsage)
++			.map(action => readUsageInfoMeta(action.usage).turnModelCalls?.map(c => [c.inputTokens, c.cacheReadTokens]));
++		assert.deepStrictEqual(snapshots, [[[100, undefined]], [[100, 80]], [[100, 80], [50, 20]]]);
++
++		// 客户端先取消, 宿主收到 aborted idle 时已不能补交用量.
++		const stopped = chatReducer(reduceTurnSignals(signals, turnId), { type: ActionType.ChatTurnCancelled, turnId, duration: 100 });
++		await session.abort();
++		mockSession.fire('session.idle', { aborted: true } as SessionEventPayload<'session.idle'>['data']);
++		assert.deepStrictEqual(readUsageInfoMeta(stopped.turns.at(-1)?.usage).turnModelCalls?.map(c => c.cacheReadTokens), [80, 20]);
++	});
++
+ 	test('a turn ending while its usage refresh is in flight still bills that turn', async () => {
+ 		const { session, mockSession, signals } = await createAgentSession(disposables);
+ 
+@@ -9955,6 +9983,7 @@
+ 		// is dropped once the turn is no longer active — which `ChatModel.sessionCost`
+ 		// absorbs by taking the larger of the reported total and the summed turns.
+ 		assert.strictEqual((usageActions.at(-1)?.usage._meta as UsageInfoMeta | undefined)?.copilotUsage?.totalNanoAiu, 500_000_000);
++		assert.deepStrictEqual(usageActions.map(action => readUsageInfoMeta(action.usage).turnModelCalls?.length), [1]);
+ 	});
+ 
+ 	test('a subagent usage event keeps the parent turn\'s context attribution', async () => {
+@@ -9995,10 +10024,14 @@
+ 			model: 'claude-opus-4.6',
+ 			inputTokens: 5,
+ 			outputTokens: 6,
+-		} as unknown as SessionEventPayload<'assistant.usage'>['data'], { agentId: 'child' });
++		} as unknown as SessionEventPayload<'assistant.usage'>['data'], { id: 'child-usage', agentId: 'child' });
+ 		await timeout(0);
+ 
+ 		assert.deepStrictEqual(parentUsages().at(-1)?._meta?.contextAttribution, parentAttribution, 'the parent aggregate re-emitted for the subagent event still carries it');
++		assert.deepStrictEqual(readUsageInfoMeta(parentUsages().at(-1)).turnModelCalls?.map(c => [c.kind, c.inputTokens]), [[undefined, 10], ['subagent', 5]]);
++		const child = signals.find(s => s.kind === 'action' && s.parentToolCallId === 'task' && s.action.type === ActionType.ChatUsage);
++		assert.ok(child?.kind === 'action' && child.action.type === ActionType.ChatUsage);
++		assert.strictEqual(child.action.usage._meta?.turnModelCalls, undefined);
+ 	});
+ 
+ 	test('`/compact` reports the compaction call credits on the post-compaction usage', async () => {
+@@ -10057,7 +10090,7 @@
+ 			success: true,
+ 			tokensRemoved: 1200,
+ 			compactionTokensUsed: { model: 'claude-sonnet-4.6', copilotUsage: { totalNanoAiu: 250_000_000 } },
+-		} as unknown as SessionEventPayload<'session.compaction_complete'>['data']);
++		} as unknown as SessionEventPayload<'session.compaction_complete'>['data'], { id: 'auto-compact' });
+ 		await timeout(0);
+ 
+ 		const usageActions = getActions(signals).filter(a => a.type === ActionType.ChatUsage) as ChatUsageAction[];
+@@ -10070,6 +10103,10 @@
+ 			cacheReadTokens: undefined,
+ 			_meta: {
+ 				copilotUsage: { totalNanoAiu: 750_000_000, sessionTotalNanoAiu: 750_000_000 },
++				turnModelCalls: [
++					{ model: 'claude-sonnet-4.6', inputTokens: 10, cacheReadTokens: undefined, durationMs: undefined, kind: undefined },
++					{ model: 'claude-sonnet-4.6', inputTokens: undefined, cacheReadTokens: undefined, kind: 'compaction' },
++				],
+ 				// The compaction call reported no tokens of its own, so only the model call shows.
+ 				turnTokenTotals: [{ model: 'claude-sonnet-4.6', inputTokens: 10, cachedTokens: 0, outputTokens: 20 }],
+ 				directTurnTokenTotals: [{ model: 'claude-sonnet-4.6', inputTokens: 10, cachedTokens: 0, outputTokens: 20 }],
+@@ -10089,7 +10126,10 @@
+ 		} as unknown as SessionEventPayload<'session.compaction_complete'>['data']);
+ 		await timeout(0);
+ 
+-		assert.deepStrictEqual(getActions(signals).filter(a => a.type === ActionType.ChatUsage), []);
++		const reports = getActions(signals).filter(action => action.type === ActionType.ChatUsage);
++		assert.deepStrictEqual(reports.map(action => withoutModelCallDiagnostics(action.usage)), [
++			{ _meta: { turnModelCalls: [{ model: undefined, inputTokens: undefined, cacheReadTokens: undefined, kind: 'compaction' }] } },
++		]);
+ 	});
+ 
+ 	test('compaction billed outside a turn shows in the session total, not on the next turn', async () => {
+@@ -10124,6 +10164,7 @@
+ 			_meta: {
+ 				// The turn bills only its own call; the compaction is visible in the session total.
+ 				copilotUsage: { totalNanoAiu: 500_000_000, sessionTotalNanoAiu: 133_968_375_000 },
++				turnModelCalls: [{ model: 'claude-opus-4.6', inputTokens: 10, cacheReadTokens: undefined, durationMs: undefined, kind: undefined }],
+ 				turnTokenTotals: [{ model: 'claude-opus-4.6', inputTokens: 10, cachedTokens: 0, outputTokens: 20 }],
+ 				directTurnTokenTotals: [{ model: 'claude-opus-4.6', inputTokens: 10, cachedTokens: 0, outputTokens: 20 }],
+ 				directCopilotUsage: { totalNanoAiu: 500_000_000 },
+@@ -10153,6 +10194,7 @@
+ 		const usageActions = getActions(signals).filter(a => a.type === ActionType.ChatUsage) as ChatUsageAction[];
+ 		assert.deepStrictEqual(withoutModelCallDiagnostics(usageActions.at(-1)?.usage)?._meta, {
+ 			copilotUsage: { totalNanoAiu: 1_000_000_000, sessionTotalNanoAiu: 3_000_000_000 },
++			turnModelCalls: [{ model: 'claude-opus-4.6', inputTokens: 1, cacheReadTokens: undefined, durationMs: undefined, kind: undefined }],
+ 			turnTokenTotals: [{ model: 'claude-opus-4.6', inputTokens: 1, cachedTokens: 0, outputTokens: 1 }],
+ 			directTurnTokenTotals: [{ model: 'claude-opus-4.6', inputTokens: 1, cachedTokens: 0, outputTokens: 1 }],
+ 			directCopilotUsage: { totalNanoAiu: 1_000_000_000 },
+@@ -12277,7 +12319,7 @@
+ 			outputTokens: 40,
+ 			cost: 2,
+ 			copilotUsage: { totalNanoAiu: 750_000_000, tokenDetails: [] },
+-		} as unknown as SessionEventPayload<'assistant.usage'>['data']);
++		} as unknown as SessionEventPayload<'assistant.usage'>['data'], { id: 'second-usage' });
+ 		await timeout(0);
+ 
+ 		const usageActions = signals
+@@ -12295,6 +12337,10 @@
+ 			_meta: {
+ 				cost: 2,
+ 				copilotUsage: { totalNanoAiu: 1_250_000_000, sessionTotalNanoAiu: 1_250_000_000 },
++				turnModelCalls: [
++					{ model: 'claude-sonnet-4.6', inputTokens: 10, cacheReadTokens: 5, durationMs: undefined, kind: undefined },
++					{ model: 'claude-sonnet-4.6', inputTokens: 30, cacheReadTokens: undefined, durationMs: undefined, kind: undefined },
++				],
+ 				turnTokenTotals: [{ model: 'claude-sonnet-4.6', inputTokens: 40, cachedTokens: 5, outputTokens: 60 }],
+ 				directTurnTokenTotals: [{ model: 'claude-sonnet-4.6', inputTokens: 40, cachedTokens: 5, outputTokens: 60 }],
+ 				directCopilotUsage: { totalNanoAiu: 1_250_000_000 },
+@@ -12521,6 +12567,7 @@
+ 					_meta: {
+ 						cost: 2,
+ 						autoModeResolved,
++						turnModelCalls: [{ model: 'claude-opus-4.8', inputTokens: 10, cacheReadTokens: undefined, durationMs: undefined, kind: undefined }],
+ 						turnTokenTotals: [{ model: 'claude-opus-4.8', inputTokens: 10, cachedTokens: 0, outputTokens: 20 }],
+ 						directTurnTokenTotals: [{ model: 'claude-opus-4.8', inputTokens: 10, cachedTokens: 0, outputTokens: 20 }],
+ 					},
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/chatContextUsageDetails.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/chatContextUsageDetails.ts
+@@ -44,6 +44,7 @@
+ 	sessionCost?: number;
+ 	turnModelCalls?: IChatUsage['turnModelCalls'];
+ 	turnModelCallsIncomplete?: IChatUsage['turnModelCallsIncomplete'];
++	isLiveTurn?: boolean;
+ }
+ 
+ /**
+@@ -57,6 +58,7 @@
+ 	private readonly sessionCostSection: HTMLElement;
+ 	private readonly sessionCostValue: HTMLElement;
+ 	private readonly turnUsageSection: HTMLElement;
++	private readonly cacheRateLabel: HTMLElement;
+ 	private readonly cacheRateValue: HTMLElement;
+ 	private readonly modelCallsButton: Button;
+ 	private readonly modelCallsList: HTMLElement;
+@@ -132,10 +134,8 @@
+ 
+ 		this.turnUsageSection = this.domNode.appendChild($('.turn-usage-section'));
+ 		this.turnUsageSection.style.display = 'none';
+-		// 官方语言包不含这些定制文案, 简体中文跟随已加载的界面语言.
+-		const isSimplifiedChinese = getNLSLanguage() === 'zh-cn';
+ 		const cacheRateRow = this.turnUsageSection.appendChild($('.session-cost-row'));
+-		cacheRateRow.appendChild($('span.session-cost-label')).textContent = isSimplifiedChinese ? "最近一轮缓存命中率" : localize('turnCacheRate', "Last Turn Cache Hit Rate");
++		this.cacheRateLabel = cacheRateRow.appendChild($('span.session-cost-label'));
+ 		this.cacheRateValue = cacheRateRow.appendChild($('span.session-cost-value'));
+ 		this.modelCallsButton = this._register(new Button(this.turnUsageSection, { ...defaultButtonStyles, secondary: true, small: true }));
+ 		this.modelCallsButton.element.setAttribute('aria-expanded', 'false');
+@@ -202,7 +202,7 @@
+ 				this._render(data);
+ 			} else {
+ 				this.domNode.style.display = 'none';
+-				this.renderTurnUsage(undefined, undefined);
++				this.renderTurnUsage(undefined);
+ 			}
+ 		}));
+ 	}
+@@ -239,7 +239,7 @@
+ 		} else {
+ 			this.sessionCostSection.style.display = 'none';
+ 		}
+-		this.renderTurnUsage(data.turnModelCalls, data.turnModelCallsIncomplete);
++		this.renderTurnUsage(data);
+ 
+ 		const hasContextUsage = percentage !== undefined && usedTokens !== undefined && totalContextWindow !== undefined;
+ 		this.contextUsageUnavailable.style.display = hasContextUsage ? 'none' : '';
+@@ -289,7 +289,8 @@
+ 		this.warningMessage.style.display = percentage >= 75 ? '' : 'none';
+ 	}
+ 
+-	private renderTurnUsage(calls: IChatUsage['turnModelCalls'], isIncomplete: IChatUsage['turnModelCallsIncomplete']): void {
++	private renderTurnUsage(data: IChatContextUsageData | undefined): void {
++		const calls = data?.turnModelCalls;
+ 		this.turnUsageSection.style.display = calls?.length ? '' : 'none';
+ 		if (!calls?.length) {
+ 			this.modelCallsHover.clear();
+@@ -297,8 +298,12 @@
+ 			dom.clearNode(this.modelCallsList);
+ 			return;
+ 		}
++		// 官方语言包不含这些定制文案, 简体中文跟随已加载的界面语言.
+ 		const isSimplifiedChinese = getNLSLanguage() === 'zh-cn';
+-		const cache = isIncomplete ? undefined : getTurnPromptCacheUsage(calls);
++		this.cacheRateLabel.textContent = data?.isLiveTurn
++			? isSimplifiedChinese ? "本轮缓存命中率" : localize('liveTurnCacheRate', "Current Turn Cache Hit Rate")
++			: isSimplifiedChinese ? "最近上报轮次缓存命中率" : localize('reportedTurnCacheRate', "Last Reported Turn Cache Hit Rate");
++		const cache = data?.turnModelCallsIncomplete ? undefined : getTurnPromptCacheUsage(calls);
+ 		this.cacheRateValue.textContent = cache
+ 			? localize('turnCacheRateValue', "{0}% ({1} / {2})", (cache.cachedTokens * 100 / cache.inputTokens).toFixed(1), this.formatTokenCount(cache.cachedTokens, 1), this.formatTokenCount(cache.inputTokens, 1))
+ 			: isSimplifiedChinese ? "数据不完整" : localize('turnCacheRateUnavailable', "Incomplete data");
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/chatContextUsageWidget.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/chatContextUsageWidget.ts
+@@ -65,6 +65,7 @@
+ 		&& a.sessionCost === b.sessionCost
+ 		&& a.turnModelCalls === b.turnModelCalls
+ 		&& a.turnModelCallsIncomplete === b.turnModelCallsIncomplete
++		&& a.isLiveTurn === b.isLiveTurn
+ 		&& equals(a.promptTokenDetails, b.promptTokenDetails, (x, y) =>
+ 			x.category === y.category && x.label === y.label && x.percentageOfPrompt === y.percentageOfPrompt);
+ }
+@@ -411,12 +412,15 @@
+ 
+ 	private updateFromResponse(response: IChatResponseModel, modelId: string | undefined): void {
+ 		const usage = response.usage;
+-		const completedUsage = response.isComplete === false
+-			? response.session.getRequests().findLast(request => request.response?.isComplete)?.response?.usage
++		// 本轮首笔明细到达前, 跳过没有调用记录的历史轮次. 窗口统计仍取当前回复.
++		const isPending = response.isComplete === false;
++		const reportedUsage = isPending && !usage?.turnModelCalls?.length
++			? response.session.getRequests().findLast(request => request.response?.isComplete && request.response.usage?.turnModelCalls?.length)?.response?.usage
+ 			: usage;
+ 		const turnUsage = {
+-			turnModelCalls: completedUsage?.turnModelCalls,
+-			turnModelCallsIncomplete: completedUsage?.turnModelCallsIncomplete,
++			turnModelCalls: reportedUsage?.turnModelCalls,
++			turnModelCallsIncomplete: reportedUsage?.turnModelCallsIncomplete,
++			isLiveTurn: isPending && !!usage?.turnModelCalls?.length,
+ 		};
+ 
+ 		// The denominator (context window) follows the currently selected model so switching models updates the widget
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widgetHosts/viewPane/chatContextUsageDetails.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widgetHosts/viewPane/chatContextUsageDetails.test.ts
+@@ -91,6 +91,22 @@
+ 		assert.strictEqual(tokenText(details), '50%');
+ 		assert.strictEqual(button.getAttribute('aria-expanded'), 'true');
+ 
++		const turnModelCalls = [
++			{ model: 'test-model', inputTokens: 200, cacheReadTokens: 120 },
++			{ model: 'second-model', inputTokens: 100, cacheReadTokens: 30 },
++		];
++		observable.set(data({ turnModelCalls, isLiveTurn: true }), undefined);
++		const label = details.domNode.querySelector('.turn-usage-section .session-cost-label');
++		assert.strictEqual(label?.textContent, 'Current Turn Cache Hit Rate');
++		assert.strictEqual(details.domNode.querySelector('.turn-usage-section .session-cost-value')?.textContent, '50.0% (150 / 300)');
++		assert.strictEqual(hover.content.querySelectorAll('li').length, 2);
++		assert.match(hover.content.textContent ?? '', /second-model/);
++		assert.strictEqual(hovers.length, 1);
++		assert.strictEqual(button.getAttribute('aria-expanded'), 'true');
++
++		observable.set(data({ turnModelCalls, isLiveTurn: false }), undefined);
++		assert.strictEqual(label?.textContent, 'Last Reported Turn Cache Hit Rate');
++		assert.strictEqual(button.getAttribute('aria-expanded'), 'true');
+ 		observable.set(data(), undefined);
+ 		assert.strictEqual(button.getAttribute('aria-expanded'), 'false');
+ 		assert.strictEqual(tokenText(details), '50%');
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widgetHosts/viewPane/chatContextUsageWidget.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widgetHosts/viewPane/chatContextUsageWidget.test.ts
+@@ -225,6 +225,33 @@
+ 		assert.deepStrictEqual({ visible: widget.isVisible.get(), detailsShown: widget.showDetails() }, { visible: false, detailsShown: false });
+ 	});
+ 
++	test('switches from the last reported turn to the live calls and keeps them on completion', () => {
++		const { widget, getData } = createWidgetWithData();
++		const changed = store.add(new Emitter<ChatResponseModelChangeReason>());
++		const previous = [{ model: 'previous', inputTokens: 200, cacheReadTokens: 100 }];
++		const current = [{ model: 'current', inputTokens: 100, cacheReadTokens: 75 }];
++		const history = [{ ...usage(), turnModelCalls: previous, turnModelCallsIncomplete: true as const }, usage()].map(reported =>
++			upcastPartial<IChatRequestModel>({ response: upcastPartial<IChatResponseModel>({ isComplete: true, usage: reported }) }));
++		const session = upcastPartial<IChatRequestModel['session']>({ getRequests: () => history, sessionCost: 0 });
++		const response = { session, isComplete: false, usage: usage(), onDidChange: changed.event };
++		widget.update(upcastPartial<IChatRequestModel>({ session, modelId: CONCRETE_MODEL, response: upcastPartial<IChatResponseModel>(response) }));
++		assert.strictEqual(widget.showDetails(), true);
++		assert.strictEqual(getData()?.turnModelCalls, previous);
++		assert.strictEqual(getData()?.isLiveTurn, false);
++		assert.strictEqual(getData()?.turnModelCallsIncomplete, true);
++
++		response.usage = { ...usage(), turnModelCalls: current };
++		changed.fire(defaultChatResponseModelChangeReason);
++		assert.strictEqual(getData()?.turnModelCalls, current);
++		assert.strictEqual(getData()?.isLiveTurn, true);
++		assert.strictEqual(getData()?.turnModelCallsIncomplete, undefined);
++
++		response.isComplete = true;
++		changed.fire(defaultChatResponseModelChangeReason);
++		assert.strictEqual(getData()?.turnModelCalls, current);
++		assert.strictEqual(getData()?.isLiveTurn, false);
++	});
++
+ 	test('shows recorded model calls when the past model is no longer in the catalogue', () => {
+ 		const { widget, getData } = createWidgetWithData();
+ 		const calls = [{ model: 'removed-model', inputTokens: 200, cacheReadTokens: 120 }];

@@ -1,0 +1,158 @@
+--- a/lib/vscode/src/vs/workbench/contrib/github/browser/githubCommitResolver.ts
++++ b/lib/vscode/src/vs/workbench/contrib/github/browser/githubCommitResolver.ts
+@@ -9,7 +9,7 @@
+ import { GitHubCommit } from '../../../../platform/github/common/githubQueryService.js';
+ import { IGitHubCommitTarget } from '../../../../platform/github/common/githubUrls.js';
+ import { ILogService } from '../../../../platform/log/common/log.js';
+-import { IWorkbenchGitHubService } from '../../../services/github/common/githubService.js';
++import { GitHubSignInRequiredError, IWorkbenchGitHubService } from '../../../services/github/common/githubService.js';
+ 
+ 
+ interface IGitHubCommitEntry {
+@@ -89,6 +89,10 @@
+ 			store.add(autorun(reader => entry.value.set(subscription.resource.state.read(reader).value, undefined)));
+ 			void subscription.refresh().catch(error => this._logService.warn('[GitHubCommitResolver] Failed to refresh GitHub commit', error));
+ 		}).catch(error => {
++			// 未登录时保留空订阅, 等默认客户端变化再查询, 避免每次渲染都重试.
++			if (error instanceof GitHubSignInRequiredError) {
++				return;
++			}
+ 			if (!controller.token.isCancellationRequested && generation === entry.generation) {
+ 				this._logService.warn('[GitHubCommitResolver] Failed to resolve GitHub credentials', error);
+ 				entry.subscription.clear();
+--- a/lib/vscode/src/vs/workbench/contrib/github/test/browser/githubCommitResolver.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/github/test/browser/githubCommitResolver.test.ts
+@@ -6,7 +6,7 @@
+ import assert from 'assert';
+ import { timeout } from '../../../../../base/common/async.js';
+ import { CancellationToken } from '../../../../../base/common/cancellation.js';
+-import { Event } from '../../../../../base/common/event.js';
++import { Emitter, Event } from '../../../../../base/common/event.js';
+ import { ImmortalReference, toDisposable } from '../../../../../base/common/lifecycle.js';
+ import { constObservable } from '../../../../../base/common/observable.js';
+ import { URI } from '../../../../../base/common/uri.js';
+@@ -15,7 +15,7 @@
+ import { GitHubCommit } from '../../../../../platform/github/common/githubQueryService.js';
+ import { IGitHubClient } from '../../../../../platform/github/common/githubService.js';
+ import { ILogService, NullLogService } from '../../../../../platform/log/common/log.js';
+-import { IWorkbenchGitHubService } from '../../../../services/github/common/githubService.js';
++import { GitHubSignInRequiredError, IWorkbenchGitHubService } from '../../../../services/github/common/githubService.js';
+ import { GitHubCommitResolver } from '../../browser/githubCommitResolver.js';
+ 
+ 
+@@ -52,6 +52,55 @@
+ 		});
+ 	}
+ 
++	test('waits for account changes while signed out and clears the preview on sign-out', async () => {
++		const changed = store.add(new Emitter<void>());
++		const target = { owner: 'owner', repo: 'repo', sha: 'abc', resource: URI.parse('https://github.com/owner/repo/commit/abc') };
++		const commit = upcastPartial<GitHubCommit>({ sha: target.sha, message: 'Preview' });
++		let isSignedIn = false;
++		let attempts = 0;
++		const client = upcastPartial<IGitHubClient>({
++			credentials: upcastPartial<IGitHubClient['credentials']>({
++				getCredential: async () => upcastPartial({ account: { host: 'github.com', accountId: 'test' } }),
++			}),
++			query: upcastPartial<IGitHubClient['query']>({
++				subscribeCommit: ref => upcastPartial({
++					resource: { ref, state: constObservable({ status: 'ready', complete: true, value: commit }) },
++					refresh: async () => { },
++					dispose: () => { },
++				}),
++			}),
++		});
++		const service = upcastPartial<IWorkbenchGitHubService>({
++			onDidChangeDefaultClient: changed.event,
++			acquireDefaultAccountClient: async () => {
++				attempts += 1;
++				if (!isSignedIn) {
++					throw new GitHubSignInRequiredError('Sign in required');
++				}
++				return new ImmortalReference(client);
++			},
++		});
++		const warnings: string[] = [];
++		const resolver = store.add(new GitHubCommitResolver(service, upcastPartial<ILogService>({ warn: message => warnings.push(String(message)) })));
++		const value = resolver.get(target);
++		await timeout(0);
++		resolver.get(target);
++		await timeout(0);
++		assert.deepStrictEqual({ attempts, preview: value.get(), warnings }, { attempts: 1, preview: undefined, warnings: [] });
++
++		isSignedIn = true;
++		changed.fire();
++		await timeout(0);
++		assert.strictEqual(value.get(), commit);
++
++		isSignedIn = false;
++		changed.fire();
++		await timeout(0);
++		resolver.get(target);
++		await timeout(0);
++		assert.deepStrictEqual({ attempts, preview: value.get(), warnings }, { attempts: 3, preview: undefined, warnings: [] });
++	});
++
+ 	test('retries credential resolution after a transient failure', async () => {
+ 		let credentialCalls = 0;
+ 		const commit: GitHubCommit = {
+--- a/lib/vscode/src/vs/workbench/services/github/common/githubService.ts
++++ b/lib/vscode/src/vs/workbench/services/github/common/githubService.ts
+@@ -10,9 +10,15 @@
+ import { refineServiceDecorator } from '../../../../platform/instantiation/common/instantiation.js';
+ import { IGitHubAccountClient } from '../../../../platform/github/common/account/account.js';
+ import { IGitHubAnonymousClient } from '../../../../platform/github/common/anonymous/anonymous.js';
+-import { GitHubAuthorizationContext } from '../../../../platform/github/common/githubTypes.js';
++import { GitHubAuthorizationContext, GitHubRequestError } from '../../../../platform/github/common/githubTypes.js';
+ import { AuthenticationSession } from '../../authentication/common/authentication.js';
+ 
++export class GitHubSignInRequiredError extends GitHubRequestError {
++	constructor(message: string) {
++		super(message, 'authentication');
++	}
++}
++
+ export const IWorkbenchGitHubService = refineServiceDecorator<IGitHubService, IWorkbenchGitHubService>(IGitHubService);
+ 
+ export interface IWorkbenchGitHubService extends IGitHubService {
+--- a/lib/vscode/src/vs/workbench/services/github/browser/githubService.ts
++++ b/lib/vscode/src/vs/workbench/services/github/browser/githubService.ts
+@@ -28,7 +28,7 @@
+ import { ITelemetryService, TELEMETRY_CRASH_REPORTER_SETTING_ID, TELEMETRY_OLD_SETTING_ID, TELEMETRY_SETTING_ID } from '../../../../platform/telemetry/common/telemetry.js';
+ import { getTelemetryLevel } from '../../../../platform/telemetry/common/telemetryUtils.js';
+ import { AuthenticationSession, IAuthenticationExtensionsService, IAuthenticationService } from '../../authentication/common/authentication.js';
+-import { IWorkbenchGitHubService, toGitHubAuthorizationContext } from '../common/githubService.js';
++import { GitHubSignInRequiredError, IWorkbenchGitHubService, toGitHubAuthorizationContext } from '../common/githubService.js';
+ import { getWorkbenchMissionControlOptions, WorkbenchGitHubCredentialProvider } from './githubCredentialProvider.js';
+ 
+ export class WorkbenchGitHubService extends GitHubService implements IWorkbenchGitHubService {
+@@ -253,8 +253,8 @@
+ 	}
+ }
+ 
+-function signInRequired(): GitHubRequestError {
+-	return new GitHubRequestError(localize('githubAuthenticationRequired', "Sign in to GitHub to load GitHub data."), 'authentication');
++function signInRequired(): GitHubSignInRequiredError {
++	return new GitHubSignInRequiredError(localize('githubAuthenticationRequired', "Sign in to GitHub to load GitHub data."));
+ }
+ 
+ registerSingleton(IWorkbenchGitHubService, WorkbenchGitHubService, InstantiationType.Delayed);
+--- a/lib/vscode/src/vs/workbench/services/github/test/browser/githubService.test.ts
++++ b/lib/vscode/src/vs/workbench/services/github/test/browser/githubService.test.ts
+@@ -25,6 +25,7 @@
+ import { ITelemetryService, TELEMETRY_SETTING_ID, TelemetryLevel } from '../../../../../platform/telemetry/common/telemetry.js';
+ import { AuthenticationSession, AuthenticationSessionsChangeEvent, IAuthenticationExtensionsService, IAuthenticationGetSessionsOptions, IAuthenticationService } from '../../../authentication/common/authentication.js';
+ import { WorkbenchGitHubService } from '../../browser/githubService.js';
++import { GitHubSignInRequiredError } from '../../common/githubService.js';
+ import { getGitHubClientInternals } from '../../../../../platform/github/test/common/githubClientTestUtils.js';
+ 
+ suite('Workbench GitHub service', () => {
+@@ -281,7 +282,7 @@
+ 		const { service, state } = setup([session('other')]);
+ 		await assert.rejects(service.acquireDefaultAccountClient(cancellationToken()), { kind: 'authentication' });
+ 		state.account = null;
+-		await assert.rejects(service.acquireDefaultAccountClient(cancellationToken()), { kind: 'authentication' });
++		await assert.rejects(service.acquireDefaultAccountClient(cancellationToken()), GitHubSignInRequiredError);
+ 	});
+ 
+ 	const microsoftAccount: IDefaultAccount = { authenticationProvider: { id: 'microsoft', name: 'Microsoft', enterprise: false }, accountName: 'alice', sessionId: 'microsoft-session', enterprise: false };

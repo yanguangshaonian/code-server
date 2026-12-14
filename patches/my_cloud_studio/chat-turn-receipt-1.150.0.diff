@@ -1,0 +1,92 @@
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSessionHandler.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSessionHandler.ts
+@@ -4198,13 +4198,36 @@
+ 				this._clientDispatchedTurnIds.delete(turnId);
+ 				this._completeSessionTurn(session, request.sessionResource, turnId);
+ 			};
++			const showReceipt = this._config.connection.clientConnectionKind === AgentHostClientConnectionKind.RemoteExtensionHost && !request.hideFromTranscript && !request.isSystemInitiated;
++			let received = false;
++			const acknowledge = () => {
++				if (showReceipt && !received && !this._isInvocationAbandoned(cancellationToken)) {
++					received = true;
++					progress([{ kind: 'progressMessage', id: 'agentHost.turnReceipt', content: new MarkdownString(localize('agentHost.turnReceived', "服务器已接收, 可以关闭页面")) }]);
++				}
++			};
++			if (showReceipt) {
++				progress([{ kind: 'progressMessage', id: 'agentHost.turnReceipt', content: new MarkdownString(localize('agentHost.turnSending', "正在发送, 等待服务器确认…")), shimmer: true }]);
++				store.add(toDisposable(() => progress([{ kind: 'progressMessage', id: 'agentHost.turnReceipt', content: new MarkdownString(), remove: true }])));
++				// 重连可能只收到快照. 只采信服务器确认过的活动轮次, 排除本地乐观更新.
++				if (chatSubscription.onDidApplySnapshot) {
++					store.add(chatSubscription.onDidApplySnapshot(() => {
++						if (chatSubscription.verifiedValue?.activeTurn?.id === turnId) {
++							acknowledge();
++						}
++					}));
++				}
++			}
+ 			// Listen before dispatch, including while the subscription buffers incoming actions.
+ 			store.add(this._config.connection.onDidAction(envelope => {
+ 				if (envelope.channel !== turnChannel
+ 					|| envelope.action.type !== ActionType.ChatTurnStarted
+ 					|| envelope.action.turnId !== turnId
+-					|| envelope.origin?.clientId !== this._config.connection.clientId
+-					|| !envelope.rejectionReason) {
++					|| envelope.origin?.clientId !== this._config.connection.clientId) {
++					return;
++				}
++				if (!envelope.rejectionReason) {
++					acknowledge();
+ 					return;
+ 				}
+ 				reject(new Error(localize('agentHost.turnRejected', "Your message could not be sent: {0}", envelope.rejectionReason)));
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentHostChatContribution.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentHostChatContribution.test.ts
+@@ -2456,6 +2456,48 @@
+ 			});
+ 		}
+ 
++		test('server receipt waits for the matching remote turn and clears on completion', async () => {
++			const { startRequest, echo, peer } = await openWireSession();
++			Object.assign(peer, { clientConnectionKind: AgentHostClientConnectionKind.RemoteExtensionHost });
++			const { sent, progress, finish } = await startRequest({}, { acknowledge: false });
++			const notices = () => progress.flatMap(part => part.kind === 'progressMessage' && part.id === 'agentHost.turnReceipt' ? [part.remove ? 'removed' : part.content.value] : []);
++			assert.ok(sent.action.type === ActionType.ChatTurnStarted);
++			echo({ ...sent, channel: 'ahp-chat:/elsewhere' });
++			echo({ ...sent, action: { ...sent.action, turnId: 'another-turn' }, clientSeq: sent.clientSeq + 1 });
++			echo(sent, undefined, 'other-client');
++			assert.deepStrictEqual(notices(), ['正在发送, 等待服务器确认…']);
++			echo(sent);
++			assert.deepStrictEqual(notices(), ['正在发送, 等待服务器确认…', '服务器已接收, 可以关闭页面']);
++			await finish();
++			assert.strictEqual(notices().at(-1), 'removed');
++		});
++
++		test('server receipt can be recovered from a verified snapshot without a matching echo', async () => {
++			const { startRequest, client, peer, chatUri } = await openWireSession();
++			Object.assign(peer, { clientConnectionKind: AgentHostClientConnectionKind.RemoteExtensionHost });
++			const { progress, finish } = await startRequest({}, { acknowledge: false });
++			const resource = URI.parse(chatUri);
++			const sub = client.getSubscriptionUnmanaged<ChatState>(StateComponents.Chat, resource);
++			const active = sub?.value;
++			assert.ok(active && !(active instanceof Error) && active.activeTurn && sub?.verifiedValue && !sub.verifiedValue.activeTurn);
++			const subscribe = peer.nextRequest('subscribe');
++			const refreshing = client.refreshSubscription(resource);
++			peer.deliver({ jsonrpc: '2.0', id: (await subscribe).id, result: { snapshot: { resource: chatUri, fromSeq: 0, state: active } } });
++			await refreshing;
++			assert.deepStrictEqual(progress.flatMap(part => part.kind === 'progressMessage' && part.id === 'agentHost.turnReceipt' ? [part.content.value] : []), ['正在发送, 等待服务器确认…', '服务器已接收, 可以关闭页面']);
++			await finish();
++		});
++
++		test('server receipt never reports a rejected send as accepted', async () => {
++			const { startRequest, echo, peer } = await openWireSession();
++			Object.assign(peer, { clientConnectionKind: AgentHostClientConnectionKind.RemoteExtensionHost });
++			const { sent, progress, result } = await startRequest({}, { acknowledge: false });
++			const rejected = assert.rejects(result, /not accepted/);
++			echo(sent, 'not accepted');
++			await rejected;
++			assert.deepStrictEqual(progress.flatMap(part => part.kind === 'progressMessage' && part.id === 'agentHost.turnReceipt' ? [part.remove ? 'removed' : part.content.value] : []), ['正在发送, 等待服务器确认…', 'removed']);
++		});
++
+ 		test('turn-start rejections for another client, chat or turn do not fail the pending request', async () => {
+ 			const { startRequest, echo, fire, chatSession } = await openWireSession();
+ 			const { sent, turnId, progress, finish } = await startRequest({}, { acknowledge: false });

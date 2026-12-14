@@ -1,0 +1,266 @@
+--- a/lib/vscode/src/vs/platform/agentHost/node/protocolServerHandler.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/protocolServerHandler.ts
+@@ -164,6 +164,7 @@
+ const REPLAY_BUFFER_CAPACITY = 1000;
+ 
+ const CLIENT_TOOL_CALL_DISCONNECT_TIMEOUT = 30_000;
++const REMOTE_TOOL_IDLE_TIMEOUT = 5 * 60_000;
+ 
+ const CLIENT_PING_INTERVAL = 10_000;
+ const CLIENT_LIVENESS_TIMEOUT = 20_000;
+@@ -847,6 +848,13 @@
+ 
+ 		this._register(this._stateManager.onDidEmitEnvelope(envelope => {
+ 			this._recordAndBroadcastAction(envelope);
++			const action = envelope.action;
++			if (action.type === ActionType.ChatToolCallReady || action.type === ActionType.ChatToolCallConfirmed
++				|| action.type === ActionType.ChatToolCallAuthResolved || action.type === ActionType.ChatToolCallContentChanged) {
++				this._watchRemoteTool(envelope.channel, action.turnId, action.toolCallId);
++			} else if (action.type === ActionType.ChatToolCallComplete || action.type === ActionType.ChatToolCallAuthRequired) {
++				this._remoteToolChecks.deleteAndDispose(JSON.stringify([envelope.channel, action.turnId, action.toolCallId]));
++			}
+ 			// A client tool call may be issued for a client that is no longer
+ 			// connected — e.g. a stale stamp from a window that reloaded. The
+ 			// live-disconnect path (`_handleClientDisconnected`) does not cover
+@@ -2503,6 +2511,64 @@
+ 		}
+ 	}
+ 
++	private readonly _remoteToolChecks = this._register(new DisposableMap<string, IDisposable>());
++
++	private _watchRemoteTool(channel: string, turnId: string, toolCallId: string): void {
++		const key = JSON.stringify([channel, turnId, toolCallId]);
++		const running = () => {
++			const turn = this._stateManager.getChatState(channel)?.activeTurn;
++			const part = turn?.id === turnId && turn.responseParts.find(part => part.kind === ResponsePartKind.ToolCall && part.toolCall.toolCallId === toolCallId);
++			return part && part.kind === ResponsePartKind.ToolCall && part.toolCall.status === ToolCallStatus.Running ? part.toolCall : undefined;
++		};
++		const tool = running();
++		if (tool?.contributor?.kind !== ToolCallContributorKind.Client) {
++			return;
++		}
++		const clientId = tool.contributor.clientId;
++		if (this._getActiveClient(clientId)?.telemetryContext.connectionKind !== AgentHostClientConnectionKind.RemoteExtensionHost) {
++			return;
++		}
++
++		// 进度更新重置执行等待时间. 工作台心跳只证明页面还在, 不能替代工具进度.
++		const watch = new DisposableStore();
++		this._remoteToolChecks.set(key, watch);
++		const fail = (reason: string) => {
++			if (watch.isDisposed || !running()) {
++				return;
++			}
++			this._stateManager.dispatchServerAction(channel, {
++				type: ActionType.ChatToolCallComplete, turnId, toolCallId,
++				result: {
++					success: false, pastTenseMessage: `${tool.displayName} failed`,
++					error: { message: `${reason} during ${tool.displayName}. The outcome is unknown. Check the result before retrying.` },
++				},
++			});
++		};
++		watch.add(disposableTimeout(() => fail('No tool progress for five minutes'), REMOTE_TOOL_IDLE_TIMEOUT));
++		const probe = watch.add(new MutableDisposable<IDisposable>());
++		const check = async () => {
++			if (!running()) {
++				this._remoteToolChecks.deleteAndDispose(key);
++				return;
++			}
++			const client = this._getActiveClient(clientId);
++			if (client?.telemetryContext.connectionKind === AgentHostClientConnectionKind.RemoteExtensionHost) {
++				try {
++					await this._sendReverseRequestToConnection(client, 'ping', { channel: ROOT_STATE_URI }, CLIENT_LIVENESS_TIMEOUT);
++				} catch {
++					// 在重连时只处理原连接的失败, 不影响新连接或重放正在执行的操作.
++					if (this._getActiveClient(clientId) === client) {
++						fail('The workbench stopped responding');
++					}
++				}
++			}
++			if (!watch.isDisposed) {
++				probe.value = disposableTimeout(check, CLIENT_PING_INTERVAL);
++			}
++		};
++		probe.value = disposableTimeout(check, CLIENT_PING_INTERVAL);
++	}
++
+ 	private _clearClientToolCallDisconnectTimeout(clientId: string, channel: string): void {
+ 		const record = this._clients.get(clientId);
+ 		if (record?.state === 'grace') {
+@@ -2520,7 +2586,8 @@
+ 			if (ownerId !== clientId) {
+ 				continue;
+ 			}
+-			const mayRetryWithReplacementClient = this._hasReplacementActiveClientTool(state, clientId, toolCall.toolName);
++			const outcomeUnknown = this._remoteToolChecks.has(JSON.stringify([chatChannel, activeTurn.id, toolCall.toolCallId]));
++			const mayRetryWithReplacementClient = !outcomeUnknown && this._hasReplacementActiveClientTool(state, clientId, toolCall.toolName);
+ 			if (toolCall.status === ToolCallStatus.Streaming) {
+ 				this._stateManager.dispatchServerAction(chatChannel, {
+ 					type: ActionType.ChatToolCallReady,
+@@ -2538,7 +2605,7 @@
+ 					success: false,
+ 					pastTenseMessage: `${toolCall.displayName} failed`,
+ 					...(mayRetryWithReplacementClient ? { content: [{ type: ToolResultContentType.Text, text: `The client that was running ${toolCall.displayName} disconnected, but another active client now provides ${toolCall.displayName}. You may try calling the tool again.` }] } : {}),
+-					error: { message: `Client ${clientId} disconnected before completing ${toolCall.displayName}` },
++					error: { message: `Client ${clientId} disconnected before completing ${toolCall.displayName}` + (outcomeUnknown ? '. The outcome is unknown. Check the result before retrying.' : '') },
+ 				},
+ 			});
+ 		}
+@@ -3075,6 +3142,7 @@
+ 		const id = ++this._reverseRequestId;
+ 		return new Promise<T>((resolve, reject) => {
+ 			const deadline = timeout === undefined ? undefined : disposableTimeout(() => {
++				deadline?.dispose();
+ 				if (this._pendingReverseRequests.delete(id)) {
+ 					reject(new Error(`Client ${client.clientId} did not respond to '${method}' within ${timeout}ms`));
+ 				}
+@@ -3323,6 +3391,14 @@
+ 			rejection = readOnlyConnectionMessage;
+ 		} else if (IS_CLIENT_DISPATCHABLE[action.type] !== true) {
+ 			rejection = `Server-only action: ${action.type}`;
++		} else if (action.type === ActionType.ChatToolCallComplete && client.telemetryContext.connectionKind === AgentHostClientConnectionKind.RemoteExtensionHost) {
++			// 超时后到达的旧回执不能再交给 SDK, 否则会被当作提前返回的结果缓存.
++			const { turnId, toolCallId } = action;
++			const turn = this._stateManager.getChatState(params.channel)?.activeTurn;
++			const part = turn?.id === turnId && turn.responseParts.find(part => part.kind === ResponsePartKind.ToolCall && part.toolCall.toolCallId === toolCallId);
++			if (!part || part.kind !== ResponsePartKind.ToolCall || part.toolCall.status === ToolCallStatus.Completed || part.toolCall.status === ToolCallStatus.Cancelled) {
++				rejection = 'The tool call is no longer active.';
++			}
+ 		} else if (isClientModelSourceAction(action) && !this._agentService.dispatchModelSourceAction) {
+ 			rejection = `Unsupported action: ${action.type}`;
+ 		} else if (isClientModelSourceAction(action) && (client.transport.relayClientId !== undefined || this._config.scopedRelayCredentials)) {
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/protocolServerHandler.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/protocolServerHandler.test.ts
+@@ -12589,6 +12589,103 @@
+ 		assert.strictEqual(transport.sent.length, 0);
+ 	});
+ 
++	test('a frozen remote workbench settles a running tool without closing the management connection', () => runWithFakedTimers({ useFakeTimers: true }, async () => {
++		stateManager.createSession(makeSessionSummary());
++		stateManager.dispatchServerAction(sessionUri, { type: ActionType.SessionReady });
++		const remote = connectClient('web', [sessionUri], undefined, {
++			'vscode.clientConnectionKind': AgentHostClientConnectionKind.RemoteExtensionHost,
++		}, AgentHostTransportKind.WebSocket);
++		startPendingClientToolCall(defaultChatUri, 'web');
++		await timeout(35_000);
++		const part = () => stateManager.getSessionState(sessionUri)?.activeTurn?.responseParts[0];
++		const running = part();
++		assert.ok(running?.kind === ResponsePartKind.ToolCall && running.toolCall.status === ToolCallStatus.Running);
++		remote.respondToPings = false;
++		await timeout(31_000);
++		const completed = part();
++		assert.ok(completed?.kind === ResponsePartKind.ToolCall && completed.toolCall.status === ToolCallStatus.Completed);
++		assert.strictEqual(completed.toolCall.success, false);
++		assert.match(completed.toolCall.error!.message, /outcome is unknown/i);
++		assert.strictEqual(remote.isDisposed, false);
++		remote.simulateMessage(notification('dispatchAction', {
++			channel: defaultChatUri, clientSeq: 2, action: {
++				type: ActionType.ChatToolCallComplete, turnId: 'turn-1', toolCallId: 'tool-1',
++				result: { success: true, pastTenseMessage: 'Late result' },
++			},
++		}));
++		assert.strictEqual(agentService.handledActions.some(action => action.type === ActionType.ChatToolCallComplete), false);
++	}));
++
++	test('remote workbench waits for human approval and refreshes the running timeout on progress', () => runWithFakedTimers({ useFakeTimers: true }, async () => {
++		stateManager.createSession(makeSessionSummary());
++		stateManager.dispatchServerAction(sessionUri, { type: ActionType.SessionReady });
++		connectClient('web', [sessionUri], undefined, {
++			'vscode.clientConnectionKind': AgentHostClientConnectionKind.RemoteExtensionHost,
++		}, AgentHostTransportKind.WebSocket);
++		const channel = defaultChatUri;
++		const call = { turnId: 'turn-1', toolCallId: 'tool-1' };
++		const status = () => {
++			const part = stateManager.getChatState(channel)?.activeTurn?.responseParts[0];
++			return part?.kind === ResponsePartKind.ToolCall ? part.toolCall.status : undefined;
++		};
++		stateManager.dispatchServerAction(channel, chatTurnStarted(call.turnId, 'run it'));
++		stateManager.dispatchServerAction(channel, chatToolCallStart(call.turnId, call.toolCallId, 'runTask', 'Run Task', { contributor: { kind: ToolCallContributorKind.Client, clientId: 'web' } }));
++		stateManager.dispatchServerAction(channel, chatToolCallReady(call.turnId, call.toolCallId, 'Run Task', { toolInput: '{}' }));
++		await timeout(360_000);
++		assert.strictEqual(status(), ToolCallStatus.PendingConfirmation);
++		stateManager.dispatchServerAction(channel, { ...call, type: ActionType.ChatToolCallConfirmed, approved: true, confirmed: ToolCallConfirmationReason.UserAction });
++		await timeout(240_000);
++		stateManager.dispatchServerAction(channel, { ...call, type: ActionType.ChatToolCallContentChanged, content: [{ type: ToolResultContentType.Text, text: 'working' }] });
++		await timeout(120_000);
++		assert.strictEqual(status(), ToolCallStatus.Running);
++		await timeout(180_001);
++		assert.strictEqual(status(), ToolCallStatus.Completed);
++	}));
++
++	test('a remote workbench disconnect never recommends replaying an uncertain operation', () => runWithFakedTimers({ useFakeTimers: true }, async () => {
++		stateManager.createSession(makeSessionSummary());
++		stateManager.dispatchServerAction(sessionUri, { type: ActionType.SessionReady });
++		const remote = connectClient('web', [sessionUri], undefined, {
++			'vscode.clientConnectionKind': AgentHostClientConnectionKind.RemoteExtensionHost,
++		}, AgentHostTransportKind.WebSocket);
++		startPendingClientToolCall(defaultChatUri, 'web');
++		remote.simulateClose();
++		stateManager.dispatchServerAction(sessionUri, { type: ActionType.SessionActiveClientSet, activeClient: { clientId: 'replacement', tools: [{ name: 'runTask' }] } });
++		await timeout(31_000);
++		const part = stateManager.getChatState(defaultChatUri)?.activeTurn?.responseParts[0];
++		assert.ok(part?.kind === ResponsePartKind.ToolCall && part.toolCall.status === ToolCallStatus.Completed);
++		assert.match(part.toolCall.error!.message, /outcome is unknown/i);
++		assert.strictEqual(part.toolCall.content, undefined);
++	}));
++
++	test('a cancelled remote workbench turn cannot be completed by a pending probe', () => runWithFakedTimers({ useFakeTimers: true }, async () => {
++		stateManager.createSession(makeSessionSummary());
++		stateManager.dispatchServerAction(sessionUri, { type: ActionType.SessionReady });
++		const remote = connectClient('web', [sessionUri], undefined, {
++			'vscode.clientConnectionKind': AgentHostClientConnectionKind.RemoteExtensionHost,
++		}, AgentHostTransportKind.WebSocket);
++		remote.respondToPings = false;
++		startPendingClientToolCall(defaultChatUri, 'web');
++		await timeout(15_000);
++		stateManager.dispatchServerAction(defaultChatUri, { type: ActionType.ChatTurnCancelled, turnId: 'turn-1', duration: 15_000 });
++		await timeout(310_000);
++		assert.strictEqual(stateManager.getChatState(defaultChatUri)?.turns.at(-1)?.state, TurnState.Cancelled);
++		assert.strictEqual(remote.isDisposed, false);
++	}));
++
++	test('a responsive remote workbench cannot leave a silent client tool running forever', () => runWithFakedTimers({ useFakeTimers: true }, async () => {
++		stateManager.createSession(makeSessionSummary());
++		stateManager.dispatchServerAction(sessionUri, { type: ActionType.SessionReady });
++		connectClient('web', [sessionUri], undefined, {
++			'vscode.clientConnectionKind': AgentHostClientConnectionKind.RemoteExtensionHost,
++		}, AgentHostTransportKind.WebSocket);
++		startPendingClientToolCall(defaultChatUri, 'web');
++		await timeout(300_001);
++		const part = stateManager.getSessionState(sessionUri)?.activeTurn?.responseParts[0];
++		assert.ok(part?.kind === ResponsePartKind.ToolCall && part.toolCall.status === ToolCallStatus.Completed);
++		assert.strictEqual(part.toolCall.success, false);
++	}));
++
+ 	test('client disconnect retains active client during grace, then removes it and fails owned tool calls after grace period', () => {
+ 		return runWithFakedTimers({ useFakeTimers: true }, async () => {
+ 			stateManager.createSession(makeSessionSummary());
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/protocol/multiClient.integrationTest.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/protocol/multiClient.integrationTest.ts
+@@ -315,6 +315,26 @@
+ 
+ 	});
+ 
++	test('a turn accepted before the last client disconnects completes once without a subscriber', async function () {
++		this.timeout(15_000);
++		const sessionUri = await createAndSubscribeSession(client, 'closing-window');
++		dispatchTurnStarted(client, sessionUri, 'turn-close', 'slow', 1);
++		const ack = getActionEnvelope(await client.waitForNotification(n => isActionNotification(n, 'chat/turnStarted')));
++		assert.ok(ack.action.type === ActionType.ChatTurnStarted && ack.action.turnId === 'turn-close' && !ack.rejectionReason);
++		assert.strictEqual(client.receivedNotifications(n => isActionNotification(n, 'chat/turnComplete')).length, 0);
++		client.close();
++
++		// The mock emits its reply after five seconds with no subscriber attached.
++		await new Promise(resolve => setTimeout(resolve, 6_000));
++		const next = createSecondaryClient();
++		await next.connect();
++		await next.call('initialize', { channel: ROOT_STATE_URI, protocolVersions: [PROTOCOL_VERSION], clientId: 'returning-window' });
++		const state = await fetchSessionWithChat(next, sessionUri);
++		assert.strictEqual(state.activeTurn, undefined);
++		assert.deepStrictEqual(state.turns.map(turn => [turn.id, turn.state]), [['turn-close', 'complete']]);
++		assert.deepStrictEqual(state.turns[0].responseParts.flatMap(part => part.kind === 'markdown' ? [part.content] : []), ['Slow response.']);
++	});
++
+ 	test('reconnect replays missed actions', async function () {
+ 		this.timeout(15_000);
+ 

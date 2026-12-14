@@ -1,0 +1,195 @@
+--- a/lib/vscode/src/vs/platform/agentHost/node/copilot/copilotAgentSession.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/copilot/copilotAgentSession.ts
+@@ -60,7 +60,7 @@
+ import { AgentHostAssistedApprovalInstructionsConfigKey, AgentHostAutoApprovePolicyRestrictedConfigKey, AgentHostGlobalAutoApproveEnabledConfigKey, AgentHostAutoReplyAnswer, AgentHostAutoReplyEnabledConfigKey, AgentHostComputerUseEnabledConfigKey, AgentHostDisableRepoInfoTelemetryConfigKey, AgentHostExtensionPermissionApprovalsConfigKey, AgentHostMcpConnectorsEnabledConfigKey, AgentHostMcpSkillsServerApprovalsConfigKey, AgentHostMcpSamplingAllowedServersConfigKey, AgentHostMcpToolRoutingEnabledConfigKey, platformRootSchema, platformSessionSchema, type IAgentHostWorkspaceTrust } from '../../common/agentHostSchema.js';
+ import { copilotConnectorRecoveryAction, copilotConnectorServers, reconcileCopilotConnectors, type ICopilotConnectorServer, type ICopilotConnectorServers } from './copilotConnectors.js';
+ import { copilotConnectorsScope } from '../../../github/common/connectors/connectors.js';
+-import { createUnknownAgentHostClientTelemetryContext, type IAgentHostClientTelemetryContext, type IAgentProviderSendStageRecorder } from '../../common/agentHostTelemetry.js';
++import { AgentHostClientConnectionKind, AgentHostLaunchKind, AgentHostLaunchKindEnvVar, createUnknownAgentHostClientTelemetryContext, type IAgentHostClientTelemetryContext, type IAgentProviderSendStageRecorder } from '../../common/agentHostTelemetry.js';
+ import { measureAgentProviderOperation } from '../../common/agentHostProviderTiming.js';
+ import type { AgentMessageProvenance } from '../../common/agentMessageProvenance.js';
+ import { type AgentCanvasDefinitionSnapshot, AgentModelSourceUnavailableError, AgentSession, type IAgentChatOwnerRef, type IAgentExtensionInfo, type IAgentManagedPluginRetryEntry, COPILOT_CLI_AGENT_PROVIDER_ID, AgentSignal, AgentWorkingDirectoryChangedError, AuthenticateParams, IMcpNotification, subagentChatTitle, type AgentCanvasExtensionSource, type AgentCanvasOpenFailure, type AgentExtensionStatus, type AgentSubagentTaskModelSource, type AgentTurnProviderCallState, type IAgentCanvasCloseRequest, type IAgentCanvasOpenRequest, type AgentCanvasOpenAnswer, type AgentCanvasOpenResult, AgentExtensionConsentOption, type IAgentExtensionConsentRequest, type IAgentPendingMessageSender, type IAgentPermissionResponseContext, type IAgentTelemetryContext, type IAgentToolPendingConfirmationSignal, type IAgentTurnDiagnosticSnapshot, type IAgentTurnTokenUsage } from '../../common/agent.js';
+@@ -101,7 +101,7 @@
+ import { areCopilotCustomAgentHooksTrusted, clientToolNamesFromSnapshot, composeByokSessionConfig, findLocalModelDirectFamily, getCopilotAgentCustomization, getCopilotWorkingDirectoryTrust, isCopilotSessionTelemetryEnabled, isMcpServerExplicitlyProjected, resolveCopilotSessionManagedSettings, toSessionConfigMcpServers, type CopilotChatSurface, type CopilotSessionLaunchPlan, type IActiveClientSnapshot, type ICopilotClientToolConfiguration, type ICopilotSessionLauncher, type ICopilotSessionRuntime } from './copilotSessionLauncher.js';
+ import { findOwnedMcpInstallationId } from './customizations/copilotCustomizationInstallations.js';
+ import type { ICopilotCreatedWorktree, ICopilotProjectExtensionTrustReconciliation } from './copilotProjectExtensionLaunchPolicy.js';
+-import { CLIENT_TOOL_SEARCH_REFERENCE_NAME, NON_DEFERRED_CLIENT_TOOL_NAMES, RUNTIME_TOOL_SEARCH_TOOL_NAME, searchToolsWithoutClient } from './toolSearchDeferral.js';
++import { CLIENT_TOOL_SEARCH_REFERENCE_NAME, NON_DEFERRED_CLIENT_TOOL_NAMES, RUNTIME_TOOL_SEARCH_TOOL_NAME, searchToolsWithoutClient, searchWorkbenchTools } from './toolSearchDeferral.js';
+ import { ActiveClientToolSet, structuralToolsEqual } from '../activeClientState.js';
+ import { IAgentHostClientConnectionService } from '../agentHostClientConnectionService.js';
+ import { readCanvasIcon, withCanvasIcon } from '../../common/meta/agentCanvasIconMeta.js';
+@@ -3919,7 +3919,12 @@
+ 	private _getToolCallContributor(toolName: string, mcpServerName: string | undefined): ToolCallContributor | undefined {
+ 		const clientToolName = this._clientToolName(toolName);
+ 		if (this._clientToolNames.has(clientToolName)) {
+-			const clientId = this._resolveClientToolOwner(clientToolName, this._isToolSearchActive() && toolName === RUNTIME_TOOL_SEARCH_TOOL_NAME);
++			const isSearch = this._isToolSearchActive() && toolName === RUNTIME_TOOL_SEARCH_TOOL_NAME;
++			// 网页断开后管理连接仍能保留, 搜索始终由宿主完成.
++			if (isSearch && this._usesHostToolSearch()) {
++				return undefined;
++			}
++			const clientId = this._resolveClientToolOwner(clientToolName, isSearch);
+ 			return clientId ? { kind: ToolCallContributorKind.Client, clientId } : undefined;
+ 		}
+ 		if (mcpServerName) {
+@@ -4914,7 +4919,7 @@
+ 							const mcpUsage = this._currentTurn.value?.mcpUsage;
+ 							const candidates = this._toToolSearchCandidates(invocation.availableTools);
+ 							const tracked = this._activeToolCalls.get(invocation.toolCallId);
+-							if (tracked && !tracked.contributor) {
++							if (this._usesHostToolSearch() || (tracked && !tracked.contributor)) {
+ 								const result = this._searchToolsOnHost(args, candidates);
+ 								if (result.resultType === 'success') {
+ 									mcpUsage?.recordSearch(result.toolReferences?.some(name => this._mcpRoutingProxies.has(name)) ?? false);
+@@ -5186,6 +5191,7 @@
+ 			.filter(tool => tool.deferLoading && this._isMcpRoutingProxyNeeded(tool.name, availableTools))
+ 			.map(tool => ({
+ 				name: tool.name,
++				...(tool.namespacedName && this._usesHostToolSearch() ? { namespacedName: tool.namespacedName } : {}),
+ 				description: tool.description ?? '',
+ 			}));
+ 	}
+@@ -5220,11 +5226,22 @@
+ 		return { textResultForLlm: message, resultType: 'failure', error: message, toolReferences: [] };
+ 	}
+ 
++	private _usesHostToolSearch(): boolean {
++		// 定时投递和后台子代理可能没有发起窗口.
++		return process.env[AgentHostLaunchKindEnvVar] === AgentHostLaunchKind.VSCodeCLI
++			|| this.currentTurnClientContext?.connectionKind === AgentHostClientConnectionKind.RemoteExtensionHost;
++	}
++
+ 	private _searchToolsOnHost(args: Record<string, unknown>, candidates: readonly IToolSearchCandidate[]): ToolResultObject {
+ 		const query = isString(args.query) ? args.query.trim() : '';
+ 		if (!query) {
+ 			return this._toolSearchFailure('Error: query parameter is required');
+ 		}
++		if (this._usesHostToolSearch()) {
++			const available = candidates.filter(tool => !this._clientToolNames.has(tool.name) || this._resolveClientToolOwner(tool.name, true));
++			const { toolNames, textResultForLlm } = searchWorkbenchTools(query, available);
++			return { textResultForLlm, resultType: 'success', toolReferences: [...toolNames] };
++		}
+ 		const hostCandidates = candidates.filter(candidate => !this._clientToolNames.has(candidate.name));
+ 		const { toolNames, textResultForLlm } = searchToolsWithoutClient(query, hostCandidates);
+ 		this._logService.info(`[Copilot:${this.sessionId}] tool_search override: no connected client, matched [${toolNames.join(', ')}] among ${hostCandidates.length} host-runnable deferred tools`);
+--- a/lib/vscode/src/vs/platform/agentHost/node/copilot/toolSearchDeferral.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/copilot/toolSearchDeferral.ts
+@@ -26,9 +26,35 @@
+ 
+ const HOST_TOOL_SEARCH_PREAMBLE = 'No client is connected, so tool search only matches exact tool names and client tools are unavailable.';
+ 
+-/** `candidates` must already exclude client tools, which cannot run without a client. */
+-export function searchToolsWithoutClient(query: string, candidates: readonly IToolSearchCandidate[]): IHostToolSearchResult {
++type HostSearchCandidate = IToolSearchCandidate & { readonly namespacedName?: string };
++
++function searchTerms(text: string): Set<string> {
++	return new Set(text.replace(/([a-z])([A-Z])/g, '$1 $2').toLowerCase().match(/[\p{L}\p{N}]+/gu)?.filter(word => word.length > 1 && !/^(the|and|for|with|to|of|in|on|or|is|an|by|from|use|tool|tools)$/.test(word)));
++}
++
++/** Prefer full identifiers, then rank matching name components above description hits. */
++export function searchWorkbenchTools(query: string, candidates: readonly HostSearchCandidate[]): IHostToolSearchResult {
++	const exact = exactToolNames(query, candidates);
++	const terms = searchTerms(query);
++	const toolNames = exact.length ? exact : candidates.map(candidate => {
++		const name = searchTerms(candidate.namespacedName ?? candidate.name);
++		const description = searchTerms(candidate.description);
++		let score = 0;
++		for (const term of terms) {
++			score += name.has(term) ? 3 : description.has(term) ? 1 : 0;
++		}
++		return { name: candidate.name, score };
++	}).filter(match => match.score > 0).sort((a, b) => b.score - a.score).slice(0, 10).map(match => match.name);
++	return { toolNames, textResultForLlm: toolNames.length ? JSON.stringify(toolNames) : `No match. Available tools: ${candidates.map(tool => tool.name).join(', ')}` };
++}
++
++function exactToolNames(query: string, candidates: readonly HostSearchCandidate[]): string[] {
+ 	const namesByLowerCase = new Map(candidates.map(candidate => [candidate.name.toLowerCase(), candidate.name]));
++	for (const candidate of candidates) {
++		if (candidate.namespacedName && !namesByLowerCase.has(candidate.namespacedName.toLowerCase())) {
++			namesByLowerCase.set(candidate.namespacedName.toLowerCase(), candidate.name);
++		}
++	}
+ 	const toolNames = new Set<string>();
+ 	for (const word of query.split(/[^\w.\-/]+/)) {
+ 		const name = namesByLowerCase.get(word.replace(/^[.\-/]+|[.\-/]+$/g, '').toLowerCase());
+@@ -36,8 +62,14 @@
+ 			toolNames.add(name);
+ 		}
+ 	}
+-	if (toolNames.size > 0) {
+-		return { toolNames: [...toolNames], textResultForLlm: `${HOST_TOOL_SEARCH_PREAMBLE} Loaded: ${[...toolNames].join(', ')}.` };
++	return [...toolNames];
++}
++
++/** `candidates` must already exclude client tools, which cannot run without a client. */
++export function searchToolsWithoutClient(query: string, candidates: readonly IToolSearchCandidate[]): IHostToolSearchResult {
++	const toolNames = exactToolNames(query, candidates);
++	if (toolNames.length > 0) {
++		return { toolNames, textResultForLlm: `${HOST_TOOL_SEARCH_PREAMBLE} Loaded: ${toolNames.join(', ')}.` };
+ 	}
+ 	if (candidates.length === 0) {
+ 		return { toolNames: [], textResultForLlm: `${HOST_TOOL_SEARCH_PREAMBLE} No other deferred tools can be loaded.` };
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/copilotAgentSession.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/copilotAgentSession.test.ts
+@@ -35640,6 +35640,61 @@
+ 			await handlerPromise;
+ 		});
+ 
++		test('server background tool search uses descriptions without a sender window', async () => {
++			const { runtime, mockSession, signals } = await createToolSearchSession(false);
++			const [override] = runtime.createClientSdkTools(true);
++			const query = 'inspect accessibility';
++			const previous = process.env.VSCODE_AGENT_HOST_LAUNCH_KIND;
++			try {
++				process.env.VSCODE_AGENT_HOST_LAUNCH_KIND = AgentHostLaunchKind.VSCodeCLI;
++				mockSession.fire('tool.execution_start', {
++					toolCallId: 'background-search', toolName: 'tool_search_tool', arguments: { query },
++				} as SessionEventPayload<'tool.execution_start'>['data']);
++				const start = getActions(signals).find(action => action.type === ActionType.ChatToolCallStart);
++				assert.ok(start?.type === ActionType.ChatToolCallStart && !start.contributor);
++				const result = await invokeClientToolHandler(override, 'background-search', { query }, [
++					{ name: 'playwright-browser_snapshot', description: 'Inspect the accessibility tree', deferLoading: true },
++				]);
++				assert.deepStrictEqual(result.toolReferences, ['playwright-browser_snapshot']);
++			} finally {
++				if (previous === undefined) {
++					delete process.env.VSCODE_AGENT_HOST_LAUNCH_KIND;
++				} else {
++					process.env.VSCODE_AGENT_HOST_LAUNCH_KIND = previous;
++				}
++			}
++		});
++
++		test('remote workbench tool search completes on the host without a client response', async () => {
++			const { session, runtime, mockSession, signals } = await createToolSearchSession(false);
++			session.resetTurnState('remote-turn', 'tool-search-client', AgentHostClientType.EditorWindow, {
++				...createUnknownAgentHostClientTelemetryContext(AgentHostClientType.EditorWindow),
++				connectionKind: AgentHostClientConnectionKind.RemoteExtensionHost,
++			});
++			const [override] = runtime.createClientSdkTools(true);
++			const query = 'playwright browser tabs';
++			mockSession.fire('tool.execution_start', {
++				toolCallId: 'remote-search', toolName: 'tool_search_tool', arguments: { query },
++			} as SessionEventPayload<'tool.execution_start'>['data']);
++			const start = getActions(signals).find(action => action.type === ActionType.ChatToolCallStart);
++			assert.ok(start?.type === ActionType.ChatToolCallStart);
++			assert.strictEqual(start.contributor, undefined);
++			const result = await invokeClientToolHandler(override, 'remote-search', { query }, [
++				{ name: 'playwright-browser_tabs', description: 'List tabs', deferLoading: true },
++				{ name: 'read_file', description: 'Read saved tabs', deferLoading: false },
++			]);
++			assert.deepStrictEqual(result.toolReferences, ['playwright-browser_tabs']);
++			const alias = 'playwright-browser_snapshot';
++			mockSession.fire('tool.execution_start', {
++				toolCallId: 'alias-search', toolName: 'tool_search_tool', arguments: { query: alias },
++			} as SessionEventPayload<'tool.execution_start'>['data']);
++			const namespaced = await invokeClientToolHandler(override, 'alias-search', { query: alias }, [
++				{ name: 'browser_snapshot', namespacedName: alias, description: 'Capture an image', deferLoading: true },
++				{ name: 'browser_tabs', description: 'Select the browser tab', deferLoading: true },
++			]);
++			assert.deepStrictEqual(namespaced.toolReferences, ['browser_snapshot']);
++		});
++
+ 		test('tool search loads host-runnable tools named in the query once its client disconnects', async () => {
+ 			const toolSearchSnapshot: IActiveClientSnapshot = {
+ 				discoveredAgents: [],

@@ -1,0 +1,944 @@
+--- a/lib/vscode/src/vs/platform/agentHost/common/pendingRequestRegistry.ts
++++ b/lib/vscode/src/vs/platform/agentHost/common/pendingRequestRegistry.ts
+@@ -123,6 +123,11 @@
+ 		}
+ 	}
+ 
++	/** Discard an early response when the caller can no longer start the request. */
++	discardBufferedResultIf(key: string, predicate: (result: TResult) => boolean): boolean {
++		return this._earlyResults.has(key) && predicate(this._earlyResults.get(key)!) && this._earlyResults.delete(key);
++	}
++
+ 	/** Whether a result arrived before a request registered under `key`. */
+ 	hasBufferedResult(key: string): boolean {
+ 		return this._earlyResults.has(key);
+--- a/lib/vscode/src/vs/platform/agentHost/node/agentHostStateManager.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/agentHostStateManager.ts
+@@ -839,6 +839,15 @@
+ 		return this._chatEntries.get(chat)?.state;
+ 	}
+ 
++	getActiveToolCall(chat: URI, turnId: string, toolCallId: string): ToolCallState | undefined {
++		const turn = this.getChatState(chat)?.activeTurn;
++		const part = turn?.id === turnId && turn.responseParts.find(part => part.kind === ResponsePartKind.ToolCall && part.toolCall.toolCallId === toolCallId);
++		if (part && part.kind === ResponsePartKind.ToolCall && part.toolCall.status !== ToolCallStatus.Completed && part.toolCall.status !== ToolCallStatus.Cancelled) {
++			return part.toolCall;
++		}
++		return undefined;
++	}
++
+ 	/** Whether the host only shows a registered chat, such as a model router's decisions: no agent runs in it and it is never saved. */
+ 	isShownOnlyChat(chat: URI): boolean {
+ 		return this._chatEntries.get(chat)?.shownOnly === true;
+--- a/lib/vscode/src/vs/platform/agentHost/node/agentService.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/agentService.ts
+@@ -156,7 +156,7 @@
+ import { IAgentHostClientConnectionService } from './agentHostClientConnectionService.js';
+ import { IAgentHostTurnTracker } from './agentHostTurnTracker.js';
+ import { resolveLastNonLocalTurnId } from '../common/agentHostConversationContext.js';
+-import { AgentHostLaunchKind, createUnknownAgentHostClientTelemetryContext, type IAgentHostClientTelemetryContext, type IAgentHostSessionSubscribeTelemetryContext } from '../common/agentHostTelemetry.js';
++import { AgentHostClientConnectionKind, AgentHostLaunchKind, createUnknownAgentHostClientTelemetryContext, type IAgentHostClientTelemetryContext, type IAgentHostSessionSubscribeTelemetryContext } from '../common/agentHostTelemetry.js';
+ import { IAgentHostGitHubEndpointService } from './agentHostGitHubEndpointService.js';
+ import { AgentMergeController, type IAgentMergeControllerOptions } from './agentMergeController.js';
+ import { AgentHostChatMovability, chatSubtree } from './agentHostChatMovability.js';
+@@ -14930,6 +14930,12 @@
+ 			this._stateManager.rejectClientAction(channel, action, origin, conversionRejection);
+ 			return;
+ 		}
++		// 回执排队期间工具可能已超时. 必须在应用和通知提供方之前再次核对.
++		if (action.type === ActionType.ChatToolCallComplete && clientContext.connectionKind === AgentHostClientConnectionKind.RemoteExtensionHost
++			&& !this._stateManager.getActiveToolCall(channel, action.turnId, action.toolCallId)) {
++			this._stateManager.rejectClientAction(channel, action, origin, 'The tool call is no longer active.');
++			return;
++		}
+ 		if (action.type === ActionType.ChatTurnCancelled) {
+ 			// Match the turn before reduction so stale no-ops cannot trigger a chat-wide abort.
+ 			if (this._stateManager.getChatState(channel)?.activeTurn?.id !== action.turnId) {
+--- a/lib/vscode/src/vs/platform/agentHost/node/copilot/copilotAgent.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/copilot/copilotAgent.ts
+@@ -9076,8 +9076,8 @@
+ 			}
+ 		}
+ 		const tools = this._activeClients.get(context.ownerSession)?.toolsForChat(context.chatKey);
+-		if (tools) {
+-			await session.updateClientTools(tools, token);
++		if (tools || session.hasPendingServerToolChanges) {
++			await session.updateClientTools(tools ?? session.appliedSnapshot.tools, token);
+ 		}
+ 		if (session.hasPendingConnectorRefresh) {
+ 			await session.refreshConnectors(token);
+@@ -9578,8 +9578,8 @@
+ 		const refreshReason = await this._sessionRefreshReasonWithAnchor(context, entry, workingDirectories, options, activeClient, anchor);
+ 		if (!refreshReason) {
+ 			const tools = activeClient?.toolsForChat(context.chatKey);
+-			if (tools && !equals(entry.appliedSnapshot.tools, tools)) {
+-				await entry.updateClientTools(tools, options.token);
++			if ((tools && !equals(entry.appliedSnapshot.tools, tools)) || entry.hasPendingServerToolChanges) {
++				await entry.updateClientTools(tools ?? entry.appliedSnapshot.tools, options.token);
+ 			}
+ 			if (entry.hasPendingConnectorRefresh) {
+ 				await entry.refreshConnectors(options.token);
+--- a/lib/vscode/src/vs/platform/agentHost/node/copilot/copilotAgentSession.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/copilot/copilotAgentSession.ts
+@@ -4603,13 +4603,18 @@
+ 		return !equals(configuration.sessionConfig, configuration.resolve(tools).sessionConfig);
+ 	}
+ 
+-	/** Replaces client tools at the caller's queued configuration boundary. */
++	/** The server catalogue can change without any client publishing new tools. */
++	get hasPendingServerToolChanges(): boolean {
++		return !!this._clientToolConfiguration && !equals(this._clientToolConfiguration.serverToolNames, this._getServerToolDefinitions().map(tool => tool.name));
++	}
++
++	/** Replaces client and server tools at the caller's queued configuration boundary. */
+ 	async updateClientTools(tools: readonly ToolDefinition[], token: CancellationToken = CancellationToken.None): Promise<void> {
+ 		if (this._launchConnectorReconcile) {
+ 			await raceCancellationError(this._launchConnectorReconcile, token);
+ 		}
+ 		const appliedByName = new Map(this._appliedSnapshot.tools.map(tool => [tool.name, tool]));
+-		if (tools.length === appliedByName.size && tools.every(tool => equals(tool, appliedByName.get(tool.name)))) {
++		if (tools.length === appliedByName.size && tools.every(tool => equals(tool, appliedByName.get(tool.name))) && !this.hasPendingServerToolChanges) {
+ 			return;
+ 		}
+ 		await this._replaceClientTools(tools, token);
+@@ -4637,7 +4642,8 @@
+ 			throw new Error('Client tool configuration is unavailable');
+ 		}
+ 		const pending: ICopilotClientToolReplacement = { toolNames: new Set(), calls: new Map() };
+-		const replacement = this._buildClientSdkTools(tools, configuration.toolSearchActive, configuration.hostToolNames, configuration.withheldToolNames, pending);
++		const hostTools = configuration.resolveHostTools();
++		const replacement = this._buildClientSdkTools(tools, configuration.toolSearchActive, hostTools.hostToolNames, configuration.withheldToolNames, pending);
+ 		if (onlyIfRoutingChanged && equals([...replacement.mcpRoutingProxies], [...this._mcpRoutingProxies])) {
+ 			return;
+ 		}
+@@ -4651,7 +4657,7 @@
+ 				pending.toolNames.add(tool.name);
+ 			}
+ 		}
+-		const resolved = configuration.resolve(tools, replacement.tools);
++		const resolved = configuration.resolve(tools, replacement.tools, hostTools);
+ 		if (!equals(configuration.sessionConfig, resolved.sessionConfig)) {
+ 			throw new Error('Client tools require a session configuration refresh');
+ 		}
+@@ -4666,6 +4672,7 @@
+ 		this._pendingClientToolReplacement = pending;
+ 		try {
+ 			await configuration.replaceTools(this._wrapper.session, resolved.tools);
++			this._clientToolConfiguration = { ...configuration, serverToolNames: hostTools.serverTools.map(tool => tool.name) };
+ 			this._appliedSnapshot = { ...this._appliedSnapshot, tools };
+ 			this._applyClientSdkTools(replacement);
+ 			pending.accepted = true;
+@@ -5411,6 +5418,12 @@
+ 			this._activeToolCalls.delete(toolCallId);
+ 			return;
+ 		}
++		// 执行窗口已报告失败时, 受管审批只能拒绝. 不给不会执行的处理器缓存结果.
++		if (!result.success && this._activeToolCalls.get(toolCallId)?.contributor?.kind === ToolCallContributorKind.Client
++			&& this._pendingPermissions.getMetadata(toolCallId)?.managedApprovalRequired) {
++			this.respondToPermissionRequest(toolCallId, false, { decisionSource: 'host_policy' });
++			return;
++		}
+ 		const textContent = result.content
+ 			?.filter(c => c.type === ToolResultContentType.Text)
+ 			.map(c => c.text)
+@@ -10045,13 +10058,18 @@
+ 				this._logService.warn(`[Copilot:${this.sessionId}] Shell permission request has no recognized shell tool name; requiring confirmation: toolCallId=${toolCallId}, toolName=${shellToolName ?? '(missing)'}`);
+ 			}
+ 
+-			if (!managedApprovalRequired && request.kind === 'custom-tool'
+-				&& typeof request.toolName === 'string'
++			if (request.kind === 'custom-tool' && typeof request.toolName === 'string'
+ 				&& this._clientToolNames.has(this._clientToolName(request.toolName))
+ 				&& this._pendingClientToolCalls.hasBufferedResult(toolCallId)
+ 			) {
+-				this._logService.info(`[Copilot:${this.sessionId}] Auto-approving client tool ${request.toolName} because its result arrived before the permission request`);
+-				return attributePermissionResult({ kind: 'approve-once' }, 'host_policy');
++				if (!managedApprovalRequired) {
++					this._logService.info(`[Copilot:${this.sessionId}] Auto-approving client tool ${request.toolName} because its result arrived before the permission request`);
++					return attributePermissionResult({ kind: 'approve-once' }, 'host_policy');
++				}
++				// 断线失败可能先于审批请求到达. 成功回执不能代替受管审批.
++				if (this._pendingClientToolCalls.discardBufferedResultIf(toolCallId, result => result.resultType === 'failure')) {
++					return attributePermissionResult(AUTOMATIC_PERMISSION_DENIAL_RESULT, 'host_policy');
++				}
+ 			}
+ 
+ 			this._logService.info(`[Copilot:${this.sessionId}] Requesting confirmation for tool call: ${toolCallId}`);
+--- a/lib/vscode/src/vs/platform/agentHost/node/copilot/copilotSessionLauncher.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/copilot/copilotSessionLauncher.ts
+@@ -249,14 +249,21 @@
+ 	readonly sessionConfig: CopilotClientToolSessionConfig;
+ }
+ 
+-/** Launch-owned configuration retained when replacing only the client's SDK tools. */
++/** Reserve host names and register handlers from the same server catalogue. */
++interface ICopilotHostToolSnapshot {
++	readonly serverTools: readonly Tool[];
++	readonly hostToolNames: ReadonlySet<string>;
++}
++
++/** Configuration retained when replacing the session's client and server tools. */
+ export interface ICopilotClientToolConfiguration {
+ 	readonly toolSearchActive: boolean;
+-	readonly hostToolNames: ReadonlySet<string>;
++	readonly serverToolNames: readonly string[];
+ 	/** Client tools withheld from the model under the launch's managed permission rules; live tool updates keep them withheld. */
+ 	readonly withheldToolNames: ReadonlySet<string>;
+ 	readonly sessionConfig: CopilotClientToolSessionConfig;
+-	resolve(definitions: readonly ToolDefinition[], clientTools?: readonly Tool[]): ICopilotResolvedClientToolConfiguration;
++	resolveHostTools(): ICopilotHostToolSnapshot;
++	resolve(definitions: readonly ToolDefinition[], clientTools?: readonly Tool[], hostTools?: ICopilotHostToolSnapshot): ICopilotResolvedClientToolConfiguration;
+ 	replaceTools(session: CopilotSession, tools: Tool[]): Promise<void>;
+ }
+ 
+@@ -1873,7 +1880,6 @@
+ 		const resolveToolSearch = (names: ReadonlySet<string>): NonNullable<NonNullable<CreateSessionOptions['tools']>['search']> =>
+ 			names.has(CLIENT_TOOL_SEARCH_REFERENCE_NAME) ? { enabled: true, deferThreshold } : { enabled: false };
+ 		const toolSearchActive = resolveToolSearch(filterClientToolNames(trustedClientToolNames(plan.snapshot.tools), availableTools, excludedTools)).enabled === true;
+-		const serverTools = runtime.createServerSdkTools(toolSearchActive);
+ 		const extensionTools = [...createCopilotExtensionTools(canvasRuntimeEnabled, () => runtime.reloadExtensions(), this._logService), ...runtime.createModelRouterTools?.() ?? []];
+ 		const bridgedPermissions = this._managedSettingsService.permissions;
+ 		const resolved = await resolveCopilotSessionManagedSettings(plan, runtime.cancellationToken, runtime.reportManagedSettingsActivity);
+@@ -1881,7 +1887,11 @@
+ 		const permissionMode = runtime.resolveInitialPermissionMode?.();
+ 		// The overrides read files without permission checks, so they follow the managed policy that withholds workspace retrieval.
+ 		const virtualSearchTools = plan.virtualSessionFs && !isManagedWorkspaceRetrievalWithheld(resolved.resolved) ? createCopilotVirtualSearchTools(plan.virtualSessionFs) : [];
+-		const hostToolNames = new Set([...virtualSearchTools, ...shellTools, ...serverTools, ...extensionTools, ...computerUseTools].map(tool => tool.name));
++		const resolveHostTools = (): ICopilotHostToolSnapshot => {
++			const serverTools = runtime.createServerSdkTools(toolSearchActive);
++			const hostToolNames = new Set([...virtualSearchTools, ...shellTools, ...serverTools, ...extensionTools, ...computerUseTools].map(tool => tool.name));
++			return { serverTools, hostToolNames };
++		};
+ 		const promptOverride = await resolveConfiguredPromptOverride(promptOverrideString, promptOverrideFile, this._fileService, this._logService);
+ 		const applyToolOverrides = (tools: readonly Tool[]) => promptOverride
+ 			? applyPromptOverridesFromString(promptOverride.content, tools, this._logService, promptOverride.source)
+@@ -1898,7 +1908,7 @@
+ 			bridgedPermissions).permissions;
+ 		const additionalDirectories = plan.workspace?.kind === 'virtual' ? undefined : plan.additionalDirectories?.filter(d => d.scheme === Schemas.file).map(d => d.fsPath);
+ 		const authoredCustomAgents = pluginCustomAgents.filter(agent => !COPILOT_BUILTIN_AGENT_NAMES.has(agent.displayName ?? agent.name));
+-		const resolveToolConfiguration = (published: readonly ToolDefinition[], clientTools: readonly Tool[] = []): ICopilotResolvedClientToolConfiguration => {
++		const resolveToolConfiguration = (published: readonly ToolDefinition[], clientTools: readonly Tool[] = [], { serverTools, hostToolNames } = resolveHostTools()): ICopilotResolvedClientToolConfiguration => {
+ 			// Withheld tools are absent from every derived setting, so the runtime keeps its built-in replacement excluded.
+ 			const definitions = withheldClientToolNames.size ? published.filter(tool => !isWithheldClientTool(tool, withheldClientToolNames)) : published;
+ 			const names = filterClientToolNames(new Set(definitions.map(tool => tool.name)), availableTools, excludedTools);
+@@ -1936,7 +1946,9 @@
+ 				},
+ 			};
+ 		};
+-		const toolConfiguration = resolveToolConfiguration(plan.snapshot.tools, runtime.createClientSdkTools(toolSearchActive, hostToolNames, withheldClientToolNames));
++		const hostTools = resolveHostTools();
++		const clientTools = runtime.createClientSdkTools(toolSearchActive, hostTools.hostToolNames, withheldClientToolNames);
++		const toolConfiguration = resolveToolConfiguration(plan.snapshot.tools, clientTools, hostTools);
+ 		// Subagents inherit this decision whatever their own model is, so an eager tool set can exceed a smaller subagent context.
+ 		this._logService.info(`[Copilot:${plan.sessionId}] Tool search ${toolConfiguration.sessionConfig.tools.search.enabled
+ 			? 'enabled'
+@@ -1945,7 +1957,8 @@
+ 				: 'the client did not forward its toolSearch tool (Search Tools is off or a tool filter excludes it)'}`}`);
+ 		runtime.configureClientTools?.({
+ 			toolSearchActive: toolConfiguration.sessionConfig.tools.search.enabled === true,
+-			hostToolNames,
++			serverToolNames: hostTools.serverTools.map(tool => tool.name),
++			resolveHostTools,
+ 			withheldToolNames: withheldClientToolNames,
+ 			sessionConfig: toolConfiguration.sessionConfig,
+ 			resolve: resolveToolConfiguration,
+--- a/lib/vscode/src/vs/platform/agentHost/node/copilot/toolSearchDeferral.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/copilot/toolSearchDeferral.ts
+@@ -4,6 +4,7 @@
+  *--------------------------------------------------------------------------------------------*/
+ 
+ import type { IToolSearchCandidate } from '../../common/meta/agentToolCallMeta.js';
++import { AutomationClientToolName } from '../../common/vscodeClientToolNames.js';
+ 
+ export { CLIENT_TOOL_SEARCH_REFERENCE_NAME, RUNTIME_TOOL_SEARCH_TOOL_NAME } from '../../common/toolSearchConstants.js';
+ 
+@@ -28,15 +29,72 @@
+ 
+ type HostSearchCandidate = IToolSearchCandidate & { readonly namespacedName?: string };
+ 
++const hostList = 'list_host_automations';
++const hostCreate = 'create_host_automation';
++const hostUpdate = 'update_host_automation';
++const hostRun = 'run_host_automation';
++const hostDelete = 'delete_host_automation';
++
++const localAutomationTools = new Map<string, readonly string[]>([
++	// List supplies the host clock for scheduling.
++	[AutomationClientToolName.Configure.toLowerCase(), [hostCreate, hostUpdate, hostList]],
++	[AutomationClientToolName.List.toLowerCase(), [hostList]],
++	[AutomationClientToolName.Run.toLowerCase(), [hostRun]],
++	// Only client deletion requests history deletion. Never substitute one for the other.
++	[AutomationClientToolName.Delete.toLowerCase(), []],
++	[hostDelete, []],
++]);
++
+ function searchTerms(text: string): Set<string> {
+-	return new Set(text.replace(/([a-z])([A-Z])/g, '$1 $2').toLowerCase().match(/[\p{L}\p{N}]+/gu)?.filter(word => word.length > 1 && !/^(the|and|for|with|to|of|in|on|or|is|an|by|from|use|tool|tools)$/.test(word)));
++	const words = text.replace(/([a-z])([A-Z])/g, '$1 $2').toLowerCase().match(/[\p{L}\p{N}]+/gu);
++	return new Set(words?.filter(word => word.length > 1 && !/^(the|and|for|with|to|of|in|on|or|is|an|by|from|use|tool|tools)$/.test(word))
++		.map(word => word === 'automations' ? 'automation' : word));
+ }
+ 
+-/** Prefer full identifiers, then rank matching name components above description hits. */
+-export function searchWorkbenchTools(query: string, candidates: readonly HostSearchCandidate[]): IHostToolSearchResult {
+-	const exact = exactToolNames(query, candidates);
++function automationSearchNames(query: string, terms: ReadonlySet<string>): readonly string[] {
++	const recurrence = /每隔?\s*(?:[\d一二两三四五六七八九十百半几]+\s*)?个?(?:分钟|小时|天|日|周|星期|月|年|早|晚)|定时(?:执行|运行)/.exec(query);
++	const schedule = !!recurrence || /定时(?!间)|计划任务|周期任务|提醒/.test(query);
++	if (!schedule && !query.includes('自动化') && !terms.has('automation')) {
++		return [];
++	}
++	// The action or end condition after a recurrence (e.g. 每分钟…直到…停止) is not a management request.
++	const action = recurrence ? query.slice(0, recurrence.index) : query;
++	if (/查看|查询|列出|列表|有哪些|管理/.test(action) || terms.has('list')) {
++		return [hostList, AutomationClientToolName.List];
++	}
++	if (/删除|移除/.test(action) || terms.has('delete') || terms.has('remove')) {
++		return [hostDelete, hostList, AutomationClientToolName.Delete];
++	}
++	if (/创建|新建|添加/.test(action) || terms.has('create')) {
++		return [hostCreate, hostList, AutomationClientToolName.Configure];
++	}
++	if (/修改|更改|调整|编辑|更新|暂停|恢复|停止|取消|启用|禁用|停用|关闭/.test(action) || ['update', 'edit', 'pause', 'resume', 'enable', 'disable', 'stop', 'cancel'].some(term => terms.has(term))) {
++		return [hostUpdate, hostList, AutomationClientToolName.Configure];
++	}
++	if (/运行|执行|触发/.test(action) || terms.has('run')) {
++		return [hostRun, hostList, AutomationClientToolName.Run];
++	}
++	if (schedule) {
++		return [hostCreate, hostList, AutomationClientToolName.Configure];
++	}
++	return query.includes('自动化') ? [hostList, hostCreate, hostUpdate, AutomationClientToolName.List, AutomationClientToolName.Configure] : [];
++}
++
++function workbenchToolNames(query: string, candidates: readonly HostSearchCandidate[]): string[] {
++	const identifiers = toolIdentifiers(query);
++	const exact = exactToolNames(identifiers, candidates);
++	const available = new Set(candidates.filter(tool => !tool.namespacedName || tool.namespacedName === tool.name).map(tool => tool.name));
++	const localMatches = (name: string) => localAutomationTools.get(name.toLowerCase())?.filter(tool => available.has(tool)) ?? [];
++	if (exact.length) {
++		return [...new Set(exact.flatMap(name => available.has(name) ? [...localMatches(name), name] : [name]))];
++	}
++	const aliases = identifiers.filter(name => localAutomationTools.has(name));
++	if (aliases.length) {
++		return [...new Set(aliases.flatMap(localMatches))];
++	}
+ 	const terms = searchTerms(query);
+-	const toolNames = exact.length ? exact : candidates.map(candidate => {
++	const preferred = automationSearchNames(query, terms).filter(name => available.has(name));
++	const ranked = candidates.map(candidate => {
+ 		const name = searchTerms(candidate.namespacedName ?? candidate.name);
+ 		const description = searchTerms(candidate.description);
+ 		let score = 0;
+@@ -44,11 +102,21 @@
+ 			score += name.has(term) ? 3 : description.has(term) ? 1 : 0;
+ 		}
+ 		return { name: candidate.name, score };
+-	}).filter(match => match.score > 0).sort((a, b) => b.score - a.score).slice(0, 10).map(match => match.name);
++	}).filter(match => match.score > 0).sort((a, b) => b.score - a.score).map(match => match.name);
++	return [...new Set([...preferred, ...ranked])].slice(0, 10);
++}
++
++/** Prefer full identifiers, then rank matching name components above description hits. */
++export function searchWorkbenchTools(query: string, candidates: readonly HostSearchCandidate[]): IHostToolSearchResult {
++	const toolNames = workbenchToolNames(query, candidates);
+ 	return { toolNames, textResultForLlm: toolNames.length ? JSON.stringify(toolNames) : `No match. Available tools: ${candidates.map(tool => tool.name).join(', ')}` };
+ }
+ 
+-function exactToolNames(query: string, candidates: readonly HostSearchCandidate[]): string[] {
++function toolIdentifiers(query: string): string[] {
++	return query.split(/[^\w.\-/]+/).map(word => word.replace(/^[.\-/]+|[.\-/]+$/g, '').toLowerCase());
++}
++
++function exactToolNames(identifiers: readonly string[], candidates: readonly HostSearchCandidate[]): string[] {
+ 	const namesByLowerCase = new Map(candidates.map(candidate => [candidate.name.toLowerCase(), candidate.name]));
+ 	for (const candidate of candidates) {
+ 		if (candidate.namespacedName && !namesByLowerCase.has(candidate.namespacedName.toLowerCase())) {
+@@ -56,8 +124,8 @@
+ 		}
+ 	}
+ 	const toolNames = new Set<string>();
+-	for (const word of query.split(/[^\w.\-/]+/)) {
+-		const name = namesByLowerCase.get(word.replace(/^[.\-/]+|[.\-/]+$/g, '').toLowerCase());
++	for (const identifier of identifiers) {
++		const name = namesByLowerCase.get(identifier);
+ 		if (name) {
+ 			toolNames.add(name);
+ 		}
+@@ -67,7 +135,7 @@
+ 
+ /** `candidates` must already exclude client tools, which cannot run without a client. */
+ export function searchToolsWithoutClient(query: string, candidates: readonly IToolSearchCandidate[]): IHostToolSearchResult {
+-	const toolNames = exactToolNames(query, candidates);
++	const toolNames = exactToolNames(toolIdentifiers(query), candidates);
+ 	if (toolNames.length > 0) {
+ 		return { toolNames, textResultForLlm: `${HOST_TOOL_SEARCH_PREAMBLE} Loaded: ${toolNames.join(', ')}.` };
+ 	}
+--- a/lib/vscode/src/vs/platform/agentHost/node/protocolServerHandler.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/protocolServerHandler.ts
+@@ -2380,13 +2380,15 @@
+ 			if (record.state !== 'active') {
+ 				continue;
+ 			}
+-			for (const client of record.connections) {
++			// 等待期间断开会从原数组移除连接, 遍历快照避免跳过后一条连接.
++			for (const client of [...record.connections]) {
+ 				if (!client.telemetryConnectionActive) {
+ 					continue;
+ 				}
+ 				try {
++					// 只查询已有凭据, 不等待用户输入. 失联时继续询问下一个窗口.
+ 					const result = await this._sendReverseRequestToConnection<IAgentHostExtensionServerCommandMap[typeof RequestAgentHostMcpAuthenticationExtensionMethod]['result']>(
+-						client, RequestAgentHostMcpAuthenticationExtensionMethod, request,
++						client, RequestAgentHostMcpAuthenticationExtensionMethod, request, CLIENT_LIVENESS_TIMEOUT,
+ 					);
+ 					if (result.authenticated === true) {
+ 						return true;
+@@ -2515,17 +2517,17 @@
+ 
+ 	private _watchRemoteTool(channel: string, turnId: string, toolCallId: string): void {
+ 		const key = JSON.stringify([channel, turnId, toolCallId]);
+-		const running = () => {
+-			const turn = this._stateManager.getChatState(channel)?.activeTurn;
+-			const part = turn?.id === turnId && turn.responseParts.find(part => part.kind === ResponsePartKind.ToolCall && part.toolCall.toolCallId === toolCallId);
+-			return part && part.kind === ResponsePartKind.ToolCall && part.toolCall.status === ToolCallStatus.Running ? part.toolCall : undefined;
+-		};
+-		const tool = running();
+-		if (tool?.contributor?.kind !== ToolCallContributorKind.Client) {
++		const active = () => this._stateManager.getActiveToolCall(channel, turnId, toolCallId);
++		const tool = active();
++		if (tool?.contributor?.kind !== ToolCallContributorKind.Client
++			|| (tool.status !== ToolCallStatus.Running && tool.status !== ToolCallStatus.PendingConfirmation)) {
+ 			return;
+ 		}
+ 		const clientId = tool.contributor.clientId;
+-		if (this._getActiveClient(clientId)?.telemetryContext.connectionKind !== AgentHostClientConnectionKind.RemoteExtensionHost) {
++		// 宽限期内启动的工具也从执行时计时. 重连只恢复探测, 不重置无进度期限.
++		const record = this._clients.get(clientId);
++		const context = record?.state === 'grace' ? record.telemetryContext : this._getActiveClientFromRecord(record)?.telemetryContext;
++		if (context?.connectionKind !== AgentHostClientConnectionKind.RemoteExtensionHost) {
+ 			return;
+ 		}
+ 
+@@ -2533,34 +2535,56 @@
+ 		const watch = new DisposableStore();
+ 		this._remoteToolChecks.set(key, watch);
+ 		const fail = (reason: string) => {
+-			if (watch.isDisposed || !running()) {
++			if (watch.isDisposed || active()?.status !== tool.status) {
+ 				return;
+ 			}
++			const message = tool.status === ToolCallStatus.PendingConfirmation
++				? `${reason} while waiting for confirmation of ${tool.displayName}.`
++				: `${reason} during ${tool.displayName}. The outcome is unknown. Check the result before retrying.`;
+ 			this._stateManager.dispatchServerAction(channel, {
+ 				type: ActionType.ChatToolCallComplete, turnId, toolCallId,
+-				result: {
+-					success: false, pastTenseMessage: `${tool.displayName} failed`,
+-					error: { message: `${reason} during ${tool.displayName}. The outcome is unknown. Check the result before retrying.` },
+-				},
++				result: { success: false, pastTenseMessage: `${tool.displayName} failed`, error: { message } },
+ 			});
+ 		};
+-		watch.add(disposableTimeout(() => fail('No tool progress for five minutes'), REMOTE_TOOL_IDLE_TIMEOUT));
++		// 审批只探测执行窗口是否失联, 不限制用户思考时间.
++		if (tool.status === ToolCallStatus.Running) {
++			watch.add(disposableTimeout(() => fail('No tool progress for five minutes'), REMOTE_TOOL_IDLE_TIMEOUT));
++		}
+ 		const probe = watch.add(new MutableDisposable<IDisposable>());
++		const ownerConnections = () => {
++			const owner = this._clients.get(clientId);
++			if (owner?.state !== 'active') {
++				return [];
++			}
++			const session = this._chatOwnership.getChatOwner(channel);
++			return owner.connections.filter(client => client.telemetryContext.connectionKind === AgentHostClientConnectionKind.RemoteExtensionHost
++				&& (client.subscriptions.has(channel) || (session && client.subscriptions.has(session))));
++		};
++		let unsubscribedSince: number | undefined;
+ 		const check = async () => {
+-			if (!running()) {
++			if (active()?.status !== tool.status) {
+ 				this._remoteToolChecks.deleteAndDispose(key);
+ 				return;
+ 			}
+-			const client = this._getActiveClient(clientId);
+-			if (client?.telemetryContext.connectionKind === AgentHostClientConnectionKind.RemoteExtensionHost) {
++			// 重连时新旧连接可能重叠. 只接受同一执行者订阅此对话的连接响应.
++			const clients = ownerConnections();
++			if (clients.length) {
++				unsubscribedSince = undefined;
+ 				try {
+-					await this._sendReverseRequestToConnection(client, 'ping', { channel: ROOT_STATE_URI }, CLIENT_LIVENESS_TIMEOUT);
++					await Promise.any(clients.map(client => this._sendReverseRequestToConnection(client, 'ping', { channel: ROOT_STATE_URI }, CLIENT_LIVENESS_TIMEOUT)));
+ 				} catch {
+-					// 在重连时只处理原连接的失败, 不影响新连接或重放正在执行的操作.
+-					if (this._getActiveClient(clientId) === client) {
++					// 新连接尚未探测, 全部断开则由宽限期处理.
++					const current = ownerConnections();
++					if (current.length && current.every(client => clients.includes(client))) {
+ 						fail('The workbench stopped responding');
+ 					}
+ 				}
++			} else if (this._getActiveClient(clientId)?.telemetryContext.connectionKind === AgentHostClientConnectionKind.RemoteExtensionHost) {
++				// 只剩未订阅的重叠连接时不会触发最后断开事件, 仍给它恢复订阅的宽限期.
++				unsubscribedSince ??= Date.now();
++				if (Date.now() - unsubscribedSince >= CLIENT_TOOL_CALL_DISCONNECT_TIMEOUT) {
++					fail('The workbench disconnected from this chat');
++				}
+ 			}
+ 			if (!watch.isDisposed) {
+ 				probe.value = disposableTimeout(check, CLIENT_PING_INTERVAL);
+@@ -2586,7 +2610,7 @@
+ 			if (ownerId !== clientId) {
+ 				continue;
+ 			}
+-			const outcomeUnknown = this._remoteToolChecks.has(JSON.stringify([chatChannel, activeTurn.id, toolCall.toolCallId]));
++			const outcomeUnknown = toolCall.status === ToolCallStatus.Running && this._remoteToolChecks.has(JSON.stringify([chatChannel, activeTurn.id, toolCall.toolCallId]));
+ 			const mayRetryWithReplacementClient = !outcomeUnknown && this._hasReplacementActiveClientTool(state, clientId, toolCall.toolName);
+ 			if (toolCall.status === ToolCallStatus.Streaming) {
+ 				this._stateManager.dispatchServerAction(chatChannel, {
+@@ -3393,10 +3417,7 @@
+ 			rejection = `Server-only action: ${action.type}`;
+ 		} else if (action.type === ActionType.ChatToolCallComplete && client.telemetryContext.connectionKind === AgentHostClientConnectionKind.RemoteExtensionHost) {
+ 			// 超时后到达的旧回执不能再交给 SDK, 否则会被当作提前返回的结果缓存.
+-			const { turnId, toolCallId } = action;
+-			const turn = this._stateManager.getChatState(params.channel)?.activeTurn;
+-			const part = turn?.id === turnId && turn.responseParts.find(part => part.kind === ResponsePartKind.ToolCall && part.toolCall.toolCallId === toolCallId);
+-			if (!part || part.kind !== ResponsePartKind.ToolCall || part.toolCall.status === ToolCallStatus.Completed || part.toolCall.status === ToolCallStatus.Cancelled) {
++			if (!this._stateManager.getActiveToolCall(params.channel, action.turnId, action.toolCallId)) {
+ 				rejection = 'The tool call is no longer active.';
+ 			}
+ 		} else if (isClientModelSourceAction(action) && !this._agentService.dispatchModelSourceAction) {
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/agentService.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/agentService.test.ts
+@@ -43,7 +43,7 @@
+ import { TestExperimentTriggerTelemetryService } from '../../../telemetry/test/common/experimentTriggerTestUtils.js';
+ import { CopilotCliVSCodeAssignmentContextKey } from '../../common/copilotCliConfig.js';
+ import { AgentHostStartupPerformance, type IAgentHostStartupPerformance, type IAgentHostStartupMetrics } from '../../node/agentHostStartupPerformance.js';
+-import { AgentHostLaunchKind, createUnknownAgentHostClientTelemetryContext } from '../../common/agentHostTelemetry.js';
++import { AgentHostClientConnectionKind, AgentHostLaunchKind, createUnknownAgentHostClientTelemetryContext } from '../../common/agentHostTelemetry.js';
+ import { chatCatalogV2ToCatalogChats } from '../../node/agentHostCatalogSourceResolver.js';
+ import { getTelemetryMigrationSessionId } from '../../common/agentTelemetryCorrelation.js';
+ import { FileService } from '../../../files/common/fileService.js';
+@@ -80,7 +80,7 @@
+ import { SessionDatabase, sessionDatabaseMigrations } from '../../node/sessionDatabase.js';
+ import { ActionType, ActionEnvelope, isChatAction, NotificationType, type ChatAction, type ChatConfigChangedAction, type INotification, type SessionAction, type SessionSummaryChanges } from '../../common/state/sessionActions.js';
+ import { chatToolCallReady, chatToolCallStart, chatTurnComplete, chatTurnStarted } from '../common/chatActionBuilders.js';
+-import { AH_META_AUTO_ARCHIVED_AT_DB_KEY, AH_META_CREATED_BY_SESSION_DB_KEY, AH_META_DEFAULT_CHAT_IS_READ_DB_KEY, AH_META_IS_READ_DB_KEY, AH_META_EHCLI_ADOPTED_DB_KEY, readSessionEhcliAdopted, AH_META_IS_ARCHIVED_DB_KEY, AH_META_WORKSPACE_CONVERSION_QUARANTINED_DB_KEY, AH_META_WORKSPACELESS_DB_KEY, ChangesetStatus, CustomizationType, MessageAttachmentKind, MessageKind, SessionActiveClient, ResponsePartKind, ROOT_STATE_URI, SESSION_META_EHCLI_ADOPTABLE_KEY, SESSION_META_FOLDER_PICKER_KEY, SESSION_META_MULTI_ROOT_KEY, SessionLifecycle, SessionSourceControlOutcome, SessionStatus, ToolCallCancellationReason, ToolCallConfirmationReason, ToolCallStatus, ToolResultContentType, TurnState, buildChatUri, buildDefaultChatUri, buildSubagentChatUri, buildSubagentSessionUri, createErrorResponsePart, customizationId, isMessageRequestHiddenFromTranscript, getAgentHostChatId, isSessionStatusArchived, isSessionStatusRead, isSubagentSession, parseChatUri, parseSubagentSessionUri, readSessionCreationReference, readSessionEhcliAdoptable, readSessionExternal, readSessionGitHubData, readSessionGitHubState, readSessionGitState, readWorkingDirectoryKeys, readWorkingDirectoryScopeIds, SESSION_META_GITHUB_DATA_KEY, SESSION_META_GITHUB_KEY, readSessionMultiRootMetadata, readSessionFolderPickerDecision, readSessionSourceControlState, readSessionWorkspaceless, withSessionEhcliAdoptable, withSessionExternal, withSessionGitHubState, withSessionGitState, withSessionMultiRootMetadata, withSessionWorkspaceless, withWorkingDirectoryKey, withWorkingDirectoryScopeId, ChatOriginKind, type ChangesetState, type ISessionFolderPickerDecision, type ISessionGitHubState, type ISessionWithDefaultChat, type MarkdownResponsePart, type SessionState, type SessionSummary, type SessionSummaryMeta, type ChatState, type ToolCallCompletedState, type ToolCallResponsePart, type Turn, readSessionScratchFolders, withSessionScratchFolders, withFolderScopeGitState } from '../../common/state/sessionState.js';
++import { AH_META_AUTO_ARCHIVED_AT_DB_KEY, AH_META_CREATED_BY_SESSION_DB_KEY, AH_META_DEFAULT_CHAT_IS_READ_DB_KEY, AH_META_IS_READ_DB_KEY, AH_META_EHCLI_ADOPTED_DB_KEY, readSessionEhcliAdopted, AH_META_IS_ARCHIVED_DB_KEY, AH_META_WORKSPACE_CONVERSION_QUARANTINED_DB_KEY, AH_META_WORKSPACELESS_DB_KEY, ChangesetStatus, CustomizationType, MessageAttachmentKind, MessageKind, SessionActiveClient, ResponsePartKind, ROOT_STATE_URI, SESSION_META_EHCLI_ADOPTABLE_KEY, SESSION_META_FOLDER_PICKER_KEY, SESSION_META_MULTI_ROOT_KEY, SessionLifecycle, SessionSourceControlOutcome, SessionStatus, ToolCallCancellationReason, ToolCallConfirmationReason, ToolCallContributorKind, ToolCallStatus, ToolResultContentType, TurnState, buildChatUri, buildDefaultChatUri, buildSubagentChatUri, buildSubagentSessionUri, createErrorResponsePart, customizationId, isMessageRequestHiddenFromTranscript, getAgentHostChatId, isSessionStatusArchived, isSessionStatusRead, isSubagentSession, parseChatUri, parseSubagentSessionUri, readSessionCreationReference, readSessionEhcliAdoptable, readSessionExternal, readSessionGitHubData, readSessionGitHubState, readSessionGitState, readWorkingDirectoryKeys, readWorkingDirectoryScopeIds, SESSION_META_GITHUB_DATA_KEY, SESSION_META_GITHUB_KEY, readSessionMultiRootMetadata, readSessionFolderPickerDecision, readSessionSourceControlState, readSessionWorkspaceless, withSessionEhcliAdoptable, withSessionExternal, withSessionGitHubState, withSessionGitState, withSessionMultiRootMetadata, withSessionWorkspaceless, withWorkingDirectoryKey, withWorkingDirectoryScopeId, ChatOriginKind, type ChangesetState, type ISessionFolderPickerDecision, type ISessionGitHubState, type ISessionWithDefaultChat, type MarkdownResponsePart, type SessionState, type SessionSummary, type SessionSummaryMeta, type ChatState, type ToolCallCompletedState, type ToolCallResponsePart, type Turn, readSessionScratchFolders, withSessionScratchFolders, withFolderScopeGitState } from '../../common/state/sessionState.js';
+ import { VSCODE_WORKING_DIRECTORY_KEY_POLICY_META_KEY } from '../../common/meta/vscode/agentWorkingDirectoryKeyPolicyMeta.js';
+ import { BackgroundWorkKind, ChatInteractivity, McpServerStatus, PendingMessageKind, SessionOriginKind, type BackgroundWork, type Message, type MessageAttachment, TerminalClaimKind, type TerminalClaim, type SystemNotificationResponsePart } from '../../common/state/protocol/state.js';
+ import { isHostSnapshotAttachment, toHostSnapshotAttachmentMeta } from '../../common/meta/agentSnapshotAttachmentMeta.js';
+@@ -8923,6 +8923,29 @@
+ 			});
+ 		});
+ 
++		test('a stale remote tool result queued behind a review cannot complete a timed out call twice', async () => {
++			const svc = disposables.add(createTestAgentService(new NullLogService(), fileService, createSessionDataService(new TestSessionDatabase()), { _serviceBrand: undefined } as IProductService, createNoopGitService()));
++			const agent = disposables.add(new MockAgent('copilot'));
++			registerTestAgentProvider(svc, agent);
++			const session = await svc.createSession({ legacyChatUris: false, provider: agent.id, workingDirectories: [URI.file('/workspace')] });
++			const state = getStateManager(svc);
++			const chat = state.getDefaultChat(session.toString())!;
++			const changeset = buildBranchChangesetUri(buildFolderChangesetOwnerUri(session.toString(), getWorkingDirectoryScopeId([URI.file('/workspace').toString()])));
++			state.registerChangeset(changeset);
++			state.dispatchServerAction(chat, chatTurnStarted('turn', 'run task'));
++			state.dispatchServerAction(chat, chatToolCallStart('turn', 'tool', 'runTask', 'Run task', { contributor: { kind: ToolCallContributorKind.Client, clientId: 'web' } }));
++			state.dispatchServerAction(chat, chatToolCallReady('turn', 'tool', 'Run task', { confirmed: ToolCallConfirmationReason.NotNeeded }));
++			const context = { ...createUnknownAgentHostClientTelemetryContext(AgentHostClientType.EditorWindow), connectionKind: AgentHostClientConnectionKind.RemoteExtensionHost };
++			// 同一客户端的异步操作拦住回执, 其间服务器先结束工具.
++			const update = svc.dispatchAction(changeset, { type: ActionType.ChangesetFilesReviewChanged, files: [URI.file('/workspace/file.txt').toString()], reviewed: true }, 'web', 1, context);
++			const complete = { type: ActionType.ChatToolCallComplete, turnId: 'turn', toolCallId: 'tool' } as const;
++			const sent = svc.dispatchAction(chat, { ...complete, result: { success: true, pastTenseMessage: 'Late result' } }, 'web', 2, context);
++			assert.ok(update instanceof Promise && sent instanceof Promise);
++			state.dispatchServerAction(chat, { ...complete, result: { success: false, pastTenseMessage: 'Timeout' } });
++			await Promise.all([update, sent]);
++			assert.deepStrictEqual(agent.clientToolCallCompleteCalls.map(call => call.result.pastTenseMessage), ['Timeout']);
++		});
++
+ 		test('rejects a failed review update and clears the client dispatch queue', async () => {
+ 			const db = new TestSessionDatabase();
+ 			const svc = disposables.add(createTestAgentService(new NullLogService(), fileService, createSessionDataService(db), { _serviceBrand: undefined } as IProductService, createNoopGitService()));
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/copilotAgent.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/copilotAgent.test.ts
+@@ -118,6 +118,10 @@
+ import { AgentHostManagedSettingsService, IAgentHostManagedSettingsService } from '../../node/agentHostManagedSettingsService.js';
+ import { AgentHostMacAccessibilityTrustService, IAgentHostMacAccessibilityTrustService } from '../../node/agentHostMacAccessibilityTrustService.js';
+ import { AgentHostStateManager, IAgentHostStateManager } from '../../node/agentHostStateManager.js';
++import type { IAgentHostAutomationService } from '../../node/agentHostAutomationService.js';
++import { AgentServerToolHost } from '../../node/shared/agentServerToolHost.js';
++import { createAutomationServerToolGroup } from '../../node/shared/automationServerTools.js';
++import { CLIENT_TOOL_SEARCH_REFERENCE_NAME } from '../../common/toolSearchConstants.js';
+ import { createChatOwnerRef } from '../../node/agentChatContext.js';
+ import { AgentHostStorageService } from '../../node/agentHostStorageService.js';
+ import { AgentHostPromptCache, IAgentHostPromptCache } from '../../node/agentHostPromptCache.js';
+@@ -33056,6 +33060,55 @@
+ 			});
+ 		}).timeout(30_000);
+ 
++		test('host automation toggles refresh SDK tools before the next send without replaying the active turn', async () => {
++			const workingDirectory = await fs.mkdtemp(`${os.tmpdir()}/server-tool-refresh-`);
++			const workingDirectories = [URI.file(workingDirectory)];
++			const session = AgentSession.uri('copilotcli', 'server-tool-refresh');
++			const chat = defaultChatUri(session);
++			const context = exactChatContext(session, chat, session);
++			const client = new TestCopilotClient([]);
++			const sentTools: string[][] = [];
++			let runtime: MockCopilotSession;
++			client.createSession = async config => {
++				runtime = new MockCopilotSession(config.sessionId);
++				runtime.send = async () => {
++					const tools = runtime.setToolsCalls.at(-1) ?? config.tools?.definitions ?? [];
++					sentTools.push(tools.filter(tool => tool.defer === 'auto').map(tool => tool.name));
++					return '';
++				};
++				return runtime as unknown as CopilotSession;
++			};
++			const { agent, stateManager } = createTestAgentContext(disposables, {
++				sessionDataService: disposables.add(new TestSessionDataService()), copilotClient: client, useRealResumePath: true,
++			});
++			afterTest(async () => {
++				await disposeAgent(agent);
++				await fs.rm(workingDirectory, { recursive: true, force: true });
++			});
++			const service = new class extends mock<IAgentHostAutomationService>() { }();
++			let enabled = false;
++			const group = createAutomationServerToolGroup(() => enabled ? service : undefined);
++			const host = new AgentServerToolHost(stateManager, [group]);
++			agent.setServerToolHost(host);
++			stateManager.createSession({
++				resource: session.toString(), provider: 'copilotcli', title: 'Test', status: SessionStatus.Idle,
++				createdAt: new Date().toISOString(), modifiedAt: new Date().toISOString(), defaultChat: chat.toString(),
++			});
++			await agent.authenticate('https://api.github.com', 'token');
++			await agent.chats.createChat(chat, context, { deferBacking: true, workingDirectories });
++			agent.getOrCreateActiveClient(chat, context, { clientId: 'client' }).tools = [{ name: CLIENT_TOOL_SEARCH_REFERENCE_NAME }, { name: 'client_tool' }];
++			for (const [index, next] of [true, true, false, false].entries()) {
++				const turnId = `turn-${index}`;
++				await agent.chats.sendMessage(chat, turnId, workingDirectories, undefined, turnId, 'client', undefined, context);
++				const advertised = stateManager.getSessionState(session.toString())!.serverTools!;
++				assert.deepStrictEqual(sentTools[index], ['client_tool', ...advertised.map(tool => tool.name)]);
++				enabled = next;
++				host.advertise(session.toString());
++				runtime!.emit({ id: `idle-${index}`, parentId: null, timestamp: new Date().toISOString(), type: 'session.idle', ephemeral: true, data: {} });
++			}
++			assert.deepStrictEqual([sentTools.length, runtime!.setToolsCalls.length, runtime!.disconnectCalls], [4, 2, 0]);
++		}).timeout(30_000);
++
+ 		test('send and resume refresh conflicting client schemas to prefer their sender', async () => {
+ 			const workingDirectory = await fs.mkdtemp(`${os.tmpdir()}/sender-tool-priority-`);
+ 			const workingDirectories = [URI.file(workingDirectory)];
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/copilotAgentSession.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/copilotAgentSession.test.ts
+@@ -32568,7 +32568,8 @@
+ 				},
+ 			};
+ 			return {
+-				toolSearchActive, hostToolNames, withheldToolNames, sessionConfig,
++				toolSearchActive, serverToolNames: [], withheldToolNames, sessionConfig,
++				resolveHostTools: () => ({ serverTools: [], hostToolNames }),
+ 				resolve: (_definitions, tools = []) => ({ sessionConfig, tools: [...tools] }),
+ 				replaceTools: async (sdk, tools) => sdk.setTools(tools),
+ 			};
+@@ -36154,6 +36155,32 @@
+ 			await resultPromise;
+ 		});
+ 
++		for (const early of [false, true]) {
++			test(`remote owner failure rejects a managed client permission (before registration: ${early})`, async () => {
++				const { session, runtime, mockSession, signals, waitForSignal } = await createAgentSession(disposables, {
++					clientSnapshot: snapshot, activeClientToolSet: activeClientToolSetWith('test-client'),
++				});
++				const toolCallId = 'tc-managed-disconnect';
++				mockSession.fire('tool.execution_start', { toolCallId, toolName: 'my_tool', arguments: {} } as SessionEventPayload<'tool.execution_start'>['data']);
++				const disconnect = () => session.handleClientToolCallComplete(toolCallId, {
++					success: false, pastTenseMessage: 'my_tool failed', error: { message: 'Client disconnected' },
++				});
++				if (early) {
++					disconnect();
++				}
++				const permission = runtime.handleAttributedPermissionRequest({ kind: 'custom-tool', toolCallId, toolName: 'my_tool', managedApprovalRequired: true });
++				if (!early) {
++					await waitForSignal(signal => signal.kind === 'pending_confirmation');
++					disconnect();
++				}
++				const result = await raceTimeout(permission, 0);
++				assert.ok(result?.kind === 'attributed' && result.result.kind === 'reject');
++				assert.strictEqual(result.decisionContext.source, 'host_policy');
++				assert.strictEqual(session.respondToPermissionRequest(toolCallId, true), false);
++				assert.strictEqual(signals.filter(signal => signal.kind === 'pending_confirmation').length, early ? 0 : 1);
++			});
++		}
++
+ 		test('client tool completion does not approve a pending managed permission', async () => {
+ 			const { session, runtime, mockSession, signals, waitForSignal } = await createAgentSession(disposables, {
+ 				clientSnapshot: snapshot,
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/copilotSessionLauncher.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/copilotSessionLauncher.test.ts
+@@ -4592,7 +4592,7 @@
+ 			setTools: async tools => { replacements.push(tools.map(({ name, description }) => ({ name, description }))); },
+ 		} as Pick<CopilotSession, 'setTools'> as CopilotSession, configuration.resolve([{ name: 'replacement' }], [tool('replacement')]).tools);
+ 		assert.deepStrictEqual({
+-			hostNames: [...configuration.hostToolNames].sort(),
++			hostNames: [...configuration.resolveHostTools().hostToolNames].sort(),
+ 			replacements: replacements.map(tools => tools.filter(tool => tool.name !== CopilotExtensionsReloadToolName)),
+ 			extensionRetained: replacements[0].some(tool => tool.name === CopilotExtensionsReloadToolName),
+ 		}, {
+@@ -4602,6 +4602,26 @@
+ 		});
+ 	});
+ 
++	test('live server tools follow enablement and retain launch-time overrides', async () => {
++		const store = disposables.add(new DisposableStore());
++		let configuration: ICopilotClientToolConfiguration | undefined;
++		let enabled = false;
++		const tool = { name: 'list_host_automations', description: 'Original', handler: () => 'done' };
++		await buildResumeConfig(createLauncher(store, {
++			modelCapabilityOverrides: { '*': { promptOverrideString: 'toolDescriptions:\n  list_host_automations:\n    description: Launch override' } },
++		}), { id: 'gpt-5' }, undefined, undefined, {
++			createServerSdkTools: () => enabled ? [tool] : [],
++			configureClientTools: value => { configuration = value; },
++		});
++		assert.ok(configuration);
++		enabled = true;
++		assert.strictEqual(configuration.resolve([]).tools.find(candidate => candidate.name === tool.name)?.description, 'Launch override');
++		assert.ok(configuration.resolveHostTools().hostToolNames.has(tool.name));
++		enabled = false;
++		assert.ok(!configuration.resolve([]).tools.some(candidate => candidate.name === tool.name));
++		assert.ok(!configuration.resolveHostTools().hostToolNames.has(tool.name));
++	});
++
+ 	test('only launch-owned tool projections require restarting after client tool changes', async () => {
+ 		const store = disposables.add(new DisposableStore());
+ 		let configuration: ICopilotClientToolConfiguration | undefined;
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/protocolServerHandler.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/protocolServerHandler.test.ts
+@@ -1015,6 +1015,42 @@
+ 		assert.deepStrictEqual(devContainerService.connects, []);
+ 	});
+ 
++	test('silent MCP authentication skips a frozen remote workbench without closing its connection', () => runWithFakedTimers({ useFakeTimers: true }, async () => {
++		const meta = { 'vscode.clientConnectionKind': AgentHostClientConnectionKind.RemoteExtensionHost };
++		const first = connectClient('first', undefined, undefined, meta, AgentHostTransportKind.WebSocket);
++		const second = connectClient('second', undefined, undefined, meta, AgentHostTransportKind.WebSocket);
++		first.respondToPings = false;
++		const result = clientConnections.requestMcpAuthentication({
++			serverName: 'example',
++			auth: { reason: McpAuthRequiredReason.Required, resource: { resource: 'https://mcp.example.com', authorization_servers: [] } },
++		});
++		const original = findRequest(first.sent, RequestAgentHostMcpAuthenticationExtensionMethod);
++		assert.ok(original);
++		await timeout(30_001);
++		const next = findRequest(second.sent, RequestAgentHostMcpAuthenticationExtensionMethod);
++		assert.ok(next);
++		first.simulateMessage({ jsonrpc: '2.0', id: original.id, result: { authenticated: false } });
++		second.simulateMessage({ jsonrpc: '2.0', id: next.id, result: { authenticated: true } });
++		assert.strictEqual(await result, true);
++		assert.strictEqual(first.isDisposed, false);
++	}));
++
++	test('silent MCP authentication continues on the overlapping transport when the first closes', async () => {
++		const first = connectClient('web');
++		const second = connectClient('web');
++		const result = clientConnections.requestMcpAuthentication({
++			serverName: 'example',
++			auth: { reason: McpAuthRequiredReason.Required, resource: { resource: 'https://mcp.example.com', authorization_servers: [] } },
++		});
++		assert.ok(findRequest(first.sent, RequestAgentHostMcpAuthenticationExtensionMethod));
++		first.simulateClose();
++		await timeout(0);
++		const next = findRequest(second.sent, RequestAgentHostMcpAuthenticationExtensionMethod);
++		assert.ok(next);
++		second.simulateMessage({ jsonrpc: '2.0', id: next.id, result: { authenticated: true } });
++		assert.strictEqual(await result, true);
++	});
++
+ 	test('requests MCP authentication in client order, skipping rejection and disconnect', async () => {
+ 		const clients = [connectClient('unsupported'), connectClient('disconnected'), connectClient('denied'), connectClient('authenticated'), connectClient('unused')];
+ 		const params: IAgentHostMcpAuthenticationRequest = {
+@@ -12589,6 +12625,50 @@
+ 		assert.strictEqual(transport.sent.length, 0);
+ 	});
+ 
++	for (const frozen of [true, false]) {
++		test(`remote tool started during disconnect grace keeps its deadline after reconnect (frozen: ${frozen})`, () => runWithFakedTimers({ useFakeTimers: true }, async () => {
++			stateManager.createSession(makeSessionSummary());
++			stateManager.dispatchServerAction(sessionUri, { type: ActionType.SessionReady });
++			const meta = { 'vscode.clientConnectionKind': AgentHostClientConnectionKind.RemoteExtensionHost };
++			connectClient('web', [sessionUri], undefined, meta, AgentHostTransportKind.WebSocket).simulateClose();
++			await timeout(2_000);
++			startPendingClientToolCall(defaultChatUri, 'web');
++			await timeout(15_000);
++			const next = new MockProtocolTransport(AgentHostTransportKind.WebSocket);
++			server.simulateConnection(next);
++			next.respondToPings = !frozen;
++			const restored = waitForResponse(next, 1);
++			next.simulateMessage(request(1, 'reconnect', { clientId: 'web', lastSeenServerSeq: stateManager.serverSeq, subscriptions: [sessionUri], _meta: meta }));
++			assert.ok('result' in await restored);
++			// 重连本身不是执行进度, 不能延后原来的五分钟期限.
++			await timeout(frozen ? 31_000 : 285_001);
++			const part = stateManager.getChatState(defaultChatUri)?.activeTurn?.responseParts[0];
++			assert.ok(part?.kind === ResponsePartKind.ToolCall && part.toolCall.status === ToolCallStatus.Completed);
++			assert.strictEqual(part.toolCall.success, false);
++			assert.match(part.toolCall.error!.message, frozen ? /stopped responding/ : /No tool progress/);
++		}));
++	}
++
++	test('remote owner remains live on an overlapping transport but not through an observer', () => runWithFakedTimers({ useFakeTimers: true }, async () => {
++		stateManager.createSession(makeSessionSummary());
++		stateManager.dispatchServerAction(sessionUri, { type: ActionType.SessionReady });
++		const meta = { 'vscode.clientConnectionKind': AgentHostClientConnectionKind.RemoteExtensionHost };
++		const first = connectClient('web', [sessionUri], undefined, meta, AgentHostTransportKind.WebSocket);
++		startPendingClientToolCall(defaultChatUri, 'web');
++		await timeout(15_000);
++		connectClient('web', [sessionUri], undefined, meta, AgentHostTransportKind.WebSocket).respondToPings = false;
++		connectClient('observer', [sessionUri], undefined, meta, AgentHostTransportKind.WebSocket);
++		await timeout(35_000);
++		const part = () => stateManager.getChatState(defaultChatUri)?.activeTurn?.responseParts[0];
++		const running = part();
++		assert.ok(running?.kind === ResponsePartKind.ToolCall && running.toolCall.status === ToolCallStatus.Running);
++		first.simulateClose();
++		await timeout(31_000);
++		const failed = part();
++		assert.ok(failed?.kind === ResponsePartKind.ToolCall && failed.toolCall.status === ToolCallStatus.Completed);
++		assert.match(failed.toolCall.error!.message, /stopped responding/);
++	}));
++
+ 	test('a frozen remote workbench settles a running tool without closing the management connection', () => runWithFakedTimers({ useFakeTimers: true }, async () => {
+ 		stateManager.createSession(makeSessionSummary());
+ 		stateManager.dispatchServerAction(sessionUri, { type: ActionType.SessionReady });
+@@ -12616,6 +12696,35 @@
+ 		assert.strictEqual(agentService.handledActions.some(action => action.type === ActionType.ChatToolCallComplete), false);
+ 	}));
+ 
++	for (const loss of ['frozen', 'closed', 'unsubscribed overlap']) {
++		test(`remote workbench approval has no decision deadline but fails on owner loss: ${loss}`, () => runWithFakedTimers({ useFakeTimers: true }, async () => {
++			stateManager.createSession(makeSessionSummary());
++			stateManager.dispatchServerAction(sessionUri, { type: ActionType.SessionReady });
++			const meta = { 'vscode.clientConnectionKind': AgentHostClientConnectionKind.RemoteExtensionHost };
++			const owner = connectClient('web', [sessionUri], undefined, meta, AgentHostTransportKind.WebSocket);
++			connectClient('observer', [sessionUri], undefined, meta, AgentHostTransportKind.WebSocket);
++			stateManager.dispatchServerAction(defaultChatUri, chatTurnStarted('turn', 'run task'));
++			stateManager.dispatchServerAction(defaultChatUri, chatToolCallStart('turn', 'call', 'runTask', 'Run Task', { contributor: { kind: ToolCallContributorKind.Client, clientId: 'web' } }));
++			stateManager.dispatchServerAction(defaultChatUri, chatToolCallReady('turn', 'call', 'Run Task', { toolInput: '{}' }));
++			await timeout(360_000);
++			const pending = stateManager.getChatState(defaultChatUri)?.activeTurn?.responseParts[0];
++			assert.ok(pending?.kind === ResponsePartKind.ToolCall && pending.toolCall.status === ToolCallStatus.PendingConfirmation);
++			if (loss === 'unsubscribed overlap') {
++				connectClient('web', [], undefined, meta, AgentHostTransportKind.WebSocket);
++			}
++			if (loss === 'frozen') {
++				owner.respondToPings = false;
++			} else {
++				owner.simulateClose();
++			}
++			await timeout(41_000);
++			const completed = stateManager.getChatState(defaultChatUri)?.activeTurn?.responseParts[0];
++			assert.ok(completed?.kind === ResponsePartKind.ToolCall && completed.toolCall.status === ToolCallStatus.Completed);
++			assert.strictEqual(completed.toolCall.success, false);
++			assert.match(completed.toolCall.error!.message, loss === 'frozen' ? /stopped responding/ : /disconnected/);
++		}));
++	}
++
+ 	test('remote workbench waits for human approval and refreshes the running timeout on progress', () => runWithFakedTimers({ useFakeTimers: true }, async () => {
+ 		stateManager.createSession(makeSessionSummary());
+ 		stateManager.dispatchServerAction(sessionUri, { type: ActionType.SessionReady });
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/toolSearchDeferral.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/toolSearchDeferral.test.ts
+@@ -4,7 +4,8 @@
+  *--------------------------------------------------------------------------------------------*/
+ 
+ import assert from 'assert';
+-import { NON_DEFERRED_CLIENT_TOOL_NAMES, searchToolsWithoutClient } from '../../node/copilot/toolSearchDeferral.js';
++import { NON_DEFERRED_CLIENT_TOOL_NAMES, searchToolsWithoutClient, searchWorkbenchTools } from '../../node/copilot/toolSearchDeferral.js';
++import { createAutomationServerToolGroup } from '../../node/shared/automationServerTools.js';
+ import { CLIENT_TOOL_SEARCH_REFERENCE_NAME, RUNTIME_TOOL_SEARCH_TOOL_NAME } from '../../common/toolSearchConstants.js';
+ import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../base/test/common/utils.js';
+ 
+@@ -12,6 +13,85 @@
+ 
+ 	ensureNoDisposablesAreLeakedInTestSuite();
+ 
++	suite('searchWorkbenchTools', () => {
++		const host = createAutomationServerToolGroup().definitions.map(({ name, description }) => ({ name, description: description ?? '' }));
++		const client = [
++			{ name: 'configureAutomation', description: 'Create or update a persistent scheduled automation.' },
++			{ name: 'listAutomations', description: 'List enabled Automation providers and their currently visible automations.' },
++			{ name: 'runAutomation', description: 'Request a run of an existing automation by stable ID.' },
++			{ name: 'deleteAutomation', description: 'Delete an automation by stable ID and request deletion of its run history.' },
++		];
++		const candidates = [...client, ...host];
++
++		test('finds scheduling and the host clock for Chinese requests, including a bounded recurrence', () => {
++			for (const query of ['创建定时任务', '每分钟向我问候你好，直到10分钟之后停止', '每天提醒我', '每隔5分钟发一次消息', '定时执行清理', '创建定时任务，十分钟后停止']) {
++				const result = searchWorkbenchTools(query, candidates);
++				assert.deepStrictEqual(result.toolNames.slice(0, 2), ['create_host_automation', 'list_host_automations'], query);
++				assert.ok(!result.toolNames.includes('delete_host_automation'), query);
++				assert.strictEqual(result.textResultForLlm, JSON.stringify(result.toolNames));
++			}
++		});
++
++		test('ranks the intended management operation without treating generic actions as schedules', () => {
++			for (const [query, first] of [
++				['查看自动化', 'list_host_automations'], ['列出定时任务', 'list_host_automations'],
++				['修改定时任务', 'update_host_automation'], ['暂停自动化', 'update_host_automation'], ['恢复提醒', 'update_host_automation'],
++				['运行自动化', 'run_host_automation'], ['删除定时任务', 'delete_host_automation'],
++				['list automation', 'list_host_automations'], ['pause automations', 'update_host_automation'],
++			]) {
++				assert.strictEqual(searchWorkbenchTools(query, candidates).toolNames[0], first, query);
++			}
++			assert.deepStrictEqual(searchWorkbenchTools('运行测试', candidates).toolNames, []);
++		});
++
++		test('matches both automation forms in tool names', () => {
++			for (const query of ['automation', 'automations']) {
++				assert.deepStrictEqual(new Set(searchWorkbenchTools(query, host).toolNames), new Set(host.map(tool => tool.name)), query);
++			}
++		});
++
++		test('prefers available local equivalents without hiding explicit client tools or substituting deletion semantics', () => {
++			assert.deepStrictEqual(searchWorkbenchTools('configureAutomation', candidates).toolNames, ['create_host_automation', 'update_host_automation', 'list_host_automations', 'configureAutomation']);
++			assert.deepStrictEqual(searchWorkbenchTools('LISTAUTOMATIONS', candidates).toolNames, ['list_host_automations', 'listAutomations']);
++			assert.deepStrictEqual(searchWorkbenchTools('runAutomation', candidates).toolNames, ['run_host_automation', 'runAutomation']);
++			assert.deepStrictEqual(searchWorkbenchTools('deleteAutomation', candidates).toolNames, ['deleteAutomation']);
++			assert.deepStrictEqual(searchWorkbenchTools('delete_host_automation', candidates).toolNames, ['delete_host_automation']);
++		});
++
++		test('does not fall through to a different operation when the requested identifier is unavailable', () => {
++			assert.deepStrictEqual(searchWorkbenchTools('configureAutomation', host).toolNames, ['create_host_automation', 'update_host_automation', 'list_host_automations']);
++			assert.deepStrictEqual(searchWorkbenchTools('runAutomation', host).toolNames, ['run_host_automation']);
++			assert.deepStrictEqual(searchWorkbenchTools('deleteAutomation', host).toolNames, []);
++			assert.deepStrictEqual(searchWorkbenchTools('Use `deleteAutomation`.', host).toolNames, []);
++			assert.deepStrictEqual(searchWorkbenchTools('delete_host_automation', client).toolNames, []);
++		});
++
++		test('keeps existing lexical matches for other kinds of automation', () => {
++			const mcp = { name: 'browser_navigate', namespacedName: 'playwright-browser_navigate', description: 'Browser automation' };
++			assert.strictEqual(searchWorkbenchTools('browser automation', [...candidates, mcp]).toolNames[0], 'browser_navigate');
++			assert.deepStrictEqual(searchWorkbenchTools('确定时间', candidates).toolNames, []);
++		});
++
++		test('uses only available candidates and keeps the exact-only fallback separate', () => {
++			const partial = [...client, ...host.filter(tool => tool.name === 'update_host_automation')];
++			assert.deepStrictEqual(searchWorkbenchTools('configureAutomation', partial).toolNames, ['update_host_automation', 'configureAutomation']);
++			assert.deepStrictEqual(searchWorkbenchTools('configureAutomation', client).toolNames, ['configureAutomation']);
++			assert.deepStrictEqual(searchWorkbenchTools('每天提醒我', []).toolNames, []);
++			assert.deepStrictEqual(searchToolsWithoutClient('configureAutomation', candidates).toolNames, ['configureAutomation']);
++			assert.deepStrictEqual(searchToolsWithoutClient('创建定时任务', host).toolNames, []);
++		});
++
++		test('preserves full identifiers and MCP names and namespaces alongside automation tools', () => {
++			const mcp = { name: 'browser_snapshot', namespacedName: 'playwright-browser_snapshot', description: 'Capture an image' };
++			const tools = [mcp, ...candidates];
++			assert.deepStrictEqual(searchWorkbenchTools('playwright browser', tools).toolNames, ['browser_snapshot']);
++			assert.deepStrictEqual(searchWorkbenchTools('每天提醒我 browser_snapshot create_host_automation', tools).toolNames, ['browser_snapshot', 'create_host_automation']);
++			assert.deepStrictEqual(searchWorkbenchTools('playwright-browser_snapshot listAutomations list_host_automations', tools).toolNames, ['browser_snapshot', 'list_host_automations', 'listAutomations']);
++			const collision = { name: 'configureAutomation', namespacedName: 'other/configureAutomation', description: '' };
++			assert.deepStrictEqual(searchWorkbenchTools('other/configureAutomation', [collision, ...host]).toolNames, ['configureAutomation']);
++		});
++	});
++
+ 	suite('searchToolsWithoutClient', () => {
+ 		test('loads exactly named tools, otherwise lists the loadable names', () => {
+ 			const preamble = 'No client is connected, so tool search only matches exact tool names and client tools are unavailable.';
