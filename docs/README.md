@@ -187,6 +187,8 @@ Agent Host 按窗口汇总直连模型。某个窗口刚连接、扩展还没注
 
 调用列表的序号画在列表项外侧，位数变多时起始留白随之加宽，序号不会被列表边缘裁掉。[调用明细序号宽度补丁](../patches/my_cloud_studio/chat-model-call-index-width-1.150.0.diff)
 
+普通工作台和 Agents 里的鼠标样式统一为默认箭头，不再随按钮、链接、输入框和拖动区域变化。[工作台光标补丁](../patches/my_cloud_studio/workbench-cursor-default-1.150.0.diff)
+
 模型调用明细在模型名后显示调用完成的墙上时间。悬停框里的调用列表可以用鼠标滚轮滚动，滚到边界后交给悬停框。[调用明细时间与滚动补丁](../patches/my_cloud_studio/chat-model-call-wall-clock-1.150.0.diff)
 
 自托管 Web 的聊天输入框不显示添加 BYOK 模型的横幅，可从模型选择器查看可用模型。已登录但缺少 Copilot 权限时仍会提示。判断模型是否可用时会计入渲染端的直连模型。[Web BYOK 登录补丁](../patches/my_cloud_studio/byok-web-sign-in-1.150.0.diff) · [自托管模型提示补丁](../patches/my_cloud_studio/byok-code-server-models-notice-1.150.0.diff)
