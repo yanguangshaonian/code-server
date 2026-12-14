@@ -1,0 +1,273 @@
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSessionHandler.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSessionHandler.ts
+@@ -324,6 +324,12 @@
+ 	readonly requireActiveTurn?: boolean;
+ 	/** Receives the final turn for structured result and error details, never markdown progress. */
+ 	readonly onTurnEnded?: (lastTurn: Turn | undefined) => void;
++	/**
++	 * Receives the failure when the state this turn needs became unavailable
++	 * and could not be re-subscribed. Callers awaiting the turn use it to fail
++	 * the invocation; without it the observer ends the turn with no result.
++	 */
++	readonly onTurnUnavailable?: (error: Error) => void;
+ 	readonly onResponseText?: (text: string) => void;
+ 	/** Receives live reasoning deltas of this turn; never set for subagent or replaying observers. */
+ 	readonly onResponseReasoning?: (text: string) => void;
+@@ -4283,6 +4289,11 @@
+ 							finish();
+ 						}
+ 					},
++					onTurnUnavailable: error => {
++						reject(error);
++						this._clearTurnStopWatch(turnChannel, turnId);
++						finish();
++					},
+ 				}));
+ 			} catch (error) {
+ 				reject(error);
+@@ -4368,6 +4379,11 @@
+ 					this._clientDispatchedTurnIds.delete(turnId);
+ 					this._completeSessionTurn(session, request.sessionResource, turnId);
+ 				},
++				onTurnUnavailable: error => {
++					reject(error);
++					this._turnObservations.deleteAndDispose(store);
++					this._clientDispatchedTurnIds.delete(turnId);
++				},
+ 			}));
+ 			if (shouldDispatchResume) {
+ 				this._config.connection.dispatch(chatURI, {
+@@ -4487,6 +4503,75 @@
+ 	// ---- Per-turn observable graph ------------------------------------------
+ 
+ 	/**
++	 * Observable of one resource's state that keeps following the handler's
++	 * current subscription for that resource.
++	 *
++	 * A subscription that enters an error state reads as `undefined`, and
++	 * `_ensure*Subscription` evicts it in favour of a fresh instance, so an
++	 * observer that captured its instance up front would stop seeing its turn
++	 * end and wait forever. On an error this re-binds to the replacement and
++	 * keeps the last reading until the replacement delivers state; when a
++	 * replacement fails before delivering any, the resource is no longer
++	 * subscribable and `onUnrecoverable` reports it so the caller can settle
++	 * instead of hanging.
++	 */
++	private _followSubscriptionState<T>(
++		initial: IAgentSubscription<T>,
++		reacquire: () => IAgentSubscription<T>,
++		store: DisposableStore,
++		onUnrecoverable: (error: Error) => void,
++	): IObservable<T | undefined> {
++		const readState = (subscription: IAgentSubscription<T>): T | undefined => {
++			const value = subscription.value;
++			return value instanceof Error ? undefined : value;
++		};
++		const inner$ = observableValue<IObservable<T | undefined>>(this, observableFromSubscription(this, initial));
++		const bind = (subscription: IAgentSubscription<T>, isReplacement: boolean) => {
++			let hasState = readState(subscription) !== undefined;
++			store.add(subscription.onDidChange(() => {
++				hasState ||= readState(subscription) !== undefined;
++			}));
++			const onDidError = subscription.onDidError;
++			if (!onDidError) {
++				return;
++			}
++			store.add(onDidError(error => {
++				if (store.isDisposed) {
++					return;
++				}
++				// 替换来的订阅在拿到任何状态之前就失败, 说明这个资源已经订不到了.
++				if (isReplacement && !hasState) {
++					onUnrecoverable(error);
++					return;
++				}
++				let next: IAgentSubscription<T>;
++				try {
++					next = reacquire();
++				} catch (reacquireError) {
++					onUnrecoverable(reacquireError instanceof Error ? reacquireError : new Error(String(reacquireError)));
++					return;
++				}
++				inner$.set(observableFromSubscription(this, next), undefined);
++				bind(next, true);
++			}));
++		};
++		bind(initial, false);
++		let last: T | undefined;
++		return derived(reader => {
++			const value = inner$.read(reader).read(reader);
++			if (value !== undefined) {
++				last = value;
++			}
++			return last;
++		});
++	}
++
++	/** 客户端已读不到轮次所在的状态, 也无法重新订阅. */
++	private _turnStateUnavailableError(error: Error): Error {
++		return new Error(localize('agentHost.turnStateUnavailable', "The conversation state became unavailable, so this turn can no longer be followed: {0}", error.message));
++	}
++
++	/**
+ 	 * Installs the always-on observable graph that translates session state
+ 	 * into `IChatProgress[]` for a specific turn. The same graph is used for:
+ 	 *   - live turns started by the user via {@link _handleTurn},
+@@ -4508,6 +4593,7 @@
+ 			?? chatSession?.createSubagentTurnStore(options.turnId)
+ 			?? store.add(new DisposableStore());
+ 		let observingTurn = true;
++		let terminated = false;
+ 		store.add(toDisposable(() => observingTurn = false));
+ 		const publisher = subagentStore.add(new AgentHostSubagentProgress(parts => {
+ 			if (observingTurn || options.subAgentInvocationId !== undefined) {
+@@ -4529,12 +4615,33 @@
+ 		// from here — other callers (the server-turn watcher, reconnect, the
+ 		// history hydration code) share the same instance and would lose
+ 		// their state if we tore it down.
+-		const sub = this._ensureSessionSubscription(sessionKey);
+ 		const chatURI = opts.chatURI;
+-		const chatSub = this._ensureChatSubscription(sessionKey, chatURI);
+-
+-		const sessionState$ = observableFromSubscription(this, sub);
+-		const chatState$ = observableFromSubscription(this, chatSub);
++		// 状态不可读且无法重新订阅时结束观察, 让调用方给出明确错误而不是一直等轮次结束.
++		const onStateUnavailable = (error: Error) => {
++			if (terminated || store.isDisposed) {
++				return;
++			}
++			this._logService.warn(`[AgentHost] Turn ${opts.turnId} can no longer be observed: ${error.message}`);
++			if (!opts.onTurnUnavailable) {
++				finish(undefined);
++				return;
++			}
++			terminated = true;
++			opts.onTurnUnavailable(this._turnStateUnavailableError(error));
++			store.dispose();
++		};
++		const sessionState$ = this._followSubscriptionState(
++			this._ensureSessionSubscription(sessionKey),
++			() => this._ensureSessionSubscription(sessionKey),
++			store,
++			onStateUnavailable,
++		);
++		const chatState$ = this._followSubscriptionState(
++			this._ensureChatSubscription(sessionKey, chatURI),
++			() => this._ensureChatSubscription(sessionKey, chatURI),
++			store,
++			onStateUnavailable,
++		);
+ 		// Merge the session with this resource's chat so conversation contents
+ 		// are observable from one place.
+ 		const mergedState$ = derived(reader => {
+@@ -4889,7 +4996,6 @@
+ 		// reading of state may not yet contain our turn. We must wait until
+ 		// we've seen our turn become active at least once before treating
+ 		// its absence as a terminal transition.
+-		let terminated = false;
+ 		let seenActive = false;
+ 		const finish = (lastTurn: Turn | undefined) => {
+ 			if (terminated) {
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentHostChatContribution.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentHostChatContribution.test.ts
+@@ -2162,6 +2162,100 @@
+ 			});
+ 		}
+ 
++		suite('subscription failure during a turn', () => {
++			const chatSummary = (resource: string) => ({ resource, title: 'Remote chat', status: SessionStatus.Idle, modifiedAt: '2026-09-30T12:00:00.000Z' });
++			// 模拟客户端放弃某个订阅: 重连后无法恢复, 或服务器报告该资源已不存在.
++			const markMissing = (client: AgentHostProtocolClient, ...resources: URI[]) => {
++				(client as unknown as { _subscriptionManager: { markSubscriptionsMissing(resources: readonly URI[]): void } })._subscriptionManager.markSubscriptionsMissing(resources);
++			};
++			// 等待某个 promise 结束; 超时返回 undefined, 表示它一直挂着.
++			const settled = <T>(promise: Promise<T>) => {
++				const timer = timeout(100);
++				return Promise.race([promise, timer]).finally(() => timer.cancel());
++			};
++
++			test('an in-flight turn ends after its chat subscription fails mid-turn', async () => {
++				const harness = await openWireSession();
++				const first = await harness.startRequest();
++				const reSubscribe = harness.peer.nextRequest('subscribe');
++				markMissing(harness.client, URI.parse(harness.chatUri));
++				// 服务器照常结束该轮次, 而客户端此时读不到这个会话.
++				harness.fire(chatTurnComplete(first.turnId, 125));
++
++				// 观察器必须重新订阅这个会话; 订阅请求没来时下面直接看到调用挂住.
++				const request = await settled(reSubscribe);
++				if (request) {
++					assert.strictEqual((request.params as { channel?: string }).channel, harness.chatUri);
++					assert.ok(first.sent.action.type === ActionType.ChatTurnStarted);
++					harness.peer.deliver({
++						jsonrpc: '2.0', id: request.id,
++						result: {
++							snapshot: {
++								resource: harness.chatUri, fromSeq: 0,
++								state: {
++									...createChatState(chatSummary(harness.chatUri)),
++									turns: [{
++										id: first.turnId, state: TurnState.Complete, message: first.sent.action.message,
++										responseParts: [{ kind: ResponsePartKind.Markdown, id: 'answer', content: 'done' }], usage: undefined,
++									}],
++								},
++							},
++						},
++					});
++				}
++
++				const result = await settled(first.result);
++				assert.ok(result, 'the in-flight invocation must settle once the host ended the turn');
++				assert.ok(request, 'the observer must re-subscribe to the chat whose subscription failed');
++				assert.strictEqual(result.errorDetails, undefined);
++				assert.ok(first.progress.some(part => part.kind === 'markdownContent' && part.content.value === 'done'), `the answer that arrived after the re-subscribe must be emitted: ${JSON.stringify(first.progress.map(part => part.kind))}`);
++			});
++
++			test('an in-flight turn ends after its session subscription fails mid-turn', async () => {
++				const harness = await openWireSession();
++				const first = await harness.startRequest();
++				const reSubscribe = harness.peer.nextRequest('subscribe');
++				markMissing(harness.client, harness.backendSession);
++
++				const request = await settled(reSubscribe);
++				if (request) {
++					assert.strictEqual((request.params as { channel?: string }).channel, harness.backendSession.toString());
++					harness.peer.deliver({
++						jsonrpc: '2.0', id: request.id,
++						result: {
++							snapshot: {
++								resource: harness.backendSession.toString(), fromSeq: 0,
++								state: {
++									...createSessionState({ resource: harness.backendSession.toString(), provider: 'copilot', title: 'Sandbox', status: SessionStatus.Idle, createdAt: '2026-09-30T12:00:00.000Z', modifiedAt: '2026-09-30T12:00:00.000Z' }),
++									lifecycle: SessionLifecycle.Ready, defaultChat: harness.chatUri, chats: [chatSummary(harness.chatUri)],
++								},
++							},
++						},
++					});
++				}
++				harness.fire(chatTurnComplete(first.turnId, 125));
++
++				const result = await settled(first.result);
++				assert.ok(result, 'the in-flight invocation must settle once the host ended the turn');
++				assert.ok(request, 'the observer must re-subscribe to the session whose subscription failed');
++				assert.strictEqual(result.errorDetails, undefined);
++			});
++
++			test('an in-flight turn fails when the chat subscription cannot be re-established', async () => {
++				const harness = await openWireSession();
++				const first = await harness.startRequest();
++				const reSubscribe = harness.peer.nextRequest('subscribe');
++				markMissing(harness.client, URI.parse(harness.chatUri));
++
++				const request = await settled(reSubscribe);
++				assert.ok(request, 'the observer must re-subscribe to the chat whose subscription failed');
++				harness.peer.deliver({ jsonrpc: '2.0', id: request.id, error: { code: JsonRpcErrorCodes.InternalError, message: 'Chat not found on backend' } });
++
++				const outcome = await settled(first.result.then(() => 'resolved', error => `rejected: ${error.message}`));
++				assert.strictEqual(outcome, 'rejected: The conversation state became unavailable, so this turn can no longer be followed: Chat not found on backend');
++			});
++		});
++
+ 		suite('checkpoint truncation', () => {
+ 			async function openRestoredSession(keepFirstTurn: boolean, turnsNextCursor?: string) {
+ 				const turns = ['turn-1', 'turn-2', 'turn-3'].map(id => ({
