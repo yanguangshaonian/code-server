@@ -1,0 +1,411 @@
+--- a/lib/vscode/src/vs/platform/agentHost/common/meta/agentUsageMeta.ts
++++ b/lib/vscode/src/vs/platform/agentHost/common/meta/agentUsageMeta.ts
+@@ -55,5 +55,13 @@ export function readUsageInfoMeta(usage:
+ }
+ 
+ export function readAgentContextUsage(session: Pick<SessionState, '_meta'>, usage: UsageInfo | undefined): IAgentContextUsage | undefined {
++	// Codex reports the latest context size and the effective window separately
++	// from its thread-cumulative counters. Neither is a billable call total.
++	const currentTokens = usage?._meta?.codexContextTokens;
++	const tokenLimit = usage?._meta?.modelContextWindow;
++	if (typeof currentTokens === 'number' && Number.isSafeInteger(currentTokens) && currentTokens >= 0
++		&& typeof tokenLimit === 'number' && Number.isSafeInteger(tokenLimit) && tokenLimit > 0) {
++		return { currentTokens, tokenLimit, messagesLength: 0 };
++	}
+ 	return hasAgentMetadata(usage, ['contextAttribution']) ? undefined : readCopilotContextUsage(session);
+ }
+--- a/lib/vscode/src/vs/platform/agentHost/node/codex/codexAgent.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/codex/codexAgent.ts
+@@ -7345,7 +7345,7 @@ export class CodexAgent extends Disposab
+ 			return [];
+ 		}
+ 		const commands: ICodexReplayedCommand[] = [];
+-		const turns = replayThreadToTurns(read.thread, toRolloutTurnModels(read.rolloutMetadata), read.rolloutMetadata?.threadCoordinationByTurnId, commands);
++		const turns = replayThreadToTurns(read.thread, toRolloutTurnModels(read.rolloutMetadata), read.rolloutMetadata?.threadCoordinationByTurnId, commands, read.rolloutMetadata?.usageByTurnId);
+ 		await this._restoreRetainedCommandOutputs(operationContext.resource, operationContext.owner.get(), chat, commands);
+ 		const session = this._sessions.get(AgentSession.id(sessionUri));
+ 		if (session) {
+@@ -7431,7 +7431,7 @@ export class CodexAgent extends Disposab
+ 		const rolloutMetadata = this._chatHistoryRolloutMetadata.get(session);
+ 		const changed = read.thread.turns.filter(turn => !hostTurnIds.has(turn.id) && !equals(previousRaw.get(turn.id), turn));
+ 		const commands: ICodexReplayedCommand[] = [];
+-		const changedTurns = replayThreadToTurns({ ...read.thread, turns: changed }, toRolloutTurnModels(rolloutMetadata), rolloutMetadata?.threadCoordinationByTurnId, commands);
++		const changedTurns = replayThreadToTurns({ ...read.thread, turns: changed }, toRolloutTurnModels(rolloutMetadata), rolloutMetadata?.threadCoordinationByTurnId, commands, rolloutMetadata?.usageByTurnId);
+ 		if (session.chatStorage) {
+ 			await this._restoreRetainedCommandOutputs(session.chatStorage, session.owner.get(), chat, commands);
+ 		}
+--- a/lib/vscode/src/vs/platform/agentHost/node/codex/codexMapAppServerEvents.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/codex/codexMapAppServerEvents.ts
+@@ -15,6 +15,7 @@ import { extractForwardedErrorInfo } fro
+ import { getServerToolDisplay } from '../shared/serverToolGroups.js';
+ import { ActiveClientToolSet } from '../activeClientState.js';
+ import { toAgentMessageDelegationMeta } from '../../common/meta/agentMessageDelegationMeta.js';
++import { CodexTurnUsage } from './codexUsage.js';
+ import { parseCodexDelegation } from './codexDelegation.js';
+ import { unwrapShellInvocation } from './codexShellCommand.js';
+ import { codexInlineCommandOutput, codexRetainedCommandOutputContent } from './codexTerminalOutput.js';
+@@ -119,20 +120,7 @@ export interface ICodexSessionMapState {
+ 	 * per turn by {@link resetCodexTurnMapState}; see {@link mapItemStartedBody}.
+ 	 */
+ 	agentMessagePartCount: number;
+-	/**
+-	 * Thread-cumulative token usage just before the current turn's first model
+-	 * call. Codex reports `tokenUsage.total` for the whole thread, so subtracting
+-	 * this baseline yields whole-turn totals that stay stable when a notification
+-	 * is repeated. Keyed by turn id, so a new turn records a fresh baseline.
+-	 */
+-	turnTokenUsageBaseline: ICodexTurnTokenUsageBaseline | undefined;
+-}
+-
+-interface ICodexTurnTokenUsageBaseline {
+-	readonly turnId: string;
+-	readonly inputTokens: number;
+-	readonly cachedTokens: number;
+-	readonly outputTokens: number;
++	readonly tokenUsage: CodexTurnUsage;
+ }
+ 
+ /**
+@@ -175,7 +163,7 @@ export function createCodexSessionMapSta
+ 		deferredResponseActions: [],
+ 		pendingPreflight: undefined,
+ 		agentMessagePartCount: 0,
+-		turnTokenUsageBaseline: undefined,
++		tokenUsage: new CodexTurnUsage(),
+ 	};
+ }
+ 
+@@ -516,53 +504,14 @@ export function clearReasoningForItem(st
+ }
+ 
+ export function mapTokenUsageUpdated(state: ICodexSessionMapState, params: ThreadTokenUsageUpdatedNotification, modelId?: string): (SessionAction | ChatAction)[] {
+-	const last = params.tokenUsage.last;
+-	const turnTotal = getTurnTokenUsage(state, params);
+ 	return [{
+ 		type: ActionType.ChatUsage,
+ 		turnId: params.turnId,
+-		usage: {
+-			inputTokens: last.inputTokens,
+-			outputTokens: last.outputTokens,
+-			...(modelId ? { model: modelId } : {}),
+-			cacheReadTokens: last.cachedInputTokens,
+-			_meta: {
+-				reasoningOutputTokens: last.reasoningOutputTokens,
+-				modelContextWindow: params.tokenUsage.modelContextWindow,
+-				...(modelId ? {
+-					turnTokenTotals: [{ model: modelId, ...turnTotal }],
+-					directTurnTokenTotals: [{ model: modelId, ...turnTotal }],
+-				} : {}),
+-			},
+-		},
++		usage: state.tokenUsage.update(params.turnId, params.tokenUsage, modelId),
+ 	}];
+ }
+ 
+ /**
+- * Whole-turn token totals derived from Codex's thread-cumulative usage. The
+- * first notification seen for a turn records the thread total before that
+- * call, so repeated notifications for the same call are not counted twice.
+- */
+-function getTurnTokenUsage(state: ICodexSessionMapState, params: ThreadTokenUsageUpdatedNotification): Omit<ICodexTurnTokenUsageBaseline, 'turnId'> {
+-	const { total, last } = params.tokenUsage;
+-	let baseline = state.turnTokenUsageBaseline;
+-	if (baseline?.turnId !== params.turnId) {
+-		baseline = {
+-			turnId: params.turnId,
+-			inputTokens: total.inputTokens - last.inputTokens,
+-			cachedTokens: total.cachedInputTokens - last.cachedInputTokens,
+-			outputTokens: total.outputTokens - last.outputTokens,
+-		};
+-		state.turnTokenUsageBaseline = baseline;
+-	}
+-	return {
+-		inputTokens: Math.max(0, total.inputTokens - baseline.inputTokens),
+-		cachedTokens: Math.max(0, total.cachedInputTokens - baseline.cachedTokens),
+-		outputTokens: Math.max(0, total.outputTokens - baseline.outputTokens),
+-	};
+-}
+-
+-/**
+  * Codex does not expose its exact response-completion event on resumed threads, so cumulative
+  * usage changes are the closest lifecycle signal available across the full session population.
+  */
+--- a/lib/vscode/src/vs/platform/agentHost/node/codex/codexReplayMapper.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/codex/codexReplayMapper.ts
+@@ -77,6 +77,7 @@ export function replayThreadToTurns(
+ 	modelsByTurnId?: ReadonlyMap<string, ModelSelection>,
+ 	_threadCoordinationByTurnId?: ReadonlyMap<string, readonly ICodexThreadCoordinationCall[]>,
+ 	commands?: ICodexReplayedCommand[],
++	usageByTurnId?: ReadonlyMap<string, NonNullable<Turn['usage']>>,
+ ): Turn[] {
+ 	const turns: Turn[] = [];
+ 	for (const codexTurn of thread.turns ?? []) {
+@@ -87,7 +88,8 @@ export function replayThreadToTurns(
+ 			commands,
+ 		);
+ 		if (turn) {
+-			turns.push(turn);
++			const usage = usageByTurnId?.get(codexTurn.id);
++			turns.push(usage ? { ...turn, usage: { ...turn.usage, ...usage } } : turn);
+ 		}
+ 	}
+ 	return turns;
+--- a/lib/vscode/src/vs/platform/agentHost/node/codex/codexRolloutMetadata.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/codex/codexRolloutMetadata.ts
+@@ -7,6 +7,9 @@ import { StringDecoder } from 'string_de
+ import { listenStream } from '../../../../base/common/stream.js';
+ import { URI } from '../../../../base/common/uri.js';
+ import { IFileService } from '../../../files/common/files.js';
++import { toCodexModelSelectionId } from '../../common/codexModelSelection.js';
++import type { UsageInfo } from '../../common/state/protocol/state.js';
++import { CodexTurnUsage, readCodexTokenCount } from './codexUsage.js';
+ import { getCodexRolloutThreadCoordinationCall, type ICodexThreadCoordinationCall } from './codexThreadCoordination.js';
+ 
+ export interface ICodexRolloutModel {
+@@ -15,6 +18,7 @@ export interface ICodexRolloutModel {
+ }
+ 
+ export interface ICodexRolloutMetadata {
++	readonly usageByTurnId?: ReadonlyMap<string, UsageInfo>;
+ 	readonly isDesktop: boolean;
+ 	readonly originModelProvider?: string;
+ 	readonly selectedModel?: ICodexRolloutModel;
+@@ -25,6 +29,7 @@ export interface ICodexRolloutMetadata {
+ interface ICodexRolloutRecord {
+ 	readonly type?: string;
+ 	readonly payload?: {
++		readonly info?: unknown;
+ 		readonly originator?: string;
+ 		readonly model_provider?: string;
+ 		readonly type?: string;
+@@ -55,13 +60,17 @@ export async function readCodexRolloutMe
+ 		const modelsByTurnId = new Map<string, ICodexRolloutModel>();
+ 		const threadCoordinationByTurnId = new Map<string, ICodexThreadCoordinationCall[]>();
+ 		const pendingThreadCoordination = new Map<string, { readonly turnId: string; readonly input: string }>();
++		const usageByTurnId = new Map<string, UsageInfo>();
++		const usage = new CodexTurnUsage();
++		let activeTurn: string | undefined;
+ 		let remainder = '';
+ 		let isDesktop = false;
+ 		let originModelProvider: string | undefined;
+ 		let currentModel: ICodexRolloutModel | undefined;
+ 
+ 		const acceptLine = (line: string) => {
+-			if (!line.includes('"session_meta"') && !line.includes('"turn_context"') && !line.includes('"thread_settings_applied"') && !line.includes('"task_started"') && !line.includes('custom_tool_call')) {
++			if (!line.includes('"session_meta"') && !line.includes('"turn_context"') && !line.includes('"thread_settings_applied"') && !line.includes('"task_started"') && !line.includes('custom_tool_call')
++				&& !line.includes('"token_count"') && !line.includes('"task_complete"') && !line.includes('"turn_aborted"')) {
+ 				return;
+ 			}
+ 			let record: ICodexRolloutRecord;
+@@ -74,6 +83,23 @@ export async function readCodexRolloutMe
+ 			if (!payload) {
+ 				return;
+ 			}
++			// token_count records may omit turn_id. Only attribute them while a
++			// matching turn is open, during the existing streaming history scan.
++			if (record.type === 'event_msg') {
++				if (payload.type === 'task_started') {
++					activeTurn = payload.turn_id;
++				} else if (payload.type === 'task_complete' || payload.type === 'turn_aborted') {
++					activeTurn = undefined;
++				} else if (payload.type === 'token_count' && activeTurn && (!payload.turn_id || payload.turn_id === activeTurn)) {
++					const sample = readCodexTokenCount(payload.info);
++					const model = modelsByTurnId.get(activeTurn);
++					if (sample) {
++						const id = model && toCodexModelSelectionId(model.modelProvider, model.modelId);
++						usageByTurnId.set(activeTurn, usage.update(activeTurn, sample, id));
++					}
++					return;
++				}
++			}
+ 			if (record.type === 'response_item') {
+ 				if (payload.type === 'custom_tool_call' && payload.call_id && payload.input) {
+ 					const turnId = payload.internal_chat_message_metadata_passthrough?.turn_id;
+@@ -152,6 +178,7 @@ export async function readCodexRolloutMe
+ 					selectedModel: currentModel,
+ 					modelsByTurnId,
+ 					threadCoordinationByTurnId,
++					...(usageByTurnId.size ? { usageByTurnId } : {}),
+ 				});
+ 			},
+ 		});
+--- a/lib/vscode/src/vs/platform/agentHost/node/codex/codexSavedChatReader.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/codex/codexSavedChatReader.ts
+@@ -63,7 +63,7 @@ export class CodexSavedChatReader implem
+ 			: undefined;
+ 		throwIfCancelled(token);
+ 		const models = metadata && new Map([...metadata.modelsByTurnId].map(([id, model]) => [id, { id: toCodexModelSelectionId(model.modelProvider, model.modelId) }]));
+-		return replayThreadToTurns(thread, models, metadata?.threadCoordinationByTurnId);
++		return replayThreadToTurns(thread, models, metadata?.threadCoordinationByTurnId, undefined, metadata?.usageByTurnId);
+ 	}
+ 
+ 	protected async _readThread(threadId: string, token: CancellationToken): Promise<Thread> {
+--- /dev/null
++++ b/lib/vscode/src/vs/platform/agentHost/node/codex/codexUsage.ts
+@@ -0,0 +1,98 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import type { IAgentTurnModelCallUsage } from '../../common/meta/agentUsageMeta.js';
++import type { UsageInfo } from '../../common/state/protocol/state.js';
++import type { ThreadTokenUsage } from './protocol/generated/v2/ThreadTokenUsage.js';
++import type { TokenUsageBreakdown } from './protocol/generated/v2/TokenUsageBreakdown.js';
++
++/** One accumulator per Codex thread. Only the latest turn and bounded call details are retained. */
++export class CodexTurnUsage {
++	private _turnId?: string;
++	private _previous?: TokenUsageBreakdown;
++	private _baseline?: TokenUsageBreakdown;
++	private _calls: IAgentTurnModelCallUsage[] = [];
++	private _incomplete = false;
++
++	update(turnId: string, { last, total, modelContextWindow }: ThreadTokenUsage, model?: string): UsageInfo {
++		if (this._turnId !== turnId) {
++			this._turnId = turnId;
++			this._calls = [];
++			this._incomplete = false;
++			this._baseline = undefined;
++		}
++		const previous = this._previous;
++		// The app server may repeat a snapshot, including at a turn boundary.
++		const changed = !previous || total.inputTokens !== previous.inputTokens
++			|| total.cachedInputTokens !== previous.cachedInputTokens || total.outputTokens !== previous.outputTokens;
++		if (changed && last.totalTokens > 0) {
++			this._baseline ??= {
++				...total,
++				inputTokens: total.inputTokens - last.inputTokens,
++				cachedInputTokens: total.cachedInputTokens - last.cachedInputTokens,
++				outputTokens: total.outputTokens - last.outputTokens,
++			};
++			if (previous && (total.inputTokens - previous.inputTokens !== last.inputTokens
++				|| total.cachedInputTokens - previous.cachedInputTokens !== last.cachedInputTokens
++				|| total.outputTokens - previous.outputTokens !== last.outputTokens)) {
++				this._incomplete = true;
++			}
++			if (this._calls.length < 256) {
++				this._calls.push({ model, inputTokens: last.inputTokens, cacheReadTokens: last.cachedInputTokens });
++			} else {
++				this._incomplete = true;
++			}
++		}
++		this._previous = total;
++		const baseline = this._baseline;
++		const totals = model && baseline ? [{
++			model,
++			inputTokens: Math.max(0, total.inputTokens - baseline.inputTokens),
++			cachedTokens: Math.max(0, total.cachedInputTokens - baseline.cachedInputTokens),
++			outputTokens: Math.max(0, total.outputTokens - baseline.outputTokens),
++		}] : undefined;
++		return {
++			inputTokens: last.inputTokens,
++			outputTokens: last.outputTokens,
++			...(model ? { model } : {}),
++			cacheReadTokens: last.cachedInputTokens,
++			_meta: {
++				reasoningOutputTokens: last.reasoningOutputTokens,
++				modelContextWindow,
++				codexContextTokens: last.totalTokens,
++				...(totals ? { turnTokenTotals: totals, directTurnTokenTotals: totals } : {}),
++				...(this._calls.length ? { turnModelCalls: this._calls.slice() } : {}),
++				...(this._incomplete ? { turnModelCallsIncomplete: true } : {}),
++			},
++		};
++	}
++}
++
++// Rollouts have a different casing from the app-server protocol. Old or partial
++// records must not prevent restoring chat text or manufacture a cache hit rate.
++function count(value: unknown): value is number {
++	return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
++}
++
++function breakdown(value: unknown): TokenUsageBreakdown | undefined {
++	const row = value as Record<string, unknown> | undefined;
++	if (!row || !count(row.input_tokens) || !count(row.output_tokens) || !count(row.cached_input_tokens)
++		|| row.cached_input_tokens > row.input_tokens || !count(row.total_tokens)) {
++		return undefined;
++	}
++	return {
++		inputTokens: row.input_tokens, cachedInputTokens: row.cached_input_tokens, outputTokens: row.output_tokens,
++		cacheWriteInputTokens: count(row.cache_write_input_tokens) ? row.cache_write_input_tokens : 0,
++		reasoningOutputTokens: count(row.reasoning_output_tokens) ? row.reasoning_output_tokens : 0,
++		totalTokens: row.total_tokens,
++	};
++}
++
++export function readCodexTokenCount(info: unknown): ThreadTokenUsage | undefined {
++	const row = info as Record<string, unknown> | undefined;
++	const total = breakdown(row?.total_token_usage);
++	const last = breakdown(row?.last_token_usage);
++	return total && last ? { total, last, modelContextWindow: count(row?.model_context_window) ? row.model_context_window : null } : undefined;
++}
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexMapAppServerEvents.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexMapAppServerEvents.test.ts
+@@ -4,6 +4,7 @@
+  *--------------------------------------------------------------------------------------------*/
+ 
+ import assert from 'assert';
++import { readAgentContextUsage, readUsageInfoMeta } from '../../../common/meta/agentUsageMeta.js';
+ import { hasKey } from '../../../../../base/common/types.js';
+ import { URI } from '../../../../../base/common/uri.js';
+ import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../base/test/common/utils.js';
+@@ -265,6 +266,8 @@ suite('codexMapAppServerEvents', () => {
+ 				_meta: {
+ 					reasoningOutputTokens: 2,
+ 					modelContextWindow: 200000,
++					codexContextTokens: 16,
++					turnModelCalls: [{ model: 'codex-model:openai:gpt-5.6-sol', inputTokens: 10, cacheReadTokens: 4 }],
+ 					turnTokenTotals: [{ model: 'codex-model:openai:gpt-5.6-sol', inputTokens: 10, cachedTokens: 4, outputTokens: 6 }],
+ 					directTurnTokenTotals: [{ model: 'codex-model:openai:gpt-5.6-sol', inputTokens: 10, cachedTokens: 4, outputTokens: 6 }],
+ 				},
+@@ -272,6 +275,22 @@ suite('codexMapAppServerEvents', () => {
+ 		}]);
+ 	});
+ 
++	test('retains per-call snapshots, deduplicates repeated counters, flags gaps and resets on a new turn', () => {
++		const state = createCodexSessionMapState();
++		const sample = (n: number) => ({ inputTokens: n * 40, cachedInputTokens: n * 25, cacheWriteInputTokens: 0, outputTokens: n * 16, reasoningOutputTokens: 0, totalTokens: n * 56 });
++		const update = (n: number, turnId = 'a') => state.tokenUsage.update(turnId, { last: sample(1), total: sample(n), modelContextWindow: 10000 }, 'model');
++		const first = update(1);
++		update(1);
++		const second = update(2);
++		assert.strictEqual(readUsageInfoMeta(first).turnModelCalls?.length, 1);
++		assert.strictEqual(readUsageInfoMeta(second).turnModelCalls?.length, 2);
++		assert.strictEqual(readUsageInfoMeta(second).turnModelCallsIncomplete, undefined);
++		assert.deepStrictEqual(readAgentContextUsage({}, second), { currentTokens: 56, tokenLimit: 10000, messagesLength: 0 });
++		assert.strictEqual(readUsageInfoMeta(update(4)).turnModelCallsIncomplete, true);
++		assert.strictEqual(readUsageInfoMeta(update(5, 'b')).turnModelCalls?.length, 1);
++		assert.strictEqual(readUsageInfoMeta(update(6, 'b')).turnModelCallsIncomplete, undefined);
++	});
++
+ 	test('thread/tokenUsage/updated accumulates whole-turn totals across model calls', () => {
+ 		const state = createCodexSessionMapState();
+ 		const usage = (turnId: string, last: { input: number; cached: number; output: number }, total: { input: number; cached: number; output: number }) => {
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexRolloutMetadata.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexRolloutMetadata.test.ts
+@@ -22,6 +22,23 @@ suite('codexRolloutMetadata', () => {
+ 		return fileService;
+ 	}
+ 
++	test('restores only valid usage while the matching turn is active', async () => {
++		const files = createFileService(disposables.add(new DisposableStore()));
++		const resource = URI.file('/usage.jsonl');
++		const sample = { input_tokens: 40, cached_input_tokens: 25, output_tokens: 16, total_tokens: 56 };
++		const usage = { type: 'token_count', info: { last_token_usage: sample, total_token_usage: sample, model_context_window: 10000 } };
++		const records = [
++			usage, { type: 'task_started', turn_id: 'a' }, usage, usage,
++			{ ...usage, turn_id: 'other' }, { type: 'task_complete', turn_id: 'a' },
++			{ type: 'task_started', turn_id: 'b' }, { type: 'token_count', info: {} },
++			{ type: 'turn_aborted' }, usage,
++		];
++		await files.writeFile(resource, VSBuffer.fromString(records.map(payload => JSON.stringify({ type: 'event_msg', payload })).join('\n')));
++		const result = await readCodexRolloutMetadata(files, resource.fsPath);
++		assert.deepStrictEqual([...(result.usageByTurnId?.keys() ?? [])], ['a']);
++		assert.deepStrictEqual(result.usageByTurnId?.get('a')?._meta?.turnModelCalls, [{ model: undefined, inputTokens: 40, cacheReadTokens: 25 }]);
++	});
++
+ 	test('restores create-thread and send-message targets from completed rollout tool calls', async () => {
+ 		const testDisposables = disposables.add(new DisposableStore());
+ 		const fileService = createFileService(testDisposables);

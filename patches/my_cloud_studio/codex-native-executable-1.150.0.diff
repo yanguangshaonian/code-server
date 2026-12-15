@@ -1,0 +1,49 @@
+--- a/lib/vscode/src/vs/platform/agentHost/node/codex/codexSdk.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/codex/codexSdk.ts
+@@ -4,7 +4,7 @@
+  *--------------------------------------------------------------------------------------------*/
+ 
+ import { promises as fs } from 'fs';
+-import { dirname, join } from '../../../../base/common/path.js';
++import { dirname, isAbsolute, join } from '../../../../base/common/path.js';
+ import { AgentHostCodexAgentSdkRootEnvVar } from '../../common/agentService.js';
+ import type { IAgentSdkPackage } from '../agentSdkDownloader.js';
+ 
+@@ -61,7 +61,20 @@ export function codexBinaryTriple(sdkTar
+  * When neither folder has the binary, returns the path in `sdkRoot/node_modules`, so that callers
+  * report that path.
+  */
+-export async function resolveCodexBinaryPath(sdkRoot: string, sdkTarget: string, triple: string, platform: NodeJS.Platform = process.platform): Promise<string> {
++export async function resolveCodexBinaryPath(sdkRoot: string, sdkTarget: string, triple: string, platform: NodeJS.Platform = process.platform, override = process.env['CODE_SERVER_CODEX_BINARY']): Promise<string> {
++	// An explicit server-side override also applies to the saved-thread reader.
++	// Do not consult workspace settings or search PATH for an executable.
++	if (override) {
++		if (!isAbsolute(override)) {
++			throw new Error('CODE_SERVER_CODEX_BINARY must be an absolute path to a Codex executable');
++		}
++		const binary = await fs.realpath(override);
++		if (!(await fs.stat(binary)).isFile()) {
++			throw new Error('CODE_SERVER_CODEX_BINARY must point to a file');
++		}
++		await fs.access(binary, fs.constants.X_OK);
++		return binary;
++	}
+ 	const binaryName = platform === 'win32' ? 'codex.exe' : 'codex';
+ 	const scopeDir = join(sdkRoot, 'node_modules', '@openai');
+ 	const candidates = [scopeDir];
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexPackagePaths.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexPackagePaths.test.ts
+@@ -15,6 +15,13 @@ suite('codex package paths', () => {
+ 
+ 	ensureNoDisposablesAreLeakedInTestSuite();
+ 
++	test('an explicit runtime uses an absolute executable and rejects relative paths and directories', async () => {
++		const resolve = (path: string) => resolveCodexBinaryPath('unused', 'linux-x64', 'unused', process.platform, path);
++		assert.strictEqual(await resolve(process.execPath), await realpath(process.execPath));
++		await assert.rejects(resolve('codex'), /absolute path/);
++		await assert.rejects(resolve(tmpdir()), /must point to a file/);
++	});
++
+ 	suite('codexPackageSuffix', () => {
+ 
+ 		test('every supported (platform, arch) returns the npm optionalDependencies suffix', () => {

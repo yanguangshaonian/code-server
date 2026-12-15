@@ -1,0 +1,217 @@
+--- a/lib/vscode/src/vs/platform/agentHost/test/electron-browser/agentHostProtocolClient.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/electron-browser/agentHostProtocolClient.test.ts
+@@ -3493,16 +3493,18 @@ suite('AgentHostProtocolClient', () => {
+ 		assert.strictEqual(logService.warnCount, 1);
+ 	});
+ 
+-	test('warns for non-read NotFound errors', async () => {
+-		const logService = new CountingLogService();
+-		const { client, transport } = createClient(undefined, undefined, undefined, logService);
+-		const resultPromise = client.resourceResolve({ channel: ROOT_STATE_URI, uri: URI.file('/workspace/src/missing.ts').toString() });
++	for (const [uri, warnings] of [[URI.file('/workspace/src/missing.ts'), 0], [URI.parse('session-db:/missing'), 1]] as const) {
++		test(`resourceResolve preserves NotFound and suppresses only local file probe warnings (${uri.scheme})`, async () => {
++			const logService = new CountingLogService();
++			const { client, transport } = createClient(undefined, undefined, undefined, logService);
++			const resultPromise = client.resourceResolve({ channel: ROOT_STATE_URI, uri: uri.toString() });
+ 
+-		transport.fireMessage({ jsonrpc: '2.0', id: 1, error: { code: AhpErrorCodes.NotFound, message: 'Missing resource' } });
++			transport.fireMessage({ jsonrpc: '2.0', id: 1, error: { code: AhpErrorCodes.NotFound, message: 'Missing resource' } });
+ 
+-		await assertRemoteProtocolError(resultPromise, { code: AhpErrorCodes.NotFound, message: 'Missing resource' });
+-		assert.strictEqual(logService.warnCount, 1);
+-	});
++			await assertRemoteProtocolError(resultPromise, { code: AhpErrorCodes.NotFound, message: 'Missing resource' });
++			assert.strictEqual(logService.warnCount, warnings);
++		});
++	}
+ 
+ 	test('ignores response for unknown request id', () => {
+ 		const { transport } = createClient();
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/copilotSessionLauncher.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/copilotSessionLauncher.test.ts
+@@ -18,7 +18,7 @@ import { DeferredPromise } from '../../.
+ import { VSBuffer } from '../../../../base/common/buffer.js';
+ import { isCancellationError } from '../../../../base/common/errors.js';
+ import { Emitter, Event } from '../../../../base/common/event.js';
+-import { DisposableStore } from '../../../../base/common/lifecycle.js';
++import { DisposableStore, toDisposable } from '../../../../base/common/lifecycle.js';
+ import { isLinux, isWindows } from '../../../../base/common/platform.js';
+ import { basename, isEqual } from '../../../../base/common/resources.js';
+ import { URI } from '../../../../base/common/uri.js';
+@@ -44,7 +44,7 @@ import { readChatSandboxState, readSessi
+ import { ISessionDataService } from '../../common/sessionDataService.js';
+ import { CopilotCliConfigKey, CopilotCliVSCodeAssignmentContextKey, copilotCliConfigSchema } from '../../common/copilotCliConfig.js';
+ import { reasoningEffortLevels } from '../../common/reasoningEffort.js';
+-import { autoModeTiers, isAutoAdvertisedAsFusion, setAdvertisedAutoModeTiers } from '../../common/autoModeTiers.js';
++import { autoModeTiers, getAdvertisedAutoModeTierSupport, isAutoAdvertisedAsFusion, setAdvertisedAutoModeTiers } from '../../common/autoModeTiers.js';
+ import { SEMANTIC_SEARCH_TOOL_NAME } from '../../common/semanticSearchConstants.js';
+ import { CustomizationType, McpServerStatus, type ClientPluginCustomization, type ModelSelection } from '../../common/state/protocol/state.js';
+ import { CLIENT_TOOL_SEARCH_REFERENCE_NAME, RUNTIME_TOOL_SEARCH_TOOL_NAME } from '../../common/toolSearchConstants.js';
+@@ -643,6 +643,14 @@ suite('CopilotSessionLauncher Microsoft
+ 
+ 	const auto: ModelSelection = { id: 'auto', config: { tier: 'balance' } };
+ 
++	function useStandardTiers(): void {
++		// Other provider tests can leave a restricted host catalog. Declare the
++		// tiers this fixture expects and restore the previous catalog on failure.
++		const previous = getAdvertisedAutoModeTierSupport();
++		store.add(toDisposable(() => setAdvertisedAutoModeTiers(previous.tiers, previous.fusion)));
++		setAdvertisedAutoModeTiers(autoModeTiers);
++	}
++
+ 	test('a session that is signed in after it opens gets its Auto tier after the sign-in, and any other session when it opens', async () => {
+ 		const launch = async (kind: 'create' | 'resume', microsoft: boolean, autoTierOverride?: string, options: { readonly resolvedAgentName?: string; readonly namesNoModel?: boolean } = {}) => {
+ 			const { resolvedAgentName } = options;
+@@ -660,6 +668,7 @@ suite('CopilotSessionLauncher Microsoft
+ 			store.add(await f.launcher.launch({ ...f.plan(kind, microsoft, options.namesNoModel ? undefined : auto), resolvedAgentName }, testRuntime));
+ 			return { calls: f.calls, capi: f.capi };
+ 		};
++		useStandardTiers();
+ 		const launched = {
+ 			microsoftCreate: await launch('create', true),
+ 			microsoftReopen: await launch('resume', true, 'intelligence'),
+@@ -698,6 +707,7 @@ suite('CopilotSessionLauncher Microsoft
+ 
+ 	for (const kind of ['create', 'resume'] as const) {
+ 		test(`a session whose Auto tier is refused after the sign-in is disconnected, and deleted only when it is new: ${kind}`, async () => {
++			useStandardTiers();
+ 			const f = setup(testWorkingDirectory, 'intelligence');
+ 			f.session.setAutoTier = async () => { f.calls.push('tier'); throw new Error('Tier refused'); };
+ 			await assert.rejects(f.launcher.launch(f.plan(kind, true, auto), testRuntime), /Tier refused/);
+--- a/lib/vscode/src/vs/sessions/contrib/automations/test/browser/automationsTable.test.ts
++++ b/lib/vscode/src/vs/sessions/contrib/automations/test/browser/automationsTable.test.ts
+@@ -26,6 +26,7 @@ import { ContextKeyService } from '../..
+ import { IContextKeyService } from '../../../../../platform/contextkey/common/contextkey.js';
+ import { IContextMenuMenuDelegate, IContextMenuService } from '../../../../../platform/contextview/browser/contextView.js';
+ import { IDialogService } from '../../../../../platform/dialogs/common/dialogs.js';
++import { IsSessionsWindowContext } from '../../../../../workbench/common/contextkeys.js';
+ import { ChatContextKeys } from '../../../../../workbench/contrib/chat/common/actions/chatContextKeys.js';
+ import { CHAT_AUTOMATIONS_ENABLED_SETTING, CHAT_CLOUD_AUTOMATIONS_ENABLED_SETTING, ChatAutomationsEnabledContext } from '../../../../../workbench/contrib/chat/common/automations/automationsEnabled.js';
+ import { IAutomationDescriptor } from '../../../../../workbench/contrib/chat/common/automations/automation.js';
+@@ -60,7 +61,7 @@ suite('Automations modal table', () => {
+ 		}
+ 	}
+ 
+-	function setup(applyCommand = false, initialAutomations?: readonly IAutomationDescriptor[], remoteAgentHostService: IRemoteAgentHostService = new TableRemoteService()) {
++	function setup(applyCommand = false, initialAutomations?: readonly IAutomationDescriptor[], remoteAgentHostService: IRemoteAgentHostService = new TableRemoteService(), isSessionsWindow = false) {
+ 		const container = dom.append(dom.getActiveDocument().body, dom.$('div'));
+ 		container.style.width = '1100px';
+ 		container.style.height = '560px';
+@@ -118,6 +119,7 @@ suite('Automations modal table', () => {
+ 		services.stub(IConfigurationService, configurationService);
+ 		const contextKeyService = store.add(services.createInstance(ContextKeyService));
+ 		services.stub(IContextKeyService, contextKeyService);
++		IsSessionsWindowContext.bindTo(contextKeyService).set(isSessionsWindow);
+ 		ChatContextKeys.enabled.bindTo(contextKeyService).set(true);
+ 		ChatAutomationsEnabledContext.bindTo(contextKeyService).set(true);
+ 		services.stub(ICommandService, new class extends mock<ICommandService>() {
+@@ -187,26 +189,28 @@ suite('Automations modal table', () => {
+ 		});
+ 	});
+ 
+-	test('Send Later hides scheduled chats before and after dispatch', async () => {
+-		const { configurationService, automations, names } = setup();
+-		await configurationService.setUserConfiguration(SESSIONS_SEND_LATER_ENABLED_SETTING, true);
+-		automations.automations.set([
+-			tableAutomation('regular', 'Regular'),
+-			tableAutomation('pending', 'Pending chat', { purpose: 'scheduledChat' }),
+-			tableAutomation('sent', 'Sent chat', { purpose: 'scheduledChat', oneTimeDispatchedAt: '2026-02-02T00:00:00Z' }),
+-		], undefined);
+-		const hidden = names();
+-		await configurationService.setUserConfiguration(SESSIONS_SEND_LATER_ENABLED_SETTING, false);
+-		configurationService.onDidChangeConfigurationEmitter.fire({
+-			affectsConfiguration: key => key === SESSIONS_SEND_LATER_ENABLED_SETTING,
+-			affectedKeys: new Set([SESSIONS_SEND_LATER_ENABLED_SETTING]),
+-			change: { keys: [SESSIONS_SEND_LATER_ENABLED_SETTING], overrides: [] },
+-			source: ConfigurationTarget.USER,
++	for (const isSessionsWindow of [true, false]) {
++		test(`Send Later filters scheduled chats only in Agents (isSessionsWindow=${isSessionsWindow})`, async () => {
++			const { configurationService, automations, names } = setup(false, undefined, undefined, isSessionsWindow);
++			await configurationService.setUserConfiguration(SESSIONS_SEND_LATER_ENABLED_SETTING, true);
++			automations.automations.set([
++				tableAutomation('regular', 'Regular'),
++				tableAutomation('pending', 'Pending chat', { purpose: 'scheduledChat' }),
++				tableAutomation('sent', 'Sent chat', { purpose: 'scheduledChat', oneTimeDispatchedAt: '2026-02-02T00:00:00Z' }),
++			], undefined);
++			const enabled = names();
++			await configurationService.setUserConfiguration(SESSIONS_SEND_LATER_ENABLED_SETTING, false);
++			configurationService.onDidChangeConfigurationEmitter.fire({
++				affectsConfiguration: key => key === SESSIONS_SEND_LATER_ENABLED_SETTING,
++				affectedKeys: new Set([SESSIONS_SEND_LATER_ENABLED_SETTING]),
++				change: { keys: [SESSIONS_SEND_LATER_ENABLED_SETTING], overrides: [] },
++				source: ConfigurationTarget.USER,
++			});
++			assert.deepStrictEqual({ enabled, disabled: names() }, {
++				enabled: isSessionsWindow ? ['Regular'] : ['Pending chat', 'Regular', 'Sent chat'], disabled: ['Pending chat', 'Regular', 'Sent chat'],
++			});
+ 		});
+-		assert.deepStrictEqual({ hidden, shown: names() }, {
+-			hidden: ['Regular'], shown: ['Pending chat', 'Regular', 'Sent chat'],
+-		});
+-	});
++	}
+ 
+ 	test('row context menu reflects provider mutation capabilities', async () => {
+ 		const { automations, openContextMenu } = setup();
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentHost/agentHostSessionListStoreProjectRoot.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentHost/agentHostSessionListStoreProjectRoot.test.ts
+@@ -70,7 +70,7 @@ suite('AgentHostSessionListStore - proje
+ 		};
+ 	}
+ 
+-	test('matches a window\'s workspace by the workspace file its sessions record, not by shared folders: a folder window lists none of a workspace file, a workspace window only those of its own file', async () => {
++	test('a workspace includes member folder sessions but excludes sessions of another workspace sharing that folder', async () => {
+ 		const run = async (sessions: readonly IAgentSessionMetadata[], options: { readonly folders?: readonly string[]; readonly configuration?: string }) => {
+ 			const { matchProjectRoot, shown, settle } = createList(sessions, options);
+ 			await settle();
+@@ -94,7 +94,7 @@ suite('AgentHostSessionListStore - proje
+ 
+ 		assert.deepStrictEqual({ folderWindow, workspaceWindow }, {
+ 			folderWindow: { byFolder: ['folder'], byProject: ['folder'] },
+-			workspaceWindow: { byFolder: ['own-file'], byProject: ['own-file'] },
++			workspaceWindow: { byFolder: ['member-folder', 'own-file'], byProject: ['member-folder', 'own-file'] },
+ 		});
+ 	});
+ 
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentHostChatContribution.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentHostChatContribution.test.ts
+@@ -8201,7 +8201,7 @@ suite('AgentHostChatContribution', () =>
+ 			});
+ 		});
+ 
+-		test('a folder location switch keeps the sessions of the folder listed, not one of a workspace file that includes it, and Save Workspace As lists only the sessions of that workspace file', async () => {
++		test('a folder switch excludes workspace sessions and Save Workspace As keeps the member folder session', async () => {
+ 			const { instantiationService, agentHostService } = createTestServices(disposables);
+ 
+ 			const primary = URI.file('/workspace/root');
+@@ -8247,8 +8247,8 @@ suite('AgentHostChatContribution', () =>
+ 			assert.deepStrictEqual({ atCheckout, savedAsWorkspace: labels() }, {
+ 				// A single-folder window has no session of a workspace file, also one that includes its folder
+ 				atCheckout: ['In the checkout', 'In the folder'],
+-				// A workspace window has only the sessions of its own workspace file, which none of these records
+-				savedAsWorkspace: [],
++				// Saving the workspace keeps sessions of its member folder.
++				savedAsWorkspace: ['In the folder'],
+ 			});
+ 		});
+ 
+@@ -8291,7 +8291,7 @@ suite('AgentHostChatContribution', () =>
+ 			});
+ 		});
+ 
+-		test('multi-root workspace filtering uses workspace-file metadata', async () => {
++		test('multi-root filtering falls back to current member folders only when workspace metadata is absent', async () => {
+ 			const { instantiationService, agentHostService } = createTestServices(disposables);
+ 
+ 			const a = URI.file('/workspace/a');
+@@ -8365,8 +8365,8 @@ suite('AgentHostChatContribution', () =>
+ 				noFoldersRemaining,
+ 				workspaceFileChanged: listController.items.map(item => item.label),
+ 			}, {
+-				// Only the sessions of the window's own workspace file, never one without a workspace file by its folders
+-				initial: ['Matching workspace'],
++				// The metadata-less session belongs to the folder removed below.
++				initial: ['Matching workspace', 'Metadata-less'],
+ 				foldersChanged: ['Matching workspace'],
+ 				oneFolderRemaining: ['Matching workspace'],
+ 				noFoldersRemaining: ['Matching workspace'],

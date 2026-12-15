@@ -1,0 +1,69 @@
+--- a/lib/vscode/src/vs/platform/agentHost/node/copilot/copilotAgent.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/copilot/copilotAgent.ts
+@@ -10547,7 +10547,7 @@ export class CopilotAgent extends Dispos
+ 			}
+ 			forkTiming?.startStage('sourceMetadata');
+ 			const sourceMetadata = inheritsFromOtherSession ? await this._readSessionMetadata(sessionMetadataScope(forkSourceScope!), undefined) : undefined;
+-			const model = options.model ?? sourceMetadata?.model;
++			let model = options.model ?? sourceMetadata?.model;
+ 			const agent = options.agent ?? sourceMetadata?.agent;
+ 			forkTiming?.startStage('client');
+ 			const client = await this._ensureClientForChat(chat, workingDirectory);
+@@ -10595,6 +10595,11 @@ export class CopilotAgent extends Dispos
+ 				if (!sourceEntry) {
+ 					throw new Error(`[Copilot] createChat fork: source chat ${fork.source.toString()} not found`);
+ 				}
++				// A peer fork has no source session metadata. Carry the source chat's
++				// selection into the resume plan and let the launcher validate it.
++				if (!inheritsFromOtherSession && this._byokBridgeRegistry.serverOnly) {
++					model ??= this._chatBackings.get(fork.source.toString())?.model ?? sourceEntry.appliedModelSelection;
++				}
+ 				const forked = await this._forkSdkChat(client, sourceEntry, fork.turnId, this._sessionDataService.getSessionDataDir(storageScope), forkTiming);
+ 				sdkSessionId = forked.sessionId;
+ 				inheritedTurnId = forked.inheritedTurnId;
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/copilotAgent.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/copilotAgent.test.ts
+@@ -23276,6 +23276,43 @@ suite('CopilotAgent', () => {
+ 			}
+ 		}
+ 
++		for (const [scenario, serverOnly, stored, applied, explicit, expected] of [
++			['inherits the stored selection', true, 'stored', 'applied', undefined, 'stored'],
++			['inherits the live selection when the backing has none', true, undefined, 'applied', undefined, 'applied'],
++			['honors the explicit selection', true, 'stored', 'applied', 'explicit', 'explicit'],
++			['leaves a missing selection for launcher validation', true, undefined, undefined, undefined, undefined],
++			['does not change standard Copilot selection', false, 'stored', 'applied', undefined, undefined],
++		] as const) {
++			test(`server BYOK peer fork: ${scenario}`, async () => {
++				const agent = createTestAgent(disposables, {
++					sessionDataService: disposables.add(new TestSessionDataService()),
++					copilotClient: new TestCopilotClient([]),
++					byokBridgeRegistry: new ByokLmBridgeRegistry(serverOnly ? [] : undefined),
++				});
++				afterTest(() => disposeAgent(agent));
++				await agent.authenticate('https://api.github.com', 'token');
++				const session = AgentSession.uri('copilotcli', 'peer-source');
++				const source = defaultChatUri(session);
++				const target = URI.parse(buildChatUri(session, 'peer-fork'));
++				const cwd = URI.file('/workspace');
++				setDefaultSessionStub(agent, AgentSession.id(session), {
++					...makeSourceStub(cwd, sourceTurn),
++					appliedModelSelection: applied ? { id: applied } : undefined,
++				});
++				if (stored) {
++					chatBackings(agent).get(source.toString())!.model = { id: stored };
++				}
++				stubForkSeams(agent);
++				const context = exactChatContext(session, target);
++				await agent.chats.createChat(target, context, {
++					workingDirectories: [cwd],
++					fork: { source, turnId: sourceTurn.id },
++					model: explicit ? { id: explicit } : undefined,
++				});
++				assert.strictEqual(agent.chats.getModel?.(target, context)?.id, expected);
++			});
++		}
++
+ 		test('a fork copies the source database into the storage scope of the chat it creates', async () => {
+ 			const sessionDataService = disposables.add(new TestSessionDataService());
+ 			const agent = createTestAgent(disposables, { sessionDataService, copilotClient: new TestCopilotClient([]) });

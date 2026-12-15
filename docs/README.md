@@ -104,6 +104,26 @@ Linux x64 独立包随附 [OpenAI Codex CLI](https://github.com/openai/codex) 0.
 3. 确认工作目录和权限。根据所选权限，需审批的操作会在会话里等待确认。工作台中可对原生文件编辑检查差异并保留或撤销。命令行产生的所有副作用并不一定可撤销。
 4. 切换引擎请新建对话。已发送的聊天仍属于原智能体，保留在会话列表中。若刷新后显示新对话，可以通过命令面板的 `Show Agent Sessions Sidebar` 打开列表并继续。Copilot 的 BYOK 配置、调用明细和工具专属逻辑仍由 Copilot 处理。
 
+#### 执行进度与上下文
+
+聊天会显示 Codex 发出的推理摘要、工具调用和审批请求。只有模型提供公开摘要时才会显示摘要内容。遇到提问时，可以在聊天中选择选项或填写自定义答案。跳过待审批的终端命令后，复制回复和读屏提示也会标明命令已跳过。
+
+支持多智能体 V2 的 Codex 可以在会话中显示子代理的运行状态，点击子代理可查看当前任务的回复。测试时在服务器使用的 Codex 目录中编辑 `config.toml`，在任何表头之前设置 `features.multi_agent_v2 = true`。如果已有 `[features]` 表，在表内设置 `multi_agent_v2 = true` 即可。实际可用性还取决于版本、模型和组织策略。恢复历史时会在有相应记录的情况下显示子代理启动条目，不保证恢复整个子会话。
+
+聊天分页只影响界面加载。接近模型上下文上限时，Codex 按模型或 `model_auto_compact_token_limit` 配置自动生成摘要，再用摘要和近期内容继续。也可发送 `/compact` 手动压缩。摘要可能省略细节，重要约束建议保存在项目中。用量面板按 Codex 实际报告的事件显示上下文、模型调用和缓存数据，历史中缺失的统计不会补算。调用明细每轮最多保留 256 条，不代表订阅账单。
+
+#### 与 Codex Desktop 并用
+
+默认使用随包的 Codex。要使用同一台服务器上 Desktop 随附的官方程序，请在 **code-server 服务进程** 的启动环境中设置 `CODE_SERVER_CODEX_BINARY` 并重启。以下为本机 Linux 路径示例，其他安装位置请按实际情况填写。
+
+```bash
+export CODE_SERVER_CODEX_BINARY=/usr/lib/chatgpt/resources/codex
+```
+
+该路径必须是服务用户可执行的绝对文件路径，指向支持 [App Server](https://developers.openai.com/codex/app-server/) 的 Codex 程序。错误路径会报错。取消变量后重启即可恢复随包版本。在终端使用下方登录脚本时也应设置相同变量。
+
+code-server 会独立启动 `codex app-server`，通过标准输入输出交换 JSON-RPC 消息。可以同时使用 Desktop。工作台默认使用自己的配置、登录与会话目录，不会接管正在运行的 Desktop 会话，也不会自动获得 [Desktop 内置浏览器](https://learn.chatgpt.com/docs/browser) 等桌面专属工具。
+
 #### 聊天回复中的文件与图片
 
 Copilot 和 Codex 共用工作台的链接、代码块和文件菜单。[文件跳转与图片预览补丁](../patches/my_cloud_studio/chat-file-links-images-1.150.0.diff) 支持 `[定位](src/math.ts:18:7)`、`[定位](src/math.ts#L42C6)` 和 `[选区](src/math.ts#L21C5-L24C7)`。带空格的路径可写成 `[说明](<src/中文 空格.ts:15:4>)`。普通行内代码仍以代码显示。

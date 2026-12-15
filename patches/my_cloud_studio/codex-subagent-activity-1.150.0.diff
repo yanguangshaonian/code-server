@@ -1,0 +1,181 @@
+--- a/lib/vscode/src/vs/platform/agentHost/node/codex/codexAgent.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/codex/codexAgent.ts
+@@ -1134,6 +1134,25 @@ function narrowFileChangeDecision(decisi
+ 	}
+ }
+ 
++/**
++ * Multi-agent V2 emits a started activity instead of a spawnAgent call.
++ * The activity itself has a start and a completion. Only that pair creates
++ * the child. Its later activity markers must not register a second child.
++ */
++function normalizeCodexSpawn<T extends ItemStartedNotification | ItemCompletedNotification>(params: T): T {
++	const activity = params.item;
++	if (activity.type !== 'subAgentActivity' || activity.kind !== 'started' || !activity.agentThreadId || activity.agentThreadId === params.threadId) {
++		return params;
++	}
++	const item: T['item'] = {
++		type: 'collabAgentToolCall', id: activity.id, tool: 'spawnAgent',
++		status: 'completedAtMs' in params ? 'completed' : 'inProgress',
++		senderThreadId: params.threadId, receiverThreadIds: [activity.agentThreadId],
++		model: activity.model, reasoningEffort: activity.reasoningEffort, prompt: null, agentsStates: {},
++	};
++	return { ...params, item };
++}
++
+ export class CodexAgent extends Disposable implements IAgent {
+ 
+ 	readonly id: AgentProvider = CODEX_AGENT_PROVIDER_ID;
+@@ -3477,6 +3496,7 @@ export class CodexAgent extends Disposab
+ 	 * other item kinds defer to {@link mapItemStarted}.
+ 	 */
+ 	private _handleItemStarted(session: ICodexSession, params: ItemStartedNotification): (SessionAction | ChatAction)[] {
++		params = normalizeCodexSpawn(params);
+ 		this._bindReusedChildren(session, params);
+ 		if (params.item.type === 'userMessage') {
+ 			return this._handleSteeredUserMessage(session, params.item.content, params.item.clientId);
+@@ -3979,6 +3999,8 @@ export class CodexAgent extends Disposab
+ 	 * tool call by the time it completes).
+ 	 */
+ 	private _dispatchItemCompleted(params: ItemCompletedNotification): void {
++		const agentPath = params.item.type === 'subAgentActivity' ? params.item.agentPath : undefined;
++		params = normalizeCodexSpawn(params);
+ 		const subagent = this._subagentsByThreadId.get(params.threadId);
+ 		if (subagent) {
+ 			this._recordTurnFileChanges(subagent.session, params);
+@@ -4009,7 +4031,7 @@ export class CodexAgent extends Disposab
+ 		// toolCallId lives in the parent's itemToToolCall map (which the mapper
+ 		// may clear), and firing `subagent_started` first lets the orchestrator
+ 		// attach the child-conversation block to the still-open parent tool call.
+-		this._maybeRegisterSubagents(session, params);
++		this._maybeRegisterSubagents(session, params, agentPath);
+ 		this._bindReusedChildren(session, params);
+ 		this._recordTurnFileChanges(session, params);
+ 		const retainedOutputResource = this._retainCommandOutput(session, params.item);
+@@ -4137,7 +4159,7 @@ export class CodexAgent extends Disposab
+ 	 * child conversation and attaches its discovery block to the parent tool
+ 	 * call.
+ 	 */
+-	private _maybeRegisterSubagents(session: ICodexSession, params: ItemCompletedNotification): void {
++	private _maybeRegisterSubagents(session: ICodexSession, params: ItemCompletedNotification, agentPath?: string): void {
+ 		const item = params.item;
+ 		if (item.type !== 'collabAgentToolCall' || item.tool !== 'spawnAgent') {
+ 			return;
+@@ -4170,7 +4192,7 @@ export class CodexAgent extends Disposab
+ 				chat: parentChat,
+ 				toolCallId: entry.toolCallId,
+ 				agentName: model ?? 'codex',
+-				agentDisplayName: model ?? 'Subagent',
++				agentDisplayName: agentPath || (model ?? 'Subagent'),
+ 				taskDescription,
+ 				// Codex surfaces the full delegated instruction as `item.prompt`.
+ 				taskPrompt: typeof item.prompt === 'string' && item.prompt.length > 0 ? item.prompt : undefined,
+--- a/lib/vscode/src/vs/platform/agentHost/node/codex/codexReplayMapper.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/codex/codexReplayMapper.ts
+@@ -40,7 +40,7 @@ import {
+ 	webSearchPastTenseMessage,
+ } from './codexMapAppServerEvents.js';
+ import { unwrapShellInvocation } from './codexShellCommand.js';
+-import { CodexItemToolName } from './codexToolNames.js';
++import { CodexItemToolName, codexCollabAgentToolName } from './codexToolNames.js';
+ import { parseCodexDelegation } from './codexDelegation.js';
+ import { buildCodexThreadOpenLink, extractCodexCreatedThreadDirectives, getCodexThreadCoordinationCall, type ICodexThreadCoordinationCall } from './codexThreadCoordination.js';
+ import { getServerToolDisplay } from '../shared/serverToolGroups.js';
+@@ -179,6 +179,27 @@ function replayTurnToTurn(codexTurn: Cod
+ 			if (collected.length > 0) {
+ 				userText = collected.join('\n\n');
+ 			}
++		} else if (item.type === 'reasoning') {
++			// Only the provider-supplied summary belongs in the restored chat.
++			const summary = item.summary?.join('\n\n');
++			if (summary) {
++				parts.push({ kind: ResponsePartKind.Reasoning, id: item.id, content: summary });
++			}
++		} else if (item.type === 'subAgentActivity' && item.kind === 'started') {
++			// A saved spawn is a receipt, not a live child conversation.
++			parts.push({
++				kind: ResponsePartKind.ToolCall,
++				toolCall: {
++					status: ToolCallStatus.Completed,
++					toolCallId: item.id,
++					toolName: codexCollabAgentToolName('spawnAgent'),
++					displayName: 'Spawn agent',
++					invocationMessage: 'Spawning agent',
++					confirmed: ToolCallConfirmationReason.NotNeeded,
++					success: true,
++					pastTenseMessage: `Spawned agent ${item.agentPath}`,
++				},
++			});
+ 		} else if (item.type === 'agentMessage') {
+ 			const message = extractCodexCreatedThreadDirectives(item.text ?? '');
+ 			if (message.text.length > 0) {
+@@ -227,7 +248,7 @@ function replayTurnToTurn(codexTurn: Cod
+ 			}
+ 			parts.push(compactionToolCallPart());
+ 		}
+-		// Other item types (plan/reasoning/mcpToolCall/collabAgentToolCall/…)
++		// Other item types (plan/mcpToolCall/collabAgentToolCall/…)
+ 		// are not yet reconstructed in replay.
+ 	}
+ 	flushPreflight();
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexCreateChat.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexCreateChat.test.ts
+@@ -5797,6 +5797,35 @@ suite('CodexAgent early subagent events'
+ 		return { ...harness, spawn, edit };
+ 	}
+ 
++	test('multi-agent V2 registers one child and routes buffered events without treating completion as a second spawn', async () => {
++		const harness = await startParentTurn('v2-child');
++		const agents: string[] = [];
++		const children: string[] = [];
++		disposables.add(harness.agent.onDidChatProgress(signal => {
++			if (signal.kind === 'subagent_started') {
++				agents.push(signal.agentDisplayName ?? '');
++			} else if (signal.kind === 'action' && signal.parentToolCallId && signal.action.type === ActionType.ChatToolCallStart) {
++				children.push(signal.parentToolCallId);
++			}
++		}));
++		const activity = (method: 'item/started' | 'item/completed', kind: 'started' | 'completed') => harness.peer.push({
++			method,
++			params: {
++				threadId: harness.threadId, turnId: 'app-turn', startedAtMs: 0, completedAtMs: 1,
++				item: { type: 'subAgentActivity', id: kind, kind, model: null, reasoningEffort: null, agentThreadId: 'v2-thread', agentPath: '/root/check' },
++			},
++		});
++		activity('item/started', 'started');
++		harness.edit('v2-thread', 'inProgress');
++		activity('item/completed', 'started');
++		harness.edit('v2-thread');
++		activity('item/started', 'completed');
++		activity('item/completed', 'completed');
++		await timeout(0);
++		assert.deepStrictEqual(agents, ['/root/check']);
++		assert.strictEqual(children.length, 1);
++	});
++
+ 	test('replays child events that arrive before the spawnAgent call completes', async () => {
+ 		const harness = await startParentTurn('early-child');
+ 		const childActions: string[] = [];
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexReplayMapper.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexReplayMapper.test.ts
+@@ -27,6 +27,20 @@ suite('codexReplayMapper', () => {
+ 		assert.deepStrictEqual(turns, []);
+ 	});
+ 
++	test('restores a public reasoning summary and a single child launch receipt', () => {
++		const activity = { type: 'subAgentActivity', agentPath: '/root/check', agentThreadId: 'child' };
++		const [turn] = replayThreadToTurns({ id: 'thread', turns: [{
++			id: 'main', status: 'completed', items: [
++				{ type: 'userMessage', id: 'u', content: [{ type: 'text', text: 'Check' }] },
++				{ type: 'reasoning', id: 'summary', summary: ['Progress'], content: ['ignored'] },
++				{ ...activity, kind: 'started', id: 'start' },
++				{ ...activity, kind: 'completed', id: 'finish' },
++			],
++		}] } as never);
++		assert.deepStrictEqual(turn.responseParts.map(part => part.kind), [ResponsePartKind.Reasoning, ResponsePartKind.ToolCall]);
++		assert.strictEqual(turn.responseParts[0].kind === ResponsePartKind.Reasoning && turn.responseParts[0].content, 'Progress');
++	});
++
+ 	test('thread with one user/agent exchange → one Turn', () => {
+ 		const turns = replayThreadToTurns({
+ 			id: 'thr',

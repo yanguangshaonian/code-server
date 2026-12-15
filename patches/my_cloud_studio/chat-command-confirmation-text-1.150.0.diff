@@ -1,0 +1,264 @@
+--- a/lib/vscode/src/vs/platform/agentHost/node/codex/codexMapAppServerEvents.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/codex/codexMapAppServerEvents.ts
+@@ -1025,6 +1025,10 @@ export function mapAgentMessageDelta(
+ 	]);
+ }
+ 
++export function codexSkippedCommandLabel(): string {
++	return localize('codex.commandSkipped', "Skipped command");
++}
++
+ /**
+  * `item/completed` for an `agentMessage` — the part is finalized server
+  * side. For Phase 2 we don't need to emit an extra action: the deltas
+@@ -1061,7 +1065,8 @@ export function mapItemCompleted(
+ 		return [];
+ 	}
+ 	state.itemToToolCall.delete(params.item.id);
+-	const declined = state.declinedToolCalls.delete(entry.toolCallId);
++	const declined = state.declinedToolCalls.delete(entry.toolCallId)
++		|| (params.item.type === 'commandExecution' && params.item.status === 'declined');
+ 	if (params.item.type === 'contextCompaction') {
+ 		return [{
+ 			type: ActionType.ChatToolCallComplete,
+@@ -1074,7 +1079,7 @@ export function mapItemCompleted(
+ 		}];
+ 	}
+ 	if (params.item.type === 'commandExecution') {
+-		const success = params.item.status === 'completed' && (params.item.exitCode === 0 || params.item.exitCode === null);
++		const success = !declined && params.item.status === 'completed' && (params.item.exitCode === 0 || params.item.exitCode === null);
+ 		const output = params.item.aggregatedOutput || entry.output;
+ 		const command = unwrapShellInvocation(params.item.command ?? '');
+ 		const exit = params.item.exitCode;
+@@ -1090,7 +1095,7 @@ export function mapItemCompleted(
+ 				toolCallId: entry.toolCallId,
+ 				result: {
+ 					success,
+-					pastTenseMessage: pastTense,
++					pastTenseMessage: declined ? codexSkippedCommandLabel() : pastTense,
+ 					content: retainedOutputResource
+ 						? codexRetainedCommandOutputContent(retainedOutputResource, output, exit)
+ 						: output
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexMapAppServerEvents.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexMapAppServerEvents.test.ts
+@@ -1081,6 +1081,7 @@ suite('codexMapAppServerEvents', () => {
+ 			throw new Error('expected a ChatToolCallComplete action');
+ 		}
+ 		assert.strictEqual(complete.result.success, false);
++		assert.strictEqual(complete.result.pastTenseMessage, 'Skipped command');
+ 		assert.strictEqual(complete.result.error?.code, 'denied');
+ 	});
+ 
+--- a/lib/vscode/src/vs/workbench/contrib/chat/common/model/chatModel.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/common/model/chatModel.ts
+@@ -885,7 +885,15 @@ class AbstractResponse implements IRespo
+ 		// Handle different types of tool invocations
+ 		if (toolInvocation.toolSpecificData) {
+ 			if (toolInvocation.toolSpecificData.kind === 'terminal') {
+-				message = 'Ran terminal command';
++				if (IChatToolInvocation.wasExecutionDeclined(toolInvocation)) {
++					const command = getTerminalDisplayInput(migrateLegacyTerminalToolSpecificData(toolInvocation.toolSpecificData));
++					const label = localize('chat.skippedCommand', "Skipped terminal command");
++					return { text: command ? `${label}: ${command}` : label, isBlock: true };
++				} else if (toolInvocation.kind === 'toolInvocation' && toolInvocation.state.get().type === IChatToolInvocation.StateKind.WaitingForConfirmation) {
++					message = localize('chat.pendingCommand', "Terminal command awaiting confirmation");
++				} else {
++					message = 'Ran terminal command';
++				}
+ 				const terminalData = migrateLegacyTerminalToolSpecificData(toolInvocation.toolSpecificData);
+ 				input = getTerminalDisplayInput(terminalData);
+ 				exitCode = terminalData.terminalCommandState?.exitCode;
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/common/model/chatModel.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/common/model/chatModel.test.ts
+@@ -2061,6 +2061,18 @@ suite('Response', () => {
+ 		assert.strictEqual(IChatToolInvocation.isComplete(response.value[0]), true);
+ 	});
+ 
++	for (const type of [ToolConfirmKind.Skipped, ToolConfirmKind.Denied] as const) {
++		test(`a declined terminal request is not reported as executed (reason ${type})`, () => {
++			const response = store.add(new Response([{
++				kind: 'toolInvocationSerialized', toolCallId: 'skipped', toolId: 'terminal', isComplete: true,
++				isConfirmed: { type }, source: undefined, presentation: undefined,
++				invocationMessage: 'Waiting', originMessage: undefined, pastTenseMessage: undefined,
++				toolSpecificData: { kind: 'terminal', commandLine: { original: 'npm test' }, language: 'bash' },
++			}]));
++			assert.strictEqual(response.toString(), 'Skipped terminal command: npm test');
++		});
++	}
++
+ 	test('response stringification prefers terminal display command over sandbox wrapper', () => {
+ 		const response = store.add(new Response([]));
+ 		const sandboxWrappedCommand = `ELECTRON_RUN_AS_NODE=1 TMPDIR="/tmp/vscode" "Code - Insiders" "sandbox-runtime" -c 'npm test'`;
+--- a/lib/vscode/src/vs/platform/agentHost/node/codex/codexReplayMapper.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/codex/codexReplayMapper.ts
+@@ -31,6 +31,7 @@ import {
+ 	describeFileChange,
+ 	describeWebSearch,
+ 	codexCompactionLabels,
++	codexSkippedCommandLabel,
+ 	codexImageGenerationLabels,
+ 	codexImageGenerationToolInput,
+ 	fileChangeOutput,
+@@ -359,6 +360,7 @@ function textContent(output: string): To
+ 
+ function shellToolCall(item: CommandExecutionItem, command: string, toolCallId: string): ToolCallCompletedState {
+ 	const success = item.status === 'completed' && (item.exitCode === 0 || item.exitCode === null);
++	const declined = item.status === 'declined';
+ 	const output = item.aggregatedOutput ?? '';
+ 	const exit = item.exitCode;
+ 	const pastTense = success
+@@ -376,9 +378,9 @@ function shellToolCall(item: CommandExec
+ 		toolInput: command,
+ 		confirmed: ToolCallConfirmationReason.NotNeeded,
+ 		success,
+-		pastTenseMessage: pastTense,
++		pastTenseMessage: declined ? codexSkippedCommandLabel() : pastTense,
+ 		content: textContent(output),
+-		error: success ? undefined : { message: exit !== null ? `Exit code ${exit}` : 'Command failed' },
++		error: declined ? { code: 'denied', message: codexSkippedCommandLabel() } : success ? undefined : { message: exit !== null ? `Exit code ${exit}` : 'Command failed' },
+ 	};
+ }
+ 
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexReplayMapper.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexReplayMapper.test.ts
+@@ -649,6 +649,19 @@ suite('codexReplayMapper', () => {
+ 		assert.strictEqual(joined, 'Consolidating the recommendation and tradeoffs.\n\n## Conclusion\n\nDone.');
+ 	});
+ 
++	test('replays a declined command without reporting it as executed', () => {
++		const [turn] = replayThreadToTurns({ id: 'thread', turns: [{
++			id: 'turn', status: 'completed', items: [
++				{ type: 'userMessage', id: 'u', content: [{ type: 'text', text: 'Test' }] },
++				{ type: 'commandExecution', id: 'c', command: 'npm test', status: 'declined', exitCode: null },
++			],
++		}] } as never);
++		const part = turn.responseParts[0];
++		assert.ok(part.kind === ResponsePartKind.ToolCall && part.toolCall.status === ToolCallStatus.Completed);
++		assert.strictEqual(part.toolCall.pastTenseMessage, 'Skipped command');
++		assert.strictEqual(part.toolCall.error?.code, 'denied');
++	});
++
+ 	test('commandExecution renders a completed terminal tool call', () => {
+ 		const turns = replayThreadToTurns({
+ 			id: 'thr',
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/stateToProgressAdapter.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/stateToProgressAdapter.ts
+@@ -704,7 +704,10 @@ function getToolSummary(tc: ToolCallStat
+ 		return { kind: 'incomplete' };
+ 	}
+ 	if (!tc.success) {
+-		return { kind: getToolCallHookDenial(tc) ? 'blockedByHook' : 'failed' };
++		if (getToolCallHookDenial(tc)) {
++			return { kind: 'blockedByHook' };
++		}
++		return { kind: isDeniedTerminalCommand(tc) ? 'denied' : 'failed' };
+ 	}
+ 	const edits = getToolFileEdits(tc).map(normalizeFileEdit);
+ 	if (edits.length > 0) {
+@@ -2276,6 +2279,10 @@ function isToolResultTextContent(content
+ }
+ 
+ function getTerminalCommandState(tc: ToolCallState, fallbackSuccess?: boolean): IChatTerminalToolInvocationData['terminalCommandState'] | undefined {
++	// A cancelled approval has no process exit code. Never synthesize exit 1.
++	if (tc.status === ToolCallStatus.Cancelled || isDeniedTerminalCommand(tc)) {
++		return undefined;
++	}
+ 	const terminalResult = tc.status === ToolCallStatus.Completed || tc.status === ToolCallStatus.Running
+ 		? getTerminalCommandResult(tc)
+ 		: undefined;
+@@ -2727,8 +2734,16 @@ function hookDenialPastTenseMessage(tc:
+ 	return new MarkdownString().appendText(message);
+ }
+ 
++function isDeniedTerminalCommand(tc: ToolCallState): boolean {
++	return tc.status === ToolCallStatus.Completed && !tc.success && tc.error?.code === 'denied' && isTerminalToolCall(tc);
++}
++
+ function completedToolCallConfirmedReason(tc: ICompletedToolCall): NonNullable<IChatToolInvocationSerialized['isConfirmed']> {
+-	if (tc.status === ToolCallStatus.Completed) {
++	if (isDeniedTerminalCommand(tc) && !getToolCallHookDenial(tc)) {
++		return { type: ToolConfirmKind.Denied };
++	}
++	// Denying the result after a command ran is not an execution denial.
++	if (tc.status === ToolCallStatus.Completed || (tc.reason === ToolCallCancellationReason.ResultDenied && isTerminalToolCall(tc))) {
+ 		return { type: ToolConfirmKind.ConfirmationNotNeeded };
+ 	}
+ 
+@@ -2856,7 +2871,7 @@ export function completedToolCallToSeria
+ 		summary,
+ 		toolSpecificData,
+ 		resultDetails,
+-		resultError: tc.status === ToolCallStatus.Completed && !tc.success ? getToolErrorString(tc) || true : undefined,
++		resultError: tc.status === ToolCallStatus.Completed && !tc.success && !isDeniedTerminalCommand(tc) ? getToolErrorString(tc) || true : undefined,
+ 	};
+ }
+ 
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/chatContentParts/toolInvocationParts/chatTerminalToolProgressPart.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/chatContentParts/toolInvocationParts/chatTerminalToolProgressPart.ts
+@@ -11,7 +11,7 @@ import { IConfigurationService } from '.
+ import { IInstantiationService } from '../../../../../../../platform/instantiation/common/instantiation.js';
+ import { ChatConfiguration } from '../../../../common/constants.js';
+ import { migrateLegacyTerminalToolSpecificData } from '../../../../common/chat.js';
+-import { IChatToolInvocation, IChatToolInvocationSerialized, ToolConfirmKind, type IChatMarkdownContent, type IChatTerminalToolInvocationData, type ILegacyChatTerminalToolInvocationData } from '../../../../common/chatService/chatService.js';
++import { IChatToolInvocation, IChatToolInvocationSerialized, type IChatMarkdownContent, type IChatTerminalToolInvocationData, type ILegacyChatTerminalToolInvocationData } from '../../../../common/chatService/chatService.js';
+ import { ChatTreeItem, IChatCodeBlockInfo, IChatWidgetService } from '../../../chat.js';
+ import { ChatQueryTitlePart } from '../chatConfirmationWidget.js';
+ import { IChatContentPartRenderContext } from '../chatContentParts.js';
+@@ -618,7 +618,7 @@ export class ChatTerminalToolProgressPar
+ 		const toolInvocationComplete = IChatToolInvocation.isComplete(toolInvocation);
+ 		const isRunningInBackground = toolInvocationComplete && this._isInvocationRunning();
+ 		const isComplete = toolInvocationComplete && !isRunningInBackground;
+-		const isSkipped = IChatToolInvocation.executionConfirmedOrDenied(toolInvocation)?.type === ToolConfirmKind.Skipped;
++		const isSkipped = IChatToolInvocation.wasExecutionDeclined(toolInvocation);
+ 		const autoExpandFailures = this._configurationService.getValue<boolean>(ChatConfiguration.AutoExpandToolFailures);
+ 		const hasError = autoExpandFailures && this._terminalData.terminalCommandState?.exitCode !== undefined && this._terminalData.terminalCommandState.exitCode !== 0;
+ 		const initialExpanded = expandedStateByInvocation.get(toolInvocation) ?? (!isComplete || hasError || this._forceExpandTerminalOutput);
+--- a/lib/vscode/src/vs/workbench/contrib/chat/common/chatService/chatService.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/common/chatService/chatService.ts
+@@ -1094,6 +1094,19 @@ export namespace IChatToolInvocation {
+ 		return state.confirmed;
+ 	}
+ 
++	/** Use the same pre-execution decision for the terminal card, clipboard and screen reader. */
++	export function wasExecutionDeclined(invocation: IChatToolInvocation | IChatToolInvocationSerialized): boolean {
++		if (invocation.summary?.kind === 'blockedByHook') {
++			return true;
++		}
++		// An omitted confirmation in legacy history does not imply a denial.
++		if (invocation.kind === 'toolInvocationSerialized' && invocation.isConfirmed === undefined) {
++			return invocation.summary?.kind === 'denied' || invocation.summary?.kind === 'skipped';
++		}
++		const reason = executionConfirmedOrDenied(invocation)?.type;
++		return reason === ToolConfirmKind.Skipped || reason === ToolConfirmKind.Denied;
++	}
++
+ 	export function awaitConfirmation(invocation: IChatToolInvocation, token?: CancellationToken): Promise<ConfirmedReason> {
+ 		const reason = executionConfirmedOrDenied(invocation);
+ 		if (reason) {
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/stateToProgressAdapter.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/stateToProgressAdapter.test.ts
+@@ -5948,6 +5948,24 @@ suite('stateToProgressAdapter', () => {
+ 			assert.strictEqual(termData.terminalCommandState?.exitCode, 0);
+ 		});
+ 
++		test('restores terminal approval decisions without inventing a process exit', () => {
++			const base = {
++				toolName: 'shell', toolCallId: 'cmd', displayName: 'Shell', invocationMessage: 'Run',
++				toolInput: 'npm test', _meta: { toolKind: 'terminal' },
++			};
++			const inspect = (tc: ICompletedToolCall) => {
++				const tool = completedToolCallToSerialized(tc, undefined, URI.file('/'), 'p');
++				assert.ok(tool.toolSpecificData?.kind === 'terminal');
++				assert.strictEqual(tool.toolSpecificData.terminalCommandState, undefined);
++				assert.strictEqual(tool.resultError, undefined);
++				return IChatToolInvocation.wasExecutionDeclined(tool);
++			};
++			assert.ok(inspect({ ...base, status: ToolCallStatus.Cancelled, reason: ToolCallCancellationReason.Denied }));
++			assert.ok(inspect({ ...base, status: ToolCallStatus.Cancelled, reason: ToolCallCancellationReason.Skipped }));
++			assert.ok(!inspect({ ...base, status: ToolCallStatus.Cancelled, reason: ToolCallCancellationReason.ResultDenied }));
++			assert.ok(inspect(createCompletedToolCall({ ...base, success: false, error: { code: 'denied', message: 'Skipped' } })));
++		});
++
+ 		test('does not fall back to tool success when terminal completion has no exit code', () => {
+ 			const tc = createCompletedToolCall({
+ 				_meta: { toolKind: 'terminal' },
