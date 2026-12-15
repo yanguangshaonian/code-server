@@ -139,6 +139,10 @@ bundle_vscode() {
 
   rsync "${rsync_opts[@]}" "./lib/vscode-reh-web-$VSCODE_TARGET/" "$VSCODE_OUT_PATH"
 
+  if [[ $KEEP_MODULES = 1 && $VSCODE_TARGET = linux-x64 ]]; then
+    ./ci/build/bundle-codex.sh "$VSCODE_OUT_PATH/codex-sdk"
+  fi
+
   # Copy the Node binary.
   if [[ $KEEP_MODULES = 1 ]]; then
     if [ "$OS" = windows ]; then

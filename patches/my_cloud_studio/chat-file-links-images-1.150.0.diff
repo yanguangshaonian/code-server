@@ -1,0 +1,488 @@
+--- a/lib/vscode/src/vs/sessions/agents.web.mobile.main.ts
++++ b/lib/vscode/src/vs/sessions/agents.web.mobile.main.ts
+@@ -204,6 +204,7 @@ import '../workbench/contrib/files/brows
+ import '../workbench/contrib/bulkEdit/browser/bulkEditService.js';
+ import '../workbench/contrib/codeEditor/browser/codeEditor.contribution.js';
+ import '../workbench/contrib/markdown/browser/markdown.contribution.js';
++import '../workbench/contrib/imageCarousel/browser/imageCarousel.contribution.js';
+ 
+ // Editor services the chat input editors instantiate through editor contributions
+ import '../workbench/contrib/snippets/browser/snippets.service.contribution.js';
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/stateToProgressAdapter.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/stateToProgressAdapter.ts
+@@ -3133,6 +3133,11 @@ export function rewriteAgentHostLinkTarg
+ 		}
+ 	}
+ 
++	// The editor expects Lline,column. Codex also returns GitHub-style LlineCcolumn anchors.
++	if (parsed.scheme === Schemas.file && /^L[1-9]\d*(?:C[1-9]\d*)?(?:-L[1-9]\d*(?:C[1-9]\d*)?)?$/.test(parsed.fragment) && parsed.fragment.includes('C')) {
++		parsed = parsed.with({ fragment: parsed.fragment.replaceAll('C', ',') });
++	}
++
+ 	const linkParams = new URLSearchParams(parsed.query);
+ 	const linkType = linkParams.get('vscodeLinkType');
+ 	if (linkType) {
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/chatContentMarkdownRenderer.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/chatContentMarkdownRenderer.ts
+@@ -169,7 +169,7 @@ export function getChatMarkdownRenderOpt
+ 			...options?.sanitizerConfig,
+ 			allowedLinkSchemes: { augment: [product.urlProtocol, 'copilot-skill', Schemas.vscodeBrowser, AGENT_HOST_SCHEME, AGENT_HOST_SESSION_LINK_SCHEME, AHP_CHAT_SCHEME, ...getLocalAgentHostWindowSchemes()] },
+ 			remoteImageIsAllowed: uri => isRemoteImageAllowed(uri)
+-				|| (uri.scheme === AGENT_HOST_SCHEME && options?.sanitizerConfig?.remoteImageIsAllowed?.(uri) === true),
++				|| ((uri.scheme === AGENT_HOST_SCHEME || uri.scheme === Schemas.vscodeRemote) && options?.sanitizerConfig?.remoteImageIsAllowed?.(uri) === true),
+ 		}
+ 	};
+ }
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/chatContentParts/chatMarkdownContentPart.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/chatContentParts/chatMarkdownContentPart.ts
+@@ -21,6 +21,8 @@ import { autorun, autorunSelfDisposable,
+ import { ScrollbarVisibility } from '../../../../../../base/common/scrollable.js';
+ import { ThemeIcon } from '../../../../../../base/common/themables.js';
+ import { basename, isEqual } from '../../../../../../base/common/resources.js';
++import { Schemas } from '../../../../../../base/common/network.js';
++import { isMobile } from '../../../../../../base/common/platform.js';
+ import { ResourceSet } from '../../../../../../base/common/map.js';
+ import { URI } from '../../../../../../base/common/uri.js';
+ import { Range } from '../../../../../../editor/common/core/range.js';
+@@ -40,7 +42,7 @@ import { IOpenEditorOptions, registerOpe
+ import { IHoverService } from '../../../../../../platform/hover/browser/hover.js';
+ import { IInstantiationService } from '../../../../../../platform/instantiation/common/instantiation.js';
+ import { ILabelService } from '../../../../../../platform/label/common/label.js';
+-import { IMarkdownRenderer } from '../../../../../../platform/markdown/browser/markdownRenderer.js';
++import { IMarkdownRenderer, openLinkFromMarkdown } from '../../../../../../platform/markdown/browser/markdownRenderer.js';
+ import { IOpenerService } from '../../../../../../platform/opener/common/opener.js';
+ import { fillEditorsDragData } from '../../../../../browser/dnd.js';
+ import { IEditorService, SIDE_GROUP } from '../../../../../services/editor/common/editorService.js';
+@@ -313,13 +315,17 @@ export class ChatMarkdownContentPart ext
+ 
+ 			const configuredUriTransformer = markdownRenderOptions?.transformUri;
+ 			const fileImages = new ResourceSet();
++			const phoneImageLinks = isMobile && isResponseVM(element) && isAgentHostSessionResource(element.sessionResource) ? new ResourceSet() : undefined;
+ 			const resolveUri = (href: string, kind: 'link' | 'image') => this.chatSessionsService.resolveChatResponseUri(element.sessionResource, href, kind);
+ 			const transformUri = isResponseVM(element)
+ 				? (href: string, kind: 'link' | 'image') => {
+ 					const mapped = resolveUri(configuredUriTransformer?.(href, kind) ?? href, kind);
+-					const file = kind === 'image' ? getChatMarkdownImageFile(this.markdown.content, mapped, target => resolveUri(target, kind)) : undefined;
+-					if (file) {
+-						fileImages.add(file);
++					const images = kind === 'image' ? fileImages : phoneImageLinks;
++					if (images) {
++						const file = getChatMarkdownImageFile(this.markdown.content, mapped, target => resolveUri(target, kind));
++						if (file) {
++							images.add(file);
++						}
+ 					}
+ 					return mapped;
+ 				}
+@@ -523,13 +529,24 @@ export class ChatMarkdownContentPart ext
+ 						? MarkedKatexSupport.getSanitizerOptions({ allowedTags: allowedChatMarkdownHtmlTags, allowedAttributes: allowedMarkdownHtmlAttributes })
+ 						: { allowedTags: { override: allowedChatMarkdownHtmlTags } }),
+ 					...markdownRenderOptions?.sanitizerConfig,
+-					allowedMediaSchemes: { augment: [AGENT_HOST_SCHEME] },
++					allowedMediaSchemes: { augment: [AGENT_HOST_SCHEME, Schemas.vscodeRemote] },
+ 					remoteImageIsAllowed: uri => fileImages.has(uri),
+ 				},
+ 				asyncRenderCallback: () => {
+ 					markdownRenderOptions?.asyncRenderCallback?.();
+ 					this._onDidChangeHeight.fire();
+ 				},
++				// The phone bundle has no binary-file preview extension. Keep ordinary
++				// anchors and their context menus, but open image links in Images Preview.
++				actionHandler: phoneImageLinks ? (link, md, event) => {
++					const resource = URI.parse(link);
++					if (phoneImageLinks.has(resource) && !event?.altKey && this.configurationService.getValue<boolean>(ChatConfiguration.ImageCarouselEnabled)) {
++						return this.chatImageCarouselService.openCarouselAtResource(resource, undefined, { sessionResource: element.sessionResource });
++					}
++					return markdownRenderOptions?.actionHandler
++						? markdownRenderOptions.actionHandler(link, md, event)
++						: openLinkFromMarkdown(this.openerService, link, md.isTrusted, undefined, event?.altKey);
++				} : markdownRenderOptions?.actionHandler,
+ 				transformUri,
+ 			}, this.domNode));
+ 
+--- a/lib/vscode/src/vs/workbench/contrib/chat/common/chatImageExtraction.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/common/chatImageExtraction.ts
+@@ -276,6 +276,15 @@ export function getChatMarkdownImageFile
+ 	const href = baseUri ? resolveWithBaseUri(baseUri, source) : source;
+ 	const uri = URI.parse(href);
+ 	const resource = URI.revive(markdown.uris?.[href]) ?? uri;
++	if (resource.scheme === Schemas.vscodeRemote && uri.scheme === Schemas.vscodeRemote) {
++		// code-server maps session files directly to the window's remote filesystem.
++		// Accept only raster files that round-trip through this session's own mapper.
++		const file = URI.file(resource.path);
++		const mime = getMediaMime(file.path);
++		return resource.authority && !resource.query && !resource.fragment && isLocalFile(file)
++			&& mime && getAttachableImageExtension(mime === 'image/jpg' ? 'image/jpeg' : mime)
++			&& isEqual(resource, URI.parse(resolve(file.toString()))) ? resource : undefined;
++	}
+ 	if (resource.scheme === AGENT_HOST_SCHEME) {
+ 		// Only a local raster image that the session resolves to itself, so a response cannot read other files
+ 		// eslint-disable-next-line local/code-agent-host-uri-mapping -- inspects a wrapped filesystem image and verifies it resolves back to the same session resource
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/stateToProgressAdapter.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/stateToProgressAdapter.test.ts
+@@ -796,6 +796,20 @@ suite('stateToProgressAdapter', () => {
+ 			});
+ 		}
+ 
++		test('preserves line and column anchors for project links without changing web URLs or heading IDs', () => {
++			const fragment = (href: string) => fromAgentHostUri(URI.parse(rewriteAgentHostLinkTarget(href, 'host', undefined, URI.file('/project')))).fragment;
++			assert.deepStrictEqual([
++				fragment('/project/foo.ts#L42C6'),
++				fragment('src/foo.ts#L21C5-L24C7'),
++				fragment('/project/foo.ts#L21-L24C7'),
++				fragment('/project/foo.ts:18:7'),
++				fragment('/project/foo.ts#L21-L24'),
++				fragment('file:///project/foo.ts#L42C6'),
++				fragment('/project/README.md#L2Chapter'),
++				rewriteAgentHostLinkTarget('https://example.org/#L42C6', 'host'),
++			], ['L42,6', 'L21,5-L24,7', 'L21-L24,7', 'L18,7', 'L21-L24', 'L42,6', 'L2Chapter', 'https://example.org/#L42C6']);
++		});
++
+ 		test('supports absolute paths and file URIs with validated locations', () => {
+ 			const unwrap = (href: string) => fromAgentHostUri(URI.parse(rewriteAgentHostLinkTarget(href, 'my-host'))).toString();
+ 			assert.deepStrictEqual(
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widget/chatMarkdownRenderer.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widget/chatMarkdownRenderer.test.ts
+@@ -471,6 +471,16 @@ suite('ChatMarkdownRenderer', () => {
+ 			);
+ 		});
+ 
++		test('remote workspace images require a session-approved URI', () => {
++			const allowed = URI.parse('vscode-remote://workspace/screenshot.png');
++			const policy = getChatMarkdownRenderOptions({
++				sanitizerConfig: { remoteImageIsAllowed: uri => uri.toString() === allowed.toString() },
++			}).sanitizerConfig!.remoteImageIsAllowed!;
++			assert.strictEqual(policy(allowed), true);
++			assert.strictEqual(policy(allowed.with({ authority: 'other' })), false);
++			assert.strictEqual(getChatMarkdownRenderOptions().sanitizerConfig!.remoteImageIsAllowed!(allowed), false);
++		});
++
+ 		test('preserves session-scoped agent host image eligibility', () => {
+ 			const allowed = toAgentHostUri(URI.file('/images/allowed.png'), agentHostAuthority('local'));
+ 			const blocked = toAgentHostUri(URI.file('/images/blocked.png'), agentHostAuthority('local'));
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/common/chatImageExtraction.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/common/chatImageExtraction.test.ts
+@@ -14,7 +14,7 @@ import { ChatResponseResource, IChatProg
+ import { IChatRequestViewModel, IChatResponseViewModel } from '../../common/model/chatViewModel.js';
+ import { IChatContentInlineReference, IChatToolInvocationSerialized, IToolResultOutputDetailsSerialized } from '../../common/chatService/chatService.js';
+ import { IToolResultInputOutputDetails } from '../../common/tools/languageModelToolsService.js';
+-import { extractImagesFromChatRequest, extractImagesFromChatResponse, extractImagesFromToolInvocationMessages, getChatImageResourceComparisonKey, getChatMarkdownImageId, getToolResultImageResources } from '../../common/chatImageExtraction.js';
++import { extractImagesFromChatRequest, extractImagesFromChatResponse, extractImagesFromToolInvocationMessages, getChatImageResourceComparisonKey, getChatMarkdownImageFile, getChatMarkdownImageId, getToolResultImageResources } from '../../common/chatImageExtraction.js';
+ 
+ function makeToolInvocation(overrides: Partial<IChatToolInvocationSerialized> = {}): IChatToolInvocationSerialized {
+ 	return {
+@@ -106,6 +106,21 @@ function makeImageVariableEntry(override
+ }
+ 
+ suite('extractImagesFromChatResponse', () => {
++	test('only accepts remote raster files mapped by the active chat session', () => {
++		const resolve = (href: string) => URI.parse(href).with({ scheme: 'vscode-remote', authority: 'current' }).toString();
++		const read = (href: string) => getChatMarkdownImageFile({ value: '' }, href, resolve)?.path;
++		assert.deepStrictEqual([
++			read('vscode-remote://current/preview.png'),
++			read('vscode-remote://current/image%20two.jpg'),
++			read('vscode-remote://other/preview.png'),
++			read('vscode-remote://current/note.md'),
++			read('vscode-remote://current/icon.svg'),
++			read('vscode-remote://current/file.png?other=1'),
++			read('https://example.org/icon.png'),
++			getChatMarkdownImageFile({ value: '' }, 'vscode-remote://current/file.png', href => href),
++		], ['/preview.png', '/image two.jpg', undefined, undefined, undefined, undefined, undefined, undefined]);
++	});
++
+ 	ensureNoDisposablesAreLeakedInTestSuite();
+ 
+ 	test('returns empty images when response has no items', async () => {
+--- a/lib/vscode/build/next/mobilePolicy.json
++++ b/lib/vscode/build/next/mobilePolicy.json
+@@ -169,6 +169,7 @@
+ 		"src/vs/workbench/contrib/files/browser/fileActions.contribution.ts",
+ 		"src/vs/workbench/contrib/files/browser/files.contribution.ts",
+ 		"src/vs/workbench/contrib/git/browser/git.contributions.ts",
++		"src/vs/workbench/contrib/imageCarousel/browser/imageCarousel.contribution.ts",
+ 		"src/vs/workbench/contrib/list/browser/list.contribution.ts",
+ 		"src/vs/workbench/contrib/markdown/browser/markdown.contribution.ts",
+ 		"src/vs/workbench/contrib/mcp/browser/mcp.contribution.ts",
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/chatListWidget.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/chatListWidget.ts
+@@ -12,6 +12,7 @@ import { status } from '../../../../../b
+ import { Button } from '../../../../../base/browser/ui/button/button.js';
+ import { ITreeContextMenuEvent, ITreeElement, ITreeFilter } from '../../../../../base/browser/ui/tree/tree.js';
+ import { RenderIndentGuides } from '../../../../../base/browser/ui/tree/abstractTree.js';
++import { toAction } from '../../../../../base/common/actions.js';
+ import { equals } from '../../../../../base/common/arrays.js';
+ import { Codicon } from '../../../../../base/common/codicons.js';
+ import { Emitter, Event } from '../../../../../base/common/event.js';
+@@ -42,6 +43,8 @@ import { asCssVariable, asCssVariableWit
+ import { registerIcon } from '../../../../../platform/theme/common/iconRegistry.js';
+ import { IEditorResolverService } from '../../../../services/editor/common/editorResolverService.js';
+ import { ResourceContextKey } from '../../../../common/contextkeys.js';
++import { IEditorService, SIDE_GROUP } from '../../../../services/editor/common/editorService.js';
++import { OPEN_TO_SIDE_COMMAND_ID } from '../../../files/browser/fileConstants.js';
+ import { ExplorerFolderContext } from '../../../files/common/files.js';
+ import { katexContainerClassName } from '../../../markdown/common/markedKatexExtension.js';
+ import { ChatContextKeys } from '../../common/actions/chatContextKeys.js';
+@@ -847,6 +850,14 @@ export class ChatListWidget extends Disp
+ 				this.scheduleOlderHistory();
+ 			}
+ 		}, { capture: true, passive: true }));
++		// The list consumes touch events and dispatches a non-bubbling gesture on
++		// its root. Let the existing Markdown handlers open the original target.
++		this._register(dom.addDisposableListener(this._tree.getHTMLElement(), TouchEventType.Tap, e => {
++			const target = (e as GestureEvent).initialTarget;
++			if (!e.defaultPrevented && dom.isHTMLElement(target)) {
++				target.closest<HTMLElement>('.chat-markdown-part a[data-href], .chat-markdown-part img[role="button"][data-src]')?.click();
++			}
++		}));
+ 		this._register(dom.addDisposableListener(this._tree.getHTMLElement(), TouchEventType.Change, e => {
+ 			if ((e as GestureEvent).translationY > 0) {
+ 				this.scheduleOlderHistory();
+@@ -1065,7 +1076,16 @@ export class ChatListWidget extends Disp
+ 			return;
+ 		}
+ 
+-		const targetContext = getChatContextMenuTargetContext(e.browserEvent.target);
++		const gesture = e.browserEvent.type === TouchEventType.Contextmenu ? e.browserEvent as GestureEvent : undefined;
++		const target = gesture?.initialTarget ?? e.browserEvent.target;
++		if (gesture && dom.isHTMLElement(target) && target.matches('.chat-markdown-part img[data-src]')) {
++			// Images own their copy actions. Keep long-press and right-click in sync.
++			target.dispatchEvent(new (dom.getWindow(target).MouseEvent)('contextmenu', {
++				bubbles: true, cancelable: true, button: 2, clientX: gesture.pageX, clientY: gesture.pageY,
++			}));
++			return;
++		}
++		const targetContext = getChatContextMenuTargetContext(target);
+ 		const linkTarget = targetContext.linkTarget;
+ 		let linkUri: URI | undefined;
+ 		if (linkTarget) {
+@@ -1076,9 +1096,10 @@ export class ChatListWidget extends Disp
+ 			}
+ 		}
+ 		const hasAvailableEditors = !!linkUri && shouldShowChatLinkOpenWith(linkUri, this.fileService, this.editorResolverService);
+-		let fileResource = linkUri
++		const fileTarget = linkUri
+ 			&& linkUri.scheme !== Schemas.http && linkUri.scheme !== Schemas.https
+-			&& this.fileService.hasProvider(linkUri) ? extractSelection(linkUri).uri : undefined;
++			&& this.fileService.hasProvider(linkUri) ? extractSelection(linkUri) : undefined;
++		let fileResource = fileTarget?.uri;
+ 		if (fileResource?.query) {
+ 			const params = new URLSearchParams(fileResource.query);
+ 			if (params.has('vscodeLinkType')) {
+@@ -1120,7 +1141,22 @@ export class ChatListWidget extends Disp
+ 					}
+ 				}
+ 				const sortedGroups = [...groups].sort(([a], [b]) => a === b ? 0 : a === 'navigation' ? -1 : b === 'navigation' ? 1 : compare(a, b));
+-				return getFlatContextMenuActions(sortedGroups);
++				const actions = getFlatContextMenuActions(sortedGroups);
++				const resource = fileResource;
++				const location = fileTarget?.selection;
++				if (!resource || !location) {
++					return actions;
++				}
++
++				// Explorer actions take a clean URI. Only the side editor needs the link's selection.
++				return actions.map(action => action.id !== OPEN_TO_SIDE_COMMAND_ID ? action : toAction({
++					id: action.id,
++					label: action.label,
++					tooltip: action.tooltip,
++					enabled: action.enabled,
++					run: () => this.instantiationService.invokeFunction(accessor =>
++						accessor.get(IEditorService).openEditor({ resource, options: { pinned: true, selection: location } }, SIDE_GROUP)),
++				}));
+ 			},
+ 		});
+ 	}
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widget/chatListWidget.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widget/chatListWidget.test.ts
+@@ -9,6 +9,7 @@ import { IContextMenuDelegate } from '..
+ import * as dom from '../../../../../../base/browser/dom.js';
+ import { OverlayLayoutElement } from '../../../../../../base/browser/overlayLayoutElement.js';
+ import { IPixelRatioMonitor } from '../../../../../../base/browser/pixelRatio.js';
++import { EventType as TouchEventType } from '../../../../../../base/browser/touch.js';
+ import { mainWindow } from '../../../../../../base/browser/window.js';
+ import { ObjectTree } from '../../../../../../base/browser/ui/tree/objectTree.js';
+ import { IObjectTreeElement } from '../../../../../../base/browser/ui/tree/tree.js';
+@@ -89,7 +90,8 @@ import { MockChatModelFeedbackSurveyServ
+ import { IChatRequestVariableEntry } from '../../../common/attachments/chatVariableEntries.js';
+ import { PROMPT_TIMELINE_STICKY_SCROLL_SETTING } from '../../../common/promptTimeline.js';
+ import { katexContainerClassName } from '../../../../markdown/common/markedKatexExtension.js';
+-import { REVEAL_IN_EXPLORER_COMMAND_ID } from '../../../../files/browser/fileConstants.js';
++import { IEditorService, SIDE_GROUP } from '../../../../../services/editor/common/editorService.js';
++import { OPEN_TO_SIDE_COMMAND_ID, REVEAL_IN_EXPLORER_COMMAND_ID } from '../../../../files/browser/fileConstants.js';
+ import { IAiEditTelemetryService } from '../../../../editTelemetry/browser/telemetry/aiEditTelemetry/aiEditTelemetryService.js';
+ import '../../../../files/browser/fileActions.contribution.js';
+ import '../../../browser/promptTimeline/media/promptTimeline.css';
+@@ -591,7 +593,7 @@ suite('ChatListWidget', () => {
+ 	});
+ 
+ 	for (const isSessionsWindow of [false, true]) {
+-		for (const gesture of isMacintosh ? ['contextmenu', 'Shift+F10'] : ['contextmenu', 'ContextMenu', 'Shift+F10']) {
++		for (const gesture of isMacintosh ? ['contextmenu', 'longpress', 'Shift+F10'] : ['contextmenu', 'longpress', 'ContextMenu', 'Shift+F10']) {
+ 			for (const { resource, linkType } of [
+ 				{ resource: URI.file('/workspace/my file.ts').with({ query: 'provider=value' }), linkType: undefined },
+ 				{ resource: URI.parse('vscode-remote://host/workspace/my%20file.ts?provider=value'), linkType: 'file' },
+@@ -628,7 +630,18 @@ suite('ChatListWidget', () => {
+ 					widget.layout(300, 500);
+ 					await waitForStableLayout(widget);
+ 					const link = Array.from(container.querySelectorAll('a')).find(anchor => anchor.getAttribute('data-href') === target)!;
+-					if (gesture === 'contextmenu') {
++					if (gesture === 'longpress') {
++						const tree = link.closest('.monaco-list')!;
++						let clicks = 0;
++						link.addEventListener('click', e => { e.preventDefault(); e.stopPropagation(); clicks++; });
++						const dispatch = (type: string) => tree.dispatchEvent(Object.assign(new mainWindow.CustomEvent(type, { cancelable: true }), { initialTarget: link, pageX: 10, pageY: 20 }));
++						dispatch(TouchEventType.Change);
++						assert.strictEqual(clicks, 0);
++						dispatch(TouchEventType.Tap);
++						assert.strictEqual(clicks, 1);
++						dispatch(TouchEventType.Contextmenu);
++						assert.strictEqual(clicks, 1);
++					} else if (gesture === 'contextmenu') {
+ 						link.dispatchEvent(new mainWindow.MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2 }));
+ 					} else {
+ 						widget.focusLastItem();
+@@ -643,7 +656,14 @@ suite('ChatListWidget', () => {
+ 					const actions = menu.getActions?.() ?? [];
+ 					const reveal = actions.find(action => action.id === REVEAL_IN_EXPLORER_COMMAND_ID);
+ 					const copy = actions.find(action => action.id === 'workbench.action.chat.copyLink');
+-					assert.ok(reveal && copy);
++					const side = actions.find(action => action.id === OPEN_TO_SIDE_COMMAND_ID);
++					assert.ok(reveal && copy && side);
++					const openEditor = sinon.stub(instantiationService.get(IEditorService), 'openEditor');
++					await side.run(actionContext);
++					assert.deepStrictEqual(openEditor.firstCall.args, [{
++						resource,
++						options: { pinned: true, selection: { startLineNumber: 42, startColumn: 7, endLineNumber: undefined, endColumn: undefined } },
++					}, SIDE_GROUP]);
+ 					await reveal.run(actionContext);
+ 					await copy.run(actionContext);
+ 					assert.deepStrictEqual({
+--- a/lib/vscode/src/vs/workbench/browser/parts/editor/modalEditorPart.ts
++++ b/lib/vscode/src/vs/workbench/browser/parts/editor/modalEditorPart.ts
+@@ -931,7 +931,13 @@ export class ModalEditorPart {
+ 
+ 			// The minimum height is for resizing, which a modal that fits its content does not allow: content shorter than it gets
+ 			// a modal as tall as the content
+-			resizableElement.minSize = new Dimension(resizableElement.minSize.width, editorPart.fitsContent && contentSize ? 0 : MODAL_MIN_HEIGHT);
++			// On phones a desktop minimum can put the close button off screen.
++			// Size and center the editor with the same bounds, also after rotation.
++			const phoneLayout = !sidebarResult && this.layoutService.mainContainer.classList.contains('phone-layout');
++			const phoneWidth = Math.max(0, containerDimension.width - MODAL_MAXIMIZED_PADDING);
++			const minWidth = phoneLayout ? Math.min(effectiveMinWidth, phoneWidth) : effectiveMinWidth;
++			const minHeight = editorPart.fitsContent && contentSize ? 0 : MODAL_MIN_HEIGHT;
++			resizableElement.minSize = new Dimension(minWidth, phoneLayout ? Math.min(minHeight, availableHeight) : minHeight);
+ 
+ 			let width: number;
+ 			let height: number;
+@@ -960,6 +966,10 @@ export class ModalEditorPart {
+ 				height = defaultSize.height;
+ 			}
+ 
++			if (phoneLayout) {
++				width = Math.max(minWidth, Math.min(width, phoneWidth));
++				height = Math.max(resizableElement.minSize.height, height);
++			}
+ 			height = Math.min(height, availableHeight); // Ensure the modal never exceeds available height (below the title bar)
+ 
+ 			// On first layout, clamp sidebar width if it would leave the editor too narrow, and so after a modal that fitted its
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/actions/codeBlockOperations.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/actions/codeBlockOperations.ts
+@@ -139,6 +139,29 @@ export class InsertCodeBlockOperation {
+ 
+ type IComputeEditsResult = { readonly editsProposed: boolean; readonly codeMapper?: string };
+ 
++// Without an external mapper, only propose an edit at the user's explicit
++// selection or immediately before the cursor line. Never infer a replacement.
++export function getLocalCodeBlockEdit(model: ITextModel, selection: Range, code: string): TextEdit | undefined {
++	if (!code.trim()) {
++		return undefined;
++	}
++	const line = selection.startLineNumber;
++	const wholeLine = selection.startColumn === 1;
++	let range = selection;
++	let text = wholeLine || selection.isEmpty() ? reindent(code, model, line) : code;
++	if (selection.isEmpty()) {
++		range = new Range(line, 1, line, 1);
++	}
++	const endsAtLineStart = range.endColumn === 1 && (range.endLineNumber !== line || range.isEmpty() && model.getLineLength(line) > 0);
++	if (endsAtLineStart && !text.endsWith('\n')) {
++		text += model.getEOL();
++	}
++	if (model.getValueInRange(range).replace(/\r\n/g, '\n') === text.replace(/\r\n/g, '\n')) {
++		return undefined;
++	}
++	return { range, text };
++}
++
+ export class ApplyCodeBlockOperation {
+ 
+ 	constructor(
+@@ -316,13 +339,19 @@ export class ApplyCodeBlockOperation {
+ 		const codeBlock = { code, resource: activeModel.uri, chatSessionResource, markdownBeforeBlock: undefined };
+ 
+ 		const codeMapper = this.codeMapperService.providers[0]?.displayName;
+-		if (!codeMapper) {
+-			this.notify(localize('applyCodeBlock.noCodeMapper', "No code mapper available."));
+-			return undefined;
+-		}
+ 		let editsProposed = false;
+ 		const cancellationTokenSource = new CancellationTokenSource();
+ 		try {
++			if (!codeMapper) {
++				const edit = getLocalCodeBlockEdit(activeModel, codeEditor.getSelection(), code);
++				if (!edit) {
++					this.notify(localize('applyCodeBlock.unchanged', "The code block would make no changes."));
++					return undefined;
++				}
++				const edits = AsyncIterableProducer.fromArray<TextEdit[]>([[edit]]);
++				editsProposed = await this.applyWithInlinePreview(edits, codeEditor, cancellationTokenSource, applyCodeBlockSuggestionId);
++				return { editsProposed };
++			}
+ 			const iterable = await this.progressService.withProgress<AsyncIterable<TextEdit[]>>(
+ 				{ location: ProgressLocation.Notification, delay: 500, sticky: true, cancellable: true },
+ 				async progress => {
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/actions/chatCodeblockActions.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/actions/chatCodeblockActions.test.ts
+@@ -34,7 +34,8 @@ import { IActiveNotebookEditor, INoteboo
+ import { CellKind, NOTEBOOK_EDITOR_ID } from '../../../../notebook/common/notebookCommon.js';
+ import { withTestNotebook } from '../../../../notebook/test/browser/testNotebookEditor.js';
+ import { registerChatCodeBlockActions } from '../../../browser/actions/chatCodeblockActions.js';
+-import { InsertCodeBlockOperation } from '../../../browser/actions/codeBlockOperations.js';
++import { Range } from '../../../../../../editor/common/core/range.js';
++import { getLocalCodeBlockEdit, InsertCodeBlockOperation } from '../../../browser/actions/codeBlockOperations.js';
+ import { IChatCodeBlockContextProviderService, IChatCodeBlockInfo, IChatWidget, IChatWidgetService } from '../../../browser/chat.js';
+ import { ICodeBlockActionContext } from '../../../browser/widget/chatContentParts/codeBlockPart.js';
+ import { IChatService, IChatUserActionEvent } from '../../../common/chatService/chatService.js';
+@@ -44,6 +45,32 @@ import { IChatResponseViewModel, IChatVi
+ import { IChatSessionsService } from '../../../common/chatSessionsService.js';
+ import { MockChatSessionsService } from '../../common/mockChatSessionsService.js';
+ 
++suite('Code block review without a code mapper', () => {
++	const store = ensureNoDisposablesAreLeakedInTestSuite();
++
++	test('inserts a separate line before the cursor and preserves the rest of the file', () => {
++		const model = store.add(createTextModel('one\r\ntwo'));
++		const edit = getLocalCodeBlockEdit(model, new Range(2, 2, 2, 2), 'added');
++		assert.deepStrictEqual(edit, { range: new Range(2, 1, 2, 1), text: 'added\r\n' });
++		assert.strictEqual(model.getValue(), 'one\r\ntwo');
++	});
++
++	test('replaces only the selected columns and skips identical or blank edits', () => {
++		const model = store.add(createTextModel('const a = 1;'));
++		const range = new Range(1, 11, 1, 12);
++		assert.deepStrictEqual(getLocalCodeBlockEdit(model, range, '2'), { range, text: '2' });
++		assert.strictEqual(getLocalCodeBlockEdit(model, range, '1'), undefined);
++		assert.strictEqual(getLocalCodeBlockEdit(model, range, '  '), undefined);
++	});
++
++	test('keeps a line break at a whole-line selection boundary', () => {
++		const model = store.add(createTextModel('one\ntwo'));
++		const range = new Range(1, 1, 2, 1);
++		assert.strictEqual(getLocalCodeBlockEdit(model, range, 'three')?.text, 'three\n');
++		assert.strictEqual(getLocalCodeBlockEdit(model, range, 'three\n')?.text, 'three\n');
++	});
++});
++
+ suite('Chat code-block action telemetry', () => {
+ 	const store = ensureNoDisposablesAreLeakedInTestSuite();
+ 	let instantiationService: TestInstantiationService;

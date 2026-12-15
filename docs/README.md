@@ -95,6 +95,44 @@ VS Code 1.150.0 支持通过原生 Model Source 向独立远程 Agent Host 注�
 
 启用自动化后，code-server 上的普通主会话可以直接在服务器查询、创建、修改、运行和删除本机自动化。支持定时新建独立会话，或向当前对话投递一次性和周期性跟进。新建独立会话沿用发送时的提供方、消息携带的模型和工作目录。写操作遵循工具审批策略，删除保留历史和对话。当前对话不能管理其他对话的专属跟进。跨宿主和云端管理仍走工作台，已有服务器会话管理工具保持不变。[宿主自动化工具补丁](../patches/my_cloud_studio/host-automation-tools-1.150.0.diff)
 
+### 在聊天窗口中使用 Codex
+
+Linux x64 独立包随附 [OpenAI Codex CLI](https://github.com/openai/codex) 0.170.0。VS Code 1.150.0 的 [Codex Agent Host](https://code.visualstudio.com/docs/agents/run/agent-harnesses#_codex) 在服务器上通过标准输入输出与官方 `codex app-server` 通信。无需安装 Codex Desktop、另外的编辑器扩展或配置 MCP，也没有新增对外的模型接口。[补丁](../patches/my_cloud_studio/codex-agent-host-1.150.0.diff)
+
+1. 在工作台新建聊天，打开模型菜单，选择“切换到 Codex”。若当前没有模型可选，直接点输入框下方的智能体名称，选择 Codex。手机 Agents 在模式和模型面板点“切换智能体”，再选 Codex。
+2. 使用自己的 ChatGPT 订阅时选“登录 ChatGPT”（Sign in to ChatGPT）。GitHub 登录使用 Copilot 的模型。登录后在模型菜单中选择账号可用的模型。可用模型和额度由账号、订阅、组织策略和 Codex 配置决定。
+3. 确认工作目录和权限。根据所选权限，需审批的操作会在会话里等待确认。工作台中可对原生文件编辑检查差异并保留或撤销。命令行产生的所有副作用并不一定可撤销。
+4. 切换引擎请新建对话。已发送的聊天仍属于原智能体，保留在会话列表中。若刷新后显示新对话，可以通过命令面板的 `Show Agent Sessions Sidebar` 打开列表并继续。Copilot 的 BYOK 配置、调用明细和工具专属逻辑仍由 Copilot 处理。
+
+#### 聊天回复中的文件与图片
+
+Copilot 和 Codex 共用工作台的链接、代码块和文件菜单。[文件跳转与图片预览补丁](../patches/my_cloud_studio/chat-file-links-images-1.150.0.diff) 支持 `[定位](src/math.ts:18:7)`、`[定位](src/math.ts#L42C6)` 和 `[选区](src/math.ts#L21C5-L24C7)`。带空格的路径可写成 `[说明](<src/中文 空格.ts:15:4>)`。普通行内代码仍以代码显示。
+
+桌面单击文件链接打开编辑器，右键可在侧边打开并保留行列位置，也可复制路径、在资源管理器中定位或添加到聊天。手机轻点链接打开，长按查看操作。菜单内容随链接类型和当前选区而变。
+
+在普通文本编辑器中选择代码块的“在编辑器应用”时，优先使用已注册的代码映射器。没有映射器时，工作台在选区中预览替换内容。没有选区时，在光标所在行前预览插入内容。检查差异后选择保留或撤销。此方式不会推断函数的合并位置，也不处理 Notebook 单元格。
+
+用 `![截图](screenshots/result.png)` 在回复中展示图片，用 `[查看原图](screenshots/result.png)` 提供文件链接。开启 `imageCarousel.chat.enabled` 时可点开图片预览。对于 code-server 映射的远程文件，预览只接受当前会话能映射回同一资源的受支持位图，不额外放行外站图片。历史消息中的文件图片读取文件当前的内容，移动或删除文件可能导致预览失效。
+
+#### 远程登录
+
+默认 Codex 目录为 `<code-server 用户数据目录>/codex`，与普通 CLI 的 `~/.codex` 分开。服务环境的 `CODEX_HOME` 优先于设置 `chat.agentHost.codexAgent.codexHome` 和默认值。只在自己控制的 code-server 实例使用个人订阅，能使用同一实例和用户数据的其他人也可能用到已登录的账号。
+
+如果手机或远程浏览器无法完成本机回调，在服务器上以运行 code-server 的用户执行以下命令。按官方页面提示在自己的浏览器中完成授权，然后回到会话点“重新加载配置”或重启实例。设备登录需要账号或组织允许。
+
+```bash
+/usr/lib/code-server/lib/vscode/codex-sdk/login --device-auth
+/usr/lib/code-server/lib/vscode/codex-sdk/login status
+```
+
+如果使用自定义 `--user-data-dir`，请在上述命令前设置 `CODEX_HOME=/实际用户数据目录/codex`。若服务已显式指定 Codex 目录，使用该目录。无需向聊天发送登录码或凭据。
+
+#### 构建与检查
+
+Linux x64 构建使用 `KEEP_MODULES=1`、`VSCODE_TARGET=linux-x64`，手机入口需开启 `VSCODE_BUILD_WEB_MOBILE=true`。发布脚本从 VS Code 固定版本的 npm 依赖复制 CLI 和原生程序到 `lib/vscode/codex-sdk`，同时附上 LICENSE 与 NOTICE。升级依赖时同步核对协议、平台二进制路径及许可证。已有 SDK 路径覆盖和启用策略继续有效。
+
+验收时分别检查未登录的 ChatGPT 入口、可用模型、审批拒绝、临时文件的保留与撤销、会话列表续聊，以及新聊天切回 Copilot BYOK。保留原版本的安装包，回滚时重新安装原包并重启实例。切勿把账号目录打进发布包。
+
 ### 离线 BYOK
 
 通过 code-server 的站点认证后，普通工作台和桌面、手机 Agents 可以使用自带 API key 的模型。打开 Agents 时直接进入会话界面，内联聊天也不再弹出登录。可在普通工作台通过 `Manage Language Models` 添加模型，或在服务端集中配置。发送前请选择已配置的模型。使用需要 Copilot 订阅的模型时，可从 `Accounts` 手动登录。[Web BYOK 登录补丁](../patches/my_cloud_studio/byok-web-sign-in-1.150.0.diff)

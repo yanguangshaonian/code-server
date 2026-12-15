@@ -1,0 +1,460 @@
+--- a/lib/vscode/src/vs/platform/agentHost/node/nodeAgentHostStarter.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/nodeAgentHostStarter.ts
+@@ -4,6 +4,7 @@
+  *--------------------------------------------------------------------------------------------*/
+ 
+ import * as fs from 'fs';
++import { join } from '../../../base/common/path.js';
+ import { Disposable, DisposableStore } from '../../../base/common/lifecycle.js';
+ import { FileAccess, Schemas } from '../../../base/common/network.js';
+ import { IProcessEnvironment, isWindows } from '../../../base/common/platform.js';
+@@ -119,14 +120,29 @@ export class NodeAgentHostStarter extend
+ 		// Forward the Claude/Codex SDK overrides + codex home/args from
+ 		// workbench settings to the agent host process. Parent env wins on
+ 		// collision — see `buildAgentSdkEnv` for the precedence rule.
++		// The standalone Web build ships its pinned Codex SDK next to the server.
++		// Keep its sign-in and threads separate from the desktop CLI's active profile.
++		const bundledRoot = join(this._environmentService.appRoot, 'codex-sdk');
++		const bundled = fs.existsSync(join(bundledRoot, 'node_modules', '@openai', 'codex', 'package.json'));
++		const sdkRoot = this._configurationService.getValue<string>(AgentHostCodexAgentSdkRootSettingId);
++		const codexHome = this._configurationService.getValue<string>(AgentHostCodexAgentCodexHomeSettingId);
++		const bundledHome = bundled && !codexHome && !process.env.CODEX_HOME ? join(this._environmentService.userDataPath, 'codex') : undefined;
++		if (bundledHome) {
++			try {
++				await fs.promises.mkdir(bundledHome, { recursive: true, mode: 0o700 });
++			} catch (error) {
++				// Keep this path selected. Other providers can start even if Codex cannot.
++				this._logService.warn('[Codex] Cannot create the bundled Codex home', error);
++			}
++		}
+ 		const sdkEnv = buildAgentSdkEnv({
+-			codexSdkRoot: this._configurationService.getValue<string>(AgentHostCodexAgentSdkRootSettingId),
+-			codexHome: this._configurationService.getValue<string>(AgentHostCodexAgentCodexHomeSettingId),
++			codexSdkRoot: sdkRoot || (bundled ? bundledRoot : undefined),
++			codexHome: codexHome || bundledHome,
+ 			codexBinaryArgs: this._configurationService.getValue<readonly string[]>(AgentHostCodexAgentBinaryArgsSettingId),
+ 			claudeAgentEnabled: this._configurationService.getValue<boolean>(AgentHostClaudeAgentEnabledSettingId),
+ 			multipleChatProvidersEnabled: this._configurationService.getValue<boolean>(ChatProvidersSettingId.Enabled) === true,
+ 			codexAgentEnabled: this._configurationService.getValue<boolean>(AgentHostCodexAgentEnabledSettingId),
+-		}, process.env);
++		}, bundled && process.env.CODEX_HOME === '' ? { ...process.env, CODEX_HOME: undefined } : process.env);
+ 		Object.assign(env, sdkEnv);
+ 
+ 		// Translate `chat.agentHost.otel.*` settings into the env vars consumed by
+--- a/lib/vscode/src/vs/sessions/contrib/providers/agentHost/browser/mobile/mobileChatPhoneInputPresenter.ts
++++ b/lib/vscode/src/vs/sessions/contrib/providers/agentHost/browser/mobile/mobileChatPhoneInputPresenter.ts
+@@ -17,6 +17,9 @@ import { ClaudeSessionConfigKey } from '
+ import { CodexSessionConfigKey } from '../../../../../../platform/agentHost/common/codexSessionConfigKeys.js';
+ import { getSessionApprovalProperty, isHiddenSessionConfigProperty, isSessionConfigWritable, validateSessionConfigWrite } from '../../../../../../platform/agentHost/common/sessionConfigProperties.js';
+ import { ActionListItemKind } from '../../../../../../platform/actionWidget/browser/actionList.js';
++import { CODEX_AGENT_PROVIDER_ID, COPILOT_CLI_AGENT_PROVIDER_ID } from '../../../../../../platform/agentHost/common/agent.js';
++import { ICodexAccountService } from '../../../../../../workbench/services/agentHost/browser/codexAccountService.js';
++import { FOCUS_NEW_SESSION_HARNESS_PICKER_COMMAND_ID } from '../../../../../../workbench/contrib/sessions/common/sessionCommands.js';
+ import { ICommandService } from '../../../../../../platform/commands/common/commands.js';
+ import { IContextKeyService } from '../../../../../../platform/contextkey/common/contextkey.js';
+ import { observableContextKey } from '../../../../../../platform/observable/common/platformObservableUtils.js';
+@@ -69,6 +72,8 @@ type ChatPhonePickerAction =
+ 	| { kind: 'providerPermissions'; property: string; value: unknown }
+ 	| { kind: 'permission'; action: IAction }
+ 	| { kind: 'agent'; agent: ISessionAgentRef | undefined }
++	| { kind: 'switchHarness' }
++	| { kind: 'codexSignIn' }
+ 	| { kind: 'chooseModel' };
+ 
+ /** What the combined sheet is built from, so the model sheet can reuse it. */
+@@ -121,6 +126,8 @@ function getActionKey(action: ChatPhoneP
+ 		case 'providerPermissions': return JSON.stringify([action.kind, action.property, action.value]);
+ 		case 'permission': return JSON.stringify([action.kind, action.action.id]);
+ 		case 'agent': return JSON.stringify([action.kind, action.agent?.uri]);
++		case 'codexSignIn':
++		case 'switchHarness':
+ 		case 'chooseModel': return action.kind;
+ 	}
+ }
+@@ -145,6 +152,7 @@ class MobileChatPhoneInputPresenter exte
+ 	constructor(
+ 		@IContextKeyService contextKeyService: IContextKeyService,
+ 		@ICommandService private readonly _commandService: ICommandService,
++		@ICodexAccountService private readonly _codexAccountService: ICodexAccountService,
+ 		@IWorkbenchLayoutService private readonly _layoutService: IWorkbenchLayoutService,
+ 		@ISessionsManagementService private readonly _sessionsManagementService: ISessionsManagementService,
+ 		@ISessionHostService private readonly _sessionHostService: ISessionHostService,
+@@ -252,6 +260,24 @@ class MobileChatPhoneInputPresenter exte
+ 				if (sheet && permissionPicker && permissionDelegate) {
+ 					this._pushPermissionItems(sheet.items, permissionPicker, isCurrent, registerAction, !permissionDelegate.isApplicable.get() || permissionDelegate.isResolving.get());
+ 				}
++				if (sheet && sessionContext) {
++					const isCodex = sessionContext.sessionType === CODEX_AGENT_PROVIDER_ID;
++					if (isCodex && !sheet.models.length && this._codexAccountService.account.status !== 'signedIn') {
++						sheet.items.push({
++							id: registerAction({ kind: 'codexSignIn' }),
++							label: localize('phoneCodex.signIn', "Sign in to ChatGPT"),
++							icon: Codicon.account,
++						});
++					}
++					if ((isCodex || sessionContext.sessionType === COPILOT_CLI_AGENT_PROVIDER_ID) && configProvider?.getCreateSessionConfig(sessionContext.sessionId) !== undefined) {
++						sheet.items.push({
++							id: registerAction({ kind: 'switchHarness' }),
++							label: localize('phoneCodex.pickHarness', "Switch Agent"),
++							icon: Codicon.arrowSwap,
++							navigates: true,
++						});
++					}
++				}
+ 				return sheet;
+ 			};
+ 			let openModelSheet: boolean;
+@@ -292,6 +318,14 @@ class MobileChatPhoneInputPresenter exte
+ 							return;
+ 						}
+ 						const action = idToAction.get(id);
++						if (action?.kind === 'codexSignIn') {
++							this._codexAccountService.signIn();
++							return MOBILE_PICKER_SHEET_CONFIRM;
++						}
++						if (action?.kind === 'switchHarness') {
++							queueMicrotask(() => this._commandService.executeCommand(FOCUS_NEW_SESSION_HARNESS_PICKER_COMMAND_ID));
++							return MOBILE_PICKER_SHEET_CONFIRM;
++						}
+ 						if (action?.kind === 'chooseModel') {
+ 							openModelSheet = true;
+ 							return MOBILE_PICKER_SHEET_CONFIRM;
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostNewSessionFolderService.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostNewSessionFolderService.ts
+@@ -10,7 +10,7 @@ import { Schemas } from '../../../../../
+ import { isWeb } from '../../../../../../base/common/platform.js';
+ import { extUriBiasedIgnorePathCase, isEqual, type IExtUri } from '../../../../../../base/common/resources.js';
+ import { URI } from '../../../../../../base/common/uri.js';
+-import { COPILOT_CLI_AGENT_PROVIDER_ID } from '../../../../../../platform/agentHost/common/agent.js';
++import { CODEX_AGENT_PROVIDER_ID, COPILOT_CLI_AGENT_PROVIDER_ID } from '../../../../../../platform/agentHost/common/agent.js';
+ import { createDecorator, ServicesAccessor } from '../../../../../../platform/instantiation/common/instantiation.js';
+ import { InstantiationType, registerSingleton } from '../../../../../../platform/instantiation/common/extensions.js';
+ import { IUriIdentityService } from '../../../../../../platform/uriIdentity/common/uriIdentity.js';
+@@ -26,7 +26,7 @@ import { IAgentsModeService } from '../.
+ export const IAgentHostNewSessionFolderService = createDecorator<IAgentHostNewSessionFolderService>('agentHostNewSessionFolderService');
+ 
+ export function usesCopilotProjectScope(provider: string | undefined, environment: IWorkbenchEnvironmentService): boolean {
+-	return isWeb && !!environment.remoteAuthority && provider === COPILOT_CLI_AGENT_PROVIDER_ID;
++	return isWeb && !!environment.remoteAuthority && (provider === COPILOT_CLI_AGENT_PROVIDER_ID || provider === CODEX_AGENT_PROVIDER_ID);
+ }
+ 
+ /** Capture the editor context before a new chat can take focus. */
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostUntitledProvisionalSessionService.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostUntitledProvisionalSessionService.ts
+@@ -700,7 +700,7 @@ export class AgentHostUntitledProvisiona
+ 			return;
+ 		}
+ 		// Prime the pickers with a tentative folder. The first send can refresh it from the active editor.
+-		if (provider === COPILOT_CLI_AGENT_PROVIDER_ID && !this._newSessionFolderService.getFolder(sessionResource) && !this._newSessionFolderService.isNewWorktree(sessionResource)) {
++		if ((provider === COPILOT_CLI_AGENT_PROVIDER_ID || usesCopilotProjectScope(provider, this._environmentService)) && !this._newSessionFolderService.getFolder(sessionResource) && !this._newSessionFolderService.isNewWorktree(sessionResource)) {
+ 			const initialFolder = contextFolder && this._workspaceContextService.isInsideWorkspace(contextFolder)
+ 				? contextFolder
+ 				: this._newSessionFolderService.resolveNewSessionPrimary(sessionResource);
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/input/chatInputPart.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/input/chatInputPart.ts
+@@ -1830,6 +1830,26 @@ export class ChatInputPart extends Dispo
+ 			},
+ 			getProvider: () => getAgentHostProviderForTelemetry(this.getCurrentSessionType(), this.chatSessionsService),
+ 			getSessionType: () => this.modelTargetSessionType,
++			getHarnessSwitch: () => {
++				const isDraft = () => !this._widget?.viewModel || (isUntitledChatSession(this._widget.viewModel.model.sessionResource) && !this._widget.viewModel.model.getRequests().length);
++				if (!isWeb || !this.environmentService.remoteAuthority || this.environmentService.isSessionsWindow || this.location !== ChatAgentLocation.Chat || !isDraft()) {
++					return undefined;
++				}
++				const target = this.sessionTargetWidget?.getAlternateAgentHostTarget();
++				if (!target) {
++					return undefined;
++				}
++				return {
++					label: target === AgentSessionProviders.AgentHostCodex
++						? localize('modelPicker.switchCodex', "Switch to Codex")
++						: localize('modelPicker.switchCopilot', "Switch to Copilot"),
++					run: () => {
++						if (isDraft() && this.sessionTargetWidget?.getAlternateAgentHostTarget() === target) {
++							this.selectSessionTarget(target);
++						}
++					},
++				};
++			},
+ 			isCacheWarm: () => (this._widget?.viewModel?.model.getRequests().length ?? 0) > 0,
+ 			getPresentationOptions: () => this._getModelPickerPresentationOptions(),
+ 			// Inline chat, editor or terminal, offers no Copilot Fusion effort level: the host runs Fusion at its fast tier there.
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/input/modelPicker/modelPickerActionItem.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/input/modelPicker/modelPickerActionItem.ts
+@@ -78,6 +78,7 @@ export interface IModelPickerDelegate {
+ 	 * the Manage Models editor to that harness's Copilot models.
+ 	 */
+ 	getSessionType?(): string | undefined;
++	getHarnessSwitch?(): { label: string; run(): void } | undefined;
+ 	/** The Agent Host connection the chat runs on, for its on-device models; when omitted, a local Copilot Agent Host chat assumes the local Agent Host. */
+ 	getLocalModelConnection?(): IAgentConnection | undefined;
+ 	/**
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/input/modelPicker/modelPickerTabbedWidget.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/input/modelPicker/modelPickerTabbedWidget.ts
+@@ -107,6 +107,7 @@ export interface ITabbedModelPickerConte
+ 	readonly providerPlaceholders: readonly IModelPickerProviderPlaceholder[];
+ 	readonly onSelect: (model: ILanguageModelChatMetadataAndIdentifier) => void;
+ 	readonly onTogglePin: ((modelIdentifier: string, pinned: boolean) => void) | undefined;
++	readonly harnessSwitch?: { label: string; run(): void };
+ 	readonly onManageModels: () => void;
+ 	/** Starts a new model router with the user. When set, the "Routers" tab offers it, and is shown even with no routers to list. */
+ 	readonly onCreateModelRouter?: () => void;
+@@ -1125,6 +1126,17 @@ export class TabbedModelPicker extends D
+ 				items.push(this._createModelItem(model, context, section));
+ 			}
+ 		}
++		const shortcut = context.harnessSwitch;
++		if (shortcut && !context.comparison?.state.get() && destination.id !== MODEL_PICKER_ROUTERS_DESTINATION) {
++			const { label, run } = shortcut;
++			items.push({ kind: ActionListItemKind.Separator, label: localize('modelPicker.harness', "Agent") }, {
++				item: { id: 'codeServer.switchHarness', enabled: true, checked: false, class: undefined, tooltip: label, label, run },
++				kind: ActionListItemKind.Action,
++				label,
++				group: { title: '', icon: Codicon.arrowSwap },
++				hideIcon: false,
++			});
++		}
+ 		return items;
+ 	}
+ 
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/input/modelPicker/modelPickerWidget.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/input/modelPicker/modelPickerWidget.ts
+@@ -919,6 +919,7 @@ export class ModelPickerWidget extends D
+ 			onUnavailableLinkClick: onLinkClick,
+ 			onSelect,
+ 			onTogglePin,
++			harnessSwitch: this._productService.codeServerVersion && !restrictedMode ? this._delegate.getHarnessSwitch?.() : undefined,
+ 			onManageModels: () => manageModelsAction?.run(),
+ 			onCreateModelRouter: openModelRouters && (() => openModelRouters()),
+ 			// Without that editor in this window, a router's details link to its file.
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/input/sessionTargetPickerActionItem.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/input/sessionTargetPickerActionItem.ts
+@@ -303,12 +303,8 @@ export class SessionTypePickerActionItem
+ 	 * the type was already selected, or `undefined` when the picker does not offer it.
+ 	 */
+ 	selectSessionType(type: AgentSessionTarget): 'switched' | 'selected' | undefined {
+-		const sessionTypeItem = this._sessionTypeItems.find(item => item.type === type);
+-		if (!sessionTypeItem || !this._isSessionTypeEnabled(type) || (type === AgentSessionProviders.Local && requiresCopilotAgentHost(this.managedSettingsService, this.configurationService))) {
+-			return undefined;
+-		}
+-		const availability = getConfiguredSessionTypePickerAvailability(type, this.configurationService, this.chatSessionsService, this.chatEntitlementService, this.languageModelsService, this.agentSdkSetupService, this.managedSettingsService);
+-		if (availability !== SessionTypeAvailability.Available) {
++		const sessionTypeItem = this._availableSessionType(type);
++		if (!sessionTypeItem) {
+ 			return undefined;
+ 		}
+ 		if ((this._getSelectedSessionType() ?? this._getDefaultSessionType()) === type) {
+@@ -318,6 +314,23 @@ export class SessionTypePickerActionItem
+ 		return 'switched';
+ 	}
+ 
++	/** Use the target picker's own visibility and policy rules for model-menu shortcuts. */
++	getAlternateAgentHostTarget(): AgentSessionTarget | undefined {
++		const current = this._getSelectedSessionType() ?? this._getDefaultSessionType();
++		const next = current === AgentSessionProviders.AgentHostCopilot ? AgentSessionProviders.AgentHostCodex
++			: current === AgentSessionProviders.AgentHostCodex ? AgentSessionProviders.AgentHostCopilot : undefined;
++		return next && this._availableSessionType(next) ? next : undefined;
++	}
++
++	private _availableSessionType(type: AgentSessionTarget): ISessionTypeItem | undefined {
++		const sessionTypeItem = this._sessionTypeItems.find(item => item.type === type);
++		if (!sessionTypeItem || !this._isSessionTypeEnabled(type) || (type === AgentSessionProviders.Local && requiresCopilotAgentHost(this.managedSettingsService, this.configurationService))) {
++			return undefined;
++		}
++		const availability = getConfiguredSessionTypePickerAvailability(type, this.configurationService, this.chatSessionsService, this.chatEntitlementService, this.languageModelsService, this.agentSdkSetupService, this.managedSettingsService);
++		return availability === SessionTypeAvailability.Available ? sessionTypeItem : undefined;
++	}
++
+ 	protected _run(sessionTypeItem: ISessionTypeItem): void {
+ 		const previousTarget = this._getSelectedSessionType() ?? this._getDefaultSessionType();
+ 		this._reportCopilotHarnessTargetChanged(sessionTypeItem.type);
+--- a/lib/vscode/src/vs/workbench/contrib/sessions/providers/agentHost/browser/baseAgentHostSessionsProvider.ts
++++ b/lib/vscode/src/vs/workbench/contrib/sessions/providers/agentHost/browser/baseAgentHostSessionsProvider.ts
+@@ -3243,7 +3243,7 @@ export class AgentHostSessionAdapter ext
+ 		// A configuration without folders takes the session's: its default folder (the repository a worktree belongs to), then the others
+ 		const workspaceConfig = readSessionWorkspaceConfig(this._meta, toClient, workspace.folders.map((folder, index) => index === 0 ? folder.root : folder.workingDirectory));
+ 		// Retain the recorded editor workspace for legacy sessions while listing them by project.
+-		if (isWeb && this.providerId === LOCAL_AGENT_HOST_PROVIDER_ID && this.sessionType === COPILOT_CLI_AGENT_PROVIDER_ID
++		if (isWeb && this.providerId === LOCAL_AGENT_HOST_PROVIDER_ID && (this.sessionType === COPILOT_CLI_AGENT_PROVIDER_ID || this.sessionType === CODEX_AGENT_PROVIDER_ID)
+ 			&& workspace.folders[0]?.workingDirectory.scheme === Schemas.vscodeRemote
+ 			&& (!workspaceConfig || readSessionInitiator({ _meta: this._meta })?.name === editorWindowAgentHostClientInfo.name)) {
+ 			return { ...workspace, workspaceConfig, groupByPrimaryFolder: true };
+--- a/lib/vscode/src/vs/base/node/automationsZhCn.ts
++++ b/lib/vscode/src/vs/base/node/automationsZhCn.ts
+@@ -1,4 +1,15 @@
+ export const automationsZhCn: Record<string, Record<string, string>> = {
++	"vs/workbench/contrib/chat/browser/widget/input/chatInputPart": {
++		"modelPicker.switchCodex": "切换到 Codex",
++		"modelPicker.switchCopilot": "切换到 Copilot"
++	},
++	"vs/workbench/contrib/chat/browser/widget/input/modelPicker/modelPickerTabbedWidget": {
++		"modelPicker.harness": "智能体"
++	},
++	"vs/sessions/contrib/providers/agentHost/browser/mobile/mobileChatPhoneInputPresenter": {
++		"phoneCodex.signIn": "登录 ChatGPT",
++		"phoneCodex.pickHarness": "切换智能体"
++	},
+ 	"vs/platform/agentHost/common/automationConfig": {
+ 		"agentHost.automationsEnabled": "自动化",
+ 		"agentHost.automationsEnabled.description": "是否允许此智能体宿主运行自动化。",
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostChatInputPicker.contribution.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostChatInputPicker.contribution.ts
+@@ -60,7 +60,13 @@ export class OpenAgentHostFolderPickerAc
+ 					ChatContextKeyExprs.isAgentHostSession,
+ 					IsSessionsWindowContext.negate(),
+ 					ContextKeyExpr.or(
+-						ContextKeyExpr.and(ChatContextKeys.lockedCodingAgentId.isEqualTo(SessionType.AgentHostCopilot), WorkspaceFolderCountContext.greater(0)),
++						ContextKeyExpr.and(
++							ContextKeyExpr.or(
++								ChatContextKeys.lockedCodingAgentId.isEqualTo(SessionType.AgentHostCopilot),
++								ChatContextKeys.lockedCodingAgentId.isEqualTo(SessionType.AgentHostCodex),
++							),
++							WorkspaceFolderCountContext.greater(0),
++						),
+ 						ContextKeyExpr.and(
+ 							ChatContextKeys.chatAgentHostFolderPickerVisible,
+ 							ChatContextKeys.chatAgentHostHasImmutablePrimaryWorkingDirectory,
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/chat.shared.contribution.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/chat.shared.contribution.ts
+@@ -75,7 +75,7 @@ import { IChatService } from '../common/
+ import { ChatRequestOriginService, IChatRequestOriginService } from '../common/chatRequestOrigin.js';
+ import { ChatService } from '../common/chatService/chatServiceImpl.js';
+ import { chatNetworkDomainConfigurationMigrations, chatNetworkDomainConfigurationProperties } from './chatNetworkConfiguration.js';
+-import { IChatSessionsService, SessionType } from '../common/chatSessionsService.js';
++import { IChatSessionsService, isProjectChatSession } from '../common/chatSessionsService.js';
+ import { isUntitledChatSession } from '../common/model/chatUri.js';
+ import { getNewSessionContextFolder } from './agentSessions/agentHost/agentHostNewSessionFolderService.js';
+ import { ChatSideChatService, IChatSideChatService } from '../common/chatSideChatService.js';
+@@ -2991,7 +2991,7 @@ class ChatResolverContribution extends D
+ 		this._register(editorService.onWillOpenEditor(({ editor }) => {
+ 			if (editor instanceof ChatEditorInput && !editor.hasResolvedModel
+ 				&& (editor.resource.scheme === Schemas.vscodeChatEditor
+-					|| (editor.resource.scheme === SessionType.AgentHostCopilot && isUntitledChatSession(editor.resource)))) {
++					|| (isProjectChatSession(editor.resource.scheme) && isUntitledChatSession(editor.resource)))) {
+ 				editor.newSessionContextFolder = this.instantiationService.invokeFunction(getNewSessionContextFolder);
+ 			}
+ 		}));
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/chatWidget.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/chatWidget.ts
+@@ -76,7 +76,7 @@ import { getDynamicVariablesForWidget, g
+ import { ChatWidgetPasteTarget } from '../attachments/chatWidgetPasteTarget.js';
+ import { ChatRequestQueueKind, ChatSendResult, ChatSendResultSent, IChatLocationData, IChatSendRequestOptions, IChatService, isChatFollowup } from '../../common/chatService/chatService.js';
+ import { getChatSessionTelemetryContext } from '../../common/chatService/chatServiceTelemetry.js';
+-import { getAgentHostProviderForTelemetry, IChatSessionsService, isAgentHostTarget, localChatSessionType, SessionType } from '../../common/chatSessionsService.js';
++import { getAgentHostProviderForTelemetry, IChatSessionsService, isAgentHostTarget, localChatSessionType, isProjectChatSession } from '../../common/chatSessionsService.js';
+ import { IChatSessionHistoryStatus } from '../../../../../platform/chat/common/chatSessionHistory.js';
+ import { ChatSessionArchiveActionWording, ChatSessionArchiveActionWordingSettingId, getChatSessionArchiveActionWording } from '../../../../../platform/chat/common/sessionArchiveActions.js';
+ import { IAgentHostPolicyContinuationService } from '../agentSessions/agentHost/agentHostPolicyContinuation.js';
+@@ -1070,9 +1070,9 @@ export class ChatWidget extends Disposab
+ 	private _updateFolderPickerDecision(): void {
+ 		const sessionResource = this.viewModel?.sessionResource;
+ 		const agentHostProviderId = this._lockedAgent?.agentHostProviderId;
+-		// Editor Copilot uses the draft's folder, even when the host would pin a hooks folder.
+-		const isEditorCopilot = sessionResource?.scheme === SessionType.AgentHostCopilot && !this.viewOptions.isSessionsWindow;
+-		const decision = sessionResource && agentHostProviderId && !isEditorCopilot
++		// Project chats use the draft's folder, even when the host would pin a hooks folder.
++		const isProjectChat = isProjectChatSession(sessionResource?.scheme) && !this.viewOptions.isSessionsWindow;
++		const decision = sessionResource && agentHostProviderId && !isProjectChat
+ 			? this._agentHostCustomizationService.getFolderPickerDecision(sessionResource)
+ 			: undefined;
+ 		const update = resolveFolderPickerDecisionUpdate(
+@@ -4373,7 +4373,7 @@ export class ChatWidget extends Disposab
+ 		}
+ 		// 首发时按活动文件确认目录. 草稿转为正式会话前会等预热目录更新完成.
+ 		const sessionResource = this.viewModel.sessionResource;
+-		if (!this.viewOptions.isSessionsWindow && sessionResource.scheme === SessionType.AgentHostCopilot && isUntitledChatSession(sessionResource)) {
++		if (!this.viewOptions.isSessionsWindow && isProjectChatSession(sessionResource.scheme) && isUntitledChatSession(sessionResource)) {
+ 			const folder = this.instantiationService.invokeFunction(getNewSessionContextFolder, { editorOnly: true });
+ 			if (folder) {
+ 				this._agentHostNewSessionFolderService.setContextFolder(sessionResource, folder);
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/chatViewPane.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/chatViewPane.ts
+@@ -79,7 +79,7 @@ import { ChatContextKeys } from '../../.
+ import { IChatModel, IChatModelInputState } from '../../../common/model/chatModel.js';
+ import { CHAT_PROVIDER_ID } from '../../../common/participants/chatParticipantContribTypes.js';
+ import { ChatSendResult, IChatModelReference, IChatService } from '../../../common/chatService/chatService.js';
+-import { IChatSessionsService, localChatSessionType, ResolvedChatSessionsExtensionPoint, SessionType } from '../../../common/chatSessionsService.js';
++import { IChatSessionsService, localChatSessionType, ResolvedChatSessionsExtensionPoint, isProjectChatSession } from '../../../common/chatSessionsService.js';
+ import { getNewSessionContextFolder, IAgentHostNewSessionFolderService } from '../../agentSessions/agentHost/agentHostNewSessionFolderService.js';
+ import { AICustomizationManagementCommands, IAICustomizationWorkspaceService } from '../../../common/aiCustomizationWorkspaceService.js';
+ import { IChatOpen, IChatOpenDiagnosticsService } from '../../../common/chatOpenDiagnosticsService.js';
+@@ -1901,7 +1901,7 @@ export class ChatViewPane extends ViewPa
+ 	}
+ 
+ 	private captureDraftActiveEditor(resource: URI): ISerializedEditorInput | undefined {
+-		if (resource.scheme !== SessionType.AgentHostCopilot || this.newSessionFolderService.isNewWorktree(resource)
++		if (!isProjectChatSession(resource.scheme) || this.newSessionFolderService.isNewWorktree(resource)
+ 			|| this.provisionalSessionService.getResolvedConfig(resource)?.values[SessionConfigKey.Isolation] === 'worktree') {
+ 			return undefined;
+ 		}
+@@ -2176,7 +2176,7 @@ export class ChatViewPane extends ViewPa
+ 			if (pendingSwitch) {
+ 				pendingSwitch.committedResource = isCommit ? currentSessionResource : undefined;
+ 			} else {
+-				const draft = session && isCommit && session.resource.scheme !== SessionType.AgentHostCopilot
++				const draft = session && isCommit && !isProjectChatSession(session.resource.scheme)
+ 					&& isUntitledChatSession(session.resource) && isEqual(previousSessionResource, session.resource) ? session : undefined;
+ 				updateSession(currentSessionResource, isCommit, draft?.selection);
+ 			}
+@@ -2193,7 +2193,7 @@ export class ChatViewPane extends ViewPa
+ 		let pendingSwitch: DisposableStore | undefined;
+ 
+ 		const ensureTerminal = (resource: URI, token: CancellationToken) => {
+-			if (resource.scheme !== SessionType.AgentHostCopilot || isUntitledChatSession(resource)) {
++			if (!isProjectChatSession(resource.scheme) || isUntitledChatSession(resource)) {
+ 				return;
+ 			}
+ 
+@@ -2468,7 +2468,7 @@ export class ChatViewPane extends ViewPa
+ 	async loadSession(sessionResource: URI, sessionTypeSelectionReason?: SessionTypeSelectionReason, showReason: IChatViewHostShownSession['reason'] = 'open'): Promise<IChatModel | undefined> {
+ 		const t0 = Date.now();
+ 		this.logService.trace(`[ChatViewPane] loadSession start uri=${sessionResource.toString()}`);
+-		const contextFolder = sessionResource.scheme === SessionType.AgentHostCopilot && isUntitledChatSession(sessionResource)
++		const contextFolder = isProjectChatSession(sessionResource.scheme) && isUntitledChatSession(sessionResource)
+ 			? this.instantiationService.invokeFunction(getNewSessionContextFolder)
+ 			: undefined;
+ 
+--- a/lib/vscode/src/vs/workbench/contrib/chat/common/chatSessionsService.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/common/chatSessionsService.ts
+@@ -429,6 +429,11 @@ export namespace SessionType {
+ 	export const AgentHostCodex = 'agent-host-codex';
+ }
+ 
++/** Project-bound chats using the editor's per-session terminal and active editor. */
++export function isProjectChatSession(scheme: string | undefined): boolean {
++	return scheme === SessionType.AgentHostCopilot || scheme === SessionType.AgentHostCodex;
++}
++
+ /**
+  * Returns whether the given session type is a local agent host target.
+  */
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentHostNewSessionFolderService.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentHostNewSessionFolderService.test.ts
+@@ -13,6 +13,7 @@ import { mock } from '../../../../../../
+ import { IUriIdentityService } from '../../../../../../platform/uriIdentity/common/uriIdentity.js';
+ import { IWorkspaceContextService, IWorkspaceFolder, IWorkspace, IWorkspaceFoldersChangeEvent } from '../../../../../../platform/workspace/common/workspace.js';
+ import type { AgentInfo, RootState } from '../../../../../../platform/agentHost/common/state/sessionState.js';
++import { isProjectChatSession, SessionType } from '../../../common/chatSessionsService.js';
+ import { IChatService } from '../../../common/chatService/chatService.js';
+ import { AgentHostNewSessionFolderService, computeDesiredWorkingDirectories, computeWorkingDirectories } from '../../../browser/agentSessions/agentHost/agentHostNewSessionFolderService.js';
+ import { IAgentsModeService, NullAgentsModeService } from '../../../../../services/agentsMode/common/agentsMode.js';
+@@ -43,6 +44,19 @@ suite('AgentHostNewSessionFolderService'
+ 		cleanup = ds.add(new DisposableStore());
+ 	});
+ 
++	test('project sessions separate native Codex from Copilot, even with the same draft id', () => {
++		const copilot = URI.from({ scheme: SessionType.AgentHostCopilot, path: '/untitled-project' });
++		const codex = copilot.with({ scheme: SessionType.AgentHostCodex });
++		assert.ok(isProjectChatSession(copilot.scheme));
++		assert.ok(isProjectChatSession(codex.scheme));
++		assert.ok(!isProjectChatSession(SessionType.Codex));
++		assert.ok(!isProjectChatSession(undefined));
++		service.setFolder(copilot, folderA);
++		service.setFolder(codex, folderB);
++		assert.strictEqual(service.getFolder(copilot)?.toString(), folderA.toString());
++		assert.strictEqual(service.getFolder(codex)?.toString(), folderB.toString());
++	});
++
+ 	const sessionA = URI.from({ scheme: 'agent-host-copilot', path: '/untitled-a' });
+ 	const sessionB = URI.from({ scheme: 'agent-host-copilot', path: '/untitled-b' });
+ 	const folderA = URI.file('/repoA');
