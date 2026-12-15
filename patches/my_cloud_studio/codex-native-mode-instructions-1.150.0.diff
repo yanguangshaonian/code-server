@@ -1,0 +1,219 @@
+--- a/lib/vscode/src/vs/platform/agentHost/node/codex/codexAgent.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/codex/codexAgent.ts
+@@ -2080,7 +2080,7 @@ export class CodexAgent extends Disposab
+ 		return roots.length ? roots : undefined;
+ 	}
+ 
+-	private _turnStartOptions(session: ICodexSession, modelId: string, developerInstructions: string | undefined, configResource: URI): Pick<TurnStartParams, 'approvalPolicy' | 'permissions' | 'approvalsReviewer' | 'effort' | 'runtimeWorkspaceRoots' | 'personality' | 'summary' | 'collaborationMode'> {
++	private _turnStartOptions(session: ICodexSession, modelId: string, configResource: URI): Pick<TurnStartParams, 'approvalPolicy' | 'permissions' | 'approvalsReviewer' | 'effort' | 'runtimeWorkspaceRoots' | 'personality' | 'summary' | 'collaborationMode'> {
+ 		const config = this._readSessionConfig(configResource, session.chatChannel);
+ 		const resolvedPermissions = this._resolveSessionPermissions(configResource, session.chatChannel);
+ 		const approvalPolicy = session.agentMergeTurn ? 'on-request' : resolvedPermissions.approvalPolicy;
+@@ -2099,7 +2099,9 @@ export class CodexAgent extends Disposab
+ 		const mode = collaborationModeKind(config[SessionConfigKey.Mode]);
+ 		const collaborationMode: TurnStartParams['collaborationMode'] = {
+ 			mode,
+-			settings: { model: modelId, reasoning_effort: effort ?? null, developer_instructions: developerInstructions ?? null },
++			// thread/start and thread/resume already carry the workbench instructions.
++			// A string here replaces Codex's mode instructions. Null selects the native preset.
++			settings: { model: modelId, reasoning_effort: effort ?? null, developer_instructions: null },
+ 		};
+ 		return {
+ 			approvalPolicy,
+@@ -6678,7 +6680,7 @@ export class CodexAgent extends Disposab
+ 			const resolvedModel = parseCodexModelSelection(model);
+ 			let currentCustomizationLaunch = await this._ensureCurrentLaunchBeforeTurn(session, configResource, conn);
+ 			conn = (await this._ensureThreadConnection(session, conn)).connection;
+-			let turnOptions = this._turnStartOptions(session, resolvedModel.modelId, currentCustomizationLaunch.developerInstructions, configResource);
++			let turnOptions = this._turnStartOptions(session, resolvedModel.modelId, configResource);
+ 			// A turn that keeps the thread's skill permission profile must not keep
+ 			// permissions that changed while the launch was prepared, such as a
+ 			// managed restriction. Relaunch the thread with the current permissions.
+@@ -6688,7 +6690,7 @@ export class CodexAgent extends Disposab
+ 				}
+ 				currentCustomizationLaunch = await this._ensureCurrentLaunchBeforeTurn(session, configResource, conn);
+ 				conn = (await this._ensureThreadConnection(session, conn)).connection;
+-				turnOptions = this._turnStartOptions(session, resolvedModel.modelId, currentCustomizationLaunch.developerInstructions, configResource);
++				turnOptions = this._turnStartOptions(session, resolvedModel.modelId, configResource);
+ 			}
+ 			const threadId = session.threadId!;
+ 			const modelProvider = session.materializedModelProvider;
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexPrewarmEviction.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexPrewarmEviction.test.ts
+@@ -64,6 +64,7 @@ import { sessionServerToolDefinitions, s
+ import { CODEX_COMMAND_OUTPUT_INLINE_CHAR_LIMIT } from '../../../node/codex/codexTerminalOutput.js';
+ import { createTestGitHubEndpointService } from '../testGitHubEndpointService.js';
+ import { CodexSessionConfigKey } from '../../../common/codexSessionConfigKeys.js';
++import { SessionConfigKey } from '../../../common/sessionConfigKeys.js';
+ import type { SelectedCapabilityRoot } from '../../../node/codex/protocol/generated/v2/SelectedCapabilityRoot.js';
+ import type { ConfigEdit } from '../../../node/codex/protocol/generated/v2/ConfigEdit.js';
+ import type { TurnStartParams } from '../../../node/codex/protocol/generated/v2/TurnStartParams.js';
+@@ -533,13 +534,13 @@ suite('CodexAgent prewarm eviction', ()
+ 		assert.deepStrictEqual([
+ 			{ method: initialStart.method },
+ 			{ method: unsubscribe.method, threadId: unsubscribe.params.threadId },
+-			{ method: replacementStart.method },
++			{ method: replacementStart.method, developerInstructions: replacementStart.params.developerInstructions },
+ 			{ method: turn.method, threadId: turn.params.threadId, developerInstructions: turn.params.collaborationMode?.settings.developer_instructions },
+ 		], [
+ 			{ method: 'thread/start' },
+ 			{ method: 'thread/unsubscribe', threadId: 'stale-thread' },
+-			{ method: 'thread/start' },
+-			{ method: 'turn/start', threadId: 'current-thread', developerInstructions: 'Use current instructions.' },
++			{ method: 'thread/start', developerInstructions: 'Use current instructions.' },
++			{ method: 'turn/start', threadId: 'current-thread', developerInstructions: null },
+ 		]);
+ 		peer.exit();
+ 	});
+@@ -3615,7 +3616,7 @@ suite('CodexAgent prewarm eviction', ()
+ 				agentDescription: 'Reviews changes',
+ 				developerInstructions: `Run focused tests.\n\nReview carefully.\n\n${CODEX_FILE_LINK_INSTRUCTIONS}`,
+ 				clientSkill: true,
+-				turnDeveloperInstructions: `Run focused tests.\n\nReview carefully.\n\n${CODEX_FILE_LINK_INSTRUCTIONS}`,
++				turnDeveloperInstructions: null,
+ 				capabilityPaths: undefined,
+ 				roleFile: 'name = "Reviewer"\ndescription = "Reviews changes"\ndeveloper_instructions = "Review carefully."\n',
+ 				roleFileUsesHostGeneratedRoot: true,
+@@ -3626,6 +3627,49 @@ suite('CodexAgent prewarm eviction', ()
+ 		}
+ 	});
+ 
++	test('keeps link instructions on the thread and uses native Codex instructions across mode changes', async () => {
++		const agent = await createAgent(disposables, { sessionConfig: {} });
++		agent['_schedulePrewarm'] = () => { };
++		agent['_refreshSkillHookCustomizations'] = async () => { };
++		const configuration = agent['_configurationService'];
++		assert.ok(configuration instanceof TestCodexConfigurationService);
++		const peer = disposables.add(createTestPeer());
++		agent['_connection'] = {
++			kind: 'ready',
++			client: new CodexAppServerClient(peer.transport),
++			usageSource: 'chatgpt',
++			child: { kill: () => true },
++		} as never;
++		agent['_models'].set([{ provider: 'codex', id: OPENAI_TEST_MODEL, name: 'GPT Test', supportsVision: false }], undefined);
++		const folder = URI.file('/repo/native-modes');
++		const { session } = await createSession(agent, { workingDirectories: [folder], model: { id: OPENAI_TEST_MODEL } });
++		const chat = defaultChatOf(session);
++		try {
++			const modes = ['interactive', 'plan', 'interactive'] as const;
++			for (const [index, mode] of modes.entries()) {
++				configuration.setSessionConfig({ [SessionConfigKey.Mode]: mode, [CodexSessionConfigKey.ModelReasoningEffort]: 'high' });
++				const send = agent.chats.sendMessage(chat, 'Check the layout', [folder], undefined, `turn-${index}`);
++				if (index === 0) {
++					const start = await readNextRequest(peer.outbound);
++					peer.push({ id: start.id, result: { thread: { id: 'modes', cwd: folder.fsPath } } });
++					assert.strictEqual(start.method, 'thread/start');
++					assert.strictEqual(start.params.developerInstructions, CODEX_FILE_LINK_INSTRUCTIONS);
++				}
++				const turn = await readNextRequest(peer.outbound);
++				peer.push({ id: turn.id, result: {} });
++				await send;
++				assert.strictEqual(turn.method, 'turn/start');
++				assert.strictEqual(turn.params.threadId, 'modes');
++				assert.deepStrictEqual(turn.params.collaborationMode, {
++					mode: mode === 'plan' ? 'plan' : 'default',
++					settings: { model: 'gpt-5.6-sol', reasoning_effort: 'high', developer_instructions: null },
++				});
++			}
++		} finally {
++			peer.exit();
++		}
++	});
++
+ 	test('resumes an established thread when the selected workspace agent changes', async () => {
+ 		const agent = await createAgent(disposables);
+ 		agent['_schedulePrewarm'] = () => { };
+@@ -3681,10 +3725,10 @@ suite('CodexAgent prewarm eviction', ()
+ 				needsResume: agent['_sessions'].get(AgentSession.id(session))?.needsResume,
+ 			}, {
+ 				start: { method: 'thread/start', developerInstructions: `Use the original instructions.\n\n${CODEX_FILE_LINK_INSTRUCTIONS}` },
+-				firstTurn: { method: 'turn/start', developerInstructions: `Use the original instructions.\n\n${CODEX_FILE_LINK_INSTRUCTIONS}` },
++				firstTurn: { method: 'turn/start', developerInstructions: null },
+ 				unsubscribe: { method: 'thread/unsubscribe', threadId: 'thread-workspace-agent' },
+ 				resume: { method: 'thread/resume', developerInstructions: `Use the updated instructions.\n\n${CODEX_FILE_LINK_INSTRUCTIONS}` },
+-				secondTurn: { method: 'turn/start', developerInstructions: `Use the updated instructions.\n\n${CODEX_FILE_LINK_INSTRUCTIONS}` },
++				secondTurn: { method: 'turn/start', developerInstructions: null },
+ 				resumedRoleFile: 'name = "Reviewer"\ndescription = "Reviews changes"\ndeveloper_instructions = "Use the updated instructions."\n',
+ 				needsResume: false,
+ 			});
+@@ -3969,7 +4013,7 @@ suite('CodexAgent prewarm eviction', ()
+ 				const start = await readNextRequest(peer.outbound);
+ 				peer.push({ id: start.id, result: { thread: { id: `thread-restricted-${preset}` } } });
+ 				await entry.materializePromise;
+-				const turn = agent['_turnStartOptions'](entry, 'gpt-test', undefined, entry.owner.get());
++				const turn = agent['_turnStartOptions'](entry, 'gpt-test', entry.owner.get());
+ 				launches[preset] = {
+ 					threadStart: { approvalPolicy: start.params.approvalPolicy, approvalsReviewer: start.params.approvalsReviewer, permissions: start.params.permissions },
+ 					turnStart: { approvalPolicy: turn.approvalPolicy, approvalsReviewer: turn.approvalsReviewer, permissions: turn.permissions },
+@@ -4092,26 +4136,26 @@ suite('CodexAgent prewarm eviction', ()
+ 				[CodexSessionConfigKey.PermissionsPreset]: 'auto-review',
+ 				[CodexSessionConfigKey.AdditionalDirectories]: [additionalDirectory],
+ 			});
+-			const autoReview = agent['_turnStartOptions'](entry, 'gpt-test', undefined, entry.owner.get());
++			const autoReview = agent['_turnStartOptions'](entry, 'gpt-test', entry.owner.get());
+ 			configurationService.setSessionConfig({
+ 				[CodexSessionConfigKey.PermissionsPreset]: 'default',
+ 				[CodexSessionConfigKey.NetworkAccessEnabled]: true,
+ 				[CodexSessionConfigKey.AdditionalDirectories]: [additionalDirectory],
+ 			});
+-			const networkAccess = agent['_turnStartOptions'](entry, 'gpt-test', undefined, entry.owner.get());
++			const networkAccess = agent['_turnStartOptions'](entry, 'gpt-test', entry.owner.get());
+ 			configurationService.setSessionConfig({
+ 				[CodexSessionConfigKey.PermissionsPreset]: 'full-access',
+ 				[CodexSessionConfigKey.AdditionalDirectories]: [additionalDirectory],
+ 			});
+-			const fullAccess = agent['_turnStartOptions'](entry, 'gpt-test', undefined, entry.owner.get());
++			const fullAccess = agent['_turnStartOptions'](entry, 'gpt-test', entry.owner.get());
+ 			entry.agentMergeTurn = true;
+-			const agentMerge = agent['_turnStartOptions'](entry, 'gpt-test', undefined, entry.owner.get());
++			const agentMerge = agent['_turnStartOptions'](entry, 'gpt-test', entry.owner.get());
+ 			entry.agentMergeTurn = false;
+ 			configurationService.setSessionConfig({
+ 				[CodexSessionConfigKey.SandboxMode]: 'read-only',
+ 				[CodexSessionConfigKey.AdditionalDirectories]: [additionalDirectory],
+ 			});
+-			const readOnly = agent['_turnStartOptions'](entry, 'gpt-test', undefined, entry.owner.get());
++			const readOnly = agent['_turnStartOptions'](entry, 'gpt-test', entry.owner.get());
+ 
+ 			assert.deepStrictEqual({
+ 				start: {
+@@ -4348,9 +4392,9 @@ suite('CodexAgent prewarm eviction', ()
+ 			const configurationService = agent['_configurationService'];
+ 			assert.ok(configurationService instanceof TestCodexConfigurationService);
+ 			configurationService.setSessionConfig({ [CodexSessionConfigKey.PermissionsPreset]: 'full-access' });
+-			const fullAccess = agent['_turnStartOptions'](entry, 'gpt-test', undefined, entry.owner.get());
++			const fullAccess = agent['_turnStartOptions'](entry, 'gpt-test', entry.owner.get());
+ 			configurationService.setSessionConfig({ [CodexSessionConfigKey.SandboxMode]: 'read-only' });
+-			const readOnly = agent['_turnStartOptions'](entry, 'gpt-test', undefined, entry.owner.get());
++			const readOnly = agent['_turnStartOptions'](entry, 'gpt-test', entry.owner.get());
+ 
+ 			assert.deepStrictEqual({
+ 				start: {
+@@ -4538,7 +4582,7 @@ suite('CodexAgent prewarm eviction', ()
+ 			const configurationService = agent['_configurationService'];
+ 			assert.ok(configurationService instanceof TestCodexConfigurationService);
+ 			configurationService.setSessionConfig({ [CodexSessionConfigKey.AdditionalDirectories]: [] });
+-			const afterClear = agent['_turnStartOptions'](forkedEntry, 'gpt-test', undefined, forkedEntry.owner.get());
++			const afterClear = agent['_turnStartOptions'](forkedEntry, 'gpt-test', forkedEntry.owner.get());
+ 
+ 			assert.deepStrictEqual({
+ 				startRuntimeWorkspaceRoots: start.params.runtimeWorkspaceRoots,
+@@ -4591,7 +4635,7 @@ suite('CodexAgent prewarm eviction', ()
+ 		});
+ 		peer.push({ id: start.id, result: { thread: { id: 'managed-source', cwd: start.params.cwd } } });
+ 		const sourceTurn = await readNextRequest(peer.outbound);
+-		assert.ok(sourceTurn.params.collaborationMode?.settings.developer_instructions?.includes(AGENT_HOST_WORKSPACELESS_INSTRUCTIONS));
++		assert.strictEqual(sourceTurn.params.collaborationMode?.settings.developer_instructions, null);
+ 		assert.deepStrictEqual({
+ 			approvalPolicy: sourceTurn.params.approvalPolicy,
+ 			permissions: sourceTurn.params.permissions,
+@@ -4704,7 +4748,7 @@ suite('CodexAgent prewarm eviction', ()
+ 		const source = await createSession(agent, { model: { id: COPILOT_TEST_MODEL } });
+ 		const entry = agent['_sessions'].get(AgentSession.id(source.session))!;
+ 		entry.managedWorkingDirectory = URI.file('/scratch/permissions');
+-		const options = agent['_turnStartOptions'](entry, 'gpt-test', undefined, entry.owner.get());
++		const options = agent['_turnStartOptions'](entry, 'gpt-test', entry.owner.get());
+ 		assert.deepStrictEqual({ approvalPolicy: options.approvalPolicy, permissions: options.permissions }, {
+ 			approvalPolicy: 'never', permissions: ':danger-full-access',
+ 		});
