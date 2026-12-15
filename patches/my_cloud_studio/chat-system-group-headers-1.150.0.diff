@@ -1,0 +1,139 @@
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsActions.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsActions.ts
+@@ -247,7 +247,10 @@
+ 				id: MenuId.AgentSessionSectionToolbar,
+ 				group: 'navigation',
+ 				order: 1,
+-				when: ChatContextKeys.agentSessionSection.notEqualsTo(AgentSessionSection.Archived),
++				when: ContextKeyExpr.and(
++					ChatContextKeys.agentSessionSection.notEqualsTo(AgentSessionSection.Archived),
++					ChatContextKeys.agentSessionSystemGroup.negate(),
++				),
+ 			}, {
+ 				id: MenuId.AgentSessionSectionContext,
+ 				group: '1_edit',
+--- a/lib/vscode/src/vs/workbench/contrib/sessions/browser/cloudStudioSessionGroups.ts
++++ b/lib/vscode/src/vs/workbench/contrib/sessions/browser/cloudStudioSessionGroups.ts
+@@ -158,13 +158,11 @@
+ 	return (a?.order ?? Number.MAX_SAFE_INTEGER) - (b?.order ?? Number.MAX_SAFE_INTEGER);
+ }
+ 
+-// 已保存的位置优先, 其余项目维持原来的顺序和名称排序.
++// 列表和首次拖动共用默认顺序. 手动排序后优先使用已保存的位置.
+ export function sortCloudStudioRoots<T>(items: T[], order: readonly string[] | undefined, key: (item: T) => string | undefined): void {
+-	if (!order?.length) {
+-		return;
+-	}
+-	const ranks = new Map(order.map((id, index) => [id, index]));
+-	const rank = (item: T) => ranks.get(key(item) ?? '') ?? order.length;
++	const rootOrder = order?.length ? order : [CloudStudioSystemGroup.Automations, CloudStudioSystemGroup.Chats];
++	const ranks = new Map(rootOrder.map((id, index) => [id, index]));
++	const rank = (item: T) => ranks.get(key(item) ?? '') ?? rootOrder.length;
+ 	items.sort((a, b) => rank(a) - rank(b));
+ }
+ 
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentSessionsActions.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentSessionsActions.test.ts
+@@ -35,12 +35,13 @@
+ import { IPaneCompositePartService } from '../../../../../services/panecomposite/browser/panecomposite.js';
+ import { IChatWidget, IChatWidgetService } from '../../../browser/chat.js';
+ import { AGENT_SESSION_RENAME_ACTION_ID, AgentSessionProviders, AgentSessionsViewerOrientation } from '../../../browser/agentSessions/agentSessions.js';
+-import { ArchiveAgentSessionAction, MarkAgentSessionDoneAction, MarkAgentSessionReadAction, MarkAgentSessionUnreadAction, MarkAllAgentSessionsReadAction, OpenAgentSessionCustomizationsAction, OpenSessionsListItemCustomizationsAction, OpenAgentSessionInEditorGroupAction, OpenAgentSessionInNewEditorGroupAction, OpenAgentSessionInNewWindowAction, RenameAgentSessionAction, RestoreAgentSessionAction, ShowAgentSessionsSidebar, UnarchiveAgentSessionAction } from '../../../browser/agentSessions/agentSessionsActions.js';
++import { ArchiveAgentSessionAction, MarkAgentSessionDoneAction, MarkAgentSessionSectionDoneAction, MarkAgentSessionReadAction, MarkAgentSessionUnreadAction, MarkAllAgentSessionsReadAction, OpenAgentSessionCustomizationsAction, OpenSessionsListItemCustomizationsAction, OpenAgentSessionInEditorGroupAction, OpenAgentSessionInNewEditorGroupAction, OpenAgentSessionInNewWindowAction, RenameAgentSessionAction, RestoreAgentSessionAction, ShowAgentSessionsSidebar, UnarchiveAgentSessionAction } from '../../../browser/agentSessions/agentSessionsActions.js';
+ import { AgentSessionsControl } from '../../../browser/agentSessions/agentSessionsControl.js';
+ import { ChatViewPane } from '../../../browser/widgetHosts/viewPane/chatViewPane.js';
+-import { IAgentSession, IAgentSessionsModel, IMarshalledAgentSessionContext } from '../../../browser/agentSessions/agentSessionsModel.js';
++import { AgentSessionSection, IAgentSession, IAgentSessionsModel, IMarshalledAgentSessionContext } from '../../../browser/agentSessions/agentSessionsModel.js';
+ import { IAgentSessionsService } from '../../../browser/agentSessions/agentSessionsService.js';
+ import { ChatContextKeys } from '../../../common/actions/chatContextKeys.js';
++import { CloudStudioSystemGroup } from '../../../../sessions/browser/cloudStudioSessionGroups.js';
+ import { ChatConfiguration } from '../../../common/constants.js';
+ import { IChatService } from '../../../common/chatService/chatService.js';
+ import { IChatSessionsService } from '../../../common/chatSessionsService.js';
+@@ -60,6 +61,22 @@
+ 
+ 	suiteSetup(() => actionRegistration = registerAction2(RenameAgentSessionAction));
+ 	suiteTeardown(() => actionRegistration.dispose());
++
++	test('hides Mark All as Done only on system group toolbars', () => {
++		disposables.add(registerAction2(MarkAgentSessionSectionDoneAction));
++		const context = disposables.add(new ContextKeyService(new TestConfigurationService()));
++		ChatContextKeys.agentSessionSection.bindTo(context).set(AgentSessionSection.Project);
++		const systemGroup = ChatContextKeys.agentSessionSystemGroup.bindTo(context);
++		const visible = (menu: MenuId) => MenuRegistry.getMenuItems(menu).filter(isIMenuItem)
++			.some(item => item.command.id === 'agentSessionSection.archive' && context.contextMatchesRules(item.when));
++		for (const id of [CloudStudioSystemGroup.Automations, CloudStudioSystemGroup.Chats]) {
++			systemGroup.set(id);
++			assert.strictEqual(visible(MenuId.AgentSessionSectionToolbar), false);
++			assert.strictEqual(visible(MenuId.AgentSessionSectionContext), true);
++		}
++		systemGroup.reset();
++		assert.strictEqual(visible(MenuId.AgentSessionSectionToolbar), true);
++	});
+ 
+ 	test('offers Open Customizations for one selected session and hides it when AI is disabled', () => {
+ 		disposables.add(registerAction2(OpenAgentSessionCustomizationsAction));
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentSessionsDataSource.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentSessionsDataSource.test.ts
+@@ -206,8 +206,8 @@
+ 			const source = disposables.add(new AgentSessionsDataSource(createMockFilter({ groupBy: AgentSessionsGrouping.Project }), createMockSorter()));
+ 			const sections = getSectionsFromResult(source.getChildren(createMockModel([])));
+ 			assert.deepStrictEqual(sections.map(section => [section.projectKey, source.hasChildren(section)]), [
++				[CloudStudioSystemGroup.Automations, false],
+ 				[CloudStudioSystemGroup.Chats, false],
+-				[CloudStudioSystemGroup.Automations, false],
+ 			]);
+ 		});
+ 
+@@ -222,17 +222,17 @@
+ 			const groups = getSectionsFromResult(dataSource.getChildren(createMockModel([main, worktree, legacy, other, unassigned, archived])));
+ 
+ 			assert.deepStrictEqual(groups.map(group => [group.label, [...dataSource.getChildren(group)].map(item => isAgentSession(item) ? item.label : undefined).sort()]), [
++				['Automations', []],
++				['Chats', []],
+ 				['app (/other/app)', ['Session other']],
+ 				['app (/work/app)', ['Session legacy', 'Session main', 'Session worktree']],
+-				['Chats', []],
+-				['Automations', []],
+ 				['No project', ['Session unassigned']],
+ 				['Archived', ['Session archived']],
+ 			]);
+ 			const identity = new AgentSessionsIdentityProvider();
+-			const [singleGroup] = getSectionsFromResult(dataSource.getChildren(createMockModel([main])));
+-			assert.notStrictEqual(identity.getId(groups[0]), identity.getId(groups[1]));
+-			assert.strictEqual(identity.getId(groups[1]), identity.getId(singleGroup));
++			const singleGroup = getSectionsFromResult(dataSource.getChildren(createMockModel([main]))).find(group => group.sessions.includes(main))!;
++			assert.notStrictEqual(identity.getId(groups[2]), identity.getId(groups[3]));
++			assert.strictEqual(identity.getId(groups[3]), identity.getId(singleGroup));
+ 		});
+ 
+ 		test('keeps the newest visible chat per folderless task without grouping scratch folders as projects', () => {
+@@ -251,7 +251,7 @@
+ 			assert.strictEqual(getCloudStudioAgentSessionProjectPath(recent), undefined);
+ 			assert.strictEqual(getCloudStudioAgentSessionProjectPath(manual), undefined);
+ 			assert.deepStrictEqual(sections().map(group => [group.label, group.sessions.map(session => session.resource.path)]), [
+-				['app', ['/project']], ['Chats', ['/manual']], ['Automations', ['/other', '/recent']], ['Archived', ['/archived']],
++				['Automations', ['/other', '/recent']], ['Chats', ['/manual']], ['app', ['/project']], ['Archived', ['/archived']],
+ 			]);
+ 			hidden = recent;
+ 			assert.deepStrictEqual(sections().find(group => group.label === 'Automations')?.sessions, [other, old]);
+@@ -281,11 +281,14 @@
+ 			const sections = () => getSectionsFromResult(source.getChildren(model));
+ 			const keys = () => sections().map(section => section.projectKey ?? section.section);
+ 			const dnd = disposables.add(services.createInstance(AgentSessionsDragAndDrop, groups, () => [], () => 1));
+-			assert.deepStrictEqual(keys(), [a.id, b.id, chats, tasks, AgentSessionSection.Archived]);
+-			assert.deepStrictEqual(sections().slice(2).map(section => dnd.getDragURI(section)), [`sessionGroup:${chats}`, `sessionGroup:${tasks}`, null]);
+-
+-			await groups.moveGroup(chats, groups.getGroupDrop(chats, a.id, ListViewTargetSector.TOP)!);
+-			await groups.moveGroup(tasks, groups.getGroupDrop(tasks, chats, ListViewTargetSector.TOP)!);
++			assert.deepStrictEqual(keys(), [tasks, chats, a.id, b.id, AgentSessionSection.Archived]);
++			assert.deepStrictEqual(sections().map(section => dnd.getDragURI(section)), [
++				`sessionGroup:${tasks}`, `sessionGroup:${chats}`, `sessionGroup:${a.id}`, `sessionGroup:${b.id}`, null,
++			]);
++
++			await groups.moveGroup(chats, groups.getGroupDrop(chats, a.id, ListViewTargetSector.BOTTOM)!);
++			assert.deepStrictEqual(keys(), [tasks, a.id, chats, b.id, AgentSessionSection.Archived]);
++			await groups.moveGroup(chats, groups.getGroupDrop(chats, tasks, ListViewTargetSector.BOTTOM)!);
+ 			filterAll = true;
+ 			assert.deepStrictEqual(sections().slice(0, 2).map(section => dnd.getDragURI(section)), [`sessionGroup:${tasks}`, `sessionGroup:${chats}`]);
+ 			await groups.moveGroup(b.id, groups.getGroupDrop(b.id, tasks, ListViewTargetSector.BOTTOM)!);

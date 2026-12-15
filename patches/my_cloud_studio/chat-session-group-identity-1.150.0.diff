@@ -1,0 +1,281 @@
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSessionListController.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSessionListController.ts
+@@ -9,6 +9,7 @@
+ import { URI } from '../../../../../../base/common/uri.js';
+ import { generateUuid } from '../../../../../../base/common/uuid.js';
+ import { Schemas } from '../../../../../../base/common/network.js';
++import { isWeb } from '../../../../../../base/common/platform.js';
+ import { getAgentHostChatId } from '../../../../../../platform/agentHost/common/agentHostChatIdentity.js';
+ import { AgentSession } from '../../../../../../platform/agentHost/common/agentService.js';
+ import { IAgentHostConnectionsService } from '../../../../../../platform/agentHost/common/agentHostConnectionsService.js';
+@@ -524,7 +525,8 @@
+ 			result.remoteAgentHost = this._description;
+ 		}
+ 		if (workingDirectory) {
+-			result.workingDirectoryPath = workingDirectory.fsPath;
++			// Web 元数据会跨设备缓存, 服务器路径不能随浏览器平台改变分隔符.
++			result.workingDirectoryPath = isWeb ? workingDirectory.path : workingDirectory.fsPath;
+ 		}
+ 		if (workspaceless) {
+ 			result.workspaceless = true;
+@@ -535,7 +537,7 @@
+ 		}
+ 		// Where the session's local project is, such as to tell its worktrees apart from the folder they are of
+ 		if (project?.scheme === Schemas.file) {
+-			result.projectPath = project.fsPath;
++			result.projectPath = isWeb ? project.path : project.fsPath;
+ 		}
+ 		if (branchName) {
+ 			result.branchName = branchName;
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsViewer.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsViewer.ts
+@@ -47,6 +47,7 @@
+ import { AgentSessionsGrouping, AgentSessionsSorting } from './agentSessionsFilter.js';
+ import { autorun, IObservable } from '../../../../../base/common/observable.js';
+ import { basename, extUri } from '../../../../../base/common/resources.js';
++import { Schemas } from '../../../../../base/common/network.js';
+ import { URI } from '../../../../../base/common/uri.js';
+ import { parseRemoteAgentHostHarness, parseRemoteAgentHostSessionTypeAuthority } from '../../../../../platform/agentHost/common/agentHostSessionType.js';
+ import { getRepositoryRootFromWorktree } from '../../../../../platform/agentHost/common/worktreePaths.js';
+@@ -1379,7 +1380,7 @@
+ 		return undefined;
+ 	}
+ 	const path = metadata?.projectPath ?? metadata?.repositoryPath ?? metadata?.worktreePath ?? metadata?.workingDirectoryPath;
+-	return typeof path === 'string' && path ? getCloudStudioProjectPath(URI.file(path)) : undefined;
++	return typeof path === 'string' && path ? getCloudStudioProjectPath(URI.from({ scheme: Schemas.file, path })) : undefined;
+ }
+ 
+ // 按创建时间选出任务的最新可见对话, 不让排序、置顶或旧对话的新回复改变任务入口.
+@@ -1645,7 +1646,7 @@
+ 				for (const session of sessions) {
+ 					if (!visible && session.metadata?.workspaceless === true && typeof session.metadata.workingDirectoryPath === 'string') {
+ 						const id = groups.conversationId(session.resource);
+-						const path = getCloudStudioProjectPath(URI.file(session.metadata.workingDirectoryPath));
++						const path = getCloudStudioProjectPath(URI.from({ scheme: Schemas.file, path: session.metadata.workingDirectoryPath }));
+ 						if (id && path) {
+ 							scratchPaths.set(id, path);
+ 						}
+--- a/lib/vscode/src/vs/workbench/contrib/sessions/browser/cloudStudioSessionGroups.ts
++++ b/lib/vscode/src/vs/workbench/contrib/sessions/browser/cloudStudioSessionGroups.ts
+@@ -138,12 +138,13 @@
+ 	if (!folder || (folder.scheme !== Schemas.file && folder.scheme !== Schemas.vscodeRemote)) {
+ 		return undefined;
+ 	}
+-	const localFolder = normalizePath(URI.file(folder.path));
++	// 共享分组记录服务器的 URI 路径, 不使用浏览器所在平台的文件系统规则.
++	const localFolder = normalizePath(folder.with({ scheme: Schemas.vscodeRemote }));
+ 	return extUri.removeTrailingPathSeparator(getRepositoryRootFromWorktree(localFolder) ?? localFolder).path;
+ }
+ 
+ function projectName(path: string): string {
+-	return basename(URI.file(path)) || path;
++	return basename(URI.from({ scheme: Schemas.vscodeRemote, path })) || path;
+ }
+ 
+ function sameName(a: string, b: string): boolean {
+@@ -267,6 +268,7 @@
+ 			this._register(this.storage.onDidChangeValue(StorageScope.APPLICATION_SHARED, GROUPS_KEY, this._store)(() => {
+ 				this.run(this.writes.queue(async () => this.read(await this.storage.readApplicationSharedValue(GROUPS_KEY))));
+ 			}));
++			this._register(this.connections.onDidChangeSessionResolution(() => this.onDidChangeEmitter.fire()));
+ 		}
+ 	}
+ 
+@@ -285,7 +287,8 @@
+ 
+ 	conversationId(resource: URI): string | undefined {
+ 		const identity = this.connections.resolveSessionResourceIdentity(resource.with({ fragment: '' }));
+-		return identity?.connectionAuthority === AMBIENT_AGENT_HOST_AUTHORITY
++		// 启动缓存的推导身份只能用于临时解析, 不能写成新的分组归属.
++		return identity?.backendSessionIsAdvertised && identity.connectionAuthority === AMBIENT_AGENT_HOST_AUTHORITY
+ 			? identity.backendSession.with({ fragment: resource.fragment }).toString()
+ 			: undefined;
+ 	}
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentHostChatContribution.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentHostChatContribution.test.ts
+@@ -18,6 +18,7 @@
+ import { Schemas } from '../../../../../../base/common/network.js';
+ import { equals } from '../../../../../../base/common/objects.js';
+ import { extUriBiasedIgnorePathCase } from '../../../../../../base/common/resources.js';
++import { isWeb } from '../../../../../../base/common/platform.js';
+ import { IUriIdentityService } from '../../../../../../platform/uriIdentity/common/uriIdentity.js';
+ import { hasKey } from '../../../../../../base/common/types.js';
+ import { getSubagentEditorResource } from '../../../browser/widget/chatContentParts/chatSubagentOpenChat.js';
+@@ -22072,7 +22073,7 @@
+ 
+ 			assert.strictEqual(controller.items.length, 1);
+ 			assert.deepStrictEqual(controller.items[0].metadata, {
+-				workingDirectoryPath: workingDirectory.fsPath,
++				workingDirectoryPath: isWeb ? '/repo/work' : workingDirectory.fsPath,
+ 			});
+ 		});
+ 
+@@ -22095,8 +22096,8 @@
+ 			await controller.refresh(CancellationToken.None);
+ 
+ 			assert.deepStrictEqual(controller.items.map(item => item.metadata), [{
+-				workingDirectoryPath: workingDirectory.fsPath,
+-				projectPath: project.fsPath,
++				workingDirectoryPath: isWeb ? '/repo.worktrees/feature' : workingDirectory.fsPath,
++				projectPath: isWeb ? '/repo' : project.fsPath,
+ 				branchName: 'agents/feature',
+ 			}]);
+ 		});
+@@ -22118,7 +22119,7 @@
+ 			await controller.refresh(CancellationToken.None);
+ 
+ 			assert.deepStrictEqual(controller.items.map(item => item.metadata), [{
+-				workingDirectoryPath: workingDirectory.fsPath,
++				workingDirectoryPath: isWeb ? '/repo.worktrees/feature' : workingDirectory.fsPath,
+ 			}]);
+ 		});
+ 
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentSessionsDataSource.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentSessionsDataSource.test.ts
+@@ -5,7 +5,10 @@
+ 
+ import assert from 'assert';
+ import { URI } from '../../../../../../base/common/uri.js';
++import { Schemas } from '../../../../../../base/common/network.js';
++import { upcastPartial } from '../../../../../../base/test/common/mock.js';
+ import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../../base/test/common/utils.js';
++import { AMBIENT_AGENT_HOST_AUTHORITY, IAgentHostConnectionsService, IAgentHostSessionIdentity } from '../../../../../../platform/agentHost/common/agentHostConnectionsService.js';
+ import { AgentSessionsDataSource, AgentSessionListItem, IAgentSessionsFilter, sessionDateFromNow, getRepositoryName, AgentSessionsSorter, groupAgentSessionsByDate, getAgentSessionStatusIcon, AgentSessionsIdentityProvider, getCloudStudioAgentSessionProjectPath, AgentSessionsDragAndDrop } from '../../../browser/agentSessions/agentSessionsViewer.js';
+ import { AgentSessionSection, IAgentSession, IAgentSessionSection, IAgentSessionsModel, isAgentSession, isAgentSessionSection, isAgentSessionShowLess, isAgentSessionShowMore } from '../../../browser/agentSessions/agentSessionsModel.js';
+ import { ChatSessionStatus } from '../../../common/chatSessionsService.js';
+@@ -17,7 +20,7 @@
+ import { themeColorFromId } from '../../../../../../base/common/themables.js';
+ import { ListViewTargetSector } from '../../../../../../base/browser/ui/list/listView.js';
+ import { workbenchInstantiationService } from '../../../../../test/browser/workbenchTestServices.js';
+-import { CloudStudioSessionGroups, CloudStudioSystemGroup } from '../../../../sessions/browser/cloudStudioSessionGroups.js';
++import { CloudStudioSessionGroups, CloudStudioSystemGroup, getCloudStudioProjectPath } from '../../../../sessions/browser/cloudStudioSessionGroups.js';
+ 
+ suite('sessionDateFromNow', () => {
+ 
+@@ -202,6 +205,66 @@
+ 
+ 	suite('groupSessionsIntoSections', () => {
+ 
++		test('keeps server paths and literal backslashes independent of the browser platform', () => {
++			const path = '/root/workspace/app\\docs.worktrees/feature/../branch/';
++			for (const scheme of [Schemas.file, Schemas.vscodeRemote]) {
++				assert.strictEqual(getCloudStudioProjectPath(URI.from({ scheme, path })), '/root/workspace/app\\docs');
++			}
++			const session = createMockSession({ metadata: { workingDirectoryPath: path } });
++			assert.strictEqual(getCloudStudioAgentSessionProjectPath(session), '/root/workspace/app\\docs');
++		});
++
++		test('does not persist startup fallback identities from cached Windows paths', async () => {
++			const services = workbenchInstantiationService(undefined, disposables);
++			const resource = URI.parse('agent-host-copilotcli:/cached');
++			const backend = URI.parse('ahp-session:/cached');
++			let identity: IAgentHostSessionIdentity | undefined = {
++				connectionAuthority: AMBIENT_AGENT_HOST_AUTHORITY,
++				backendSession: URI.parse('copilotcli:/cached'),
++			};
++			services.stub(IAgentHostConnectionsService, upcastPartial<IAgentHostConnectionsService>({
++				resolveSessionResourceIdentity: () => identity,
++			}));
++			const groups = disposables.add(services.createInstance(CloudStudioSessionGroups));
++			const source = disposables.add(new AgentSessionsDataSource(createMockFilter({ groupBy: AgentSessionsGrouping.Project }), createMockSorter(), undefined, undefined, groups));
++			const cached = createMockSession({ resource, metadata: { workingDirectoryPath: '\\root\\workspace\\app' } });
++			assert.strictEqual(groups.conversationId(resource), undefined);
++			Array.from(source.getChildren(createMockModel([cached])));
++			assert.deepStrictEqual(source.organizedRows, []);
++			assert.deepStrictEqual(groups.groups, []);
++
++			identity = { connectionAuthority: AMBIENT_AGENT_HOST_AUTHORITY, backendSession: backend, backendSessionIsAdvertised: true };
++			const session = createMockSession({ resource, metadata: { projectPath: '/root/workspace/app' } });
++			const model = createMockModel([session]);
++			const changed = Event.toPromise(groups.onDidChange);
++			Array.from(source.getChildren(model));
++			await changed;
++			const [group] = groups.groups;
++			assert.strictEqual(groups.groups.length, 1);
++			assert.strictEqual(group.projectPath, '/root/workspace/app');
++			assert.strictEqual(groups.conversationId(resource), backend.toString());
++			assert.strictEqual(groups.conversationId(resource.with({ fragment: 'peer' })), `${backend.toString()}#peer`);
++			const sections = getSectionsFromResult(source.getChildren(model));
++			assert.deepStrictEqual(sections.find(section => section.cloudStudioGroup?.id === group.id)?.sessions, [session]);
++
++			identity = { connectionAuthority: AMBIENT_AGENT_HOST_AUTHORITY, backendSession: backend };
++			assert.strictEqual(groups.conversationId(resource), undefined);
++			Array.from(source.getChildren(createMockModel([cached])));
++			assert.deepStrictEqual(source.organizedRows, []);
++			identity = { connectionAuthority: 'other-host', backendSession: backend, backendSessionIsAdvertised: true };
++			assert.strictEqual(groups.conversationId(resource), undefined);
++			identity = { connectionAuthority: AMBIENT_AGENT_HOST_AUTHORITY, backendSession: backend, backendSessionIsAdvertised: true };
++			Array.from(source.getChildren(model));
++			assert.deepStrictEqual(groups.groups.map(item => item.id), [group.id]);
++		});
++
++		test('keeps a literal backslash in the default server project name', async () => {
++			const { groups } = await createProjectGroups(['/root/workspace/app\\docs']);
++			assert.deepStrictEqual(groups.groups.map(group => [group.name, group.projectPath]), [
++				['app\\docs', '/root/workspace/app\\docs'],
++			]);
++		});
++
+ 		test('shows both system groups before any sessions exist', () => {
+ 			const source = disposables.add(new AgentSessionsDataSource(createMockFilter({ groupBy: AgentSessionsGrouping.Project }), createMockSorter()));
+ 			const sections = getSectionsFromResult(source.getChildren(createMockModel([])));
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsModel.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsModel.ts
+@@ -11,6 +11,7 @@
+ import { ResourceMap, ResourceSet } from '../../../../../base/common/map.js';
+ import { MarshalledId } from '../../../../../base/common/marshallingIds.js';
+ import { safeStringify } from '../../../../../base/common/objects.js';
++import { isWeb } from '../../../../../base/common/platform.js';
+ import { derived, IObservable, observableSignalFromEvent } from '../../../../../base/common/observable.js';
+ import { ThemeIcon } from '../../../../../base/common/themables.js';
+ import { URI, UriComponents } from '../../../../../base/common/uri.js';
+@@ -1311,7 +1312,8 @@
+ 
+ export class AgentSessionsCache {
+ 
+-	private static readonly SESSIONS_STORAGE_KEY = 'agentSessions.model.cache';
++	// 旧 Web 缓存的路径受写入端平台影响, 重新从宿主获取, 不猜测或转换旧路径.
++	private static readonly SESSIONS_STORAGE_KEY = isWeb ? 'agentSessions.model.cache.web.v2' : 'agentSessions.model.cache';
+ 	private static readonly STATE_STORAGE_KEY = 'agentSessions.state.cache';
+ 
+ 	constructor(
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentSessionsModel.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentSessionsModel.test.ts
+@@ -5,6 +5,7 @@
+ 
+ import * as assert from 'assert';
+ import { Codicon } from '../../../../../../base/common/codicons.js';
++import { isWeb } from '../../../../../../base/common/platform.js';
+ import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../../base/test/common/utils.js';
+ import { URI } from '../../../../../../base/common/uri.js';
+ import { InMemoryStorageService, StorageScope, StorageTarget } from '../../../../../../platform/storage/common/storage.js';
+@@ -12,7 +13,7 @@
+ 
+ suite('AgentSessionsCache', () => {
+ 	const store = ensureNoDisposablesAreLeakedInTestSuite();
+-	const storageKey = 'agentSessions.model.cache';
++	const storageKey = isWeb ? 'agentSessions.model.cache.web.v2' : 'agentSessions.model.cache';
+ 
+ 	function createCache(): { cache: AgentSessionsCache; storageService: InMemoryStorageService } {
+ 		const storageService = store.add(new InMemoryStorageService());
+@@ -56,6 +57,20 @@
+ 
+ 		assert.deepStrictEqual(cache.loadCachedSessions()[0].metadata, { isAutomation: true });
+ 	});
++
++	test('does not revive platform-dependent legacy Web paths', () => {
++		const { cache, storageService } = createCache();
++		cache.saveCachedSessions([{
++			...createSession(undefined),
++			metadata: { workingDirectoryPath: '\\root\\workspace\\app' },
++		}]);
++		const oldCache = storageService.get(storageKey, StorageScope.WORKSPACE)!;
++		storageService.remove(storageKey, StorageScope.WORKSPACE);
++		storageService.store('agentSessions.model.cache', oldCache, StorageScope.WORKSPACE, StorageTarget.MACHINE);
++
++		assert.strictEqual(cache.loadCachedSessions().length, isWeb ? 0 : 1);
++		assert.strictEqual(storageService.get('agentSessions.model.cache', StorageScope.WORKSPACE), oldCache);
++	});
+ 
+ 	test('round-trips session chat children', () => {
+ 		const { cache } = createCache();
