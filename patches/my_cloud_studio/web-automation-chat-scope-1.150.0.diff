@@ -1,0 +1,367 @@
+--- a/lib/vscode/src/vs/platform/agentHost/common/agentServerTools.ts
++++ b/lib/vscode/src/vs/platform/agentHost/common/agentServerTools.ts
+@@ -56,8 +56,8 @@
+ export interface IAgentServerToolHost {
+ 	/** Every server tool definition across the contributed groups. */
+ 	readonly definitions: readonly IAgentServerToolDefinition[];
+-	/** Server tools eligible for the given session, honoring ephemeral eligibility. */
+-	getDefinitionsForSession(sessionUri: URI): readonly IAgentServerToolDefinition[];
++	/** Pass the exact chat when building its tool list. Its provider may differ from the session's. */
++	getDefinitionsForSession(sessionUri: URI, chatUri?: URI): readonly IAgentServerToolDefinition[];
+ 	/** Routable server-tool names, including materialized tools retained by sessions after root settings change. */
+ 	readonly toolNames: readonly string[];
+ 	/** Advertises all server tools on the owning session, accepting a session or chat URI. */
+--- a/lib/vscode/src/vs/platform/agentHost/node/agentHostAutomationService.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/agentHostAutomationService.ts
+@@ -2000,22 +2000,39 @@
+ }
+ 
+ function activeScheduleKey(definition: AutomationDefinition): string | undefined {
+-	if (!definition.enabled || !definition.triggers.length || definition.triggers.some(t => t.kind === AutomationTriggerKind.Event)) {
++	if (!definition.enabled || !definition.triggers.length) {
+ 		return undefined;
+ 	}
++	const triggers: string[] = [];
++	for (const { id: _id, ...trigger } of definition.triggers) {
++		if (trigger.kind === AutomationTriggerKind.Event) {
++			return undefined;
++		}
++		const misfirePolicy = trigger.misfirePolicy ?? AutomationMisfirePolicy.RunOnce;
++		triggers.push(stableStringify(trigger.kind === AutomationTriggerKind.OneTime
++			? { ...trigger, misfirePolicy, runAt: Date.parse(trigger.runAt) }
++			: { ...trigger, misfirePolicy, schedule: { ...trigger.schedule, expression: trigger.schedule.expression.trim().replace(/\s+/g, ' ') } }));
++	}
++	// A follow-up reuses its conversation. The web panel records a session
++	// template, but the host tool omits it and delivery never uses it.
++	const conversation = getAgentHostScheduledChat(definition)?.conversation;
++	const session = conversation ? undefined : getExecutionSessionTemplate(definition);
+ 	const { model: _model, ...message } = definition.message;
+-	const session = getExecutionSessionTemplate(definition);
+ 	return stableStringify({
+-		message: { ...message, text: message.text.trim() },
+-		session: { ...session, config: session.config ?? {}, workingDirectories: session.workingDirectories ?? [], customizations: session.customizations ?? [] },
+-		conversation: getAgentHostScheduledChat(definition)?.conversation,
++		message: { ...(conversation ? conversationMessage(message) : message), text: message.text.trim() },
++		session: session && { ...session, config: session.config ?? {}, workingDirectories: session.workingDirectories ?? [], customizations: session.customizations ?? [] },
++		conversation,
+ 		target: definition.target?.kind ?? AutomationTargetKind.NewSession,
+ 		conditions: definition.disableConditions ?? [],
+-		triggers: definition.triggers.map(({ id: _id, ...t }) => stableStringify(t.kind === AutomationTriggerKind.OneTime
+-			? { ...t, runAt: Date.parse(t.runAt) }
+-			: t.kind === AutomationTriggerKind.Schedule ? { ...t, schedule: { ...t.schedule, expression: t.schedule.expression.trim().replace(/\s+/g, ' ') } } : t)).sort(),
++		triggers: triggers.sort(),
+ 	});
+ }
++
++function conversationMessage(message: Message): Message {
++	const { model: _model, agent: _agent, ...queued } = message;
++	return queued;
++}
++
+ function getExecutionSessionTemplate(definition: AutomationDefinition): AutomationSessionTemplate {
+ 	return definition.message.model === undefined
+ 		? definition.session
+@@ -2047,12 +2064,11 @@
+ 		|| chatOwnership.getChatOwner(conversation.chat) !== conversation.session) {
+ 		throw new Error('The scheduled conversation was deleted, moved, or is unavailable.');
+ 	}
+-	const { model: _model, agent: _agent, ...currentConversationMessage } = message;
+ 	stateManager.dispatchServerAction(conversation.chat, {
+ 		type: ActionType.ChatPendingMessageSet,
+ 		kind: PendingMessageKind.Queued,
+ 		id: messageId,
+-		message: currentConversationMessage,
++		message: conversationMessage(message),
+ 	});
+ }
+ 
+--- a/lib/vscode/src/vs/platform/agentHost/node/agentService.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/agentService.ts
+@@ -12023,7 +12023,7 @@
+ 		return this._completions.completions(params);
+ 	}
+ 
+-	getAutomationToolService(session?: string): IAgentHostAutomationService | undefined {
++	getAutomationToolService(session?: string, chat?: string): IAgentHostAutomationService | undefined {
+ 		// 只向本机服务器的普通会话开放, 远端委托身份不能访问本机调度目录.
+ 		if (this._hostLaunchKind !== AgentHostLaunchKind.VSCodeCLI || !this._automationService.isAvailable
+ 			|| this._stateManager.rootState.config?.values[AGENT_HOST_AUTOMATIONS_ENABLED_CONFIG_KEY] !== true
+@@ -12031,9 +12031,12 @@
+ 			return undefined;
+ 		}
+ 		if (session) {
+-			const provider = this._stateManager.getSessionSummary(session)?.provider;
+-			const key = provider === 'codex' ? CODEX_HOST_TOOLS_KEY
+-				: provider === 'copilotcli' || provider === 'copilot' ? COPILOT_HOST_TOOLS_KEY : undefined;
++			const provider = chat ? this._providerService.getProviderForChat(session, chat)?.id : this._stateManager.getSessionSummary(session)?.provider;
++			if (chat && !provider) {
++				return undefined;
++			}
++			const key = provider === CODEX_AGENT_PROVIDER_ID ? CODEX_HOST_TOOLS_KEY
++				: provider === COPILOT_CLI_AGENT_PROVIDER_ID || provider === 'copilot' ? COPILOT_HOST_TOOLS_KEY : undefined;
+ 			if (key && this._stateManager.rootState.config?.values[key] === false) {
+ 				return undefined;
+ 			}
+--- a/lib/vscode/src/vs/platform/agentHost/node/agentServiceComposition.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/agentServiceComposition.ts
+@@ -4,6 +4,8 @@
+  *--------------------------------------------------------------------------------------------*/
+ 
+ import { Event } from '../../../base/common/event.js';
++import { equals } from '../../../base/common/objects.js';
++import { automationRootConfigSchema, CODEX_HOST_TOOLS_KEY, COPILOT_HOST_TOOLS_KEY } from '../common/automationConfig.js';
+ import { DisposableMap, DisposableStore, type IDisposable, MutableDisposable, toDisposable } from '../../../base/common/lifecycle.js';
+ import { TimeoutTimer } from '../../../base/common/async.js';
+ import type { IObservable } from '../../../base/common/observable.js';
+@@ -367,20 +369,25 @@
+ 						{ pullRequestUrl, ...(checkOutInPlace ? { prepareFolder: checkOutInPlace } : {}) }),
+ 					linkPullRequest: (chat, pullRequestUrl, baseBranch) => agentService!.linkChatPullRequest(URI.parse(chatOwnership.requireChatOwner(chat.toString())), chat, pullRequestUrl, callbackAdapter.sessionServerToolAccessor.getCredentialSource(chat), baseBranch),
+ 				},
+-				session => agentService?.getAutomationToolService(session),
++				(session, chat) => agentService?.getAutomationToolService(session, chat),
+ 			),
+ 		);
+ 		services.set(IAgentHostServerToolService, serverToolHost);
+ 		let chatMovesEnabled = configurationService.getRootValue(chatMoveRootConfigSchema, ChatMoveConfigKey.Enabled) === true;
+ 		let artifactIntegrationsEnabled = isArtifactIntegrationsEnabled();
+ 		let workPresentationEnabled = isWorkPresentationEnabled();
+-		let automationToolsEnabled = false;
++		const readAutomationTools = () => [
++			!!agentService?.getAutomationToolService(),
++			configurationService.getRootValue(automationRootConfigSchema, CODEX_HOST_TOOLS_KEY),
++			configurationService.getRootValue(automationRootConfigSchema, COPILOT_HOST_TOOLS_KEY),
++		];
++		let automationToolsEnabled = readAutomationTools();
+ 		owned.add(configurationService.onDidRootConfigChange(() => {
+ 			const enabled = configurationService.getRootValue(chatMoveRootConfigSchema, ChatMoveConfigKey.Enabled) === true;
+ 			const integrationsEnabled = isArtifactIntegrationsEnabled();
+ 			const presentationEnabled = isWorkPresentationEnabled();
+-			const automationsEnabled = !!agentService?.getAutomationToolService();
+-			if (enabled !== chatMovesEnabled || integrationsEnabled !== artifactIntegrationsEnabled || presentationEnabled !== workPresentationEnabled || automationsEnabled !== automationToolsEnabled) {
++			const automationsEnabled = readAutomationTools();
++			if (enabled !== chatMovesEnabled || integrationsEnabled !== artifactIntegrationsEnabled || presentationEnabled !== workPresentationEnabled || !equals(automationsEnabled, automationToolsEnabled)) {
+ 				automationToolsEnabled = automationsEnabled;
+ 				chatMovesEnabled = enabled;
+ 				artifactIntegrationsEnabled = integrationsEnabled;
+@@ -470,7 +477,7 @@
+ 			serverToolHost,
+ 		};
+ 		agentService = instantiationService.createInstance(AgentService, core, collaborators, options);
+-		automationToolsEnabled = !!agentService.getAutomationToolService();
++		automationToolsEnabled = readAutomationTools();
+ 		owned.add(new AgentHostSessionLifecycle(
+ 			createSessionLifecycleAccessor(() => agentService!, sessionStateStore),
+ 			configurationService,
+--- a/lib/vscode/src/vs/platform/agentHost/node/claude/claudeAgentSession.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/claude/claudeAgentSession.ts
+@@ -878,7 +878,7 @@
+ 	): Promise<{ mcpServers: Record<string, McpServerConfig> | undefined; deniedMcpServers: readonly ClaudeDeniedMcpServerSpec[]; allowedTools: readonly string[] | undefined; agentMergeRestrictedMcpServerNames: ReadonlySet<string> }> {
+ 		const externalServers = await this._buildExternalMcpServers(await this._getGitHubMcpServerConfiguration(), owner);
+ 		const clientServers = await buildClientMcpServers(this.toolDiff, this._pendingClientToolCalls, this._sdkService);
+-		const serverToolDefinitions = serverToolHost?.getDefinitionsForSession(owner.toString());
++		const serverToolDefinitions = serverToolHost?.getDefinitionsForSession(owner.toString(), this._chatChannelUri.toString());
+ 		const serverToolServer = serverToolHost && serverToolDefinitions?.length
+ 			? await buildServerToolMcpServer(serverToolHost, this._chatChannelUri.toString(), this._sdkService, serverToolDefinitions)
+ 			: undefined;
+--- a/lib/vscode/src/vs/platform/agentHost/node/codex/codexAgent.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/codex/codexAgent.ts
+@@ -3063,7 +3063,7 @@
+ 	 * {@link _handleDynamicToolCallRpc} by name.
+ 	 */
+ 	private _buildDynamicTools(session: ICodexSession): DynamicToolSpec[] | undefined {
+-		const serverTools = (this._serverToolHost?.getDefinitionsForSession(this._launchOwner(session).toString()) ?? [])
++		const serverTools = (this._serverToolHost?.getDefinitionsForSession(this._launchOwner(session).toString(), session.chatChannel?.toString()) ?? [])
+ 			.filter(tool => !tool.topLevelChatOnly || !!session.chatChannel);
+ 		const clientTools = session.clientToolSet.merged();
+ 		// Server tools first; a server tool name shadows a colliding client tool
+@@ -3110,7 +3110,7 @@
+ 				const definition = host.definitions.find(tool => tool.name === params.tool);
+ 				if (definition?.topLevelChatOnly && (session.threadId !== params.threadId
+ 					|| this._subagentsByThreadId.has(params.threadId)
+-					|| !host.getDefinitionsForSession(session.owner.get().toString()).some(tool => tool.name === params.tool))) {
++					|| !host.getDefinitionsForSession(session.owner.get().toString(), session.chatChannel?.toString()).some(tool => tool.name === params.tool))) {
+ 					return { result: this._toolFailure(`Server tool ${params.tool} is only available to top-level chats`) };
+ 				}
+ 				const chatChannel = session.chatChannel?.toString();
+--- a/lib/vscode/src/vs/platform/agentHost/node/copilot/copilotAgentSession.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/copilot/copilotAgentSession.ts
+@@ -5362,7 +5362,7 @@
+ 	}
+ 
+ 	private _getServerToolDefinitions(): readonly IAgentServerToolDefinition[] {
+-		return (this._serverToolHost?.getDefinitionsForSession(this.launchOwner.toString()) ?? [])
++		return (this._serverToolHost?.getDefinitionsForSession(this.launchOwner.toString(), this._chatChannelUri.toString()) ?? [])
+ 			.filter(def => !this._launchPlan.isEphemeral || def.enabledForEphemeralSessions);
+ 	}
+ 
+--- a/lib/vscode/src/vs/platform/agentHost/node/shared/agentServerToolHost.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/shared/agentServerToolHost.ts
+@@ -98,6 +98,8 @@
+ 	getDefinitionForSession?(definition: IAgentServerToolDefinition, sessionUri: URI, offeredToolNames: ReadonlySet<string>): IAgentServerToolDefinition;
+ 	/** Whether a contributed tool is supported by a specific session. */
+ 	isEnabledForSession(toolName: string, sessionUri: URI): boolean;
++	/** For live, chat-specific tools, the session's advertised list cannot represent every chat's provider. */
++	isEnabledForChat?(toolName: string, sessionUri: URI, chatUri: URI): boolean;
+ 	/**
+ 	 * Whether {@link toolName} (one of this group's {@link definitions}) can
+ 	 * ever prompt for confirmation. Providers exclude such tools from their
+@@ -198,7 +200,7 @@
+ 		return this._groups.flatMap(group => (group.getDefinitions?.() ?? group.definitions).filter(definition => group.isEnabled(definition.name)));
+ 	}
+ 
+-	getDefinitionsForSession(sessionUri: URI): readonly IAgentServerToolDefinition[] {
++	getDefinitionsForSession(sessionUri: URI, chatUri?: URI): readonly IAgentServerToolDefinition[] {
+ 		const materializedDefinitions = this._stateManager.getSessionState(sessionUri)?.serverTools;
+ 		const isEphemeral = this._stateManager.isEphemeralSession(sessionUri);
+ 		return this._groups.flatMap<IAgentServerToolDefinition>(group => {
+@@ -221,7 +223,9 @@
+ 				});
+ 			}
+ 			const offered = currentDefinitions
+-				.filter(definition => group.isEnabled(definition.name, sessionUri) && group.isEnabledForSession(definition.name, sessionUri))
++				.filter(definition => group.isEnabled(definition.name, sessionUri) && (chatUri && group.isEnabledForChat
++					? group.isEnabledForChat(definition.name, sessionUri, chatUri)
++					: group.isEnabledForSession(definition.name, sessionUri)))
+ 				.filter(definition => !isEphemeral || definition.enabledForEphemeralSessions);
+ 			const offeredNames = new Set(offered.map(definition => definition.name));
+ 			return offered.map(definition => group.getDefinitionForSession?.(definition, sessionUri, offeredNames) ?? definition);
+@@ -310,8 +314,13 @@
+ 
+ 	private _isEnabledForSession(group: IServerToolGroup, chatUri: URI, toolName: string, requestedToolName = toolName): boolean {
+ 		const sessionUri = this._stateManager.requireChatOwner(chatUri);
+-		if (group.definitions.find(definition => definition.name === toolName)?.topLevelChatOnly && isSubagentSession(sessionUri)) {
++		const definition = group.definitions.find(candidate => candidate.name === toolName);
++		if (definition?.topLevelChatOnly && isSubagentSession(sessionUri)) {
+ 			return false;
++		}
++		if (group.isEnabledForChat && !group.materializeDefinitions) {
++			return (!this._stateManager.isEphemeralSession(sessionUri) || definition?.enabledForEphemeralSessions === true)
++				&& group.isEnabled(toolName, sessionUri) && group.isEnabledForChat(toolName, sessionUri, chatUri);
+ 		}
+ 		if (!group.isEnabledForSession(toolName, sessionUri)) {
+ 			return false;
+--- a/lib/vscode/src/vs/platform/agentHost/node/shared/automationServerTools.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/shared/automationServerTools.ts
+@@ -12,7 +12,7 @@
+ import type { IAgentHostAutomationService } from '../agentHostAutomationService.js';
+ import type { IServerToolGroup } from './agentServerToolHost.js';
+ 
+-export type AutomationServiceAccessor = (session?: string) => IAgentHostAutomationService | undefined;
++export type AutomationServiceAccessor = (session?: string, chat?: string) => IAgentHostAutomationService | undefined;
+ 
+ const fields = {
+ 	title: { type: 'string', minLength: 1 },
+@@ -47,13 +47,14 @@
+ 		})),
+ 		isEnabled: () => !!accessor?.(),
+ 		isEnabledForSession: (_name, session) => !!accessor?.(session),
++		isEnabledForChat: (_name, session, chat) => !!accessor?.(session, chat),
+ 		canRequireConfirmation: name => name !== 'list_host_automations',
+ 		getDisplay: name => {
+ 			const label = tools.find(tool => tool.name === name)?.label;
+ 			return { displayName: label, invocationMessage: label, confirmationTitle: label };
+ 		},
+ 		async execute(state, { sessionUri, chatUri, turnId, toolCallId }, name, raw) {
+-			const service = accessor?.(sessionUri);
++			const service = accessor?.(sessionUri, chatUri);
+ 			const catalog = state.getAutomationCatalogState();
+ 			const chat = state.getChatState(chatUri);
+ 			const session = state.getSessionSummary(sessionUri);
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/agentHostAutomationService.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/agentHostAutomationService.test.ts
+@@ -19,6 +19,7 @@
+ import { NullTelemetryServiceShape, TelemetryTrustedValue } from '../../../telemetry/common/telemetryUtils.js';
+ import { AgentSession, type IAgent, type IAgentModelInfo } from '../../common/agent.js';
+ import { createAgentModelByokMeta } from '../../common/agentModelByokMeta.js';
++import { withEphemeralSessionMeta } from '../../common/meta/agentEphemeralSessionMeta.js';
+ import { AgentHostClientType } from '../../common/agentHostClientInfo.js';
+ import { createUnknownAgentHostClientTelemetryContext } from '../../common/agentHostTelemetry.js';
+ import { AGENT_HOST_AUTOMATIONS_ENABLED_CONFIG_KEY, AGENT_HOST_AUTOMATIONS_RUN_IN_BACKGROUND_CONFIG_KEY } from '../../common/automationConfig.js';
+@@ -2815,6 +2816,45 @@
+ 		assert.ok(stateManager.getChatState(conversation.chat));
+ 	});
+ 
++	test('host automation tools remain unavailable to ephemeral chats', () => {
++		const session = 'mock:/ephemeral';
++		const chat = buildDefaultChatUri(session);
++		stateManager.createSession({
++			resource: session, provider: 'mock', title: 'Ephemeral', defaultChat: chat, status: SessionStatus.Idle,
++			createdAt: new Date().toISOString(), modifiedAt: new Date().toISOString(), _meta: withEphemeralSessionMeta(undefined, true),
++		});
++		const service = createService();
++		const host = new AgentServerToolHost(stateManager, buildServerToolGroups(undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, () => service));
++		host.advertise(session);
++		assert.ok(!host.getDefinitionsForSession(session, chat).some(tool => tool.name === 'list_host_automations'));
++		assert.throws(() => host.executeTool(chat, 'list_host_automations', {}), /disabled/);
++	});
++
++	test('web panel and host tools deduplicate current-chat schedules in either order', () => runWithFakedTimers({ useFakeTimers: true, startTime: Date.UTC(2026, 0, 1) }, async () => {
++		const session = 'mock:/source';
++		const chat = buildDefaultChatUri(session);
++		stateManager.createSession({ resource: session, provider: 'mock', title: 'Source', defaultChat: chat, status: SessionStatus.Idle, createdAt: new Date().toISOString(), modifiedAt: new Date().toISOString() });
++		stateManager.dispatchServerAction(chat, chatTurnStarted('turn', 'schedule a follow-up'));
++		const service = createService({ supportsExistingConversation: true });
++		const host = new AgentServerToolHost(stateManager, buildServerToolGroups(undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, () => service));
++		const panel: AutomationDefinition = {
++			...definition(),
++			session: { provider: 'mock', workingDirectories: ['file:///workspace/project'] },
++			_meta: scheduledChatMeta({ session, chat }),
++			triggers: [{ id: 'panel', kind: AutomationTriggerKind.Schedule, schedule: { expression: '* * * * *', timeZone: 'UTC' }, misfirePolicy: AutomationMisfirePolicy.RunOnce }],
++		};
++		const args = { title: 'Follow up', target: 'currentChat', prompt: panel.message.text };
++		await service.handleCreate({ ...createAction(), definition: panel }, 'web');
++		await assert.rejects(async () => host.executeTool(chat, 'create_host_automation', { ...args, cron: '* * * * *', timeZone: 'UTC' }, 'cron'), /already scheduled/);
++
++		await host.executeTool(chat, 'create_host_automation', { ...args, runAt: '2026-01-01T00:01:00Z' }, 'once');
++		const once: AutomationDefinition = { ...panel, triggers: [{ id: 'once', kind: AutomationTriggerKind.OneTime, runAt: '2026-01-01T08:01:00+08:00' }] };
++		await assert.rejects(service.handleCreate({ ...createAction('ahp-automation:/once'), definition: once }, 'web'), /already scheduled/);
++		await service.handleCreate({ ...createAction('ahp-automation:/other'), definition: { ...once, _meta: scheduledChatMeta({ session, chat: 'ahp-chat:/other' }) } }, 'web');
++		await service.handleCreate({ ...createAction('ahp-automation:/skip'), definition: { ...panel, triggers: [{ id: 'skip', kind: AutomationTriggerKind.Schedule, schedule: { expression: '* * * * *', timeZone: 'UTC' }, misfirePolicy: AutomationMisfirePolicy.Skip }] } }, 'web');
++		assert.strictEqual(stateManager.getAutomationCatalogState()!.entries.length, 4);
++	}));
++
+ 	test('host automation tools schedule an independent run with the sending model and folders', () => runWithFakedTimers({ useFakeTimers: true, startTime: Date.UTC(2026, 0, 1) }, async () => {
+ 		const session = 'mock:/source';
+ 		const chat = buildDefaultChatUri(session);
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/agentService.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/agentService.test.ts
+@@ -1185,6 +1185,39 @@
+ 
+ 	// 一次性自动化与已有会话跟进只依赖宿主进程内的服务, 桌面主进程与服务器启动的宿主都应公布.
+ 	suite('automation host capabilities', () => {
++		test('host automation tools follow the chat provider in a mixed session and after settings change', async () => {
++			const host = disposables.add(createTestAgentService(new NullLogService(), fileService, nullSessionDataService, { _serviceBrand: undefined } as IProductService, createNoopGitService(), undefined, undefined, undefined, undefined, undefined, undefined, AgentHostLaunchKind.VSCodeCLI));
++			let tools: IAgentServerToolHost;
++			class CodexAgent extends MockAgent {
++				setServerToolHost(value: IAgentServerToolHost): void { tools = value; }
++				override async createChat(): Promise<IAgentCreateChatResult> { return { providerData: 'peer' }; }
++			}
++			registerTestAgentProvider(host, copilotAgent);
++			registerTestAgentProvider(host, disposables.add(new CodexAgent('codex')));
++			const config = getConfigurationService(host);
++			config.updateRootConfig({ [ChatProvidersConfigKey.Enabled]: true, automationsEnabled: true, codexAutomationTools: false });
++			const session = await host.createSession({ provider: 'copilot', legacyChatUris: true });
++			const owner = session.toString();
++			const main = buildDefaultChatUri(session);
++			const peer = buildChatUri(session, 'codex');
++			await host.createChat(session, URI.parse(peer), { provider: 'codex' });
++			const offered = (chat: string) => tools.getDefinitionsForSession(owner, chat).some(tool => tool.name === 'list_host_automations');
++			const advertised = () => getStateManager(host).getSessionState(owner)?.serverTools?.some(tool => tool.name === 'list_host_automations');
++			const check = async (enabled: string, disabled: string) => {
++				assert.strictEqual(offered(enabled), true);
++				assert.strictEqual(offered(disabled), false);
++				assert.strictEqual(tools.requiresConfirmation(enabled, 'create_host_automation'), true);
++				await tools.executeTool(enabled, 'list_host_automations', {});
++				assert.throws(() => tools.executeTool(disabled, 'list_host_automations', {}), /disabled/);
++			};
++			await check(main, peer);
++			config.updateRootConfig({ copilotAutomationTools: false, codexAutomationTools: true });
++			assert.strictEqual(advertised(), false);
++			await check(peer, main);
++			config.updateRootConfig({ automationsEnabled: false });
++			assert.strictEqual(offered(peer), false);
++		});
++
+ 		test('host automation tools follow the server switch for an open session', async () => {
+ 			const host = disposables.add(createTestAgentService(new NullLogService(), fileService, nullSessionDataService, { _serviceBrand: undefined } as IProductService, createNoopGitService(), undefined, undefined, undefined, undefined, undefined, undefined, AgentHostLaunchKind.VSCodeCLI));
+ 			registerTestAgentProvider(host, copilotAgent);

@@ -95,14 +95,42 @@ VS Code 1.150.0 支持通过原生 Model Source 向独立远程 Agent Host 注�
 
 启用自动化后，code-server 上的普通主会话可以直接在服务器查询、创建、修改、运行和删除本机自动化。支持定时新建独立会话，或向当前对话投递一次性和周期性跟进。新建独立会话沿用发送时的提供方、消息携带的模型和工作目录。写操作遵循工具审批策略，删除保留历史和对话。当前对话不能管理其他对话的专属跟进。跨宿主和云端管理仍走工作台，已有服务器会话管理工具保持不变。[宿主自动化工具补丁](../patches/my_cloud_studio/host-automation-tools-1.150.0.diff)
 
+在网页工具设置中可分别控制 Codex 和 Copilot 的本机调度工具。同一会话包含多个智能体时，工具清单和调用按当前对话的智能体判断。关闭某个智能体的本机工具不会取消已有计划。网页面板和本机工具为同一对话创建相同的一次性或周期跟进时，第二次创建会提示已有计划 ID。不同对话仍可分别安排。[调度补丁](../patches/my_cloud_studio/web-automation-chat-scope-1.150.0.diff)
+
 ### 在聊天窗口中使用 Codex
 
 Linux x64 独立包随附 [OpenAI Codex CLI](https://github.com/openai/codex) 0.170.0。VS Code 1.150.0 的 [Codex Agent Host](https://code.visualstudio.com/docs/agents/run/agent-harnesses#_codex) 在服务器上通过标准输入输出与官方 `codex app-server` 通信。无需安装 Codex Desktop、另外的编辑器扩展或配置 MCP，也没有新增对外的模型接口。[补丁](../patches/my_cloud_studio/codex-agent-host-1.150.0.diff)
 
 1. 在工作台新建聊天，打开模型菜单，选择“切换到 Codex”。若当前没有模型可选，直接点输入框下方的智能体名称，选择 Codex。手机 Agents 在模式和模型面板点“切换智能体”，再选 Codex。
-2. 使用自己的 ChatGPT 订阅时选“登录 ChatGPT”（Sign in to ChatGPT）。GitHub 登录使用 Copilot 的模型。登录后在模型菜单中选择账号可用的模型。可用模型和额度由账号、订阅、组织策略和 Codex 配置决定。
+2. 在模型菜单选择服务器配置的模型，或点“配置 API”。使用个人订阅时选“登录 ChatGPT”。登录 GitHub 可以使用 Copilot 模型。
 3. 确认工作目录和权限。根据所选权限，需审批的操作会在会话里等待确认。工作台中可对原生文件编辑检查差异并保留或撤销。命令行产生的所有副作用并不一定可撤销。
 4. 切换引擎请新建对话。已发送的聊天仍属于原智能体，保留在会话列表中。若刷新后显示新对话，可以通过命令面板的 `Show Agent Sessions Sidebar` 打开列表并继续。Copilot 的 BYOK 配置、调用明细和工具专属逻辑仍由 Copilot 处理。
+
+#### 在网页中使用自有 Responses API
+
+自有网关支持 OpenAI Responses API 时，无需登录 ChatGPT。登录提示可以关闭。按 F1 搜索 `Codex: 配置 API`，也可以从“自定义 → 工具 → Codex → 配置 API”或手机的模式和模型面板进入。
+
+**Cloud Studio 只需维护宿主机的 `user/codex/config.toml`**。Compose 用 `./user/codex:/opt/cloud-studio/codex:ro` 提供只读配置。模型或地址变更后，在网页选择“使用服务器配置”，空闲时生效。未单独配置模型、配置档或原生登录的工作台默认使用有效的服务器配置。原生会话、登录和可写设置保存在 `user/codex-data/`。首次初始化只从 `defaults.toml` 写入功能开关和 MCP 默认值。
+
+在 `user/codex/config.toml` 中填写模型和提供商，密钥由 `env_key` 指定的服务环境变量提供。把示例地址和模型名换成网关支持的值。
+
+```toml
+model_provider = "gateway"
+model = "your-model-id"
+
+[model_providers.gateway]
+name = "Gateway"
+base_url = "https://gateway.example.com/v1"
+wire_api = "responses"
+env_key = "GATEWAY_API_KEY"
+requires_openai_auth = false
+```
+
+更换环境变量后需要让服务重新读取环境。仅支持 `/chat/completions` 的地址无法直接使用。首次请求时才能验证网关权限。
+
+**网页手填**时，选“自定义 Responses API”，依次输入基础地址、模型 ID（多个用逗号分隔）和密钥。输入密钥需要通过 HTTPS 或 localhost 打开工作台。设置供当前服务器实例共用，手填密钥以明文保存在服务器 `$CODEX_HOME/code-server-api.json`，Linux 文件权限为 `0600`。切回服务器或原生配置会移除手填密钥。选择服务器配置只保存来源，不复制密钥。
+
+选择“使用 Codex 原生配置和登录”可恢复 `$CODEX_HOME/config.toml` 和账号提供的模型。官方 OpenAI 密钥登录仍可用，会替换原生登录。Copilot 的 BYOK 模型列表独立管理。[官方配置参考](https://learn.chatgpt.com/zh-Hans/docs/config-file/config-reference#configtoml) · [网页配置补丁](../patches/my_cloud_studio/codex-configured-model-1.150.0.diff)
 
 #### 执行进度与上下文
 
