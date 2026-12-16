@@ -1,0 +1,124 @@
+--- a/lib/vscode/src/vs/workbench/contrib/chat/common/constants.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/common/constants.ts
+@@ -194,6 +194,7 @@
+ 	DefaultPermissionLevel = 'chat.permissions.default',
+ 	ExperimentalModePermissionsPicker = 'chat.experimentalModePermissionsPicker',
+ 	DefaultConfiguration = 'chat.defaultConfiguration',
++	CodexAllowedModelPatterns = 'chat.codex.allowedModelPatterns',
+ 	DefaultModel = 'chat.defaultModel',
+ 	ImageCarouselEnabled = 'imageCarousel.chat.enabled',
+ 	ArtifactsEnabled = 'chat.artifacts.enabled',
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/chat.shared.contribution.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/chat.shared.contribution.ts
+@@ -1117,6 +1117,13 @@
+ 			experiment: { mode: 'startup' },
+ 			description: nls.localize('chat.computerUseTip.enabled', "Controls whether chat tips can suggest turning on Computer Use in Copilot agent host chats where it is off."),
+ 		},
++		[ChatConfiguration.CodexAllowedModelPatterns]: {
++			type: 'array',
++			items: { type: 'string', minLength: 1, format: 'regex' },
++			default: ['^gpt-'],
++			scope: ConfigurationScope.APPLICATION,
++			description: nls.localize('chat.codex.allowedModelPatterns', "Show Codex models whose original model ID matches any of these regular expressions. An empty list shows all available models. Invalid expressions are ignored."),
++		},
+ 		[CodexPreferAgentHostEditorSettingId]: {
+ 			type: 'boolean',
+ 			markdownDescription: nls.localize('chat.editor.codex.preferAgentHost', "When enabled, Codex sessions opened from the regular workbench (sidebar chat) run inside the agent host process using the Codex App Server instead of the OpenAI extension. Only one Codex implementation surfaces per window. Requires `#chat.agentHost.codexAgent.enabled#`."),
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/input/chatInputModelUtils.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/input/chatInputModelUtils.ts
+@@ -7,7 +7,8 @@
+ import { ILanguageModelChatMetadata, ILanguageModelChatMetadataAndIdentifier, isLanguageModelVendorAbsenceConclusive } from '../../../common/languageModels.js';
+ import { URI } from '../../../../../../base/common/uri.js';
+ import { isDefined } from '../../../../../../base/common/types.js';
+-import { isAgentHostTarget, localChatSessionType } from '../../../common/chatSessionsService.js';
++import { parseProviderQualifiedModelId } from '../../../../../../platform/agentHost/common/providerQualifiedModelId.js';
++import { isAgentHostTarget, localChatSessionType, SessionType } from '../../../common/chatSessionsService.js';
+ import { isByokModel } from '../../../common/chatSelectedModel.js';
+ import { getChatSessionType, isUntitledChatSession } from '../../../common/model/chatUri.js';
+ 
+@@ -35,12 +36,33 @@
+ 	sessionType: string | undefined,
+ 	currentModeKind: ChatModeKind,
+ 	location: ChatAgentLocation,
++	allowedPatterns?: readonly string[],
+ ): ILanguageModelChatMetadataAndIdentifier[] {
+ 	if (sessionType && sessionType !== 'local' && hasModelsTargetingSession(models, sessionType)) {
+-		return models.filter(entry =>
++		const selectable = models.filter(entry =>
+ 			entry.metadata?.targetChatSessionType === sessionType &&
+ 			entry.metadata?.isUserSelectable !== false
+ 		);
++		if (sessionType !== SessionType.AgentHostCodex || !Array.isArray(allowedPatterns) || !allowedPatterns.length) {
++			return selectable;
++		}
++
++		// 规则按列表编译一次. 正在编辑的无效表达式不能让整个菜单报错或放行全部模型.
++		const patterns: RegExp[] = [];
++		for (const pattern of allowedPatterns) {
++			if (typeof pattern === 'string' && pattern.length) {
++				try {
++					patterns.push(new RegExp(pattern));
++				} catch {
++					// 设置编辑器标出语法错误, 其余规则仍然有效.
++				}
++			}
++		}
++		return selectable.filter(({ metadata }) => {
++			// 去掉 Codex 的提供方前缀, 保留原始模型 ID 中的命名空间.
++			const id = parseProviderQualifiedModelId(metadata.id)?.modelId ?? metadata.id;
++			return patterns.some(pattern => pattern.test(id));
++		});
+ 	}
+ 
+ 	return models.filter(entry =>
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widget/input/chatInputModelUtils.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widget/input/chatInputModelUtils.test.ts
+@@ -220,6 +220,23 @@
+ 		const cloudModel = createSessionModel('cloud-gpt', 'Cloud GPT', 'cloud');
+ 		const noToolsModel = createModel('no-tools', 'No-Tools', {
+ 			capabilities: { toolCalling: false, agentMode: false },
++		});
++
++		test('matches the raw model id with any allowed pattern and keeps policy restrictions', () => {
++			const session = 'agent-host-codex';
++			const gpt = createSessionModel('@provider=web:gpt-6.3-astra', 'Custom', session);
++			const other = createSessionModel('other', 'gpt-display-only', session);
++			const blocked = createSessionModel('gpt-disabled', 'Hidden', session, { isUserSelectable: false });
++			const visible = (patterns: string[]) => filterModelsForSession(
++				[gpt, other, blocked], session, ChatModeKind.Ask, ChatAgentLocation.Chat, patterns,
++			).map(model => model.metadata.id);
++			assert.deepStrictEqual(visible(['^gpt-']), [gpt.metadata.id]);
++			assert.deepStrictEqual(visible(['[', '^other$']), ['other']);
++			assert.deepStrictEqual(visible(['^missing$']), []);
++			assert.deepStrictEqual(visible([]), [gpt.metadata.id, 'other']);
++			assert.deepStrictEqual(visible(['[']), []);
++			const copilot = createSessionModel('other', 'Other', 'agent-host-copilot');
++			assert.deepStrictEqual(filterModelsForSession([copilot], 'agent-host-copilot', ChatModeKind.Ask, ChatAgentLocation.Chat, ['^gpt-']), [copilot]);
+ 		});
+ 
+ 		test('returns user-selectable general models when no session type set', () => {
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/input/chatInputPart.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/input/chatInputPart.ts
+@@ -1541,6 +1541,11 @@
+ 		};
+ 		this._register(this.languageModelsService.onDidChangeLanguageModels(() => updateAfterModelListChange(false)));
+ 		this._register(this.languageModelsService.onDidChangeModelVisibility(() => updateAfterModelListChange(true)));
++		this._register(this.configurationService.onDidChangeConfiguration(e => {
++			if (e.affectsConfiguration(ChatConfiguration.CodexAllowedModelPatterns) && this.getCurrentSessionType() === SessionType.AgentHostCodex) {
++				updateAfterModelListChange(true);
++			}
++		}));
+ 
+ 		this._register(this.onDidChangeCurrentChatMode(() => {
+ 			this.accessibilityService.alert(this._currentModeObservable.get().label.get());
+@@ -2540,7 +2545,9 @@
+ 
+ 		allModels.sort((a, b) => a.metadata.name.localeCompare(b.metadata.name));
+ 
+-		const sessionFiltered = filterModelsForSession(allModels, sessionType, this.currentModeKind, this.location);
++		const allowedPatterns = sessionType === SessionType.AgentHostCodex
++			? this.configurationService.getValue<string[]>(ChatConfiguration.CodexAllowedModelPatterns) : undefined;
++		const sessionFiltered = filterModelsForSession(allModels, sessionType, this.currentModeKind, this.location, allowedPatterns);
+ 		const visible = sessionFiltered.filter(m => !isModelHiddenInPicker(m, id => this.languageModelsService.isModelHidden(id)));
+ 		const preferences = this.getAgentModelPreferences();
+ 		return preferences?.required ? resolveAgentModelPreferences(preferences.models, visible) : visible;

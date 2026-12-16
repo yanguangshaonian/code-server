@@ -101,7 +101,7 @@ VS Code 1.150.0 支持通过原生 Model Source 向独立远程 Agent Host 注�
 
 Linux x64 独立包随附 [OpenAI Codex CLI](https://github.com/openai/codex) 0.178.0。VS Code 1.150.0 的 [Codex Agent Host](https://code.visualstudio.com/docs/agents/run/agent-harnesses#_codex) 在服务器上通过标准输入输出与官方 `codex app-server` 通信。无需安装 Codex Desktop、另外的编辑器扩展或配置 MCP，也没有新增对外的模型接口。[补丁](../patches/my_cloud_studio/codex-agent-host-1.150.0.diff)
 
-1. 在工作台新建聊天，打开模型菜单，选择“切换到 Codex”。若当前没有模型可选，直接点输入框下方的智能体名称，选择 Codex。手机 Agents 在模式和模型面板点“切换智能体”，再选 Codex。
+1. 在工作台新建聊天，点击输入框下方的智能体图标，在 Local、Copilot、Codex 中选择 Codex。模型菜单只用于选择模型和调整参数。手机 Agents 在模式和模型面板点“切换智能体”，再选 Codex。
 2. 在模型菜单选择服务器配置的模型，或点“配置 API”。使用个人订阅时选“登录 ChatGPT”。登录 GitHub 可以使用 Copilot 模型。
 3. 确认工作目录和权限。根据所选权限，需审批的操作会在会话里等待确认。工作台中可对原生文件编辑检查差异并保留或撤销。命令行产生的所有副作用并不一定可撤销。
 4. 切换引擎请新建对话。已发送的聊天仍属于原智能体，保留在会话列表中。若刷新后显示新对话，可以通过命令面板的 `Show Agent Sessions Sidebar` 打开列表并继续。Copilot 的 BYOK 配置、调用明细和工具专属逻辑仍由 Copilot 处理。
@@ -132,6 +132,8 @@ requires_openai_auth = false
 
 刷新模型时，服务器会用当前网关的密钥请求基础地址下的 `GET /models`。配置的模型排在前面，其余模型按 ID 去重后追加。请求失败、超时或列表为空时仍保留配置的模型。列出模型不保证有调用权限。
 
+在 VS Code 用户设置 JSON 中，`chat.codex.allowedModelPatterns` 控制 Codex 模型菜单。默认值为 `["^gpt-"]`，只显示 GPT 系列。每条正则匹配去掉提供方前缀的原始模型 ID，任一匹配即可。空列表显示全部可选模型，无效表达式不匹配任何模型。这个设置不改变网关授权或 Local、Copilot 的模型列表。[模型筛选补丁](../patches/my_cloud_studio/codex-model-visibility-1.150.0.diff)
+
 推理强度和图片输入优先采用网关返回的 `supported_reasoning_efforts` 和 `input_modalities`。缺少某项时，Codex 启动后会从原生模型目录按完整模型 ID 补充。两边都没有对应信息时，不显示该模型的推理档位或启用图片输入。
 
 **网页手填**时，选“自定义 Responses API”，依次输入基础地址、模型 ID（多个用逗号分隔）和密钥。输入密钥需要通过 HTTPS 或 localhost 打开工作台。设置供当前服务器实例共用，手填密钥以明文保存在服务器 `$CODEX_HOME/code-server-api.json`，Linux 文件权限为 `0600`。切回服务器或原生配置会移除手填密钥。选择服务器配置只保存来源，不复制密钥。
@@ -140,11 +142,13 @@ requires_openai_auth = false
 
 #### 执行进度与上下文
 
+从 Codex Desktop 打开同一条会话时，工作台会保留同轮的多次输入，已回答的选择题按时间顺序显示为问答卡片。[问答历史补丁](../patches/my_cloud_studio/codex-question-history-1.150.0.diff)
+
 聊天会显示 Codex 发出的推理摘要、工具调用和审批请求。只有模型提供公开摘要时才会显示摘要内容。遇到提问时，可以在聊天中选择选项或填写自定义答案。跳过待审批的终端命令后，复制回复和读屏提示也会标明命令已跳过。
 
 支持多智能体 V2 的 Codex 可以在会话中显示子代理的运行状态，点击子代理可查看当前任务的回复。测试时在服务器使用的 Codex 目录中编辑 `config.toml`，在任何表头之前设置 `features.multi_agent_v2 = true`。如果已有 `[features]` 表，在表内设置 `multi_agent_v2 = true` 即可。实际可用性还取决于版本、模型和组织策略。恢复历史时会在有相应记录的情况下显示子代理启动条目，不保证恢复整个子会话。
 
-聊天分页只影响界面加载。接近模型上下文上限时，Codex 按模型或 `model_auto_compact_token_limit` 配置自动生成摘要，再用摘要和近期内容继续。也可发送 `/compact` 手动压缩。摘要可能省略细节，重要约束建议保存在项目中。用量面板按 Codex 实际报告的事件显示上下文、模型调用和缓存数据，历史中缺失的统计不会补算。调用明细每轮最多保留 256 条，不代表订阅账单。
+聊天分页只影响界面加载。接近模型上下文上限时，Codex 按模型或 `model_auto_compact_token_limit` 配置自动生成摘要，再用摘要和近期内容继续。也可发送 `/compact` 手动压缩。摘要可能省略细节，重要约束建议保存在项目中。“会话信息”按模型列出最近上报轮次的输入、缓存命中和输出 token，输入已包含缓存命中的部分。[用量补丁](../patches/my_cloud_studio/codex-session-totals-1.150.0.diff) 用量面板按 Codex 实际报告的事件显示上下文、模型调用和缓存数据，历史中缺失的统计不会补算。调用明细每轮最多保留 256 条，不代表订阅账单。
 
 #### 与 Codex Desktop 并用
 

@@ -1,0 +1,171 @@
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/chatContextUsageWidget.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/chatContextUsageWidget.ts
+@@ -19,6 +19,8 @@
+ import { IStorageService, StorageScope, StorageTarget } from '../../../../../../platform/storage/common/storage.js';
+ import { IConfigurationService } from '../../../../../../platform/configuration/common/configuration.js';
+ import { ChatContextKeys } from '../../../common/actions/chatContextKeys.js';
++import { SessionType } from '../../../common/chatSessionsService.js';
++import { getChatSessionType } from '../../../common/model/chatUri.js';
+ import { ChatConfiguration } from '../../../common/constants.js';
+ import { IChatRequestModel, IChatResponseModel, isBatchedResponseChange } from '../../../common/model/chatModel.js';
+ import { getModelContextWindowTotal, ILanguageModelConfigurationSchema, ILanguageModelsService } from '../../../common/languageModels.js';
+@@ -63,6 +65,7 @@
+ 		&& a.percentage === b.percentage
+ 		&& a.outputBufferPercentage === b.outputBufferPercentage
+ 		&& a.sessionCost === b.sessionCost
++		&& a.codexModelTotals === b.codexModelTotals
+ 		&& a.turnModelCalls === b.turnModelCalls
+ 		&& a.turnModelCallsIncomplete === b.turnModelCallsIncomplete
+ 		&& a.isLiveTurn === b.isLiveTurn
+@@ -418,6 +421,9 @@
+ 			? response.session.getRequests().findLast(request => request.response?.isComplete && request.response.usage?.turnModelCalls?.length)?.response?.usage
+ 			: usage;
+ 		const turnUsage = {
++			// 用量跟随实际上报的轮次, 不根据当前选择的模型推测历史消耗.
++			codexModelTotals: reportedUsage?.modelTotals?.length && getChatSessionType(response.session.sessionResource) === SessionType.AgentHostCodex
++				? reportedUsage.modelTotals : undefined,
+ 			turnModelCalls: reportedUsage?.turnModelCalls,
+ 			turnModelCallsIncomplete: reportedUsage?.turnModelCallsIncomplete,
+ 			isLiveTurn: isPending && !!usage?.turnModelCalls?.length,
+@@ -435,7 +441,7 @@
+ 			? usage.contextUsage : undefined;
+ 		if (!usage || (!contextWindow && !reportedContext)) {
+ 			const currentData = this._currentData.get();
+-			if (currentData?.percentage !== undefined || turnUsage.turnModelCalls?.length) {
++			if (currentData?.percentage !== undefined || turnUsage.turnModelCalls?.length || turnUsage.codexModelTotals) {
+ 				// 调用明细可以单独更新, 保留同一会话已有的窗口统计.
+ 				this.render({ ...currentData, ...turnUsage, sessionCost: response.session.sessionCost });
+ 				this.show();
+@@ -469,7 +475,7 @@
+ 			usedTokens, completionTokens, totalContextWindow,
+ 			percentage, outputBufferPercentage,
+ 			promptTokenDetails, sessionCost: response.session.sessionCost,
+-			...(turnUsage.turnModelCalls?.length ? turnUsage : {}),
++			...(turnUsage.turnModelCalls?.length || turnUsage.codexModelTotals ? turnUsage : {}),
+ 		});
+ 		this.show();
+ 	}
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/chatContextUsageDetails.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/chatContextUsageDetails.ts
+@@ -42,6 +42,7 @@
+ 	outputBufferPercentage?: number;
+ 	promptTokenDetails?: readonly IChatContextUsagePromptTokenDetail[];
+ 	sessionCost?: number;
++	codexModelTotals?: IChatUsage['modelTotals'];
+ 	turnModelCalls?: IChatUsage['turnModelCalls'];
+ 	turnModelCallsIncomplete?: IChatUsage['turnModelCallsIncomplete'];
+ 	isLiveTurn?: boolean;
+@@ -55,6 +56,7 @@
+ 
+ 	readonly domNode: HTMLElement;
+ 
++	private readonly codexTotals: HTMLElement;
+ 	private readonly sessionCostSection: HTMLElement;
+ 	private readonly sessionCostValue: HTMLElement;
+ 	private readonly turnUsageSection: HTMLElement;
+@@ -91,6 +93,8 @@
+ 		const topHeader = this.domNode.appendChild($('div.header'));
+ 		topHeader.textContent = localize('sessionInfo', "Session Info");
+ 
++		this.codexTotals = this.domNode.appendChild($('div.codex-turn-totals'));
++
+ 		// Session cost section (hidden until cost data is available)
+ 		this.sessionCostSection = this.domNode.appendChild($('.session-cost-section'));
+ 		this.sessionCostSection.style.display = 'none';
+@@ -290,6 +294,22 @@
+ 	}
+ 
+ 	private renderTurnUsage(data: IChatContextUsageData | undefined): void {
++		// 输入已包含缓存命中的部分. 各模型分开显示, 不与上下文窗口用量相加.
++		dom.clearNode(this.codexTotals);
++		const isSimplifiedChinese = getNLSLanguage() === 'zh-cn';
++		for (const total of data?.codexModelTotals ?? []) {
++			const title = this.codexTotals.appendChild($('div.session-cost-value'));
++			const label = data?.isLiveTurn
++				? isSimplifiedChinese ? '本轮' : localize('codexLiveTurn', "Current turn")
++				: isSimplifiedChinese ? '最近上报轮次' : localize('codexReportedTurn', "Last reported turn");
++			title.textContent = label + ' · ' + total.model;
++			const input = total.inputTokens.toLocaleString();
++			const cached = total.cachedTokens.toLocaleString();
++			const output = total.outputTokens.toLocaleString();
++			this.codexTotals.appendChild($('div')).textContent = isSimplifiedChinese
++				? localize('codexTokensZh', "输入 {0} (含缓存 {1}) · 输出 {2} tokens", input, cached, output)
++				: localize('codexTokens', "Input {0} ({1} cached) · Output {2} tokens", input, cached, output);
++		}
+ 		const calls = data?.turnModelCalls;
+ 		this.turnUsageSection.style.display = calls?.length ? '' : 'none';
+ 		if (!calls?.length) {
+@@ -298,8 +318,6 @@
+ 			dom.clearNode(this.modelCallsList);
+ 			return;
+ 		}
+-		// 官方语言包不含这些定制文案, 简体中文跟随已加载的界面语言.
+-		const isSimplifiedChinese = getNLSLanguage() === 'zh-cn';
+ 		this.cacheRateLabel.textContent = data?.isLiveTurn
+ 			? isSimplifiedChinese ? "本轮缓存命中率" : localize('liveTurnCacheRate', "Current Turn Cache Hit Rate")
+ 			: isSimplifiedChinese ? "最近上报轮次缓存命中率" : localize('reportedTurnCacheRate', "Last Reported Turn Cache Hit Rate");
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/media/chatContextUsageDetails.css
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/media/chatContextUsageDetails.css
+@@ -51,6 +51,12 @@
+ 
+ .chat-context-usage-details .session-cost-value {
+ 	font-weight: 600;
++}
++
++.chat-context-usage-details .codex-turn-totals:not(:empty) {
++	margin-bottom: 8px;
++	max-width: min(320px, calc(100vw - 40px));
++	overflow-wrap: anywhere;
+ }
+ 
+ .chat-context-usage-details .turn-usage-section {
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widgetHosts/viewPane/chatContextUsageDetails.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widgetHosts/viewPane/chatContextUsageDetails.test.ts
+@@ -36,6 +36,18 @@
+ 		const details = disposables.add(instaService.createInstance(ChatContextUsageDetails, undefined, observable));
+ 		return { details, observable };
+ 	}
++
++	test('shows the reported Codex model and turn totals and clears them on session change', () => {
++		const { details, observable } = createDetails(data({
++			codexModelTotals: [{ model: 'gpt-test', inputTokens: 230, cachedTokens: 180, outputTokens: 70 }],
++		}));
++		const summary = details.domNode.querySelector('.codex-turn-totals')!;
++		for (const value of ['gpt-test', '230', '180', '70']) {
++			assert.ok(summary.textContent?.includes(value), value);
++		}
++		observable.set(data(), undefined);
++		assert.strictEqual(summary.textContent, '');
++	});
+ 
+ 	test('renders the initial data on construction', () => {
+ 		const { details } = createDetails(data({ percentage: 42 }));
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widgetHosts/viewPane/chatContextUsageWidget.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widgetHosts/viewPane/chatContextUsageWidget.test.ts
+@@ -4,6 +4,7 @@
+  *--------------------------------------------------------------------------------------------*/
+ 
+ import assert from 'assert';
++import { URI } from '../../../../../../../base/common/uri.js';
+ import { mainWindow } from '../../../../../../../base/browser/window.js';
+ import { CancellationToken } from '../../../../../../../base/common/cancellation.js';
+ import { Emitter, Event } from '../../../../../../../base/common/event.js';
+@@ -189,6 +190,18 @@
+ 		return { kind: 'usage', promptTokens: 50_000, completionTokens: 4_000, actualModelId };
+ 	}
+ 
++	test('forwards current model totals only for a Codex session', () => {
++		const { widget, getData } = createWidgetWithData();
++		const modelTotals = [{ model: 'gpt-test', inputTokens: 30, cachedTokens: 20, outputTokens: 10 }];
++		for (const scheme of ['agent-host-codex', 'agent-host-copilot']) {
++			const request = createRequest(CONCRETE_MODEL, { ...usage(), modelTotals });
++			Object.assign(request.session, { sessionResource: URI.from({ scheme, path: '/test' }) });
++			widget.update(request);
++			assert.strictEqual(widget.showDetails(), true);
++			assert.deepStrictEqual(getData()?.codexModelTotals, scheme === 'agent-host-codex' ? modelTotals : undefined);
++		}
++	});
++
+ 	test('unchanged usage does not mutate the DOM on streamed response updates', () => {
+ 		const widget = createWidget();
+ 		const changed = store.add(new Emitter<ChatResponseModelChangeReason>());
