@@ -1,0 +1,197 @@
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSessionListContribution.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSessionListContribution.ts
+@@ -39,7 +39,7 @@
+ 	/** Whether it lists every agent's sessions, as the Agents window does, rather than only the agents editor windows show. */
+ 	private readonly _surfacesAllAgents: IObservable<boolean>;
+ 	private readonly _listAllSessions: IObservable<boolean>;
+-	private readonly _includeFolderlessSessions: boolean;
++	private readonly _isWebWorkbench: boolean;
+ 	private readonly _movedChatEditors: MovedChatEditorRetargeter;
+ 	private _initialized = false;
+ 	private _sessionListStore: AgentHostSessionListStore | undefined;
+@@ -61,7 +61,7 @@
+ 		this._movedChatEditors = new MovedChatEditorRetargeter(editorGroupsService, editorService);
+ 
+ 		this._isSessionsWindow = environmentService.isSessionsWindow;
+-		this._includeFolderlessSessions = isWeb && !!environmentService.remoteAuthority && !this._isSessionsWindow;
++		this._isWebWorkbench = isWeb && !!environmentService.remoteAuthority && !this._isSessionsWindow;
+ 		this._surfacesAllAgents = chatViewSessionsListService.surfacesAllLocalAgentHostAgents;
+ 		this._listAllSessions = chatViewSessionsListService.listsAllSessions;
+ 
+@@ -90,7 +90,7 @@
+ 		this._initialized = true;
+ 		// With worktree support, also the sessions whose project is a folder of the window, such as those in its worktrees
+ 		const matchProjectRoot = observeOnInAgentsMode(ChatConfiguration.EditorWindowEnableWorktree, this._configurationService, this._agentsModeService);
+-		const sessionListStore = this._register(this._instantiationService.createInstance(AgentHostSessionListStore, this._agentHostService, { retainUnlistedProvider: provider => isLocalAgentHostProviderDisabledByPolicy(provider, this._configurationService), matchProjectRoot, listAllSessions: this._listAllSessions, includeFolderlessSessions: this._includeFolderlessSessions }));
++		const sessionListStore = this._register(this._instantiationService.createInstance(AgentHostSessionListStore, this._agentHostService, { retainUnlistedProvider: provider => isLocalAgentHostProviderDisabledByPolicy(provider, this._configurationService), matchProjectRoot, listAllSessions: this._listAllSessions, isWebWorkbench: this._isWebWorkbench }));
+ 		this._sessionListStore = sessionListStore;
+ 
+ 		this._register(this._agentHostService.rootState.onDidChange(rootState => {
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSessionListStore.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSessionListStore.ts
+@@ -14,6 +14,7 @@
+ import { ActionType, type IIsArchivedChangedAction, type IIsReadChangedAction, type INotification, type SessionAction } from '../../../../../../platform/agentHost/common/state/sessionActions.js';
+ import { SessionOriginKind } from '../../../../../../platform/agentHost/common/state/protocol/state.js';
+ import { readSessionMatchesByProjectRoot, readSessionMultiRootMetadata, readSessionWorkspaceless, SessionStatus, type SessionSummary } from '../../../../../../platform/agentHost/common/state/sessionState.js';
++import { getRepositoryRootFromWorktree } from '../../../../../../platform/agentHost/common/worktreePaths.js';
+ import { IWorkspaceContextService, type IWorkspaceFolder } from '../../../../../../platform/workspace/common/workspace.js';
+ import { ILogService } from '../../../../../../platform/log/common/log.js';
+ import { Schemas } from '../../../../../../base/common/network.js';
+@@ -116,7 +117,7 @@
+ 		private readonly _connection: IAgentHostSessionListConnection,
+ 		private readonly _options: {
+ 			readonly filterToWorkspace?: boolean;
+-			readonly includeFolderlessSessions?: boolean;
++			readonly isWebWorkbench?: boolean;
+ 			readonly listAllSessions?: IObservable<boolean>;
+ 			readonly sessionSchemeAlias?: IAgentHostSessionSchemeAlias;
+ 			readonly connectionAuthority?: string;
+@@ -557,7 +558,7 @@
+ 			return true;
+ 		}
+ 		// 普通 Web 窗口也列出无项目聊天, 有工作区文件归属的手动对话仍走原匹配规则.
+-		if (this._options.includeFolderlessSessions && readSessionWorkspaceless(entry.summary._meta)
++		if (this._options.isWebWorkbench && readSessionWorkspaceless(entry.summary._meta)
+ 			&& (entry.summary.origin?.kind === SessionOriginKind.Automation || !readSessionMultiRootMetadata(entry.summary._meta))) {
+ 			return true;
+ 		}
+@@ -578,15 +579,22 @@
+ 	}
+ 
+ 	/**
+-	 * Whether the session's project is a folder of the window, while matching by project (`matchProjectRoot`). Not a session
++	 * Whether the session's project is a folder of the Web workbench or a window matching by project. Not a session
+ 	 * of a multi-root workspace, which only the windows of its workspace file list, nor one without a workspace, which only
+ 	 * the Sessions list shows.
+ 	 */
+ 	private _matchesProjectRoot(summary: SessionSummary): boolean {
+-		if (!summary.project?.uri || !this._options.matchProjectRoot?.get() || readSessionMultiRootMetadata(summary._meta) || readSessionWorkspaceless(summary._meta)) {
++		if ((!this._options.isWebWorkbench && !this._options.matchProjectRoot?.get()) || readSessionMultiRootMetadata(summary._meta) || readSessionWorkspaceless(summary._meta)) {
+ 			return false;
+ 		}
+-		const project = URI.parse(summary.project.uri);
++		// 实时通知给出宿主文件 URI, 列表刷新时项目已映射到当前远程窗口.
++		const first = summary.workingDirectories?.[0];
++		const project = summary.project?.uri
++			? this._connection.resourceUris.fromAgentHost(URI.parse(summary.project.uri))
++			: this._options.isWebWorkbench && first ? getRepositoryRootFromWorktree(URI.parse(first)) : undefined;
++		if (!project) {
++			return false;
++		}
+ 		const workspace = this._workspaceContextService.getWorkspace();
+ 		// A workspace window also lists the sessions of folders alone, which this session is one of: its project decides
+ 		if (matchesWindowWorkspaceFile(URI.isUri(workspace.configuration) ? workspace.configuration : undefined, undefined) === false) {
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSessionListController.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSessionListController.ts
+@@ -536,7 +536,7 @@
+ 			result.automationId = origin.automation;
+ 		}
+ 		// Where the session's local project is, such as to tell its worktrees apart from the folder they are of
+-		if (project?.scheme === Schemas.file) {
++		if (project?.scheme === Schemas.file || (isWeb && project?.scheme === Schemas.vscodeRemote)) {
+ 			result.projectPath = isWeb ? project.path : project.fsPath;
+ 		}
+ 		if (branchName) {
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentHost/agentHostSessionListStoreProjectRoot.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentHost/agentHostSessionListStoreProjectRoot.test.ts
+@@ -11,7 +11,7 @@
+ import { upcastPartial } from '../../../../../../../base/test/common/mock.js';
+ import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../../../base/test/common/utils.js';
+ import { IAgentHostConnectionsService } from '../../../../../../../platform/agentHost/common/agentHostConnectionsService.js';
+-import { identityAgentHostResourceUriMapper } from '../../../../../../../platform/agentHost/common/agentHostUri.js';
++import { createEditorRemoteAgentHostResourceUriMapper, identityAgentHostResourceUriMapper } from '../../../../../../../platform/agentHost/common/agentHostUri.js';
+ import { IAgentSessionMetadata } from '../../../../../../../platform/agentHost/common/agentService.js';
+ import { type INotification } from '../../../../../../../platform/agentHost/common/state/sessionActions.js';
+ import { ROOT_STATE_URI, SessionStatus, withSessionMultiRootMetadata, withSessionWorkspaceless } from '../../../../../../../platform/agentHost/common/state/sessionState.js';
+@@ -34,29 +34,37 @@
+ 	});
+ 
+ 	/** The sessions list of a window on `folders`, of the workspace file `configuration` if any, while matching by project root as `matchProjectRoot` says. */
+-	function createList(sessions: readonly IAgentSessionMetadata[], options?: { readonly folders?: readonly string[]; readonly configuration?: string; readonly includeFolderlessSessions?: boolean }) {
++	function createList(sessions: readonly IAgentSessionMetadata[], options?: { readonly folders?: readonly string[]; readonly configuration?: string; readonly isWebWorkbench?: boolean }) {
+ 		const matchProjectRoot = observableValue('matchProjectRoot', false);
+ 		const listAllSessions = observableValue('listAllSessions', false);
+ 		let calls = 0;
+ 		const instantiationService = store.add(new TestInstantiationService());
+ 		instantiationService.stub(ILogService, new NullLogService());
+ 		instantiationService.stub(IAgentHostConnectionsService, upcastPartial<IAgentHostConnectionsService>({ registerSessionResource: (backendSession: URI) => backendSession }));
+-		const folders = (options?.folders ?? ['/work/vscode']).map(folder => upcastPartial<IWorkspaceFolder>({ uri: URI.file(folder) }));
++		const resourceUris = options?.isWebWorkbench ? createEditorRemoteAgentHostResourceUriMapper('web', 'test') : identityAgentHostResourceUriMapper;
++		const folders = (options?.folders ?? ['/work/vscode']).map(folder => upcastPartial<IWorkspaceFolder>({ uri: resourceUris.fromAgentHost(URI.file(folder)) }));
+ 		instantiationService.stub(IWorkspaceContextService, upcastPartial<IWorkspaceContextService>({
+-			getWorkspace: () => upcastPartial<IWorkspace>(options?.configuration ? { configuration: URI.file(options.configuration), folders } : { uri: URI.file('/work/vscode'), folders }),
++			getWorkspace: () => upcastPartial<IWorkspace>(options?.configuration ? { configuration: URI.file(options.configuration), folders } : { uri: resourceUris.fromAgentHost(URI.file('/work/vscode')), folders }),
+ 			onDidChangeWorkspaceFolders: Event.None,
+ 			onDidChangeWorkbenchState: Event.None,
+ 		}));
+ 		const onDidNotification = store.add(new Emitter<INotification>());
+ 		const connection: IAgentHostSessionListConnection = {
+ 			onDidNotification: onDidNotification.event,
+-			resourceUris: identityAgentHostResourceUriMapper,
+-			listSessions: async () => { calls++; return [...sessions]; },
++			resourceUris,
++			listSessions: async () => {
++				calls += 1;
++				return sessions.map(item => ({
++					...item,
++					workingDirectories: item.workingDirectories?.map(directory => resourceUris.fromAgentHost(directory)),
++					project: item.project && { ...item.project, uri: resourceUris.fromAgentHost(item.project.uri) },
++				}));
++			},
+ 			disposeChat: async () => { },
+ 			disposeSession: async () => { },
+ 			dispatch: () => { },
+ 		};
+-		const list = store.add(instantiationService.createInstance(AgentHostSessionListStore, connection, { matchProjectRoot, listAllSessions, includeFolderlessSessions: options?.includeFolderlessSessions }));
++		const list = store.add(instantiationService.createInstance(AgentHostSessionListStore, connection, { matchProjectRoot, listAllSessions, isWebWorkbench: options?.isWebWorkbench }));
+ 		return {
+ 			matchProjectRoot,
+ 			listAllSessions,
+@@ -171,12 +179,35 @@
+ 		});
+ 	});
+ 
++	test('the Web sidebar keeps a session in its repository when it moves to a worktree and after refresh', async () => {
++		const project = URI.file('/work/vscode');
++		const worktree = URI.file('/work/vscode.worktrees/feature');
++		const current = session('current', project.path, project.path);
++		const sessions: IAgentSessionMetadata[] = [
++			current,
++			session('other', '/work/other.worktrees/feature', '/work/other'),
++			session('other-file', worktree.path, project.path, '/work/other.code-workspace'),
++			{ ...session('legacy', '/work/vscode.worktrees/legacy', project.path), project: undefined },
++		];
++		const { notify, shown, settle } = createList(sessions, { isWebWorkbench: true });
++		await settle();
++
++		// 实时通知使用宿主路径, 刷新后列表使用已映射的远程 URI.
++		notify({ type: 'root/sessionSummaryChanged', channel: ROOT_STATE_URI, session: current.session.toString(), changes: {
++			workingDirectories: [worktree.toString()], project: { uri: project.toString(), displayName: 'vscode' },
++		} });
++		const changed = shown();
++		sessions[0] = session('current', worktree.path, project.path);
++		await settle();
++		assert.deepStrictEqual({ changed, refreshed: shown() }, { changed: ['current', 'legacy'], refreshed: ['current', 'legacy'] });
++	});
++
+ 	test('the Web sidebar includes manual quick chats but keeps sessions of other folders and workspace files out', async () => {
+ 		const { shown, settle } = createList([
+ 			{ ...session('manual', '/scratch/one', '/scratch/one'), _meta: withSessionWorkspaceless(undefined, true) },
+ 			session('other-project', '/work/other', '/work/other'),
+ 			{ ...session('other-window', '/scratch/two', '/scratch/two'), _meta: withSessionWorkspaceless(withSessionMultiRootMetadata(undefined, { workspaceFile: URI.file('/other.code-workspace').toString() }), true) },
+-		], { includeFolderlessSessions: true });
++		], { isWebWorkbench: true });
+ 		await settle();
+ 		assert.deepStrictEqual(shown(), ['manual']);
+ 	});
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentHostChatContribution.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentHostChatContribution.test.ts
+@@ -22083,7 +22083,7 @@
+ 			const controller = createSessionListController(disposables, instantiationService, agentHostService);
+ 
+ 			const workingDirectory = URI.file('/repo.worktrees/feature');
+-			const project = URI.file('/repo');
++			const project = isWeb ? URI.from({ scheme: Schemas.vscodeRemote, authority: 'web', path: '/repo' }) : URI.file('/repo');
+ 			agentHostService.addSession({
+ 				session: AgentSession.uri('copilot', 'sess-project'),
+ 				startTime: 1000,

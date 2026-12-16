@@ -1,76 +1,158 @@
 --- a/lib/vscode/src/vs/platform/actionWidget/browser/actionList.ts
 +++ b/lib/vscode/src/vs/platform/actionWidget/browser/actionList.ts
-@@ -812,6 +812,9 @@
- 	 * list is laid out with a fixed content height.
- 	 */
- 	readonly maxVisibleItems?: number;
-+
-+	/** Minimum content height in action lines, subject to available popup space. */
-+	readonly minVisibleLines?: number;
- 
- 	/**
- 	 * Optional handler for markdown links activated in item descriptions or hovers.
-@@ -3617,6 +3620,7 @@
- 	private readonly _anchorPosition: AnchorPosition | undefined;
- 	private readonly _preferredAnchorPosition: AnchorPosition | undefined;
- 	private readonly _useFullHeight: boolean;
-+	private readonly _minVisibleLines: number;
- 	private readonly _wrapDetails: boolean;
- 	private readonly _getPopupChromeHeight: ((listElement: HTMLElement) => number) | undefined;
- 	private readonly _widgetClassName: string | undefined;
-@@ -3681,6 +3685,7 @@
- 		this._preferredAnchorPosition = options?.preferredAnchorPosition;
- 		this._wrapDetails = options?.wrapDetails === true;
- 		this._useFullHeight = options?.useFullHeight ?? false;
-+		this._minVisibleLines = options?.minVisibleLines ?? 0;
- 		this._getPopupChromeHeight = options?.getPopupChromeHeight;
- 		this._widgetClassName = options?.widgetClassName;
- 
-@@ -3790,8 +3795,10 @@
+@@ -2292,14 +2292,21 @@
  	}
  
- 	private computeHeight(): number {
-+		const actionLineHeight = this._widget.lineHeight;
-+		const minListHeight = this._minVisibleLines * actionLineHeight;
- 		const maxVisibleItemsHeight = this._widget.computeMaxVisibleItemsHeight();
--		const listHeight = this._fixedContentHeight ?? Math.min(this._widget.computeListHeight(), maxVisibleItemsHeight);
-+		const listHeight = Math.max(minListHeight, this._fixedContentHeight ?? Math.min(this._widget.computeListHeight(), maxVisibleItemsHeight));
- 
- 		const filterHeight = this._widget.filterContainer ? 36 : 0;
- 		const footerHeight = this._widget.footerContainer ? this._widget.footerContainer.offsetHeight || 32 : 0;
-@@ -3815,7 +3822,7 @@
- 			// Keep the resolved direction stable when filtering changes the visible item count.
- 			if (this._showAbove === undefined) {
- 				// A pinned height decides the direction too, so a later tab cannot flip it.
--				const fullHeight = this._fixedContentHeight ?? this._widget.computeMaxFullHeight();
-+				const fullHeight = Math.max(minListHeight, this._fixedContentHeight ?? this._widget.computeMaxFullHeight());
- 				if (this._anchorPosition !== undefined) {
- 					this._showAbove = this._anchorPosition === AnchorPosition.ABOVE;
- 				} else if (this._preferredAnchorPosition !== undefined) {
-@@ -3844,7 +3851,6 @@
+ 	/** Height the list would need for `items`, leaving out anything in a collapsed section. */
+-	computeHeightForItems(items: readonly IActionListItem<T>[], collapsedSections: ReadonlySet<string> | undefined, options: IActionListOptions | undefined): number {
++	computeHeightForItems(items: readonly IActionListItem<T>[], collapsedSections: ReadonlySet<string> | undefined, options: IActionListOptions | undefined, maxActions = Infinity): number {
+ 		let height = 0;
++		let actions = 0;
+ 		for (const item of items) {
++			if (actions >= maxActions) {
++				break;
++			}
+ 			// The toggle is the row that reopens its own section, so it stays on screen.
+ 			if (collapsedSections && item.section && !item.isSectionToggle && collapsedSections.has(item.section)) {
+ 				continue;
+ 			}
+ 			height += this._itemHeightWith(item, options);
++			if (item.kind === ActionListItemKind.Action) {
++				actions += 1;
++			}
  		}
+ 		return height;
+ 	}
+@@ -2322,18 +2329,7 @@
+ 		if (maxVisibleItems === undefined) {
+ 			return Number.POSITIVE_INFINITY;
+ 		}
+-		let height = 0;
+-		let actionCount = 0;
+-		for (const item of items) {
+-			if (actionCount >= maxVisibleItems) {
+-				break;
+-			}
+-			height += this._itemHeightWith(item, this._options);
+-			if (item.kind === ActionListItemKind.Action) {
+-				actionCount++;
+-			}
+-		}
+-		return height;
++		return this.computeHeightForItems(items, undefined, this._options, maxVisibleItems);
+ 	}
  
- 		const viewportMaxHeight = this._useFullHeight ? targetWindow.innerHeight : Math.floor(targetWindow.innerHeight * 0.6);
--		const actionLineHeight = this._widget.lineHeight;
- 		if (this._anchorPosition !== undefined || this._preferredAnchorPosition !== undefined) {
- 			// ContextView measures integer offsetHeight. Rounding up a fractional fit
- 			// would make it overflow the anchor's space and fall back to its side.
+ 	/**
+@@ -3763,7 +3759,7 @@
+ 
+ 	/** Height the list would need for `items`, for a caller sizing against other contents. */
+ 	computeHeightForItems(items: readonly IActionListItem<T>[], collapsedSections: ReadonlySet<string> | undefined, options: IActionListOptions | undefined): number {
+-		return this._widget.computeHeightForItems(items, collapsedSections, options);
++		return this._widget.computeHeightForItems(items, collapsedSections, options, options?.maxVisibleItems);
+ 	}
+ 
+ 	focusItemById(itemId: string): void {
+--- a/lib/vscode/src/vs/platform/actionWidget/browser/tabbedActionListWidget.ts
++++ b/lib/vscode/src/vs/platform/actionWidget/browser/tabbedActionListWidget.ts
+@@ -216,6 +216,8 @@
+ }
+ 
+ export interface ITabbedActionListDetailsOptions {
++	/** Size a compact details page to its content instead of the preceding list. */
++	readonly fitContentHeight?: boolean;
+ 	readonly label: string;
+ 	readonly backLabel: string;
+ 	/** Renders a fixed heading beside an icon-only Back button. */
+@@ -877,9 +879,7 @@
+ 					}));
+ 					page.appendChild(scrollbar.getDomNode());
+ 					store.add(details.render(content));
+-					// Details never make the popup shorter than its list, so opening them does not resize it;
+-					// longer details may grow it, up to a limit.
+-					const pageHeight = Math.max(main.offsetHeight, Math.min(400, header.offsetHeight + content.offsetHeight));
++					const minimumHeight = details.fitContentHeight ? 0 : main.offsetHeight;
+ 					const goBack = () => {
+ 						this._detailsVisible = false;
+ 						widget.classList.remove('showing-details');
+@@ -931,15 +931,13 @@
+ 						const targetWindow = dom.getWindow(page);
+ 						const anchor = options.anchor.getBoundingClientRect();
+ 						const available = showAbove ? anchor.top : targetWindow.innerHeight - anchor.bottom;
++						const pageHeight = Math.max(minimumHeight, Math.min(400, header.offsetHeight + content.offsetHeight));
+ 						const height = Math.max(0, Math.min(pageHeight, available / dom.getDomNodeZoomLevel(page) - 16));
+ 						viewport.style.height = `${Math.max(0, height - header.offsetHeight)}px`;
+ 						scrollbar.scanDomNode();
+ 						this._contextViewService.layout();
+ 					};
+-					const observer = store.add(new dom.DisposableResizeObserver('TabbedActionListWidget.details', () => {
+-						scrollbar.scanDomNode();
+-						this._contextViewService.layout();
+-					}, dom.getWindow(page)));
++					const observer = store.add(new dom.DisposableResizeObserver('TabbedActionListWidget.details', layoutDetails, dom.getWindow(page)));
+ 					store.add(observer.observe(content));
+ 					store.add(observer.observe(page));
+ 					store.add(dom.addDisposableListener(dom.getWindow(page), dom.EventType.RESIZE, layoutDetails));
 --- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/input/modelPicker/modelPickerTabbedWidget.ts
 +++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/input/modelPicker/modelPickerTabbedWidget.ts
-@@ -64,6 +64,7 @@
- const OTHER_MODELS_SECTION = 'other';
- const PICKER_WIDTH = 320;
- const COMPARISON_PICKER_WIDTH = 420;
-+const PICKER_MIN_VISIBLE_LINES = 10;
- const PRICING_EXPANDED_STORAGE_KEY = 'chat.modelPicker.pricingExpanded';
- const OTHER_MODELS_EXPANDED_STORAGE_KEY = 'chat.modelPicker.otherModelsExpanded';
- const MODEL_DETAILS_ACTION_ID = 'chat.modelPicker.details';
-@@ -530,6 +531,8 @@
+@@ -530,6 +530,7 @@
  					stopToolbarPointerPropagation: true,
  					tabThroughItemActions: true,
  					detailItemHeight: 64,
-+					minVisibleLines: step ? undefined : PICKER_MIN_VISIBLE_LINES,
-+					useFullHeight: !step,
++					maxVisibleItems: step ? undefined : 6,
  					showFilter: searching,
  					filterPlaceholder: localize('chat.modelPicker.search', "Search models"),
  					focusFilterOnOpen: searching,
+@@ -1629,6 +1630,7 @@
+ 		card.refresh();
+ 		this._detailsCard = card;
+ 		this._widget.showDetails({
++			fitContentHeight: true,
+ 			label: localize('chat.modelPicker.modelDetails', "{0} Details", this._getRowLabel(model, context)),
+ 			backLabel: localize('chat.modelPicker.backToModels', "Back to Models"),
+ 			renderHeader: container => {
+--- a/lib/vscode/src/vs/platform/actionWidget/test/browser/tabbedActionListWidget.test.ts
++++ b/lib/vscode/src/vs/platform/actionWidget/test/browser/tabbedActionListWidget.test.ts
+@@ -936,6 +936,18 @@
+ 		const detailsHeight = popup.offsetHeight;
+ 		widget.hideDetails();
+ 		assert.deepStrictEqual({ listTallerThanCap: listHeight > 400, detailsHeight, backHeight: popup.offsetHeight }, { listTallerThanCap: true, detailsHeight: listHeight, backHeight: listHeight });
++
++		widget.showDetails({
++			label: 'Effort Level', backLabel: 'Back', fitContentHeight: true,
++			render: container => {
++				container.textContent = 'Low High';
++				return { dispose: () => { } };
++			},
++		});
++		await settleLayout();
++		assert.ok(popup.offsetHeight > 0 && popup.offsetHeight < listHeight);
++		widget.hideDetails();
++		assert.strictEqual(popup.offsetHeight, listHeight);
+ 	});
+ 
+ 	test('details stay anchored after their rendered header height settles', async () => {
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widget/input/modelPicker/modelPickerTabbedWidget.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widget/input/modelPicker/modelPickerTabbedWidget.test.ts
+@@ -353,6 +353,22 @@
+ 	function goBack(popup: HTMLElement): void {
+ 		element(popup, '[role="button"][aria-label^="Back to Models"]').click();
+ 	}
++
++	test('a long model list scrolls and short model settings fit their content', () => {
++		const choices = Array.from({ length: 24 }, (_, index) => model(`Choice ${String(index).padStart(2, '0')}`));
++		const { popup } = createPicker({ models: choices, pinnedModelIds: choices.map(choice => choice.identifier) });
++		const list = element(popup, '.monaco-list');
++		const row = element(popup, '.chat-model-picker-model');
++		const listHeight = list.offsetHeight;
++		assert.ok(listHeight >= row.offsetHeight && listHeight < 8 * row.offsetHeight);
++		assert.ok(element(popup, '.monaco-list-rows').offsetHeight > listHeight);
++
++		openDetails(popup, 'Choice 00');
++		const content = element(popup, '.tabbed-action-list-details-content');
++		assert.strictEqual(element(popup, '.tabbed-action-list-details-viewport').offsetHeight, content.offsetHeight);
++		goBack(popup);
++		assert.strictEqual(list.offsetHeight, listHeight);
++	});
+ 
+ 	test('dialog-hosted details preserve the requested popup layer and below-anchor placement', () => {
+ 		const result = createPicker({ inDialog: true, contextViewLayer: 1, details: models[0].identifier });

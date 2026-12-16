@@ -99,7 +99,7 @@ VS Code 1.150.0 支持通过原生 Model Source 向独立远程 Agent Host 注�
 
 ### 在聊天窗口中使用 Codex
 
-Linux x64 独立包随附 [OpenAI Codex CLI](https://github.com/openai/codex) 0.170.0。VS Code 1.150.0 的 [Codex Agent Host](https://code.visualstudio.com/docs/agents/run/agent-harnesses#_codex) 在服务器上通过标准输入输出与官方 `codex app-server` 通信。无需安装 Codex Desktop、另外的编辑器扩展或配置 MCP，也没有新增对外的模型接口。[补丁](../patches/my_cloud_studio/codex-agent-host-1.150.0.diff)
+Linux x64 独立包随附 [OpenAI Codex CLI](https://github.com/openai/codex) 0.178.0。VS Code 1.150.0 的 [Codex Agent Host](https://code.visualstudio.com/docs/agents/run/agent-harnesses#_codex) 在服务器上通过标准输入输出与官方 `codex app-server` 通信。无需安装 Codex Desktop、另外的编辑器扩展或配置 MCP，也没有新增对外的模型接口。[补丁](../patches/my_cloud_studio/codex-agent-host-1.150.0.diff)
 
 1. 在工作台新建聊天，打开模型菜单，选择“切换到 Codex”。若当前没有模型可选，直接点输入框下方的智能体名称，选择 Codex。手机 Agents 在模式和模型面板点“切换智能体”，再选 Codex。
 2. 在模型菜单选择服务器配置的模型，或点“配置 API”。使用个人订阅时选“登录 ChatGPT”。登录 GitHub 可以使用 Copilot 模型。
@@ -110,7 +110,9 @@ Linux x64 独立包随附 [OpenAI Codex CLI](https://github.com/openai/codex) 0.
 
 自有网关支持 OpenAI Responses API 时，无需登录 ChatGPT。登录提示可以关闭。按 F1 搜索 `Codex: 配置 API`，也可以从“自定义 → 工具 → Codex → 配置 API”或手机的模式和模型面板进入。
 
-**Cloud Studio 只需维护宿主机的 `user/codex/config.toml`**。Compose 用 `./user/codex:/opt/cloud-studio/codex:ro` 提供只读配置。模型或地址变更后，在网页选择“使用服务器配置”，空闲时生效。未单独配置模型、配置档或原生登录的工作台默认使用有效的服务器配置。原生会话、登录和可写设置保存在 `user/codex-data/`。首次初始化只从 `defaults.toml` 写入功能开关和 MCP 默认值。
+**Cloud Studio 与 CLI 共用服务用户的 `~/.codex`**。Compose 可将 `./user/codex` 读写挂载到容器内服务用户主目录下的 `.codex`，无需设置 `CODEX_HOME`。配置、登录和会话都保存在该目录。升级前请备份并核对旧目录的数据，切换挂载不会自动迁移。能修改 `config.toml` 的用户可指定网关地址和密钥环境变量，只应允许受信任的用户写入。
+
+尚未选择来源时，未设置配置档且没有 `auth.json` 的工作台默认使用有效的服务器配置。模型或地址变更后，在网页选择“使用服务器配置”，空闲时生效。
 
 在 `user/codex/config.toml` 中填写模型和提供商，密钥由 `env_key` 指定的服务环境变量提供。把示例地址和模型名换成网关支持的值。
 
@@ -126,7 +128,11 @@ env_key = "GATEWAY_API_KEY"
 requires_openai_auth = false
 ```
 
-更换环境变量后需要让服务重新读取环境。仅支持 `/chat/completions` 的地址无法直接使用。首次请求时才能验证网关权限。
+更换环境变量后需要让服务重新读取环境。仅支持 `/chat/completions` 的地址无法直接使用。
+
+刷新模型时，服务器会用当前网关的密钥请求基础地址下的 `GET /models`。配置的模型排在前面，其余模型按 ID 去重后追加。请求失败、超时或列表为空时仍保留配置的模型。列出模型不保证有调用权限。
+
+推理强度和图片输入优先采用网关返回的 `supported_reasoning_efforts` 和 `input_modalities`。缺少某项时，Codex 启动后会从原生模型目录按完整模型 ID 补充。两边都没有对应信息时，不显示该模型的推理档位或启用图片输入。
 
 **网页手填**时，选“自定义 Responses API”，依次输入基础地址、模型 ID（多个用逗号分隔）和密钥。输入密钥需要通过 HTTPS 或 localhost 打开工作台。设置供当前服务器实例共用，手填密钥以明文保存在服务器 `$CODEX_HOME/code-server-api.json`，Linux 文件权限为 `0600`。切回服务器或原生配置会移除手填密钥。选择服务器配置只保存来源，不复制密钥。
 
@@ -150,7 +156,7 @@ export CODE_SERVER_CODEX_BINARY=/usr/lib/chatgpt/resources/codex
 
 该路径必须是服务用户可执行的绝对文件路径，指向支持 [App Server](https://developers.openai.com/codex/app-server/) 的 Codex 程序。错误路径会报错。取消变量后重启即可恢复随包版本。在终端使用下方登录脚本时也应设置相同变量。
 
-code-server 会独立启动 `codex app-server`，通过标准输入输出交换 JSON-RPC 消息。可以同时使用 Desktop。工作台默认使用自己的配置、登录与会话目录，不会接管正在运行的 Desktop 会话，也不会自动获得 [Desktop 内置浏览器](https://learn.chatgpt.com/docs/browser) 等桌面专属工具。
+code-server 会独立启动 `codex app-server`，通过标准输入输出交换 JSON-RPC 消息。可以同时使用 Desktop。共用 Codex 目录时，工作台不会接管正在运行的 Desktop 会话，也不会自动获得 [Desktop 内置浏览器](https://learn.chatgpt.com/docs/browser) 等桌面专属工具。
 
 #### 聊天回复中的文件与图片
 
@@ -164,7 +170,7 @@ Copilot 和 Codex 共用工作台的链接、代码块和文件菜单。[文件�
 
 #### 远程登录
 
-默认 Codex 目录为 `<code-server 用户数据目录>/codex`，与普通 CLI 的 `~/.codex` 分开。服务环境的 `CODEX_HOME` 优先于设置 `chat.agentHost.codexAgent.codexHome` 和默认值。只在自己控制的 code-server 实例使用个人订阅，能使用同一实例和用户数据的其他人也可能用到已登录的账号。
+工作台依次使用服务环境的 `CODEX_HOME`、设置 `chat.agentHost.codexAgent.codexHome`、服务用户的 `~/.codex`。`--user-data-dir` 不影响此目录。只在自己控制的 code-server 实例使用个人订阅，能使用同一实例和用户数据的其他人也可能用到已登录的账号。
 
 如果手机或远程浏览器无法完成本机回调，在服务器上以运行 code-server 的用户执行以下命令。按官方页面提示在自己的浏览器中完成授权，然后回到会话点“重新加载配置”或重启实例。设备登录需要账号或组织允许。
 
@@ -173,11 +179,11 @@ Copilot 和 Codex 共用工作台的链接、代码块和文件菜单。[文件�
 /usr/lib/code-server/lib/vscode/codex-sdk/login status
 ```
 
-如果使用自定义 `--user-data-dir`，请在上述命令前设置 `CODEX_HOME=/实际用户数据目录/codex`。若服务已显式指定 Codex 目录，使用该目录。无需向聊天发送登录码或凭据。
+若服务或工作台显式指定 Codex 目录，请给登录脚本设置相同的 `CODEX_HOME`。无需向聊天发送登录码或凭据。
 
 #### 构建与检查
 
-Linux x64 构建使用 `KEEP_MODULES=1`、`VSCODE_TARGET=linux-x64`，手机入口需开启 `VSCODE_BUILD_WEB_MOBILE=true`。发布脚本从 VS Code 固定版本的 npm 依赖复制 CLI 和原生程序到 `lib/vscode/codex-sdk`，同时附上 LICENSE 与 NOTICE。升级依赖时同步核对协议、平台二进制路径及许可证。已有 SDK 路径覆盖和启用策略继续有效。
+Linux x64 构建使用 `KEEP_MODULES=1`、`VSCODE_TARGET=linux-x64`，手机入口需开启 `VSCODE_BUILD_WEB_MOBILE=true`。VS Code 的协议生成器保留上游版本。发布脚本从 code-server 固定版本的 npm 依赖复制 CLI 和原生程序到 `lib/vscode/codex-sdk`，同时附上 LICENSE 与 NOTICE。升级依赖时同步核对协议、平台二进制路径及许可证。已有 SDK 路径覆盖和启用策略继续有效。
 
 验收时分别检查未登录的 ChatGPT 入口、可用模型、审批拒绝、临时文件的保留与撤销、会话列表续聊，以及新聊天切回 Copilot BYOK。保留原版本的安装包，回滚时重新安装原包并重启实例。切勿把账号目录打进发布包。
 
@@ -237,7 +243,7 @@ VS Code 已支持手选会话目录和记住上次选择，Agents 继续使用�
 
 同一请求里，主助手的正式答复后紧接着收到后台完成通知时，收起执行步骤仍会保留原答复和后续更新。重新打开会话时沿用这个分界。“复制最终答复”会按顺序保留两段正文，用空行隔开，不加入通知和工具输出。普通进度仍按原规则折叠。[后台通知与正式答复分界补丁](../patches/my_cloud_studio/chat-background-answer-1.150.0.diff)
 
-普通 Web 工作台的聊天历史默认按项目文件夹分组。项目名旁显示文件夹图标，点击箭头可以单独展开或收起项目，列表会记住折叠状态。同一项目的 worktree 归入该项目，同名目录显示路径。无目录记录的对话集中在 `No project`，已归档的对话仍在 `Archived`。[项目分组补丁](../patches/my_cloud_studio/chat-project-groups-1.150.0.diff)
+普通 Web 工作台的聊天历史默认按项目文件夹分组。项目名旁显示文件夹图标，点击箭头可以单独展开或收起项目，列表会记住折叠状态。会话切换到 worktree 后仍在原项目下显示，刷新后也会保留。[工作目录切换补丁](../patches/my_cloud_studio/chat-worktree-sessions-1.150.0.diff)。同名目录显示路径。无目录记录的对话集中在 `No project`，已归档的对话仍在 `Archived`。[项目分组补丁](../patches/my_cloud_studio/chat-project-groups-1.150.0.diff)
 
 项目行平时显示对话状态，悬停时在同一位置显示展开或收起箭头。状态沿用会话的圆点、点阵动画和待处理等图标，优先显示运行中，其次是待处理、失败和已完成。项目下的主会话及其派生对话逐层缩进，沿用灰色连线。有子对话时可悬停点击箭头独立折叠。已归档的对话仍显示在主会话下。[项目状态与派生层级补丁](../patches/my_cloud_studio/chat-project-fork-branches-1.150.0.diff)
 
@@ -295,7 +301,7 @@ Web 普通工作台和 Agents 通过远程 Agent Host 打开聊天时自动使�
 
 普通工作台和 Agents 的聊天输入框会保护尚未同步的本地草稿，避免回复期间的模型状态更新覆盖刚输入的文字。停止回复前立即将草稿保存到本地输入模型，远端草稿同步仍使用原有的 500 ms 防抖。[草稿保护补丁](../patches/my_cloud_studio/chat-input-draft-1.150.0.diff)
 
-聊天模型选择器在空间足够时为列表保留至少 10 行高度。窗口空间不足时缩小弹窗，列表仍可滚动。[模型选择器高度补丁](../patches/my_cloud_studio/chat-model-picker-height-1.150.0.diff)
+普通聊天模型列表最多显示 6 个可选项，更多选项可滚动查看。推理强度等模型设置按内容收高，内容较多或窗口较矮时可以滚动。[模型选择器高度补丁](../patches/my_cloud_studio/chat-model-picker-height-1.150.0.diff)
 
 Agents 手机版复用 VS Code 的 `bundle-mobile`，构建时设 `VSCODE_BUILD_WEB_MOBILE=true` 随包发布。手机打开原网址并登录后自动进入手机版，可以打开同一个 Agent Host 上的会话。新建会话时，点 `Select Repository` 并选中服务器上的项目文件夹，按钮会显示所选目录名。[Agents 手机版补丁](../patches/my_cloud_studio/agents-mobile-1.150.0.diff)
 

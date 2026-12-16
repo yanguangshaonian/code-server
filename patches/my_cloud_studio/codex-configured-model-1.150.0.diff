@@ -109,7 +109,7 @@
 +		"codexNoRemote": "请连接 code-server 后再配置 API。",
 +		"codexCurrent": "当前使用",
 +		"codexMissingKey": "服务进程缺少 env_key 指定的环境变量。请配置后重启服务。",
-+		"codexServerInvalid": "请检查 user/codex/config.toml 中的 model、model_provider、base_url、wire_api 和 env_key。",
++		"codexServerInvalid": "请检查 Codex 目录下 config.toml 中的 model、model_provider、base_url、wire_api 和 env_key。",
 +		"codexServer": "使用服务器配置",
 +		"codexManual": "自定义 Responses API",
 +		"codexNative": "使用 Codex 原生配置和登录",
@@ -183,7 +183,7 @@
  import { IInstantiationService } from '../../../instantiation/common/instantiation.js';
  import { localize } from '../../../../nls.js';
  import { ILogService } from '../../../log/common/log.js';
-+import { configureCodexGateway, readCodexGateway, type ICodexGateway } from './codexGateway.js';
++import { configureCodexGateway, readCodexGateway, type ICodexGateway, type IGatewayModel } from './codexGateway.js';
  import { IProductService } from '../../../product/common/productService.js';
  import { ITelemetryService } from '../../../telemetry/common/telemetry.js';
  import { IAgentHostStartupPerformance } from '../agentHostStartupPerformance.js';
@@ -221,15 +221,15 @@
  		}, this._configurationService, this._agentSdkDownloader, this._logService));
  	}
  
-@@ -2461,6 +2462,54 @@
+@@ -2461,6 +2462,64 @@
  		}
  	}
  
 +	private async _readGateway() {
-+		const home = process.env[AgentHostCodexAgentCodexHomeEnvVar];
-+		if (!home || !this._productService.codeServerVersion) {
++		if (!this._productService.codeServerVersion) {
 +			return undefined;
 +		}
++		const home = process.env[AgentHostCodexAgentCodexHomeEnvVar] || URI.joinPath(this._environmentService.userHome, '.codex').fsPath;
 +		try {
 +			return (await readCodexGateway(home)).active;
 +		} catch {
@@ -263,48 +263,60 @@
 +		return this._queueModelRefresh();
 +	}
 +
-+	private _gatewayModels(gateway: ICodexGateway | undefined): IAgentModelInfo[] {
-+		return gateway?.models.map(model => ({
-+			provider: CODEX_AGENT_PROVIDER_ID,
-+			id: toCodexModelSelectionId(gateway.provider, model),
-+			name: model,
-+			supportsVision: false,
-+			_meta: createAgentModelGroupMeta(gateway.label),
-+		})) ?? [];
++	private _gatewayModels(gateway: ICodexGateway | undefined, discovered?: IGatewayModel[], catalog: ModelListResponse['data'] = []): IAgentModelInfo[] {
++		if (!gateway) {
++			return [];
++		}
++		const native = new Map(catalog.map(model => [model.model, model]));
++		const models: IGatewayModel[] = discovered ?? gateway.models.map(id => ({ id }));
++		return models.map(model => {
++			const known = native.get(model.id);
++			const efforts = model.efforts?.map(reasoningEffort => ({ reasoningEffort })) ?? known?.supportedReasoningEfforts;
++			return {
++				provider: CODEX_AGENT_PROVIDER_ID,
++				id: toCodexModelSelectionId(gateway.provider, model.id),
++				name: model.id,
++				supportsVision: model.supportsVision ?? known?.inputModalities.includes('image') ?? false,
++				configSchema: this._createModelConfigSchema(efforts, model.defaultEffort ?? known?.defaultReasoningEffort, model.id),
++				_meta: createAgentModelGroupMeta(gateway.label),
++			};
++		});
 +	}
 +
  	private async _refreshCodexModels(): Promise<void> {
  		try {
  			// A refresh must never be what pulls the SDK down — the download is an
-@@ -2474,17 +2523,24 @@
+@@ -2474,17 +2533,26 @@
  			}
  			// Ambient refreshes may publish Copilot models but must not activate the native app-server.
  			if (!this._activated && this._connection.kind === 'idle') {
 -				this._codexModels = [];
-+				this._codexModels = this._gatewayModels(await this._readGateway());
++				const gateway = await this._readGateway();
++				this._codexModels = this._gatewayModels(gateway, await gateway?.discover());
  				return;
  			}
  			const connection = await this._ensureConnection();
-+			const gatewayModels = this._gatewayModels(connection.gateway);
++			const discovered = await connection.gateway?.discover();
++			if (!this._isCurrentConnection(connection)) {
++				return;
++			}
  			const account = await this._refreshAccount(connection.client, false);
  			if (!this._isCurrentConnection(connection)) {
  				return;
  			}
 -			if (account.status === 'signedOut' || account.status === 'error') {
 -				this._codexModels = [];
-+			if (account.status === 'signedOut' || account.status === 'error' || (connection.gateway && account.requiresOpenaiAuth === false)) {
-+				// A native login is independent of the server's Responses API.
-+				// Never advertise the CLI's built-in catalog as gateway models.
-+				this._codexModels = gatewayModels;
++			const gatewayOnly = account.status === 'signedOut' || account.status === 'error' || (connection.gateway && account.requiresOpenaiAuth === false);
++			if (gatewayOnly && !connection.gateway) {
++				this._codexModels = [];
  				return;
 +			}
-+			// A failure enumerating an unrelated account must not hide a valid gateway.
-+			if (gatewayModels.length && !this._codexModels.length) {
-+				this._codexModels = gatewayModels;
++			if (connection.gateway) {
++				this._codexModels = this._gatewayModels(connection.gateway, discovered);
  			}
  			const configResponse = await connection.client.request<'config/read', ConfigReadResponse>('config/read', { includeLayers: false });
  			if (!this._isCurrentConnection(connection)) {
-@@ -2531,8 +2587,22 @@
+@@ -2531,8 +2599,23 @@
  						},
  					};
  				});
@@ -324,11 +336,12 @@
 +			}
  			if (this._isCurrentConnection(connection)) {
 -				this._codexModels = models;
-+				this._codexModels = [...gatewayModels, ...models];
++				const gatewayModels = this._gatewayModels(connection.gateway, discovered, data);
++				this._codexModels = gatewayOnly ? gatewayModels : [...gatewayModels, ...models];
  			}
  		} catch (err) {
  			this._logService.warn(`[Codex] Failed to refresh OpenAI models: ${err instanceof Error ? err.message : String(err)}`);
-@@ -2756,6 +2826,11 @@
+@@ -2756,6 +2839,11 @@
  			}
  
  			const args = [...launchConfig.args];
@@ -340,7 +353,7 @@
  			// Launch overrides can contain user-supplied arguments and telemetry
  			// exporter headers. Keep them out of the persistent agent-host log.
  			this._logService.info(`[Codex] spawning app-server from ${binaryPath}`);
-@@ -2793,6 +2868,7 @@
+@@ -2793,6 +2881,7 @@
  			client.notify<'initialized'>('initialized', undefined as never);
  			return {
  				client,
@@ -350,7 +363,7 @@
  				child,
 --- /dev/null
 +++ b/lib/vscode/src/vs/platform/agentHost/node/codex/codexGateway.ts
-@@ -0,0 +1,147 @@
+@@ -0,0 +1,191 @@
 +/*---------------------------------------------------------------------------------------------
 + *  Copyright (c) Microsoft Corporation. All rights reserved.
 + *  Licensed under the MIT License. See License.txt in the project root for license information.
@@ -360,12 +373,59 @@
 +import * as fs from 'fs/promises';
 +import { join } from 'path';
 +import { parse } from 'smol-toml';
++import { narrowReasoningEffort } from './codexSessionConfigKeys.js';
 +import { codexBaseUrl, codexGatewayModels, isCodexGatewayKey, type CodexGatewayChoice, type ICodexGatewayStatus } from '../../common/codexGateway.js';
 +
 +const preferences = 'code-server-api.json';
-+const serverConfig = '/opt/cloud-studio/codex/config.toml';
++
++export interface IGatewayModel {
++	id: string;
++	supportsVision?: boolean;
++	efforts?: string[];
++	defaultEffort?: string;
++}
++
++export async function discoverGatewayModels(active: Pick<IResolvedGateway, 'baseUrl' | 'key' | 'models'>, request = fetch): Promise<IGatewayModel[]> {
++	const models = new Map<string, IGatewayModel>(active.models.map(id => [id, { id }]));
++	let body: unknown;
++	try {
++		const response = await request(`${active.baseUrl}/models`, {
++			headers: { Authorization: `Bearer ${active.key}` }, redirect: 'error', signal: AbortSignal.timeout(5000),
++		});
++		if (response.ok) {
++			body = await response.json();
++		}
++	} catch {
++		return [...models.values()];
++	}
++	if (body && typeof body === 'object' && 'data' in body && Array.isArray(body.data)) {
++		for (const entry of body.data) {
++			if (!codexGatewayModels([entry?.id])) {
++				continue;
++			}
++			const model: IGatewayModel = models.get(entry.id) ?? { id: entry.id };
++			const inputs = entry.input_modalities ?? entry.inputModalities;
++			if (Array.isArray(inputs)) {
++				model.supportsVision = inputs.includes('image');
++			} else if (typeof entry.supports_vision === 'boolean') {
++				model.supportsVision = entry.supports_vision;
++			}
++			const efforts = entry.supported_reasoning_efforts ?? entry.supportedReasoningEfforts ?? entry.supported_reasoning_levels;
++			if (Array.isArray(efforts)) {
++				model.efforts = [...new Set(efforts.map(value => typeof value === 'string' ? value : value?.reasoningEffort ?? value?.effort).filter((effort): effort is string => narrowReasoningEffort(effort) !== undefined))];
++			}
++			const defaultEffort = entry.default_reasoning_effort ?? entry.defaultReasoningEffort;
++			if (narrowReasoningEffort(defaultEffort) !== undefined) {
++				model.defaultEffort = defaultEffort;
++			}
++			models.set(model.id, model);
++		}
++	}
++	return [...models.values()];
++}
 +
 +export interface ICodexGateway {
++	readonly discover: () => Promise<IGatewayModel[]>;
 +	readonly provider: string;
 +	readonly label: string;
 +	readonly models: readonly string[];
@@ -381,7 +441,7 @@
 +	const digest = (...values: string[]) => createHash('sha256').update(JSON.stringify(values)).digest('hex');
 +	// Keep a saved conversation bound to its original endpoint, even when a URL changes.
 +	const provider = 'code-server-' + digest(source, label, baseUrl).slice(0, 16);
-+	return { provider, label, models, baseUrl, key, revision: digest(provider, key, ...models) };
++	return { provider, label, models, baseUrl, key, revision: digest(provider, key, ...models), discover: () => discoverGatewayModels({ baseUrl, key, models }) };
 +}
 +
 +async function readOptional(file: string): Promise<string | undefined> {
@@ -411,15 +471,17 @@
 +	throw new Error('Invalid Codex API configuration');
 +}
 +
-+// Only the administrator's read-only file can name an environment variable.
 +// Never pair a client-supplied URL with a key from the environment.
-+async function readServer(file: string, env: NodeJS.ProcessEnv): Promise<IResolvedGateway | 'missing' | 'invalid' | 'missingKey'> {
++async function readServer(file: string, env: NodeJS.ProcessEnv): Promise<(IResolvedGateway & { hasProfile: boolean }) | 'missing' | 'invalid' | 'missingKey'> {
 +	try {
 +		const text = await readOptional(file);
 +		if (text === undefined) {
 +			return 'missing';
 +		}
-+		const { model, model_provider: id, model_providers: providers } = parse(text);
++		const { model, model_provider: id, model_providers: providers, profile } = parse(text);
++		if (!id || id === 'openai' || !providers) {
++			return 'missing';
++		}
 +		const models = codexGatewayModels([model]);
 +		if (!models || typeof id !== 'string' || !/^[\w-]{1,80}$/.test(id) || !providers || typeof providers !== 'object' || !Object.hasOwn(providers, id)) {
 +			return 'invalid';
@@ -435,7 +497,7 @@
 +			return 'invalid';
 +		}
 +		const key = env[provider.env_key];
-+		return isCodexGatewayKey(key) ? gateway('server', id, url, models, key) : 'missingKey';
++		return isCodexGatewayKey(key) ? { ...gateway('server', id, url, models, key), hasProfile: !!profile } : 'missingKey';
 +	} catch {
 +		return 'invalid';
 +	}
@@ -443,11 +505,6 @@
 +
 +async function useServerByDefault(home: string): Promise<boolean> {
 +	try {
-+		const config = parse(await readOptional(join(home, 'config.toml')) ?? '');
-+		// Do not redirect an existing native model, profile or account.
-+		if (config.profile || config.model_provider || config.model) {
-+			return false;
-+		}
 +		await fs.stat(join(home, 'auth.json'));
 +		return false;
 +	} catch (error) {
@@ -455,11 +512,11 @@
 +	}
 +}
 +
-+export async function readCodexGateway(home: string, file = serverConfig, env = process.env): Promise<{ status: ICodexGatewayStatus; active?: IResolvedGateway }> {
-+	const server = await readServer(file, env);
++export async function readCodexGateway(home: string, env = process.env): Promise<{ status: ICodexGatewayStatus; active?: IResolvedGateway }> {
++	const server = await readServer(join(home, 'config.toml'), env);
 +	const json = await readOptional(join(home, preferences));
 +	const choice = json === undefined ? undefined : validateChoice(JSON.parse(json));
-+	const source = choice?.source ?? (typeof server === 'object' && await useServerByDefault(home) ? 'server' : 'native');
++	const source = choice?.source ?? (typeof server === 'object' && !server.hasProfile && await useServerByDefault(home) ? 'server' : 'native');
 +	const active = choice?.source === 'manual' ? gateway('manual', 'API', choice.baseUrl, choice.models, choice.key)
 +		: source === 'server' && typeof server === 'object' ? server : undefined;
 +	return {
@@ -471,9 +528,9 @@
 +	};
 +}
 +
-+export async function saveCodexGateway(home: string, value: unknown, file = serverConfig, env = process.env): Promise<void> {
++export async function saveCodexGateway(home: string, value: unknown, env = process.env): Promise<void> {
 +	const choice = validateChoice(value);
-+	if (choice.source === 'server' && typeof await readServer(file, env) !== 'object') {
++	if (choice.source === 'server' && typeof await readServer(join(home, 'config.toml'), env) !== 'object') {
 +		throw new Error('Server configuration unavailable');
 +	}
 +	await fs.mkdir(home, { recursive: true, mode: 0o700 });
@@ -496,11 +553,11 @@
 +	for (const [name, value] of Object.entries(fields)) {
 +		args.push('-c', `model_providers.${provider}.${name}=${JSON.stringify(value)}`);
 +	}
-+	return { provider, label, models, revision };
++	return { provider, label, models, revision, discover: active.discover };
 +}
 --- /dev/null
 +++ b/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexGateway.test.ts
-@@ -0,0 +1,101 @@
+@@ -0,0 +1,119 @@
 +/*---------------------------------------------------------------------------------------------
 + *  Copyright (c) Microsoft Corporation. All rights reserved.
 + *  Licensed under the MIT License. See License.txt in the project root for license information.
@@ -511,7 +568,7 @@
 +import { tmpdir } from 'os';
 +import { join } from 'path';
 +import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../base/test/common/utils.js';
-+import { readCodexGateway, saveCodexGateway, configureCodexGateway } from '../../../node/codex/codexGateway.js';
++import { readCodexGateway, saveCodexGateway, configureCodexGateway, discoverGatewayModels } from '../../../node/codex/codexGateway.js';
 +
 +suite('Codex Web API', () => {
 +	ensureNoDisposablesAreLeakedInTestSuite();
@@ -531,15 +588,33 @@
 +	const custom = { source: 'manual', baseUrl: 'https://example.test/v1/responses', models: ['a', 'b', 'a'], key: 'custom-test-key' };
 +	setup(async () => {
 +		home = await fs.mkdtemp(join(tmpdir(), 'codex-config-test-'));
-+		file = join(home, 'server.toml');
++		file = join(home, 'config.toml');
 +		await fs.writeFile(file, config);
 +	});
 +	teardown(async () => fs.rm(home, { recursive: true, force: true }));
 +
-+	test('reads the mounted file directly, including after first initialization', async () => {
-+		const runtime = join(home, 'config.toml');
-+		await fs.writeFile(runtime, '[features]\nhooks = true\n');
-+		const { status, active } = await readCodexGateway(home, file, env);
++	test('discovers gateway models and retains explicit capability restrictions', async () => {
++		const active = { baseUrl: 'https://gateway.example/v1', key: 'dummy', models: ['default'] };
++		const models = await discoverGatewayModels(active, async (url, init) => {
++			assert.strictEqual(url, 'https://gateway.example/v1/models');
++			assert.strictEqual(init?.redirect, 'error');
++			assert.strictEqual(new Headers(init?.headers).get('authorization'), 'Bearer dummy');
++			return Response.json({ data: [
++				{ id: 'extra', input_modalities: ['image', 'text'], supported_reasoning_efforts: ['low', 'high'] },
++				{ id: 'default', input_modalities: ['text'], supported_reasoning_efforts: [] },
++				{ id: 'extra' }, { id: 'bad id' }, null,
++			] });
++		});
++		assert.deepStrictEqual(models.map(model => model.id), ['default', 'extra']);
++		assert.deepStrictEqual(models.map(model => model.supportsVision), [false, true]);
++		assert.deepStrictEqual(models.map(model => model.efforts), [[], ['low', 'high']]);
++		for (const response of [Response.error(), Response.json({ data: [] }), Response.json({ error: true })]) {
++			assert.deepStrictEqual(await discoverGatewayModels(active, async () => response), [{ id: 'default' }]);
++		}
++	});
++
++	test('reads the native config directly, including after first initialization', async () => {
++		const { status, active } = await readCodexGateway(home, env);
 +		assert.deepStrictEqual(status, { source: 'server', models: ['gateway/v2'], server: { provider: 'papi', model: 'gateway/v2' } });
 +		assert.ok(active);
 +		const args: string[] = [];
@@ -550,28 +625,28 @@
 +		assert.strictEqual(childEnv.CODE_SERVER_CODEX_API_KEY, env.FAKE_TEST_KEY);
 +		assert.ok(args.includes(`model_providers.${gateway.provider}.base_url="https://gateway.example/v1"`));
 +		await fs.writeFile(file, config.replace('gateway/v2', 'gateway/v3'));
-+		const updated = await readCodexGateway(home, file, env);
++		const updated = await readCodexGateway(home, env);
 +		assert.deepStrictEqual(updated.status.models, ['gateway/v3']);
 +		assert.notStrictEqual(updated.active?.revision, gateway.revision);
-+		assert.strictEqual(await fs.readFile(runtime, 'utf8'), '[features]\nhooks = true\n');
++		assert.strictEqual(await fs.readFile(file, 'utf8'), config.replace('gateway/v2', 'gateway/v3'));
 +	});
 +
 +	test('respects an existing account or profile and keeps an explicit server choice secret-free', async () => {
-+		await fs.writeFile(join(home, 'config.toml'), 'profile = "other"');
-+		assert.strictEqual((await readCodexGateway(home, file, env)).status.source, 'native');
-+		await fs.writeFile(join(home, 'config.toml'), '');
++		await fs.writeFile(file, 'profile = "other"\n' + config);
++		assert.strictEqual((await readCodexGateway(home, env)).status.source, 'native');
++		await fs.writeFile(file, config);
 +		await fs.writeFile(join(home, 'auth.json'), '{}');
-+		assert.strictEqual((await readCodexGateway(home, file, env)).status.source, 'native');
-+		await fs.writeFile(join(home, 'config.toml'), 'profile = "other"');
-+		await saveCodexGateway(home, { source: 'server', baseUrl: custom.baseUrl, key: 'unused' }, file, env);
-+		assert.strictEqual((await readCodexGateway(home, file, env)).active?.baseUrl, 'https://gateway.example/v1');
++		assert.strictEqual((await readCodexGateway(home, env)).status.source, 'native');
++		await fs.writeFile(file, 'profile = "other"\n' + config);
++		await saveCodexGateway(home, { source: 'server', baseUrl: custom.baseUrl, key: 'unused' }, env);
++		assert.strictEqual((await readCodexGateway(home, env)).active?.baseUrl, 'https://gateway.example/v1');
 +		assert.deepStrictEqual(JSON.parse(await fs.readFile(join(home, 'code-server-api.json'), 'utf8')), { source: 'server' });
 +		assert.strictEqual(await fs.readFile(join(home, 'auth.json'), 'utf8'), '{}');
 +	});
 +
 +	test('persists a custom key privately, binds conversations to an endpoint and clears the key on reset', async () => {
-+		await saveCodexGateway(home, custom, file, env);
-+		const result = await readCodexGateway(home, file, env);
++		await saveCodexGateway(home, custom, env);
++		const result = await readCodexGateway(home, env);
 +		assert.deepStrictEqual(result.status.models, ['a', 'b']);
 +		assert.strictEqual(result.active?.baseUrl, 'https://example.test/v1');
 +		assert.ok(!JSON.stringify(result.status).includes(custom.key));
@@ -579,49 +654,51 @@
 +		if (process.platform !== 'win32') {
 +			assert.strictEqual((await fs.stat(saved)).mode & 0o777, 0o600);
 +		}
-+		await saveCodexGateway(home, { ...custom, baseUrl: 'https://other.example' }, file, env);
-+		assert.notStrictEqual((await readCodexGateway(home, file, env)).active?.provider, result.active?.provider);
-+		await saveCodexGateway(home, { source: 'native' }, file, env);
-+		assert.strictEqual((await readCodexGateway(home, file, env)).active, undefined);
++		await saveCodexGateway(home, { ...custom, baseUrl: 'https://other.example' }, env);
++		assert.notStrictEqual((await readCodexGateway(home, env)).active?.provider, result.active?.provider);
++		await saveCodexGateway(home, { source: 'native' }, env);
++		assert.strictEqual((await readCodexGateway(home, env)).active, undefined);
 +		assert.deepStrictEqual(JSON.parse(await fs.readFile(saved, 'utf8')), { source: 'native' });
 +		assert.strictEqual(await fs.readFile(file, 'utf8'), config);
 +	});
 +
 +	test('rejects unsupported protocols, embedded credentials and client-selected environment keys', async () => {
 +		for (const baseUrl of ['file:///tmp/test', 'http://example.test', 'https://key@example.test', 'https://example.test/?key=x', 'https://example.test/#x']) {
-+			await assert.rejects(saveCodexGateway(home, { ...custom, baseUrl }, file, env));
++			await assert.rejects(saveCodexGateway(home, { ...custom, baseUrl }, env));
 +		}
 +		for (const change of [{ key: undefined, env_key: 'FAKE_TEST_KEY' }, { key: 'x\ny' }, { models: [] }, { models: ['x', 1] }, { source: 'unknown' }]) {
-+			await assert.rejects(saveCodexGateway(home, { ...custom, ...change }, file, env));
++			await assert.rejects(saveCodexGateway(home, { ...custom, ...change }, env));
 +		}
-+		assert.strictEqual((await readCodexGateway(home, file, {})).status.server, 'missingKey');
-+		await assert.rejects(saveCodexGateway(home, { source: 'server' }, file, {}));
++		assert.strictEqual((await readCodexGateway(home, {})).status.server, 'missingKey');
++		await assert.rejects(saveCodexGateway(home, { source: 'server' }, {}));
 +		for (const invalid of ['[', config.replace('responses', 'chat'), config.replace('[features]', 'requires_openai_auth = true')]) {
 +			await fs.writeFile(file, invalid);
-+			assert.strictEqual((await readCodexGateway(home, file, env)).status.server, 'invalid');
++			assert.strictEqual((await readCodexGateway(home, env)).status.server, 'invalid');
 +		}
 +	});
 +});
 --- a/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexModelRefresh.test.ts
 +++ b/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexModelRefresh.test.ts
-@@ -817,6 +817,62 @@
+@@ -817,6 +817,64 @@
  		assert.deepStrictEqual(agent.models.get().map(model => model.id), [toCodexModelSelectionId('openai', 'gpt-5.6-sol')]);
  	});
  
-+	test('a configured gateway publishes only its explicit models without a native account', async () => {
++	test('a gateway uses matching native capabilities without publishing unrelated native models', async () => {
 +		const agent = createAgent(disposables, async () => []);
 +		const requests: string[] = [];
-+		const gateway = { provider: 'custom-test', label: 'papi', models: ['alias', 'org/model'], revision: 'test' };
++		const gateway = { provider: 'custom-test', label: 'papi', models: ['alias'], revision: 'test', discover: async () => [{ id: 'alias' }, { id: 'gpt-5.6-sol' }] };
 +		agent['_connection'] = { ...createChatGPTConnection(null, requests), gateway } as never;
 +		await agent.refreshModels();
-+		assert.deepStrictEqual(agent.models.get().map(m => m.id), gateway.models.map(id => toCodexModelSelectionId(gateway.provider, id)));
-+		assert.ok(!requests.includes('model/list'));
++		assert.deepStrictEqual(agent.models.get().map(m => m.id), ['alias', 'gpt-5.6-sol'].map(id => toCodexModelSelectionId(gateway.provider, id)));
++		assert.strictEqual(agent.models.get()[0].supportsVision, false);
++		assert.strictEqual(agent.models.get()[1].supportsVision, true);
++		assert.deepStrictEqual(agent.models.get()[1].configSchema?.properties.thinkingLevel.enum, ['low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
 +		assert.strictEqual(agent['_ensureModelProviderAuthenticated']({ id: agent.models.get()[0].id }), undefined);
 +	});
 +
 +	test('publishes the configured gateway even if native catalog discovery fails', async () => {
 +		const agent = createAgent(disposables, async () => []);
-+		const gateway = { provider: 'custom-test', label: 'papi', models: ['alias'], revision: 'test' };
++		const gateway = { provider: 'custom-test', label: 'papi', models: ['alias'], revision: 'test', discover: async () => [{ id: 'alias' }] };
 +		const connection = createChatGPTConnection();
 +		const request = connection.client.request;
 +		connection.client.request = async method => {
@@ -637,7 +714,7 @@
 +
 +	test('a gateway does not replace a signed-in ChatGPT catalog', async () => {
 +		const agent = createAgent(disposables, async () => []);
-+		const gateway = { provider: 'custom-test', label: 'papi', models: ['alias'], revision: 'test' };
++		const gateway = { provider: 'custom-test', label: 'papi', models: ['alias'], revision: 'test', discover: async () => [{ id: 'alias' }] };
 +		agent['_connection'] = { ...createChatGPTConnection(), gateway } as never;
 +		await agent.refreshModels();
 +		assert.deepStrictEqual(agent.models.get().map(m => m.id), [toCodexModelSelectionId('custom-test', 'alias'), toCodexModelSelectionId('openai', 'gpt-5.6-sol')]);
@@ -667,7 +744,7 @@
  	test('publishes no ChatGPT models when the app server reports no account', async () => {
  		const copilotModels = [{ id: 'copilot-model', name: 'Copilot Model', model_picker_enabled: true, supported_endpoints: ['/responses'], vendor: 'OpenAI' }] as CCAModel[];
  		const agent = createAgent(disposables, async () => copilotModels);
-@@ -1481,6 +1537,34 @@
+@@ -1481,6 +1539,34 @@
  		assert.deepStrictEqual(agent['_codexModels'], []);
  	});
  
@@ -724,7 +801,7 @@
  		async call<T>(_context: RemoteAgentConnectionContext, command: string, value?: unknown): Promise<T> {
 -			if (command !== 'login' || typeof value !== 'string' || !/^sk-[!-~]{12,512}$/.test(value) || loginPending) {
 -				throw new Error('Invalid or concurrent Codex login');
-+			const home = process.env.CODEX_HOME || configurationService.getValue<string>(AgentHostCodexAgentCodexHomeSettingId) || path.join(environmentService.userDataPath, 'codex');
++			const home = process.env.CODEX_HOME || configurationService.getValue<string>(AgentHostCodexAgentCodexHomeSettingId) || path.join(environmentService.userHome.fsPath, '.codex');
 +			if (command === 'status') {
 +				try {
 +					return (await readCodexGateway(home)).status as T;
@@ -978,11 +1055,11 @@
 +			const current = (id: string) => id === source ? localize('codexCurrent', 'Current') : undefined;
 +			const serverError = server === 'missingKey'
 +				? localize('codexMissingKey', 'The server is missing the environment variable specified by env_key. Restart the service after setting it.')
-+				: localize('codexServerInvalid', 'Check model, model_provider, base_url, wire_api and env_key in user/codex/config.toml.');
++				: localize('codexServerInvalid', 'Check model, model_provider, base_url, wire_api and env_key in your Codex config.toml.');
 +			const choices = [
 +				...(server === 'missing' ? [] : [{
 +					id: 'server', label: localize('codexServer', 'Use server configuration'), description: current('server'),
-+					detail: typeof server === 'string' ? serverError : server.provider + ' · ' + server.model + ' · user/codex/config.toml',
++					detail: typeof server === 'string' ? serverError : server.provider + ' · ' + server.model + ' · config.toml',
 +				}]),
 +				{ id: 'manual', label: localize('codexManual', 'Custom Responses API'), description: current('manual'), detail: source === 'manual' ? models.join(', ') : undefined },
 +				{ id: 'native', label: localize('codexNative', 'Use native Codex settings and login'), description: current('native') },
@@ -1150,3 +1227,33 @@
  			store.add(instantiationService.createInstance(AgentHostSdkSetupNotificationContribution));
  
  			return { notifications, deletedNotifications, reportedStates, setModels };
+--- a/lib/vscode/src/vs/platform/agentHost/node/codex/codexSessionConfigKeys.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/codex/codexSessionConfigKeys.ts
+@@ -213,6 +213,7 @@
+ 		case 'xhigh':
+ 		case 'max':
+ 		case 'ultra':
++		case 'persistent':
+ 			return value;
+ 		default:
+ 			return undefined;
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexSessionConfigKeys.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexSessionConfigKeys.test.ts
+@@ -87,7 +87,7 @@
+ 			additionalDirectories: [narrowAdditionalDirectories(['/tmp/a', '', 1, '/tmp/b']), narrowAdditionalDirectories('nope')],
+ 			boolean: [narrowBoolean(true), narrowBoolean(false), narrowBoolean('true')],
+ 			webSearchMode: [narrowWebSearchMode('disabled'), narrowWebSearchMode('cached'), narrowWebSearchMode('online')],
+-			reasoningEffort: [narrowReasoningEffort('minimal'), narrowReasoningEffort('medium'), narrowReasoningEffort('max'), narrowReasoningEffort('ultra'), narrowReasoningEffort('extreme')],
++			reasoningEffort: [narrowReasoningEffort('minimal'), narrowReasoningEffort('medium'), narrowReasoningEffort('max'), narrowReasoningEffort('ultra'), narrowReasoningEffort('persistent'), narrowReasoningEffort('extreme')],
+ 			personality: [narrowPersonality('friendly'), narrowPersonality('pragmatic'), narrowPersonality('grumpy')],
+ 			reasoningSummary: [narrowReasoningSummary('auto'), narrowReasoningSummary('detailed'), narrowReasoningSummary('verbose')],
+ 			collaborationMode: [collaborationModeKind('plan'), collaborationModeKind('interactive'), collaborationModeKind(undefined)],
+@@ -98,7 +98,7 @@
+ 			additionalDirectories: [['/tmp/a', '/tmp/b'], undefined],
+ 			boolean: [true, false, undefined],
+ 			webSearchMode: ['disabled', 'cached', undefined],
+-			reasoningEffort: ['minimal', 'medium', 'max', 'ultra', undefined],
++			reasoningEffort: ['minimal', 'medium', 'max', 'ultra', 'persistent', undefined],
+ 			personality: ['friendly', 'pragmatic', undefined],
+ 			reasoningSummary: ['auto', 'detailed', undefined],
+ 			collaborationMode: ['plan', 'default', 'default'],
