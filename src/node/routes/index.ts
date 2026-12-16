@@ -53,6 +53,13 @@ export const register = async (
     })
   })
 
+  // A scheduled run must not depend on the first browser request after a restart.
+  if (process.env.CODE_SERVER_AUTOMATION_HOST === "1") {
+    void vscode
+      .startVSCode(args)
+      .catch(() => logger.error("Could not start the automation host before the first connection"))
+  }
+
   app.router.disable("x-powered-by")
   app.wsRouter.disable("x-powered-by")
 

@@ -7,7 +7,7 @@ import * as net from "net"
 import * as os from "os"
 import * as path from "path"
 import { logError } from "../../common/util"
-import { CodeArgs, toCodeArgs } from "../cli"
+import { CodeArgs, DefaultedArgs, toCodeArgs } from "../cli"
 import { isDevMode, vsRootPath } from "../constants"
 import { authenticated, ensureAuthenticated, ensureOrigin, redirect, replaceTemplates, self } from "../http"
 import { SocketProxyProvider } from "../socket"
@@ -52,7 +52,7 @@ export type VSCodeModule = {
 /**
  * Load then create the VS Code server.
  */
-async function loadVSCode(req: express.Request): Promise<IVSCodeServerAPI> {
+async function loadVSCode(args: DefaultedArgs): Promise<IVSCodeServerAPI> {
   // Since server-main.js is an ES module, we have to use `import`.  However,
   // tsc will transpile this to `require` unless we change our module type,
   // which will also require that we switch to ESM, since a hybrid approach
@@ -66,7 +66,7 @@ async function loadVSCode(req: express.Request): Promise<IVSCodeServerAPI> {
   const mod = (await eval(`import("${modPath}")`)) as VSCodeModule
   const serverModule = await mod.loadCodeWithNls()
   return serverModule.createServer(null, {
-    ...(await toCodeArgs(req.args)),
+    ...(await toCodeArgs(args)),
     "accept-server-license-terms": true,
     // This seems to be used to make the connection token flags optional (when
     // set to 1.63) but we have always included them.
@@ -86,6 +86,21 @@ let vscodeServer: IVSCodeServerAPI | undefined
 /**
  * Ensure the VS Code server is loaded.
  */
+export async function startVSCode(args: DefaultedArgs): Promise<void> {
+  if (!vscodeServerPromise) {
+    vscodeServerPromise = loadVSCode(args)
+  }
+  const pending = vscodeServerPromise
+  try {
+    vscodeServer = await pending
+  } catch (error) {
+    if (vscodeServerPromise === pending) {
+      vscodeServerPromise = undefined
+    }
+    throw error
+  }
+}
+
 export const ensureVSCodeLoaded = async (
   req: express.Request,
   _: express.Response,
@@ -94,13 +109,9 @@ export const ensureVSCodeLoaded = async (
   if (vscodeServer) {
     return next()
   }
-  if (!vscodeServerPromise) {
-    vscodeServerPromise = loadVSCode(req)
-  }
   try {
-    vscodeServer = await vscodeServerPromise
+    await startVSCode(req.args)
   } catch (error) {
-    vscodeServerPromise = undefined // Unset so we can try again.
     logError(logger, "CodeServerRouteWrapper", error)
     if (isDevMode) {
       return next(
