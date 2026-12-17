@@ -1,0 +1,123 @@
+--- a/lib/vscode/src/vs/platform/agentHost/node/agentService.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/agentService.ts
+@@ -17149,6 +17149,16 @@
+ 			if (!provider) {
+ 				throw new Error(`Chat backing has no provider: ${backingSessionStr}`);
+ 			}
++			// Copilot 的 SDK 线程只需要防止被重复发现. 已有持久排除记录时, 不再为两行标记分配独立数据库.
++			const exclusion = { provider, session: backingSessionStr, reason: 'backing', fingerprint: 'backing-v1' } as const;
++			if (provider === 'copilotcli') {
++				await this._sessionRegistry.markSessionsV2Excluded(exclusion);
++				// 已注册的会话不能直接排除, 仍需原有标记供目录协调流程识别.
++				if ((await this._sessionRegistry.getSessionsV2Exclusion(provider, backingSession))?.reason === 'backing') {
++					this._unpersistedChatBackings.delete(backingSessionStr);
++					return;
++				}
++			}
+ 			if (!isEqual(this._sessionDataService.getSessionDataDir(backingSession), this._sessionDataService.getSessionDataDir(session))) {
+ 				const ref = this._sessionDataService.openDatabase(backingSession);
+ 				try {
+@@ -17158,7 +17168,9 @@
+ 					ref.dispose();
+ 				}
+ 			}
+-			await this._sessionRegistry.markSessionsV2Excluded({ provider, session: backingSessionStr, reason: 'backing', fingerprint: 'backing-v1' });
++			if (provider !== 'copilotcli') {
++				await this._sessionRegistry.markSessionsV2Excluded(exclusion);
++			}
+ 		};
+ 		try {
+ 			await write();
+--- a/lib/vscode/src/vs/platform/agentHost/node/agentHostDatabase.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/agentHostDatabase.ts
+@@ -4169,7 +4169,7 @@
+ 	}
+ 
+ 	private async _tombstoneOwnedChats(database: Database, session: string): Promise<void> {
+-		const rows = await all(database, 'SELECT chat_uri, ownership_revision FROM chats_v2 WHERE owner_session_uri = ? AND tombstoned = 0', [session]);
++		const rows = await all(database, 'SELECT chat_uri, ownership_revision, metadata_revision FROM chats_v2 WHERE owner_session_uri = ? AND tombstoned = 0', [session]);
+ 		for (const row of rows) {
+ 			await this._tombstoneChatV2(database, row);
+ 		}
+@@ -4177,7 +4177,11 @@
+ 
+ 	/** Tombstones a chat, inside the caller's transaction; its attachment copy record (Block 4b) goes with it. */
+ 	private async _tombstoneChatV2(database: Database, row: Record<string, unknown>): Promise<void> {
+-		await run(database, 'UPDATE chats_v2 SET tombstoned = 1, ownership_revision = ? WHERE chat_uri = ?', [this._nextRevision(row.ownership_revision as number), row.chat_uri]);
++		// 与导入已删除聊天时一致, 保留身份、归属和存储引用, 不再保留摘要等展示数据.
++		const metadata = encodeChatV2Metadata({});
++		await run(database, `UPDATE chats_v2 SET tombstoned = 1, ownership_revision = ?,
++			metadata = ?, metadata_hash = ?, metadata_revision = ? WHERE chat_uri = ?`,
++			[this._nextRevision(row.ownership_revision as number), metadata, hashChatV2Metadata(metadata), this._nextRevision(row.metadata_revision as number), row.chat_uri]);
+ 		const connection = this._sessionStateConnection(database);
+ 		await markScratchFoldersRemoving(connection, [row.chat_uri as string]);
+ 		// Also the folders the chat recorded, whatever chat their row names (see `markUnusedScratchFoldersRemoving`).
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/agentService.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/agentService.test.ts
+@@ -33635,6 +33635,40 @@
+ 			});
+ 		});
+ 
++		test('Copilot SDK backing stays excluded without allocating an orphan database on chat deletion', async () => {
++			const backing = AgentSession.uri('copilotcli', 'ad618d22-fa66-400a-aa83-90e09c5fc608');
++			class BackedAgent extends MockAgent {
++				override async createChat(): Promise<IAgentCreateChatResult> {
++					return { providerData: JSON.stringify({ sdkSessionId: AgentSession.id(backing) }), backingSession: backing };
++				}
++			}
++			const database = disposables.add(new AgentHostDatabase(':memory:'));
++			const perSession = createPerSessionDataService();
++			const openService = () => disposables.add(createTestAgentService(
++				new NullLogService(), fileService, perSession.service, { _serviceBrand: undefined } as IProductService, createNoopGitService(),
++				undefined, undefined, undefined, undefined, undefined, [], undefined, undefined, database,
++			));
++			const svc = openService();
++			registerTestAgentProvider(svc, disposables.add(new BackedAgent('copilotcli')));
++			const session = await svc.createSession({ legacyChatUris: true, provider: 'copilotcli' });
++			const peer = URI.parse(buildChatUri(session, 'peer-1'));
++			await svc.createChat(session, peer);
++
++			// SDK 线程不能再次出现在会话列表, 也不应仅为标记创建独立数据库.
++			assert.strictEqual((await database.getSessionsV2Exclusion('copilotcli', backing.toString()))?.reason, 'backing');
++			await svc.disposeChat(session, peer);
++			await svc.disposeSession(session);
++			assert.strictEqual(perSession.databaseIds().includes(backing.toString()), false);
++
++			// 换一个服务实例重新发现 SDK 会话, 不能依赖旧进程内的临时标记.
++			const next = openService();
++			const agent = disposables.add(new MockAgent('copilotcli'));
++			registerTestAgentProvider(next, agent);
++			const discovery = next as unknown as { _registerDiscoveredChats(provider: IAgent, chats: readonly IAgentDiscoveredChat[]): Promise<boolean> };
++			await discovery._registerDiscoveredChats(agent, [discoveredChat(backing), discoveredChat(AgentSession.uri(agent.id, 'another-sdk-session'))]);
++			assert.deepStrictEqual((await next.getRegisteredSessions()).map(resource => AgentSession.id(resource)), ['another-sdk-session']);
++		});
++
+ 		test('createChat succeeds and persists the backing-session marker after one transient write failure', async () => {
+ 			// A DB whose `setMetadata` can be told to fail for the peer-chat
+ 			// backing marker key a configurable number of times, to simulate a
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/agentHostDatabase.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/agentHostDatabase.test.ts
+@@ -2233,6 +2233,23 @@
+ 				return { instance, raw: await instance['_ensureDatabase']() };
+ 			}
+ 
++			test('deleted chats retain identities and hashes but not private summaries', async () => {
++				const { instance, raw } = await seedNormalized();
++				await instance.replaceSessionChatCatalog(session, [], 1);
++				const rows = () => all(raw, 'SELECT chat_uri, tombstoned, metadata, metadata_hash FROM chats_v2 ORDER BY chat_uri');
++				const remaining = (await rows()).find(row => row.chat_uri === defaultChat)!;
++				assert.strictEqual(JSON.parse(remaining.metadata as string).data.summary, 'Default');
++				await instance.tombstoneAndUnregisterSession(session);
++
++				const deleted = await rows();
++				assert.strictEqual(deleted.length, 3);
++				for (const row of deleted) {
++					assert.strictEqual(row.tombstoned, 1);
++					assert.strictEqual(JSON.parse(row.metadata as string).data.summary, undefined);
++					assert.strictEqual(row.metadata_hash, createHash('sha256').update(row.metadata as string).digest('hex'));
++				}
++			});
++
+ 			test('activation projects exact schema13 columns without default/private rows or mirror acknowledgements', async () => {
+ 				const instance = new AgentHostDatabase(':memory:');
+ 				database = instance;
