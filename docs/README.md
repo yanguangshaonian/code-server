@@ -110,11 +110,13 @@ Linux x64 独立包随附 [OpenAI Codex CLI](https://github.com/openai/codex) 0.
 
 自有网关支持 OpenAI Responses API 时，无需登录 ChatGPT。登录提示可以关闭。按 F1 搜索 `Codex: 配置 API`，也可以从“自定义 → 工具 → Codex → 配置 API”或手机的模式和模型面板进入。
 
-**Cloud Studio 与 CLI 共用服务用户的 `~/.codex`**。Compose 可将 `./user/codex` 读写挂载到容器内服务用户主目录下的 `.codex`，无需设置 `CODEX_HOME`。配置、登录和会话都保存在该目录。升级前请备份并核对旧目录的数据，切换挂载不会自动迁移。能修改 `config.toml` 的用户可指定网关地址和密钥环境变量，只应允许受信任的用户写入。
+**Cloud Studio 与 CLI 共用服务用户的 `~/.codex`**。Cloud Studio 的 Compose 将 `./user/codex-data` 读写挂载到容器内服务用户主目录下的 `.codex`，无需设置 `CODEX_HOME`。配置、登录和会话都保存在该目录。升级前请备份并核对旧目录的数据，切换挂载不会自动迁移。能修改 `config.toml` 的用户可指定网关地址和密钥环境变量，只应允许受信任的用户写入。
+
+使用服务器配置时，Web、Desktop 和 CLI 共用原生 `model_provider`。同名提供商更换地址后，继续聊天会使用新地址。网页手填的网关只在工作台注册，按地址区分。
 
 尚未选择来源时，未设置配置档且没有 `auth.json` 的工作台默认使用有效的服务器配置。模型或地址变更后，在网页选择“使用服务器配置”，空闲时生效。
 
-在 `user/codex/config.toml` 中填写模型和提供商，密钥由 `env_key` 指定的服务环境变量提供。把示例地址和模型名换成网关支持的值。
+在 `user/codex-data/config.toml` 中填写模型和提供商，密钥由 `env_key` 指定的服务环境变量提供。把示例地址和模型名换成网关支持的值。
 
 ```toml
 model_provider = "gateway"
@@ -152,15 +154,21 @@ requires_openai_auth = false
 
 #### 与 Codex Desktop 并用
 
-默认使用随包的 Codex。要使用同一台服务器上 Desktop 随附的官方程序，请在 **code-server 服务进程** 的启动环境中设置 `CODE_SERVER_CODEX_BINARY` 并重启。以下为本机 Linux 路径示例，其他安装位置请按实际情况填写。
+Cloud Studio 的启动脚本和终端入口优先使用 Desktop 自带的 Codex，没有安装时使用随包版本。独立安装 code-server 默认使用随包版本。要指定程序，请在 **code-server 服务进程** 的启动环境中设置 `CODE_SERVER_CODEX_BINARY` 并重启。以下为本机 Linux 路径示例，其他安装位置请按实际情况填写。
 
 ```bash
 export CODE_SERVER_CODEX_BINARY=/usr/lib/chatgpt/resources/codex
 ```
 
-该路径必须是服务用户可执行的绝对文件路径，指向支持 [App Server](https://developers.openai.com/codex/app-server/) 的 Codex 程序。错误路径会报错。取消变量后重启即可恢复随包版本。在终端使用下方登录脚本时也应设置相同变量。
+该路径必须是服务用户可执行的绝对文件路径，指向支持 [App Server](https://developers.openai.com/codex/app-server/) 的 Codex 程序。错误路径会报错。取消变量后重启即可恢复默认选择。在终端使用下方登录脚本时也应设置相同变量。
 
 code-server 会独立启动 `codex app-server`，通过标准输入输出交换 JSON-RPC 消息。可以同时使用 Desktop。共用 Codex 目录时，工作台不会接管正在运行的 Desktop 会话，也不会自动获得 [Desktop 内置浏览器](https://learn.chatgpt.com/docs/browser) 等桌面专属工具。
+
+同一条对话一次只能由一端写入。Web 侧的原生 Codex 轮次结束且无待处理子任务时，工作台会退订，下次发送时恢复同一线程。Cloud Studio 首次生成配置时默认设置 `thread_unload_delay_secs = 0`，已有配置不覆盖。另一端仍占用时，先让它释放该线程再发送。
+
+停止后可以立即编辑。尚未提交的消息不会发给模型；已提交的请求会在取得原生轮次编号后中断，同时结束待答问题、工具和审批的等待。新输入会等中断和相关文件快照完成。停止不会自动撤销工具已产生的外部操作。
+
+从历史消息修改时，工作台先确认 Codex 已回退到指定位置，再发送新内容。回退失败会提示错误，不会沿用旧上下文重发。运行中实时追加的指令可能属于同一原生轮次；Codex 只能整轮回退，遇到提示时请从该轮第一条消息修改。[轮次与跨端接力补丁](../patches/my_cloud_studio/codex-turn-lifecycle-1.150.0.diff)
 
 #### 聊天回复中的文件与图片
 

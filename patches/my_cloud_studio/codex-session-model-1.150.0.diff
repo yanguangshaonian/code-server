@@ -1,6 +1,6 @@
 --- a/lib/vscode/src/vs/platform/agentHost/node/codex/codexGateway.ts
 +++ b/lib/vscode/src/vs/platform/agentHost/node/codex/codexGateway.ts
-@@ -19,7 +19,7 @@
+@@ -20,7 +20,7 @@
  	defaultEffort?: string;
  }
  
@@ -9,7 +9,7 @@
  	const models = new Map<string, IGatewayModel>(active.models.map(id => [id, { id }]));
  	let body: unknown;
  	try {
-@@ -30,7 +30,7 @@
+@@ -31,7 +31,7 @@
  			body = await response.json();
  		}
  	} catch {
@@ -18,7 +18,7 @@
  	}
  	if (body && typeof body === 'object' && 'data' in body && Array.isArray(body.data)) {
  		for (const entry of body.data) {
-@@ -54,6 +54,8 @@
+@@ -55,6 +55,8 @@
  			}
  			models.set(model.id, model);
  		}
@@ -27,47 +27,18 @@
  	}
  	return [...models.values()];
  }
-@@ -61,6 +63,8 @@
- export interface ICodexGateway {
- 	readonly discover: () => Promise<IGatewayModel[]>;
- 	readonly provider: string;
-+	/** 仅服务器配置有原生名称. 手填地址的显示名不是线程身份. */
-+	readonly nativeProvider?: string;
- 	readonly label: string;
- 	readonly models: readonly string[];
- 	readonly revision: string;
-@@ -75,7 +79,13 @@
- 	const digest = (...values: string[]) => createHash('sha256').update(JSON.stringify(values)).digest('hex');
- 	// Keep a saved conversation bound to its original endpoint, even when a URL changes.
- 	const provider = 'code-server-' + digest(source, label, baseUrl).slice(0, 16);
--	return { provider, label, models, baseUrl, key, revision: digest(provider, key, ...models), discover: () => discoverGatewayModels({ baseUrl, key, models }) };
+@@ -83,4 +85,10 @@
+-	return { provider, label, models, baseUrl, key, envKey, revision, discover: () => discoverGatewayModels({ baseUrl, key, models }) };
 +	// 缓存只属于本次网关配置. 短暂断线保留目录, 成功返回的空列表则正常生效.
 +	let previous: IGatewayModel[] | undefined;
 +	const discover = async () => {
 +		previous = await discoverGatewayModels({ baseUrl, key, models }, fetch, previous);
 +		return previous;
 +	};
-+	return { provider, label, models, baseUrl, key, revision: digest(provider, key, ...models), discover };
++	return { provider, label, models, baseUrl, key, envKey, revision, discover };
  }
  
  async function readOptional(file: string): Promise<string | undefined> {
-@@ -131,7 +141,7 @@
- 			return 'invalid';
- 		}
- 		const key = env[provider.env_key];
--		return isCodexGatewayKey(key) ? { ...gateway('server', id, url, models, key), hasProfile: !!profile } : 'missingKey';
-+		return isCodexGatewayKey(key) ? { ...gateway('server', id, url, models, key), nativeProvider: id, hasProfile: !!profile } : 'missingKey';
- 	} catch {
- 		return 'invalid';
- 	}
-@@ -187,5 +197,5 @@
- 	for (const [name, value] of Object.entries(fields)) {
- 		args.push('-c', `model_providers.${provider}.${name}=${JSON.stringify(value)}`);
- 	}
--	return { provider, label, models, revision, discover: active.discover };
--}
-+	return { provider, nativeProvider: active.nativeProvider, label, models, revision, discover: active.discover };
-+}
 --- a/lib/vscode/src/vs/platform/agentHost/node/codex/codexAgent.ts
 +++ b/lib/vscode/src/vs/platform/agentHost/node/codex/codexAgent.ts
 @@ -819,6 +819,8 @@
@@ -88,32 +59,8 @@
  			agent: session.agent,
  			workingDirectories: multiRootActive ? session.workingDirectories : undefined,
  			ownsManagedWorkingDirectory: session.managedWorkingDirectory !== undefined,
-@@ -7254,6 +7256,15 @@
- 		}
- 	}
- 
-+	/** 保留菜单中的网关模型和配置, 只把同源别名还原为已有线程使用的 provider. */
-+	private _modelForThread(model: ModelSelection, provider: string | undefined, gateway: ICodexGateway | undefined) {
-+		const selected = parseCodexModelSelection(model);
-+		if (provider && provider !== CODEX_COPILOT_MODEL_PROVIDER && gateway?.nativeProvider === provider && selected.modelProvider === gateway.provider) {
-+			return { modelProvider: provider, modelId: selected.modelId };
-+		}
-+		return selected;
-+	}
-+
- 	private async _changeModel(chat: URI, model: ModelSelection, context: URI | IAgentChatContext): Promise<void> {
- 		const operationContext = resolveAgentChatContext(context, chat);
- 		const sessionUri = this._resolveConversationSession(chat, operationContext);
-@@ -7275,9 +7286,16 @@
- 		}
- 		const previousContextSize = getModelContextSize(session.model);
- 		const nextContextSize = getModelContextSize(supported);
--		const previousSelectedProvider = session.model ? parseCodexModelSelection(session.model).modelProvider : undefined;
+@@ -7281,3 +7283,10 @@
 +		const gateway = this._connection.kind === 'ready' ? this._connection.gateway : undefined;
-+		const previousSelectedProvider = session.model ? this._modelForThread(session.model, session.materializedModelProvider, gateway).modelProvider : undefined;
- 		const previousProvider = session.materializedModelProvider ?? previousSelectedProvider;
--		const nextProvider = parseCodexModelSelection(supported).modelProvider;
-+		const nextProvider = this._modelForThread(supported, session.materializedModelProvider, gateway).modelProvider;
 +		// 只有真正跨网关时才延迟保存. 切回原 provider 时取消尚未完成的切换.
 +		if (session.firstTurnSent && gateway && previousProvider !== nextProvider) {
 +			session.modelBeforeGatewaySwitch ??= session.model;
@@ -123,7 +70,7 @@
  		session.model = supported;
  		if (session.threadId !== undefined && (previousProvider !== nextProvider || (session.resumePromise !== undefined && previousSelectedProvider !== nextProvider) || previousContextSize !== nextContextSize)) {
  			// Provider and context-window overrides are launch configuration rather than a
-@@ -7285,8 +7303,10 @@
+@@ -7285,8 +7294,10 @@
  			// new provider and compaction boundary without losing the thread's history.
  			this._markSessionForReload(session);
  		}
@@ -136,7 +83,7 @@
  	}
  
  	/**
-@@ -7636,6 +7656,7 @@
+@@ -7636,6 +7647,7 @@
  			session.unsubscribeBeforeResume = false;
  			const preferredConnection = connection;
  			connection = undefined;
@@ -144,17 +91,17 @@
  			let resumeConnection: IConnectionReady | undefined;
  			session.resumePromise = (async () => {
  				const threadId = session.threadId;
-@@ -7664,7 +7685,8 @@
+@@ -7664,7 +7676,8 @@
  				const sandboxMode = session.agentMergeTurn && resolvedPermissions.sandboxMode === 'danger-full-access' ? 'workspace-write' : resolvedPermissions.sandboxMode;
  				const permissions = this._permissionProfile(config, sandboxMode, session.agentMergeTurn ? false : undefined);
  				const runtimeWorkspaceRoots = this._permissionRuntimeWorkspaceRoots(this._runtimeWorkspaceRoots(session), config, sandboxMode);
 -				const resolvedModel = parseCodexModelSelection(await this._resolveModel(session));
 +				attemptedModel = await this._resolveModel(session);
-+				const resolvedModel = this._modelForThread(attemptedModel, session.materializedModelProvider, conn.gateway);
++				const resolvedModel = parseCodexModelSelection(attemptedModel);
  				session.hasNativeHistory ||= session.materializedModelProvider === CODEX_OPENAI_MODEL_PROVIDER || resolvedModel.modelProvider === CODEX_OPENAI_MODEL_PROVIDER;
  				if (session.materializedModelProvider === CODEX_OPENAI_MODEL_PROVIDER && resolvedModel.modelProvider === CODEX_COPILOT_MODEL_PROVIDER) {
  					await this._ensurePortableProxyConfiguration(conn);
-@@ -7756,6 +7778,11 @@
+@@ -7756,6 +7769,11 @@
  					session.pendingModelProviderSwitch = { threadId, fromProvider: session.materializedModelProvider };
  				}
  				session.materializedModelProvider = resolvedModel.modelProvider;
@@ -166,7 +113,7 @@
  				void this._refreshMcpInventory(conn.client, threadId);
  			})().catch(err => {
  				if (!session.disposed) {
-@@ -7764,6 +7791,10 @@
+@@ -7764,6 +7782,10 @@
  				}
  				if (err instanceof CodexConnectionReplacedError || (resumeConnection !== undefined && !this._isCurrentConnection(resumeConnection))) {
  					throw new CodexConnectionReplacedError();
@@ -299,23 +246,6 @@
  	test('reads the native config directly, including after first initialization', async () => {
  		const { status, active } = await readCodexGateway(home, env);
  		assert.deepStrictEqual(status, { source: 'server', models: ['gateway/v2'], server: { provider: 'papi', model: 'gateway/v2' } });
-@@ -60,6 +83,8 @@
- 		const args: string[] = [];
- 		const childEnv: NodeJS.ProcessEnv = { OPENAI_API_KEY: 'proxy' };
- 		const gateway = configureCodexGateway(active, args, childEnv);
-+		assert.ok(typeof status.server === 'object');
-+		assert.strictEqual(gateway.nativeProvider, status.server.provider);
- 		assert.ok(!JSON.stringify({ status, gateway, args }).includes(env.FAKE_TEST_KEY));
- 		assert.strictEqual(childEnv.OPENAI_API_KEY, 'proxy');
- 		assert.strictEqual(childEnv.CODE_SERVER_CODEX_API_KEY, env.FAKE_TEST_KEY);
-@@ -89,6 +114,7 @@
- 		const result = await readCodexGateway(home, env);
- 		assert.deepStrictEqual(result.status.models, ['a', 'b']);
- 		assert.strictEqual(result.active?.baseUrl, 'https://example.test/v1');
-+		assert.strictEqual(result.active?.nativeProvider, undefined);
- 		assert.ok(!JSON.stringify(result.status).includes(custom.key));
- 		const saved = join(home, 'code-server-api.json');
- 		if (process.platform !== 'win32') {
 --- a/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexPrewarmEviction.test.ts
 +++ b/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexPrewarmEviction.test.ts
 @@ -1321,6 +1321,61 @@
@@ -323,12 +253,12 @@
  		assert.deepStrictEqual(agent['_sessions'].get('restored-empty-catalog')?.model, selectedModel);
  	});
 +
-+	for (const provider of ['local-provider', 'web-provider']) {
++	for (const provider of ['papi', 'code-server-0123456789abcdef']) {
 +		test(`Codex gateway resumes a ${provider} thread with its original provider and the selected model`, async () => {
 +			const database = new TestSessionDatabase();
 +			const agent = await createAgent(disposables, { database });
 +			const peer = disposables.add(createTestPeer());
-+			const gateway = { nativeProvider: 'local-provider', provider: 'web-provider', label: 'Local', models: ['first', 'second'], revision: 'test', discover: async () => [] };
++			const gateway = { provider, label: 'Local', models: ['first', 'second'], revision: 'test', discover: async () => [] };
 +			const choices = gateway.models.map(id => ({ ...agent.models.get()[0], id: toCodexModelSelectionId(gateway.provider, id) }));
 +			agent['_models'].set(choices, undefined);
 +			agent['_connection'] = { kind: 'ready', client: new CodexAppServerClient(peer.transport), gateway, usageSource: 'github', child: { kill: () => true } } as never;
@@ -349,7 +279,7 @@
 +			const chat = defaultChatOf(session);
 +			const context = chatContext(session, chat);
 +			try {
-+				// 模拟旧版本已经保存网页模型, 而 SDK 仍保留建聊时的 provider.
++				// 工作台保存的选择和原生线程共用 provider, 恢复时保留所选模型.
 +				await database.setMetadata('codex.model', choices[1].id);
 +				await agent.materializeChat(chat, context, JSON.stringify({ sessionId: thread.id }));
 +				const entry = agent['_sessions'].get(thread.id)!;
@@ -362,7 +292,7 @@
 +				assert.strictEqual(entry.needsResume, false);
 +				assert.strictEqual(entry.model?.id, choices[0].id);
 +
-+				// 不同来源不能套用原生别名. 恢复失败后应能继续原对话.
++				// 切换到其他提供方失败后仍能继续原对话.
 +				const other = { ...choices[0], id: toCodexModelSelectionId('other-gateway', 'third') };
 +				agent['_models'].set([...choices, other], undefined);
 +				await agent.chats.changeModel(chat, { id: other.id }, context);

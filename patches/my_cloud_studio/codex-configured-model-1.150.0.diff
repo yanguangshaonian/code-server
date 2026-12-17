@@ -363,7 +363,7 @@
  				child,
 --- /dev/null
 +++ b/lib/vscode/src/vs/platform/agentHost/node/codex/codexGateway.ts
-@@ -0,0 +1,191 @@
+@@ -0,0 +1,205 @@
 +/*---------------------------------------------------------------------------------------------
 + *  Copyright (c) Microsoft Corporation. All rights reserved.
 + *  Licensed under the MIT License. See License.txt in the project root for license information.
@@ -373,6 +373,7 @@
 +import * as fs from 'fs/promises';
 +import { join } from 'path';
 +import { parse } from 'smol-toml';
++import { CODEX_COPILOT_MODEL_PROVIDER } from '../../common/codexModelSelection.js';
 +import { narrowReasoningEffort } from './codexSessionConfigKeys.js';
 +import { codexBaseUrl, codexGatewayModels, isCodexGatewayKey, type CodexGatewayChoice, type ICodexGatewayStatus } from '../../common/codexGateway.js';
 +
@@ -433,15 +434,19 @@
 +}
 +
 +interface IResolvedGateway extends ICodexGateway {
++	/** 服务器引用原生配置中的环境变量, 网页手填不使用该字段. */
++	readonly envKey?: string;
 +	readonly key: string;
 +	readonly baseUrl: string;
 +}
 +
-+function gateway(source: 'manual' | 'server', label: string, baseUrl: string, models: string[], key: string): IResolvedGateway {
++function gateway(label: string, baseUrl: string, models: string[], key: string, envKey?: string): IResolvedGateway {
 +	const digest = (...values: string[]) => createHash('sha256').update(JSON.stringify(values)).digest('hex');
-+	// Keep a saved conversation bound to its original endpoint, even when a URL changes.
-+	const provider = 'code-server-' + digest(source, label, baseUrl).slice(0, 16);
-+	return { provider, label, models, baseUrl, key, revision: digest(provider, key, ...models), discover: () => discoverGatewayModels({ baseUrl, key, models }) };
++	// 原生配置与 Desktop 和 CLI 共用同一个 provider. 只有网页手填的地址需要独立身份.
++	const provider = envKey === undefined ? 'code-server-' + digest('manual', label, baseUrl).slice(0, 16) : label;
++	// 地址或密钥改变时仍要重载连接, 不改变已经选定的原生 provider.
++	const revision = digest(provider, baseUrl, envKey ?? '', key, ...models);
++	return { provider, label, models, baseUrl, key, envKey, revision, discover: () => discoverGatewayModels({ baseUrl, key, models }) };
 +}
 +
 +async function readOptional(file: string): Promise<string | undefined> {
@@ -483,7 +488,7 @@
 +			return 'missing';
 +		}
 +		const models = codexGatewayModels([model]);
-+		if (!models || typeof id !== 'string' || !/^[\w-]{1,80}$/.test(id) || !providers || typeof providers !== 'object' || !Object.hasOwn(providers, id)) {
++		if (!models || typeof id !== 'string' || id === CODEX_COPILOT_MODEL_PROVIDER || !/^[\w-]{1,80}$/.test(id) || !providers || typeof providers !== 'object' || !Object.hasOwn(providers, id)) {
 +			return 'invalid';
 +		}
 +		const provider = (providers as Record<string, unknown>)[id];
@@ -497,7 +502,7 @@
 +			return 'invalid';
 +		}
 +		const key = env[provider.env_key];
-+		return isCodexGatewayKey(key) ? { ...gateway('server', id, url, models, key), hasProfile: !!profile } : 'missingKey';
++		return isCodexGatewayKey(key) ? { ...gateway(id, url, models, key, provider.env_key), hasProfile: !!profile } : 'missingKey';
 +	} catch {
 +		return 'invalid';
 +	}
@@ -517,7 +522,7 @@
 +	const json = await readOptional(join(home, preferences));
 +	const choice = json === undefined ? undefined : validateChoice(JSON.parse(json));
 +	const source = choice?.source ?? (typeof server === 'object' && !server.hasProfile && await useServerByDefault(home) ? 'server' : 'native');
-+	const active = choice?.source === 'manual' ? gateway('manual', 'API', choice.baseUrl, choice.models, choice.key)
++	const active = choice?.source === 'manual' ? gateway('API', choice.baseUrl, choice.models, choice.key)
 +		: source === 'server' && typeof server === 'object' ? server : undefined;
 +	return {
 +		active,
@@ -546,18 +551,27 @@
 +
 +export function configureCodexGateway(active: IResolvedGateway, args: string[], env: NodeJS.ProcessEnv): ICodexGateway {
 +	const { provider, label, models, revision } = active;
-+	// OPENAI_API_KEY is reserved for the existing Copilot proxy. Neither secret
-+	// belongs in the process command line, model metadata, or setup messages.
++	const gateway = { provider, label, models, revision, discover: active.discover };
++	// 服务器配置由 app-server 直接读取. 仅在 Copilot 代理占用同名变量时改用独立密钥引用.
++	if (active.envKey !== undefined) {
++		if (active.envKey === 'OPENAI_API_KEY') {
++			env.CODE_SERVER_CODEX_API_KEY = active.key;
++			args.push('-c', 'model_providers.' + provider + '.env_key="CODE_SERVER_CODEX_API_KEY"');
++		}
++		return gateway;
++	}
++
++	// 手填网关只注册在工作台子进程, 命令行不携带密钥.
 +	env.CODE_SERVER_CODEX_API_KEY = active.key;
 +	const fields = { name: label, base_url: active.baseUrl, wire_api: 'responses', env_key: 'CODE_SERVER_CODEX_API_KEY', requires_openai_auth: false, supports_websockets: false };
 +	for (const [name, value] of Object.entries(fields)) {
 +		args.push('-c', `model_providers.${provider}.${name}=${JSON.stringify(value)}`);
 +	}
-+	return { provider, label, models, revision, discover: active.discover };
++	return gateway;
 +}
 --- /dev/null
 +++ b/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexGateway.test.ts
-@@ -0,0 +1,119 @@
+@@ -0,0 +1,159 @@
 +/*---------------------------------------------------------------------------------------------
 + *  Copyright (c) Microsoft Corporation. All rights reserved.
 + *  Licensed under the MIT License. See License.txt in the project root for license information.
@@ -620,15 +634,46 @@
 +		const args: string[] = [];
 +		const childEnv: NodeJS.ProcessEnv = { OPENAI_API_KEY: 'proxy' };
 +		const gateway = configureCodexGateway(active, args, childEnv);
++		assert.ok(typeof status.server === 'object');
++		assert.strictEqual(gateway.provider, status.server.provider);
 +		assert.ok(!JSON.stringify({ status, gateway, args }).includes(env.FAKE_TEST_KEY));
 +		assert.strictEqual(childEnv.OPENAI_API_KEY, 'proxy');
-+		assert.strictEqual(childEnv.CODE_SERVER_CODEX_API_KEY, env.FAKE_TEST_KEY);
-+		assert.ok(args.includes(`model_providers.${gateway.provider}.base_url="https://gateway.example/v1"`));
++		assert.strictEqual(childEnv.CODE_SERVER_CODEX_API_KEY, undefined);
++		assert.deepStrictEqual(args, []);
 +		await fs.writeFile(file, config.replace('gateway/v2', 'gateway/v3'));
 +		const updated = await readCodexGateway(home, env);
 +		assert.deepStrictEqual(updated.status.models, ['gateway/v3']);
 +		assert.notStrictEqual(updated.active?.revision, gateway.revision);
 +		assert.strictEqual(await fs.readFile(file, 'utf8'), config.replace('gateway/v2', 'gateway/v3'));
++	});
++
++	test('does not register a gateway under the built-in proxy name', async () => {
++		await fs.writeFile(file, config.replaceAll('papi', 'vscode-proxy'));
++		const { active, status } = await readCodexGateway(home, env);
++		assert.strictEqual(status.server, 'invalid');
++		assert.strictEqual(active, undefined);
++	});
++
++	test('refreshes a changed server endpoint without renaming its provider', async () => {
++		const { active } = await readCodexGateway(home, env);
++		assert.ok(active);
++		await fs.writeFile(file, config.replace('gateway.example', 'other.example'));
++		const updated = await readCodexGateway(home, env);
++		assert.strictEqual(updated.active?.provider, active.provider);
++		assert.notStrictEqual(updated.active?.revision, active.revision);
++	});
++
++	test('isolates the server key when the proxy reserves OPENAI_API_KEY', async () => {
++		await fs.writeFile(file, config.replace('FAKE_TEST_KEY', 'OPENAI_API_KEY'));
++		const { active } = await readCodexGateway(home, { OPENAI_API_KEY: env.FAKE_TEST_KEY });
++		assert.ok(active);
++		const args: string[] = [];
++		const childEnv: NodeJS.ProcessEnv = { OPENAI_API_KEY: 'proxy' };
++		const gateway = configureCodexGateway(active, args, childEnv);
++		assert.strictEqual(gateway.provider, 'papi');
++		assert.deepStrictEqual(args, ['-c', 'model_providers.papi.env_key="CODE_SERVER_CODEX_API_KEY"']);
++		assert.strictEqual(childEnv.OPENAI_API_KEY, 'proxy');
++		assert.strictEqual(childEnv.CODE_SERVER_CODEX_API_KEY, env.FAKE_TEST_KEY);
 +	});
 +
 +	test('respects an existing account or profile and keeps an explicit server choice secret-free', async () => {
@@ -649,6 +694,15 @@
 +		const result = await readCodexGateway(home, env);
 +		assert.deepStrictEqual(result.status.models, ['a', 'b']);
 +		assert.strictEqual(result.active?.baseUrl, 'https://example.test/v1');
++		assert.ok(result.active);
++		const args: string[] = [];
++		const childEnv: NodeJS.ProcessEnv = { OPENAI_API_KEY: 'proxy' };
++		const gateway = configureCodexGateway(result.active, args, childEnv);
++		assert.match(gateway.provider, /^code-server-[a-f0-9]{16}$/);
++		assert.ok(args.includes('model_providers.' + gateway.provider + '.base_url="https://example.test/v1"'));
++		assert.strictEqual(childEnv.CODE_SERVER_CODEX_API_KEY, custom.key);
++		assert.strictEqual(childEnv.OPENAI_API_KEY, 'proxy');
++		assert.ok(!JSON.stringify({ gateway, args }).includes(custom.key));
 +		assert.ok(!JSON.stringify(result.status).includes(custom.key));
 +		const saved = join(home, 'code-server-api.json');
 +		if (process.platform !== 'win32') {
