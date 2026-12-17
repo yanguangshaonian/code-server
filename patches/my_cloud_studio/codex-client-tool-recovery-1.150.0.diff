@@ -1,0 +1,335 @@
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSessionHandler.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSessionHandler.ts
+@@ -1312,6 +1312,7 @@
+ 	private readonly _publishDelayer: Delayer<void>;
+ 	private _backendSession: URI | undefined;
+ 	private _claimRequested = false;
++	private readonly _toolRecovery = observableValue<IObservable<boolean> | undefined>(this, undefined);
+ 	private _lastPublished: SessionActiveClient | undefined;
+ 
+ 	constructor(
+@@ -1344,6 +1345,7 @@
+ 			}
+ 			this._activeClient.read(reader);
+ 			this._reconcileSignal.read(reader);
++			this._toolRecovery.read(reader)?.read(reader);
+ 			this._requestReconciliation();
+ 		}));
+ 	}
+@@ -1387,6 +1389,20 @@
+ 		this._requestReconciliation();
+ 	}
+ 
++	// 自动恢复只跟随当前轮次, 不把旁观窗口永久标记为主动发送方.
++	recoverToolsWhile(needed: IObservable<boolean>): IDisposable {
++		if (this._claimRequested) {
++			return Disposable.None;
++		}
++		this._toolRecovery.set(needed, undefined);
++		return toDisposable(() => {
++			// 新轮次可能已经接管, 旧观察者退出时不能清掉它.
++			if (this._toolRecovery.get() === needed) {
++				this._toolRecovery.set(undefined, undefined);
++			}
++		});
++	}
++
+ 	private _requestReconciliation(delay: number | typeof MicrotaskDelay = this._publishDelayer.defaultDelay): void {
+ 		if (this._cancellation.token.isCancellationRequested) {
+ 			return;
+@@ -1411,7 +1427,9 @@
+ 				}
+ 				const activeClient = this._activeClient.get();
+ 				const existing = this._getSessionState(backendSession)?.activeClients.find(client => client.clientId === activeClient.clientId);
+-				if (!existing && !this._claimRequested) {
++				// 发布前再检查一次: 等待工具就绪时, 原窗口可能已经重新连上.
++				const canRecoverTools = activeClient.tools.length > 0 && this._toolRecovery.get()?.get();
++				if (!existing && !this._claimRequested && !canRecoverTools) {
+ 					return;
+ 				}
+ 				if (equalsActiveClientState(existing, activeClient)) {
+@@ -1508,7 +1526,11 @@
+ 	 * holds a reference; the shared watcher stays alive while any reference
+ 	 * remains and is disposed only when the last one is released.
+ 	 */
+-	private readonly _inputNeededWatchers = new Map<string, { readonly store: DisposableStore; readonly refs: Set<string> }>();
++	private readonly _inputNeededWatchers = new Map<string, {
++		readonly store: DisposableStore;
++		readonly refs: Set<string>;
++		readonly rebind?: (subscription: IAgentSubscription<SessionState>) => void;
++	}>();
+ 	/**
+ 	 * Backend session each open resource's {@link _inputNeededWatchers}
+ 	 * reference belongs to, recorded when the reference is installed. Teardown
+@@ -3456,9 +3478,11 @@
+ 		}
+ 
+ 		const sessionSub = this._ensureSessionSubscription(sessionKey);
+-		const state = observableFromSubscription(this, sessionSub);
++		// 只更换 Codex 的请求来源, 保留已启动调用的去重记录, 不重建执行队列.
++		const recovery = this._config.provider === CODEX_AGENT_PROVIDER_ID ? this._createSubscriptionState(sessionSub) : undefined;
++		const state = recovery?.lastKnown ?? observableFromSubscription(this, sessionSub);
+ 		const store = new DisposableStore();
+-		this._inputNeededWatchers.set(sessionKey, { store, refs: new Set([sessionResource.toString()]) });
++		this._inputNeededWatchers.set(sessionKey, { store, refs: new Set([sessionResource.toString()]), rebind: recovery?.rebind });
+ 
+ 		// Requests that we own should be 'invoked' when pending confirmation immediately because
+ 		// we handle showing their UI directly. For simplicity in later tool call flows, rewrite them.
+@@ -4508,6 +4532,22 @@
+ 
+ 	// ---- Per-turn observable graph ------------------------------------------
+ 
++	// 重订阅期间保留进度和执行中的请求, 避免误取消. 工具归属只看新订阅.
++	private _createSubscriptionState<T>(initial: IAgentSubscription<T>) {
++		const source = observableValue(this, observableFromSubscription(this, initial));
++		const current = derived(reader => source.read(reader).read(reader));
++		let last: T | undefined;
++		const lastKnown = derived(reader => {
++			const value = current.read(reader);
++			if (value !== undefined) {
++				last = value;
++			}
++			return last;
++		});
++		const rebind = (subscription: IAgentSubscription<T>) => source.set(observableFromSubscription(this, subscription), undefined);
++		return { current, lastKnown, rebind };
++	}
++
+ 	/**
+ 	 * Observable of one resource's state that keeps following the handler's
+ 	 * current subscription for that resource.
+@@ -4526,12 +4566,12 @@
+ 		reacquire: () => IAgentSubscription<T>,
+ 		store: DisposableStore,
+ 		onUnrecoverable: (error: Error) => void,
+-	): IObservable<T | undefined> {
++	): { current: IObservable<T | undefined>; lastKnown: IObservable<T | undefined> } {
+ 		const readState = (subscription: IAgentSubscription<T>): T | undefined => {
+ 			const value = subscription.value;
+ 			return value instanceof Error ? undefined : value;
+ 		};
+-		const inner$ = observableValue<IObservable<T | undefined>>(this, observableFromSubscription(this, initial));
++		const state = this._createSubscriptionState(initial);
+ 		const bind = (subscription: IAgentSubscription<T>, isReplacement: boolean) => {
+ 			let hasState = readState(subscription) !== undefined;
+ 			store.add(subscription.onDidChange(() => {
+@@ -4557,19 +4597,12 @@
+ 					onUnrecoverable(reacquireError instanceof Error ? reacquireError : new Error(String(reacquireError)));
+ 					return;
+ 				}
+-				inner$.set(observableFromSubscription(this, next), undefined);
++				state.rebind(next);
+ 				bind(next, true);
+ 			}));
+ 		};
+ 		bind(initial, false);
+-		let last: T | undefined;
+-		return derived(reader => {
+-			const value = inner$.read(reader).read(reader);
+-			if (value !== undefined) {
+-				last = value;
+-			}
+-			return last;
+-		});
++		return state;
+ 	}
+ 
+ 	/** 客户端已读不到轮次所在的状态, 也无法重新订阅. */
+@@ -4636,7 +4669,7 @@
+ 			opts.onTurnUnavailable(this._turnStateUnavailableError(error));
+ 			store.dispose();
+ 		};
+-		const sessionState$ = this._followSubscriptionState(
++		const { current: currentSession$, lastKnown: sessionState$ } = this._followSubscriptionState(
+ 			this._ensureSessionSubscription(sessionKey),
+ 			() => this._ensureSessionSubscription(sessionKey),
+ 			store,
+@@ -4645,12 +4678,27 @@
+ 		// 会话和聊天可能一起掉线. 复用轮次开始时已确认的归属, 不等待会话快照重新到达.
+ 		const defaultChatURI = this._requireDefaultChatUri(sessionKey);
+ 		const subscribeChat = () => this._ensureChatSubscription(sessionKey, chatURI, defaultChatURI);
+-		const chatState$ = this._followSubscriptionState(
++		const { current: currentChat$, lastKnown: chatState$ } = this._followSubscriptionState(
+ 			subscribeChat(),
+ 			subscribeChat,
+ 			store,
+ 			onStateUnavailable,
+ 		);
++		// 只给正在观察的 Codex 聊天补位, 不用历史进度推断工具归属.
++		const toolClient = this._config.provider === CODEX_AGENT_PROVIDER_ID && opts.subAgentInvocationId === undefined
++			? this._activeClientEntries.get(opts.sessionResource) : undefined;
++		if (toolClient) {
++			store.add(toolClient.recoverToolsWhile(derived(reader => {
++				const session = currentSession$.read(reader);
++				// 原窗口可能还在断线宽限期内, 等服务端确认移除再恢复.
++				if (!session || session.activeClients.some(client => client.tools.length > 0)) {
++					return false;
++				}
++				const chat = currentChat$.read(reader);
++				return chat?.activeTurn?.id === opts.turnId
++					&& !isChatReadOnly(chat.interactivity, Boolean(session.status & SessionStatus.IsArchived));
++			})));
++		}
+ 		// Merge the session with this resource's chat so conversation contents
+ 		// are observable from one place.
+ 		const mergedState$ = derived(reader => {
+@@ -9565,6 +9613,7 @@
+ 		if (!ref) {
+ 			ref = this._config.connection.getSubscription(StateComponents.Session, URI.parse(sessionUri), 'AgentHostSessionHandler');
+ 			this._sessionSubscriptions.set(sessionUri, ref);
++			this._inputNeededWatchers.get(sessionUri)?.rebind?.(ref.object);
+ 			this._workingDirectoryRegistrations.set(sessionUri, this._workingDirectorySynchronizer.register({
+ 				session: URI.parse(sessionUri),
+ 				provider: this._config.provider,
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentHostChatContribution.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentHostChatContribution.test.ts
+@@ -22235,6 +22235,149 @@
+ 			};
+ 		}
+ 
++		async function openToolRecoverySession(options: { clients?: SessionActiveClient[]; readOnly?: boolean; provider?: string; idle?: boolean; toolResult?: Promise<void> } = {}) {
++			const invocations: string[] = [];
++			const tool = { id: 'problems', toolReferenceName: 'problems', source: ToolDataSource.Internal, displayName: 'Problems', modelDescription: 'Diagnostics' };
++			const { instantiationService, agentHostService, seedActiveClient } = createTestServices(disposables, undefined, undefined, undefined, undefined, false, {
++				getAllToolsIncludingDisabled: () => [tool],
++				beginToolCall: call => new ChatToolInvocation(undefined, tool, call.toolCallId, call.subagentInvocationId, undefined),
++				invokeTool: async request => {
++					invocations.push(request.callId);
++					await options.toolResult;
++					return { content: [] };
++				},
++			});
++			const provider = options.provider ?? 'codex';
++			const sessionType = 'agent-host-' + provider;
++			const backend = AgentSession.uri(provider, 'tool-recovery');
++			const channel = backend.toString();
++			const state = makeSessionStateWithActiveTurn(channel);
++			agentHostService.sessionStates.set(channel, {
++				...state, provider, activeClients: options.clients ?? [], activeTurn: options.idle ? undefined : state.activeTurn,
++			});
++			if (options.readOnly) {
++				agentHostService.seedChatInteractivity(backend, ChatInteractivity.ReadOnly);
++			}
++			const tools = observableValue<readonly ToolDefinition[]>('workbenchTools', [{ name: 'problems' }]);
++			disposables.add(seedActiveClient(sessionType, { customizations: constObservable([]), tools }));
++			const handler = disposables.add(instantiationService.createInstance(AgentHostSessionHandler, {
++				provider, agentId: sessionType, sessionType, fullName: provider, description: 'test', connection: agentHostService, connectionAuthority: 'local',
++			}));
++			const session = await handler.provideChatSessionContent(URI.from({ scheme: sessionType, path: '/tool-recovery' }), CancellationToken.None);
++			disposables.add(toDisposable(() => session.dispose()));
++			const publications = () => agentHostService.dispatchedActions.flatMap(({ action }) => action.type === ActionType.SessionActiveClientSet ? [action.activeClient.tools] : []);
++			return { agentHostService, channel, tools, publications, session, invocations };
++		}
++
++		test('Codex tool recovery restores a running chat without a new message or duplicate publication', () => runWithFakedTimers({ useFakeTimers: true }, async () => {
++			const { agentHostService, channel, publications } = await openToolRecoverySession();
++			await timeout(10);
++			agentHostService.hydrateSubscription(channel);
++			await timeout(10);
++			assert.deepStrictEqual({ tools: publications(), turns: agentHostService.turnActions }, { tools: [[{ name: 'problems' }]], turns: [] });
++
++			// 已确认的绑定再次丢失时仍能恢复, 不依赖首次打开的快照.
++			agentHostService.fireAction({ channel, action: { type: ActionType.SessionActiveClientRemoved, clientId: agentHostService.clientId }, serverSeq: 1, origin: undefined });
++			await timeout(10);
++			assert.deepStrictEqual(publications(), [[{ name: 'problems' }], [{ name: 'problems' }]]);
++		}));
++
++		test('Codex tool recovery respects a live peer and reacts to late removal and late tools', () => runWithFakedTimers({ useFakeTimers: true }, async () => {
++			const peer = { clientId: 'peer', tools: [{ name: 'rename' }] };
++			const { agentHostService, channel, tools, publications } = await openToolRecoverySession({ clients: [peer, { clientId: 'empty', tools: [] }] });
++			await timeout(10);
++			assert.deepStrictEqual(publications(), []);
++
++			// 旧连接退出和新窗口就绪没有固定先后顺序.
++			tools.set([], undefined);
++			agentHostService.fireAction({ channel, action: { type: ActionType.SessionActiveClientRemoved, clientId: peer.clientId }, serverSeq: 1, origin: undefined });
++			await timeout(10);
++			assert.deepStrictEqual(publications(), []);
++			tools.set([{ name: 'usages' }], undefined);
++			await timeout(10);
++			assert.deepStrictEqual(publications(), [[{ name: 'usages' }]]);
++		}));
++
++		test('Codex tool recovery waits for both replacement subscriptions instead of using cached progress', () => runWithFakedTimers({ useFakeTimers: true }, async () => {
++			const { agentHostService, channel, publications } = await openToolRecoverySession();
++			const chat = buildDefaultChatUri(channel);
++			// 进度可以暂时沿用旧快照, 工具归属不能.
++			for (const resource of [channel, chat]) {
++				agentHostService.pendingSubscriptions.add(resource);
++				agentHostService.fireSubscriptionError(resource, new Error('disconnected'));
++			}
++			await timeout(10);
++			assert.deepStrictEqual(publications(), []);
++			agentHostService.hydrateSubscription(channel);
++			await timeout(10);
++			assert.deepStrictEqual(publications(), []);
++			agentHostService.hydrateSubscription(chat);
++			await timeout(10);
++			assert.deepStrictEqual(publications(), [[{ name: 'problems' }]]);
++		}));
++
++		for (const pending of [false, true]) {
++			test(`Codex tool recovery receives new requests without replaying old calls (pending: ${pending})`, () => runWithFakedTimers({ useFakeTimers: true }, async () => {
++				const gate = pending ? new DeferredPromise<void>() : undefined;
++				const { agentHostService, channel, invocations } = await openToolRecoverySession({ toolResult: gate?.p });
++				const clientId = agentHostService.clientId;
++				const request = (toolCallId: string, serverSeq: number) => agentHostService.fireAction({
++					channel, serverSeq, origin: undefined,
++					action: {
++						type: ActionType.SessionInputNeededSet,
++						request: {
++							id: toolCallId, kind: SessionInputRequestKind.ToolClientExecution, chat: buildDefaultChatUri(channel), turnId: 'turn-active', clientId,
++							toolCall: {
++								status: ToolCallStatus.Running, toolCallId, toolName: 'problems', displayName: 'Problems', invocationMessage: 'Check', toolInput: '{}',
++								confirmed: ToolCallConfirmationReason.NotNeeded, contributor: { kind: ToolCallContributorKind.Client, clientId },
++							},
++						},
++					},
++				});
++				await timeout(10);
++				request('first', 1);
++				await timeout(10);
++				assert.deepStrictEqual(invocations, ['first']);
++				if (pending) {
++					agentHostService.pendingSubscriptions.add(channel);
++				}
++				agentHostService.fireSubscriptionError(channel, new Error('disconnected'));
++				await timeout(10);
++				request('first', 2);
++				if (gate) {
++					agentHostService.hydrateSubscription(channel);
++					await gate.complete();
++					await timeout(10);
++				}
++				request('next', 3);
++				await timeout(10);
++				const results = agentHostService.dispatchedActions.flatMap(({ action }) => action.type === ActionType.ChatToolCallComplete ? [action.toolCallId] : []);
++				assert.deepStrictEqual({ invocations, results }, { invocations: ['first', 'next'], results: ['first', 'next'] });
++			}));
++		}
++
++		test('Codex tool recovery rechecks peer ownership and turn completion before publishing', () => runWithFakedTimers({ useFakeTimers: true }, async () => {
++			const { agentHostService, channel, publications } = await openToolRecoverySession();
++			const peer = { clientId: 'peer', tools: [{ name: 'rename' }] };
++			agentHostService.fireAction({ channel, action: { type: ActionType.SessionActiveClientSet, activeClient: peer }, serverSeq: 1, origin: undefined });
++			await timeout(10);
++			assert.deepStrictEqual(publications(), []);
++			agentHostService.fireAction({ channel, action: { type: ActionType.SessionActiveClientRemoved, clientId: peer.clientId }, serverSeq: 2, origin: undefined });
++			agentHostService.fireAction({ channel, action: { type: ActionType.ChatTurnComplete, duration: 1000, turnId: 'turn-active' }, serverSeq: 3, origin: undefined });
++			await timeout(10);
++			assert.deepStrictEqual(publications(), []);
++		}));
++
++		test('Codex tool recovery skips idle, read-only, disposed and other provider sessions', () => runWithFakedTimers({ useFakeTimers: true }, async () => {
++			const idle = await openToolRecoverySession({ idle: true });
++			const readOnly = await openToolRecoverySession({ readOnly: true });
++			const copilot = await openToolRecoverySession({ provider: 'copilot' });
++			const closed = await openToolRecoverySession();
++			closed.session.dispose();
++			await timeout(10);
++			assert.deepStrictEqual([idle, readOnly, copilot, closed].map(item => item.publications()), [[], [], [], []]);
++		}));
++
+ 		test('reconnects to a pending Copilot host plan review and responds on the advertised chat', async () => {
+ 			const { sessionHandler, agentHostService } = createContribution(disposables, { backendSessionScheme: 'unused-allocation-scheme' });
+ 			const sessionUri = URI.parse('ahp-session:/opaque-plan-session');

@@ -1,0 +1,497 @@
+--- a/lib/vscode/src/vs/platform/agentHost/node/codex/codexGateway.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/codex/codexGateway.ts
+@@ -19,7 +19,7 @@
+ 	defaultEffort?: string;
+ }
+ 
+-export async function discoverGatewayModels(active: Pick<IResolvedGateway, 'baseUrl' | 'key' | 'models'>, request = fetch): Promise<IGatewayModel[]> {
++export async function discoverGatewayModels(active: Pick<IResolvedGateway, 'baseUrl' | 'key' | 'models'>, request = fetch, previous?: IGatewayModel[]): Promise<IGatewayModel[]> {
+ 	const models = new Map<string, IGatewayModel>(active.models.map(id => [id, { id }]));
+ 	let body: unknown;
+ 	try {
+@@ -30,7 +30,7 @@
+ 			body = await response.json();
+ 		}
+ 	} catch {
+-		return [...models.values()];
++		// 暂时无法读取和响应格式异常一样, 沿用上次成功发现的模型.
+ 	}
+ 	if (body && typeof body === 'object' && 'data' in body && Array.isArray(body.data)) {
+ 		for (const entry of body.data) {
+@@ -54,6 +54,8 @@
+ 			}
+ 			models.set(model.id, model);
+ 		}
++	} else if (previous) {
++		return previous;
+ 	}
+ 	return [...models.values()];
+ }
+@@ -61,6 +63,8 @@
+ export interface ICodexGateway {
+ 	readonly discover: () => Promise<IGatewayModel[]>;
+ 	readonly provider: string;
++	/** 仅服务器配置有原生名称. 手填地址的显示名不是线程身份. */
++	readonly nativeProvider?: string;
+ 	readonly label: string;
+ 	readonly models: readonly string[];
+ 	readonly revision: string;
+@@ -75,7 +79,13 @@
+ 	const digest = (...values: string[]) => createHash('sha256').update(JSON.stringify(values)).digest('hex');
+ 	// Keep a saved conversation bound to its original endpoint, even when a URL changes.
+ 	const provider = 'code-server-' + digest(source, label, baseUrl).slice(0, 16);
+-	return { provider, label, models, baseUrl, key, revision: digest(provider, key, ...models), discover: () => discoverGatewayModels({ baseUrl, key, models }) };
++	// 缓存只属于本次网关配置. 短暂断线保留目录, 成功返回的空列表则正常生效.
++	let previous: IGatewayModel[] | undefined;
++	const discover = async () => {
++		previous = await discoverGatewayModels({ baseUrl, key, models }, fetch, previous);
++		return previous;
++	};
++	return { provider, label, models, baseUrl, key, revision: digest(provider, key, ...models), discover };
+ }
+ 
+ async function readOptional(file: string): Promise<string | undefined> {
+@@ -131,7 +141,7 @@
+ 			return 'invalid';
+ 		}
+ 		const key = env[provider.env_key];
+-		return isCodexGatewayKey(key) ? { ...gateway('server', id, url, models, key), hasProfile: !!profile } : 'missingKey';
++		return isCodexGatewayKey(key) ? { ...gateway('server', id, url, models, key), nativeProvider: id, hasProfile: !!profile } : 'missingKey';
+ 	} catch {
+ 		return 'invalid';
+ 	}
+@@ -187,5 +197,5 @@
+ 	for (const [name, value] of Object.entries(fields)) {
+ 		args.push('-c', `model_providers.${provider}.${name}=${JSON.stringify(value)}`);
+ 	}
+-	return { provider, label, models, revision, discover: active.discover };
+-}
++	return { provider, nativeProvider: active.nativeProvider, label, models, revision, discover: active.discover };
++}
+--- a/lib/vscode/src/vs/platform/agentHost/node/codex/codexAgent.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/codex/codexAgent.ts
+@@ -819,6 +819,8 @@
+ 	pendingHookTrustState: ICodexSessionHookTrust | undefined;
+ 	/** Model provider backing the current materialized thread. */
+ 	materializedModelProvider: string | undefined;
++	/** SDK 确认跨网关恢复前, 其他会话元数据写入仍使用原模型. */
++	modelBeforeGatewaySwitch?: ModelSelection;
+ 	pendingModelProviderSwitch?: { readonly threadId: string; readonly fromProvider: string };
+ 	hasNativeHistory?: boolean;
+ 	/** True once a turn has been started on the (materialized) thread. */
+@@ -6494,7 +6496,7 @@
+ 		const fields = {
+ 			threadId: session.threadId,
+ 			cwd: session.workingDirectory,
+-			modelId: session.model?.id,
++			modelId: (session.modelBeforeGatewaySwitch ?? session.model)?.id,
+ 			agent: session.agent,
+ 			workingDirectories: multiRootActive ? session.workingDirectories : undefined,
+ 			ownsManagedWorkingDirectory: session.managedWorkingDirectory !== undefined,
+@@ -7254,6 +7256,15 @@
+ 		}
+ 	}
+ 
++	/** 保留菜单中的网关模型和配置, 只把同源别名还原为已有线程使用的 provider. */
++	private _modelForThread(model: ModelSelection, provider: string | undefined, gateway: ICodexGateway | undefined) {
++		const selected = parseCodexModelSelection(model);
++		if (provider && provider !== CODEX_COPILOT_MODEL_PROVIDER && gateway?.nativeProvider === provider && selected.modelProvider === gateway.provider) {
++			return { modelProvider: provider, modelId: selected.modelId };
++		}
++		return selected;
++	}
++
+ 	private async _changeModel(chat: URI, model: ModelSelection, context: URI | IAgentChatContext): Promise<void> {
+ 		const operationContext = resolveAgentChatContext(context, chat);
+ 		const sessionUri = this._resolveConversationSession(chat, operationContext);
+@@ -7275,9 +7286,16 @@
+ 		}
+ 		const previousContextSize = getModelContextSize(session.model);
+ 		const nextContextSize = getModelContextSize(supported);
+-		const previousSelectedProvider = session.model ? parseCodexModelSelection(session.model).modelProvider : undefined;
++		const gateway = this._connection.kind === 'ready' ? this._connection.gateway : undefined;
++		const previousSelectedProvider = session.model ? this._modelForThread(session.model, session.materializedModelProvider, gateway).modelProvider : undefined;
+ 		const previousProvider = session.materializedModelProvider ?? previousSelectedProvider;
+-		const nextProvider = parseCodexModelSelection(supported).modelProvider;
++		const nextProvider = this._modelForThread(supported, session.materializedModelProvider, gateway).modelProvider;
++		// 只有真正跨网关时才延迟保存. 切回原 provider 时取消尚未完成的切换.
++		if (session.firstTurnSent && gateway && previousProvider !== nextProvider) {
++			session.modelBeforeGatewaySwitch ??= session.model;
++		} else {
++			session.modelBeforeGatewaySwitch = undefined;
++		}
+ 		session.model = supported;
+ 		if (session.threadId !== undefined && (previousProvider !== nextProvider || (session.resumePromise !== undefined && previousSelectedProvider !== nextProvider) || previousContextSize !== nextContextSize)) {
+ 			// Provider and context-window overrides are launch configuration rather than a
+@@ -7285,8 +7303,10 @@
+ 			// new provider and compaction boundary without losing the thread's history.
+ 			this._markSessionForReload(session);
+ 		}
+-		await this._persistSessionModel(session);
+-		this._persistMaterializedSession(session);
++		if (!session.modelBeforeGatewaySwitch) {
++			await this._persistSessionModel(session);
++			this._persistMaterializedSession(session);
++		}
+ 	}
+ 
+ 	/**
+@@ -7636,6 +7656,7 @@
+ 			session.unsubscribeBeforeResume = false;
+ 			const preferredConnection = connection;
+ 			connection = undefined;
++			let attemptedModel: ModelSelection | undefined;
+ 			let resumeConnection: IConnectionReady | undefined;
+ 			session.resumePromise = (async () => {
+ 				const threadId = session.threadId;
+@@ -7664,7 +7685,8 @@
+ 				const sandboxMode = session.agentMergeTurn && resolvedPermissions.sandboxMode === 'danger-full-access' ? 'workspace-write' : resolvedPermissions.sandboxMode;
+ 				const permissions = this._permissionProfile(config, sandboxMode, session.agentMergeTurn ? false : undefined);
+ 				const runtimeWorkspaceRoots = this._permissionRuntimeWorkspaceRoots(this._runtimeWorkspaceRoots(session), config, sandboxMode);
+-				const resolvedModel = parseCodexModelSelection(await this._resolveModel(session));
++				attemptedModel = await this._resolveModel(session);
++				const resolvedModel = this._modelForThread(attemptedModel, session.materializedModelProvider, conn.gateway);
+ 				session.hasNativeHistory ||= session.materializedModelProvider === CODEX_OPENAI_MODEL_PROVIDER || resolvedModel.modelProvider === CODEX_OPENAI_MODEL_PROVIDER;
+ 				if (session.materializedModelProvider === CODEX_OPENAI_MODEL_PROVIDER && resolvedModel.modelProvider === CODEX_COPILOT_MODEL_PROVIDER) {
+ 					await this._ensurePortableProxyConfiguration(conn);
+@@ -7756,6 +7778,11 @@
+ 					session.pendingModelProviderSwitch = { threadId, fromProvider: session.materializedModelProvider };
+ 				}
+ 				session.materializedModelProvider = resolvedModel.modelProvider;
++				// 恢复期间可能又选了模型, 只能提交这次 SDK 已经确认的选择.
++				if (session.modelBeforeGatewaySwitch && session.model === attemptedModel) {
++					session.modelBeforeGatewaySwitch = undefined;
++					await this._persistSessionModel(session);
++				}
+ 				void this._refreshMcpInventory(conn.client, threadId);
+ 			})().catch(err => {
+ 				if (!session.disposed) {
+@@ -7764,6 +7791,10 @@
+ 				}
+ 				if (err instanceof CodexConnectionReplacedError || (resumeConnection !== undefined && !this._isCurrentConnection(resumeConnection))) {
+ 					throw new CodexConnectionReplacedError();
++				}
++				if (session.modelBeforeGatewaySwitch && session.model === attemptedModel) {
++					session.model = session.modelBeforeGatewaySwitch;
++					session.modelBeforeGatewaySwitch = undefined;
+ 				}
+ 				throw err;
+ 			}).finally(() => {
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/chatWidget.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/chatWidget.ts
+@@ -43,7 +43,7 @@
+ import { IConfigurationService } from '../../../../../platform/configuration/common/configuration.js';
+ import { IContextKey, IContextKeyService } from '../../../../../platform/contextkey/common/contextkey.js';
+ import { AgentHostClientConnectionKind } from '../../../../../platform/agentHost/common/agentHostTelemetry.js';
+-import { affectsAgentHostProviderPreference, IAgentHostService, isLocalAgentHostProviderDisabledByPolicy } from '../../../../../platform/agentHost/common/agentService.js';
++import { affectsAgentHostProviderPreference, CODEX_AGENT_PROVIDER_ID, IAgentHostService, isLocalAgentHostProviderDisabledByPolicy } from '../../../../../platform/agentHost/common/agentService.js';
+ import { IDialogService } from '../../../../../platform/dialogs/common/dialogs.js';
+ 
+ import { ITextResourceEditorInput } from '../../../../../platform/editor/common/editor.js';
+@@ -2843,7 +2843,12 @@
+ 				this.inputPart.element.classList.add('editing');
+ 			}
+ 			if (currentElement.modelId) {
+-				void this.input.requestModelByIdentifier(currentElement.modelId, currentElement.modelConfiguration);
++				if (!isInput && this._lockedAgent?.agentHostProviderId === CODEX_AGENT_PROVIDER_ID) {
++					// 桌面端的模型 ID 可能不在网页目录中, 不让行内编辑一直等待旧 ID.
++					this.input.switchModelByIdentifier(currentElement.modelId, false, false, currentElement.modelConfiguration);
++				} else {
++					void this.input.requestModelByIdentifier(currentElement.modelId, currentElement.modelConfiguration);
++				}
+ 			}
+ 
+ 			this.inputPart.toggleChatInputOverlay(!isInput);
+@@ -4923,6 +4928,10 @@
+ 		// An inline request edit owns its selection independently of the main composer's intent.
+ 		const isInlineEdit = this.viewModel?.editing && this.configurationService.getValue<string>('chat.editRequests') !== 'input';
+ 		const provider = this._lockedAgent?.agentHostProviderId;
++		// 追加消息可能没带模型. 编辑框自动显示的备选项不能替代线程的实际选择.
++		if (isInlineEdit && provider === CODEX_AGENT_PROVIDER_ID && !this.input.hasUserSelectedModel && this.viewModel?.editing?.modelId !== modelId) {
++			return { userSelectedModelId: undefined, userSelectedModelConfiguration: undefined };
++		}
+ 		if (!isInlineEdit && provider && model && intendedModel && intendedModel.modelId !== modelId) {
+ 			const prefix = `agent-host-${provider}:`;
+ 			if (intendedModel.modelId.startsWith(prefix)
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSessionHandler.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSessionHandler.ts
+@@ -4642,9 +4642,12 @@
+ 			store,
+ 			onStateUnavailable,
+ 		);
++		// 会话和聊天可能一起掉线. 复用轮次开始时已确认的归属, 不等待会话快照重新到达.
++		const defaultChatURI = this._requireDefaultChatUri(sessionKey);
++		const subscribeChat = () => this._ensureChatSubscription(sessionKey, chatURI, defaultChatURI);
+ 		const chatState$ = this._followSubscriptionState(
+-			this._ensureChatSubscription(sessionKey, chatURI),
+-			() => this._ensureChatSubscription(sessionKey, chatURI),
++			subscribeChat(),
++			subscribeChat,
+ 			store,
+ 			onStateUnavailable,
+ 		);
+@@ -9579,7 +9582,7 @@
+ 	 * Get or create the default-chat subscription for a session. Mirrors the
+ 	 * refcount lifecycle of {@link _ensureSessionSubscription}.
+ 	 */
+-	private _ensureDefaultChatSubscription(sessionUri: string): IAgentSubscription<ChatState> {
++	private _ensureDefaultChatSubscription(sessionUri: string, chatUri: string): IAgentSubscription<ChatState> {
+ 		let ref = this._defaultChatSubscriptions.get(sessionUri);
+ 		if (ref?.object.value instanceof Error) {
+ 			this._defaultChatSubscriptions.delete(sessionUri);
+@@ -9587,13 +9590,7 @@
+ 			ref = undefined;
+ 		}
+ 		if (!ref) {
+-			const state = this._requireRawSessionState(sessionUri);
+-			const defaultChat = state.defaultChat;
+-			if (!defaultChat) {
+-				throw new Error(`Session ${sessionUri} has no default chat`);
+-			}
+-			const chatUri = URI.parse(defaultChat.toString());
+-			ref = this._config.connection.getSubscription(StateComponents.Chat, chatUri, 'AgentHostSessionHandler');
++			ref = this._config.connection.getSubscription(StateComponents.Chat, URI.parse(chatUri), 'AgentHostSessionHandler');
+ 			this._defaultChatSubscriptions.set(sessionUri, ref);
+ 		}
+ 		return ref.object;
+@@ -9794,9 +9791,9 @@
+ 	 * return the {@link IAgentSubscription}. Routes to the default-chat
+ 	 * subscription (fragment-less resource) or to an additional peer chat.
+ 	 */
+-	private _ensureChatSubscription(sessionUri: string, chatUri: string): IAgentSubscription<ChatState> {
+-		return chatUri === this._requireDefaultChatUri(sessionUri)
+-			? this._ensureDefaultChatSubscription(sessionUri)
++	private _ensureChatSubscription(sessionUri: string, chatUri: string, defaultChatUri = this._requireDefaultChatUri(sessionUri)): IAgentSubscription<ChatState> {
++		return chatUri === defaultChatUri
++			? this._ensureDefaultChatSubscription(sessionUri, chatUri)
+ 			: this._ensureAdditionalChatSubscription(chatUri);
+ 	}
+ 
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexGateway.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexGateway.test.ts
+@@ -53,6 +53,29 @@
+ 		}
+ 	});
+ 
++	test('Codex gateway retains discovered models across transient errors but accepts a new list', async () => {
++		const { active } = await readCodexGateway(home, env);
++		assert.ok(active);
++		const gateway = configureCodexGateway(active, [], {});
++		const originalFetch = globalThis.fetch;
++		const responses = [
++			Response.json({ data: [{ id: 'extra', input_modalities: ['image'] }] }),
++			new Response(null, { status: 503 }),
++			Response.json({ error: true }),
++			Response.json({ data: [] }),
++		];
++		try {
++			globalThis.fetch = async () => responses.shift()!;
++			const first = await gateway.discover();
++			assert.deepStrictEqual(first.map(model => model.id), ['gateway/v2', 'extra']);
++			assert.deepStrictEqual(await gateway.discover(), first);
++			assert.deepStrictEqual(await gateway.discover(), first);
++			assert.deepStrictEqual(await gateway.discover(), [{ id: 'gateway/v2' }]);
++		} finally {
++			globalThis.fetch = originalFetch;
++		}
++	});
++
+ 	test('reads the native config directly, including after first initialization', async () => {
+ 		const { status, active } = await readCodexGateway(home, env);
+ 		assert.deepStrictEqual(status, { source: 'server', models: ['gateway/v2'], server: { provider: 'papi', model: 'gateway/v2' } });
+@@ -60,6 +83,8 @@
+ 		const args: string[] = [];
+ 		const childEnv: NodeJS.ProcessEnv = { OPENAI_API_KEY: 'proxy' };
+ 		const gateway = configureCodexGateway(active, args, childEnv);
++		assert.ok(typeof status.server === 'object');
++		assert.strictEqual(gateway.nativeProvider, status.server.provider);
+ 		assert.ok(!JSON.stringify({ status, gateway, args }).includes(env.FAKE_TEST_KEY));
+ 		assert.strictEqual(childEnv.OPENAI_API_KEY, 'proxy');
+ 		assert.strictEqual(childEnv.CODE_SERVER_CODEX_API_KEY, env.FAKE_TEST_KEY);
+@@ -89,6 +114,7 @@
+ 		const result = await readCodexGateway(home, env);
+ 		assert.deepStrictEqual(result.status.models, ['a', 'b']);
+ 		assert.strictEqual(result.active?.baseUrl, 'https://example.test/v1');
++		assert.strictEqual(result.active?.nativeProvider, undefined);
+ 		assert.ok(!JSON.stringify(result.status).includes(custom.key));
+ 		const saved = join(home, 'code-server-api.json');
+ 		if (process.platform !== 'win32') {
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexPrewarmEviction.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexPrewarmEviction.test.ts
+@@ -1321,6 +1321,61 @@
+ 
+ 		assert.deepStrictEqual(agent['_sessions'].get('restored-empty-catalog')?.model, selectedModel);
+ 	});
++
++	for (const provider of ['local-provider', 'web-provider']) {
++		test(`Codex gateway resumes a ${provider} thread with its original provider and the selected model`, async () => {
++			const database = new TestSessionDatabase();
++			const agent = await createAgent(disposables, { database });
++			const peer = disposables.add(createTestPeer());
++			const gateway = { nativeProvider: 'local-provider', provider: 'web-provider', label: 'Local', models: ['first', 'second'], revision: 'test', discover: async () => [] };
++			const choices = gateway.models.map(id => ({ ...agent.models.get()[0], id: toCodexModelSelectionId(gateway.provider, id) }));
++			agent['_models'].set(choices, undefined);
++			agent['_connection'] = { kind: 'ready', client: new CodexAppServerClient(peer.transport), gateway, usageSource: 'github', child: { kill: () => true } } as never;
++			const thread = { id: 'gateway-thread', modelProvider: provider, model: 'first', cwd: '/repo/gateway', turns: [] };
++			const requests: ITestWireRequest[] = [];
++			const respond = (chunk: Buffer) => {
++				const request = JSON.parse(chunk.toString('utf8')) as ITestWireRequest;
++				requests.push(request);
++				if (request.method === 'thread/resume' && request.params.modelProvider !== provider) {
++					queueMicrotask(() => peer.push({ id: request.id, error: { code: -32600, message: 'Provider change rejected' } }));
++					return;
++				}
++				const result = request.method === 'mcpServerStatus/list' ? { data: [], nextCursor: null } : { thread };
++				queueMicrotask(() => peer.push({ id: request.id, result }));
++			};
++			peer.outbound.on('data', respond);
++			const session = AgentSession.uri('codex', thread.id);
++			const chat = defaultChatOf(session);
++			const context = chatContext(session, chat);
++			try {
++				// 模拟旧版本已经保存网页模型, 而 SDK 仍保留建聊时的 provider.
++				await database.setMetadata('codex.model', choices[1].id);
++				await agent.materializeChat(chat, context, JSON.stringify({ sessionId: thread.id }));
++				const entry = agent['_sessions'].get(thread.id)!;
++				await agent['_resumeSession'](entry);
++				const resume = requests.find(request => request.method === 'thread/resume')!;
++				assert.deepStrictEqual([resume.params.modelProvider, resume.params.model], [provider, 'second']);
++
++				// 同一网关切换模型只影响下一条消息, 不应反复触发恢复.
++				await agent.chats.changeModel(chat, { id: choices[0].id }, context);
++				assert.strictEqual(entry.needsResume, false);
++				assert.strictEqual(entry.model?.id, choices[0].id);
++
++				// 不同来源不能套用原生别名. 恢复失败后应能继续原对话.
++				const other = { ...choices[0], id: toCodexModelSelectionId('other-gateway', 'third') };
++				agent['_models'].set([...choices, other], undefined);
++				await agent.chats.changeModel(chat, { id: other.id }, context);
++				await assert.rejects(agent['_resumeSession'](entry), /Provider change rejected/);
++				assert.strictEqual(await database.getMetadata('codex.model'), choices[0].id);
++				await agent['_resumeSession'](entry);
++				const retried = requests.filter(request => request.method === 'thread/resume').at(-1)!;
++				assert.deepStrictEqual([retried.params.modelProvider, retried.params.model], [provider, 'first']);
++			} finally {
++				peer.outbound.off('data', respond);
++				peer.exit();
++			}
++		});
++	}
+ 
+ 	test('cold chat restore prefers the latest persisted model over its creation backing', async () => {
+ 		const database = new TestSessionDatabase();
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widget/chatWidget.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widget/chatWidget.test.ts
+@@ -973,6 +973,27 @@
+ 		});
+ 	});
+ 
++	test('Codex inline resubmission keeps the thread model unless the edit selects a model', () => {
++		const selected = 'agent-host-codex:@provider=web:editor';
++		const configuration = { thinkingLevel: 'high' };
++		const select = (original: string | undefined, manual: boolean) => {
++			const widget = Object.create(ChatWidget.prototype) as ChatWidget;
++			Object.defineProperties(widget, {
++				_lockedAgent: { value: { agentHostProviderId: 'codex' } },
++				configurationService: { value: { getValue: () => 'inline' } },
++				viewModel: { value: { editing: { modelId: original }, model: { inputModel: {} } } },
++				input: { value: { currentLanguageModel: selected, hasUserSelectedModel: manual, getModelConfiguration: () => configuration } },
++			});
++			return widget.getSelectedModelRequestOptions();
++		};
++		const inherited = { userSelectedModelId: undefined, userSelectedModelConfiguration: undefined };
++		const explicit = { userSelectedModelId: selected, userSelectedModelConfiguration: configuration };
++		assert.deepStrictEqual(select(undefined, false), inherited);
++		assert.deepStrictEqual(select('agent-host-codex:@provider=local:original', false), inherited);
++		assert.deepStrictEqual(select(selected, false), explicit);
++		assert.deepStrictEqual(select(undefined, true), explicit);
++	});
++
+ 	test('does not send a picker fallback over an existing agent host conversation model', () => {
+ 		const savedModelId = 'agent-host-codex:@provider=openai:future-model';
+ 		const fallbackModelId = 'agent-host-codex:@provider=vscode-proxy:default-model';
+@@ -1174,6 +1195,35 @@
+ 		const response = await widget.acceptInput();
+ 		await widget.cancelEditing();
+ 		assert.deepStrictEqual({ calls, response }, { calls: ['save', 'save', 'cancel'], response: undefined });
++	});
++
++	test('Codex inline edit stays sendable when a desktop model is not in the web catalog', async () => {
++		const configuration = new TestConfigurationService();
++		await configuration.setUserConfiguration('chat.editRequests', 'inline');
++		const request = upcastPartial<IChatRequestViewModel>({
++			id: 'request', message: { text: 'original', parts: [] }, messageText: 'original',
++			variables: [], modelId: 'agent-host-codex:@provider=original:missing',
++		});
++		let waiting = false;
++		const input = mockObject<ChatInputPart>()({
++			inputEditor: upcastPartial<ChatInputPart['inputEditor']>({
++				getValue: () => 'original', getModel: () => null, focus: () => { },
++				onDidChangeModelContent: Event.None, onDidChangeCursorSelection: Event.None,
++			}),
++			attachmentModel: upcastPartial<ChatInputPart['attachmentModel']>({ getAttachmentIDs: () => new Set() }),
++			dnd: upcastPartial<ChatInputPart['dnd']>({ setDisabledOverlay: () => { } }),
++			onDidClickOverlay: Event.None,
++		});
++		input.switchModelByIdentifier.returns(false);
++		input.requestModelByIdentifier.callsFake(() => new Promise<boolean>(() => { waiting = true; }));
++		const widget = createStartEditingWidget(input, request, configuration);
++		Object.defineProperties(widget, {
++			_lockedAgent: { value: { agentHostProviderId: 'codex' } },
++			createInlineInput: { value: () => { } },
++			inlineInputPart: { value: input },
++		});
++		widget.startEditing(request.id);
++		assert.strictEqual(waiting, false);
+ 	});
+ 
+ 	test('editing a steering request passes its model and configuration to the input', async () => {
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentHostChatContribution.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentHostChatContribution.test.ts
+@@ -2212,6 +2212,46 @@
+ 				assert.ok(first.progress.some(part => part.kind === 'markdownContent' && part.content.value === 'done'), `the answer that arrived after the re-subscribe must be emitted: ${JSON.stringify(first.progress.map(part => part.kind))}`);
+ 			});
+ 
++			test('recovers a turn when the chat is lost before the session snapshot returns', async () => {
++				const harness = await openWireSession();
++				const first = await harness.startRequest();
++				const result = first.result.then(value => value.errorDetails, error => error);
++				const session = harness.backendSession.toString();
++				const chat = harness.chatUri;
++				const pendingSession = harness.peer.nextRequest('subscribe');
++				markMissing(harness.client, harness.backendSession);
++				const sessionRequest = await settled(pendingSession);
++				assert.ok(sessionRequest);
++
++				// 两个订阅同时失效. 在会话快照到达前就必须能重新订阅原聊天.
++				const pendingChat = harness.peer.nextRequest('subscribe');
++				markMissing(harness.client, URI.parse(chat));
++				const chatRequest = await settled(pendingChat);
++				assert.ok(chatRequest);
++				assert.strictEqual((chatRequest.params as { channel?: string }).channel, chat);
++				const summary = chatSummary(chat);
++				harness.peer.deliver({
++					jsonrpc: '2.0', id: sessionRequest.id,
++					result: { snapshot: { resource: session, fromSeq: 0, state: {
++						...createSessionState({ ...summary, resource: session, provider: 'copilot', createdAt: summary.modifiedAt }),
++						lifecycle: SessionLifecycle.Ready, defaultChat: chat, chats: [summary],
++					} } },
++				});
++				assert.ok(first.sent.action.type === ActionType.ChatTurnStarted);
++				harness.peer.deliver({
++					jsonrpc: '2.0', id: chatRequest.id,
++					result: { snapshot: { resource: chat, fromSeq: 0, state: {
++						...createChatState(summary),
++						turns: [{
++							id: first.turnId, state: TurnState.Complete, message: first.sent.action.message,
++							responseParts: [{ kind: ResponsePartKind.Markdown, id: 'answer', content: 'restored' }], usage: undefined,
++						}],
++					} } },
++				});
++				assert.strictEqual(await settled(result.then(error => error ?? 'complete')), 'complete');
++				assert.ok(first.progress.some(part => part.kind === 'markdownContent' && part.content.value === 'restored'));
++			});
++
+ 			test('an in-flight turn ends after its session subscription fails mid-turn', async () => {
+ 				const harness = await openWireSession();
+ 				const first = await harness.startRequest();
