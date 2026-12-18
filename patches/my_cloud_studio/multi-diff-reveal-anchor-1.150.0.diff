@@ -1,0 +1,98 @@
+--- a/lib/vscode/src/vs/editor/browser/widget/multiDiffEditor/multiDiffEditorWidgetImpl.ts
++++ b/lib/vscode/src/vs/editor/browser/widget/multiDiffEditor/multiDiffEditorWidgetImpl.ts
+@@ -531,11 +531,14 @@
+ 			scrollTop: `${this._scrollView.getScrollPosition().scrollTop} -> ${scrollTop}`,
+ 			range: options?.range,
+ 		});
++		if (!options?.range) {
++			// 未测量的末尾文件可能比视口短, 首次滚动会被截断. 测量后按文件锚点重新定位.
++			this.setScrollState({ anchor: { key: viewItem.getKey(), offset: 0 } });
++			return;
++		}
++		// 跳转到具体行时, 由下方的范围定位接管滚动.
++		this._pendingScrollState = undefined;
+ 		this._scrollView.setLogicalScrollPosition(scrollTop);
+-
+-		if (!options?.range) {
+-			return;
+-		}
+ 		if (viewItem.viewModel.diffEditorViewModel.isDiffUpToDate.get()) {
+ 			this._revealRange(viewItem, options);
+ 		} else {
+--- a/lib/vscode/src/vs/editor/test/browser/widget/multiDiffEditorWidget.test.ts
++++ b/lib/vscode/src/vs/editor/test/browser/widget/multiDiffEditorWidget.test.ts
+@@ -384,9 +384,13 @@
+ 	 * Shows a file below a small one in a widget of 800x300 pixels, and scrolls to the file. Their diffs are computed
+ 	 * before, unless the caller computes them later.
+ 	 */
+-	async function showFileBelowAnother(originalContent: string, modifiedContent: string, options: { readonly renderSideBySide?: boolean; readonly diffWordWrap?: 'on' | 'off'; readonly editorOptions?: IDiffEditorOptions; readonly computeDiffsLater?: boolean; readonly withoutInnerChanges?: boolean } = {}) {
++	async function showFileBelowAnother(originalContent: string, modifiedContent: string, options: { readonly renderSideBySide?: boolean; readonly diffWordWrap?: 'on' | 'off'; readonly editorOptions?: IDiffEditorOptions; readonly computeDiffsLater?: boolean; readonly withoutInnerChanges?: boolean; readonly fileCount?: number } = {}) {
+ 		const diffProviderFactory = new DelayedDiffProviderFactoryService(options.withoutInnerChanges);
+ 		const services = new ServiceCollection();
++		if (options.fileCount) {
++			// 滚出视口的文件需要按真实焦点释放虚拟化模板.
++			services.set(IUserInteractionService, new MockUserInteractionService(false));
++		}
+ 		services.set(IAccessibilitySignalService, new class extends mock<IAccessibilitySignalService>() { }());
+ 		services.set(IActionViewItemService, new NullActionViewItemService());
+ 		services.set(IEditorProgressService, new class extends mock<IEditorProgressService>() {
+@@ -407,7 +411,10 @@
+ 		const container = document.createElement('div');
+ 		document.body.appendChild(container);
+ 		disposables.add(toDisposable(() => container.remove()));
+-		const models = [['a\nb', 'a\nc'], [originalContent, modifiedContent]].map(([original, modified], index) => [
++		const contents = options.fileCount
++			? Array.from({ length: options.fileCount }, () => [originalContent, modifiedContent])
++			: [['a\nb', 'a\nc'], [originalContent, modifiedContent]];
++		const models = contents.map(([original, modified], index) => [
+ 			instantiateTextModel(instantiationService, original, undefined, undefined, URI.parse(`inmemory://original/${index}.js`)),
+ 			instantiateTextModel(instantiationService, modified, undefined, undefined, URI.parse(`inmemory://modified/${index}.js`)),
+ 		]);
+@@ -433,19 +440,24 @@
+ 		}));
+ 		const computeDiffs = async () => {
+ 			diffProviderFactory.computeDiffs();
+-			await waitForState(viewModel.items, items => items.length === 2);
++			await waitForState(viewModel.items, items => items.length === models.length);
+ 			for (const item of viewModel.items.get()) {
+ 				await waitForState(item.diffEditorViewModel.isDiffUpToDate, value => value);
+ 			}
+ 		};
+ 		if (options.computeDiffsLater) {
+ 			// A view model shows its items without their diffs after a second.
+-			await waitForState(viewModel.items, items => items.length === 2);
++			await waitForState(viewModel.items, items => items.length === models.length);
+ 		} else {
+ 			await computeDiffs();
+ 		}
+ 		widget.setViewModel(viewModel);
+-		const resource = { original: models[1][0].uri, modified: models[1][1].uri };
++		const [original, modified] = models[models.length - 1];
++		const resource = { original: original.uri, modified: modified.uri };
++		if (options.fileCount) {
++			widget.layout(new Dimension(1000, 723));
++			return { widget, resource, computeDiffs, documents };
++		}
+ 		widget.reveal(resource, { highlight: false });
+ 		await waitForState(widget.getLayoutDebugState(), state => state.items[1]?.hasTemplate === true);
+ 		return { widget, resource, computeDiffs, documents };
+@@ -462,6 +474,19 @@
+ 	function getHighlights(editor: ICodeEditor): Range[] {
+ 		return editor.getModel()!.getAllDecorations().filter(decoration => decoration.options.description === 'symbol-navigate-action-highlight').map(decoration => decoration.range);
+ 	}
++
++	test('reveals the last unmeasured file on the first click in a tall viewport', async () => {
++		const lines = Array.from({ length: 69 }, (_, i) => 'line ' + i).join('\n');
++		const { widget, resource } = await showFileBelowAnother('old', lines, { fileCount: 7 });
++		widget.reveal(resource, { highlight: false });
++		await timeout(0);
++		try {
++			assert.ok(widget.visibleDiffItems.get().some(item => item.modifiedUri?.toString() === resource.modified.toString()));
++			assert.strictEqual(widget.getViewState().scrollAnchor?.offset, 0);
++		} finally {
++			widget.setViewModel(undefined);
++		}
++	});
+ 
+ 	test('reveals a range far into a file by scrolling the list, so that later layouts keep it visible', async () => {
+ 		// Every third line changes, so that no unchanged region is hidden and the file is much taller than the viewport.

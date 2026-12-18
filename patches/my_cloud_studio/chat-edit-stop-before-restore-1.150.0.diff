@@ -1,0 +1,157 @@
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/actions/chatExecuteActions.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/actions/chatExecuteActions.ts
+@@ -102,11 +102,16 @@
+ 				return;
+ 			}
+ 
+-			const requestId = widget.viewModel?.editing.id;
+-
+-			if (requestId) {
++			const editing = widget.viewModel.editing;
++			const requestId = editing.id;
++
++			// 排队和引导消息尚未执行, 交给输入框按原有队列类型替换, 不回退已发送的请求.
++			if (requestId && editing.pendingKind === undefined) {
+ 				const chatRequests = chatModel.getRequests();
+ 				const itemIndex = chatRequests.findIndex(request => request.id === requestId);
++				if (itemIndex < 0) {
++					return;
++				}
+ 				const editsToUndo = chatRequests.length - itemIndex;
+ 
+ 				const requestsToRemove = chatRequests.slice(itemIndex);
+@@ -174,9 +179,21 @@
+ 					await configurationService.updateValue('chat.editing.confirmEditRequestRemoval', false);
+ 				}
+ 
+-				// Restore the snapshot to what it was before the request(s) that we deleted
+-				const snapshotRequestId = chatRequests[itemIndex].id;
+-				await session.restoreSnapshot(snapshotRequestId, undefined);
++				// 确认后先停止生成. Codex 的文件快照要等原生轮次结束才能读取.
++				if (widget.viewModel?.editing !== editing) {
++					return;
++				}
++				if (chatModel.hasActiveRequest.get()) {
++					await chatService.cancelCurrentRequestForSession(chatModel.sessionResource, 'acceptInput-editing');
++					// 等待停止或恢复时, 用户可能已经取消编辑或切换了会话.
++					if (widget.viewModel?.editing !== editing) {
++						return;
++					}
++				}
++				await session.restoreSnapshot(requestId, undefined);
++				if (widget.viewModel?.editing !== editing) {
++					return;
++				}
+ 			}
+ 		} else if (widget?.viewModel?.model.checkpoint) {
+ 			widget.viewModel.model.setCheckpoint(undefined);
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/chatWidget.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/chatWidget.ts
+@@ -4501,7 +4501,10 @@
+ 					options.queue ??= editingPendingRequest;
+ 				}
+ 			} else {
+-				await this.chatService.cancelCurrentRequestForSession(this.viewModel.sessionResource, 'acceptInput-editing');
++				// 工具栏已在恢复检查点之前停止原请求. 直接调用 acceptInput 的入口仍需取消.
++				if (editingViewModel.model.hasActiveRequest.get()) {
++					await this.chatService.cancelCurrentRequestForSession(this.viewModel.sessionResource, 'acceptInput-editing');
++				}
+ 				cancelledCurrentRequest = true;
+ 				options.queue = undefined;
+ 			}
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/actions/chatExecuteActions.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/actions/chatExecuteActions.test.ts
+@@ -15,6 +15,8 @@
+ import { upcastPartial } from '../../../../../../base/test/common/mock.js';
+ import { pasteWidgetVisibleCtx } from '../../../../../../editor/contrib/dropOrPasteInto/browser/copyPasteController.js';
+ import { dropWidgetVisibleCtx } from '../../../../../../editor/contrib/dropOrPasteInto/browser/dropIntoEditorController.js';
++import { IConfigurationService } from '../../../../../../platform/configuration/common/configuration.js';
++import { IDialogService } from '../../../../../../platform/dialogs/common/dialogs.js';
+ import { CommandsRegistry } from '../../../../../../platform/commands/common/commands.js';
+ import { MenuId, registerAction2 } from '../../../../../../platform/actions/common/actions.js';
+ import { ContextKeyValue } from '../../../../../../platform/contextkey/common/contextkey.js';
+@@ -40,7 +42,10 @@
+ import { Target } from '../../../common/promptSyntax/promptTypes.js';
+ import { MockChatWidgetService, createCircularChatWidget } from '../widget/mockChatWidget.js';
+ import { MockChatModeService } from '../../common/mockChatModeService.js';
+-import { IChatService } from '../../../common/chatService/chatService.js';
++import type { IChatViewModel, IChatRequestViewModel } from '../../../common/model/chatViewModel.js';
++import type { IChatModel, IChatRequestModel } from '../../../common/model/chatModel.js';
++import type { IChatEditingSession, IModifiedFileEntry } from '../../../common/editing/chatEditingService.js';
++import { ChatRequestQueueKind, IChatService } from '../../../common/chatService/chatService.js';
+ 
+ interface IExecuteHandoffResult {
+ 	success: boolean;
+@@ -697,6 +702,72 @@
+ 		instantiationService = store.add(new TestInstantiationService());
+ 	});
+ 
++	for (const outcome of ['send', 'decline', 'restore failure', 'edit closed', 'closed during confirmation', 'queued', 'removed'] as const) {
++		test('orders edit confirmation, stop, restore and send: ' + outcome, async () => {
++			const calls: string[] = [];
++			const resource = URI.parse('agent-host-codex:/test');
++			const active = observableValue('active', true);
++			const request = upcastPartial<IChatRequestModel>({ id: 'original' });
++			const model = upcastPartial<IChatModel>({
++				sessionResource: resource, hasActiveRequest: active, lastRequest: request,
++				getRequests: () => [request],
++				editingSession: upcastPartial<IChatEditingSession>({
++					entries: constObservable([upcastPartial<IModifiedFileEntry>({ lastModifyingRequestId: request.id, modifiedURI: URI.file('/qa.txt') })]),
++					restoreSnapshot: async () => {
++						calls.push('restore');
++						if (outcome === 'restore failure') {
++							throw new Error('snapshot unavailable');
++						}
++					},
++				}),
++			});
++			const widget = upcastPartial<IChatWidget>({
++				input: upcastPartial({}),
++				viewModel: upcastPartial<IChatViewModel>({ editing: upcastPartial<IChatRequestViewModel>({
++					id: outcome === 'removed' || outcome === 'queued' ? 'other' : request.id,
++					pendingKind: outcome === 'queued' ? ChatRequestQueueKind.Queued : undefined,
++				}), model, sessionResource: resource }),
++				acceptInput: async () => { calls.push('submit'); return undefined; },
++			});
++			instantiationService.set(ITelemetryService, NullTelemetryService);
++			instantiationService.set(IChatWidgetService, new MockChatWidgetService());
++			instantiationService.stub(IConfigurationService, { getValue: () => true });
++			instantiationService.stub(IDialogService, { confirm: async () => {
++				calls.push('confirm');
++				if (outcome === 'closed during confirmation') {
++					Object.assign(widget.viewModel!, { editing: undefined });
++				}
++				return { confirmed: outcome !== 'decline' };
++			} });
++			instantiationService.stub(IChatService, {
++				getSession: () => model,
++				cancelCurrentRequestForSession: async () => {
++					await Promise.resolve();
++					calls.push('stop');
++					active.set(false, undefined);
++					if (outcome === 'edit closed') {
++						Object.assign(widget.viewModel!, { editing: undefined });
++					}
++				},
++			});
++			const submit = instantiationService.invokeFunction(accessor => new ChatEditingSessionSubmitAction().run(accessor, { widget }));
++			if (outcome === 'restore failure') {
++				await assert.rejects(submit, /snapshot unavailable/);
++			} else {
++				await submit;
++			}
++			assert.deepStrictEqual(calls, {
++				send: ['confirm', 'stop', 'restore', 'submit'],
++				decline: ['confirm'],
++				'restore failure': ['confirm', 'stop', 'restore'],
++				'edit closed': ['confirm', 'stop'],
++				'closed during confirmation': ['confirm'],
++				queued: ['submit'],
++				removed: [],
++			}[outcome]);
++		});
++	}
++
+ 	test('passes acceptInputOptions to the widget', async () => {
+ 		let acceptedOptions: unknown;
+ 		const widget = {

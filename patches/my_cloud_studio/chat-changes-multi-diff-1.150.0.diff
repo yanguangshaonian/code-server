@@ -1,0 +1,62 @@
+--- a/lib/vscode/src/vs/workbench/contrib/sessions/browser/editorWindow/editorWindowSessionsHostLayout.ts
++++ b/lib/vscode/src/vs/workbench/contrib/sessions/browser/editorWindow/editorWindowSessionsHostLayout.ts
+@@ -5,6 +5,7 @@
+ 
+ import { mainWindow } from '../../../../../base/browser/window.js';
+ import { IDisposable, toDisposable } from '../../../../../base/common/lifecycle.js';
++import { IWorkbenchEnvironmentService } from '../../../../services/environment/common/environmentService.js';
+ import { IWorkbenchLayoutService, Parts } from '../../../../services/layout/browser/layoutService.js';
+ import { AgentWorkbenchLayout, ISessionsHostLayoutService } from '../../../../services/sessions/browser/sessionsHostLayoutService.js';
+ 
+@@ -21,12 +22,17 @@
+ 	// Its editor parts are the workbench's, which draw no editor header row
+ 	readonly editorPartDrawsEditorHeaders = false;
+ 
+-	// Its window shows no session of its own, so the editors that show one bind its context and offer its actions
+-	readonly editorsBindSessionContext = true;
++	readonly editorsBindSessionContext: boolean;
+ 
+ 	private suppressions = 0;
+ 
+-	constructor(@IWorkbenchLayoutService private readonly layoutService: IWorkbenchLayoutService) { }
++	constructor(
++		@IWorkbenchLayoutService private readonly layoutService: IWorkbenchLayoutService,
++		@IWorkbenchEnvironmentService environmentService: IWorkbenchEnvironmentService,
++	) {
++		// 远程窗口不注册会话专用的 Changes 编辑器, 让聊天和工作集复用标准多文件差异视图.
++		this.editorsBindSessionContext = !environmentService.remoteAuthority;
++	}
+ 
+ 	revealEditorPartExplicitly(): void {
+ 		if (!this.layoutService.isVisible(Parts.EDITOR_PART, mainWindow)) {
+--- a/lib/vscode/src/vs/workbench/contrib/sessions/test/browser/editorWindow/editorWindowSessions.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/sessions/test/browser/editorWindow/editorWindowSessions.test.ts
+@@ -25,7 +25,9 @@
+ import { ITelemetryService } from '../../../../../../platform/telemetry/common/telemetry.js';
+ import { NullTelemetryService } from '../../../../../../platform/telemetry/common/telemetryUtils.js';
+ import { IURLService } from '../../../../../../platform/url/common/url.js';
++import { IWorkbenchEnvironmentService } from '../../../../../services/environment/common/environmentService.js';
+ import { IExtensionService } from '../../../../../services/extensions/common/extensions.js';
++import { IWorkbenchLayoutService } from '../../../../../services/layout/browser/layoutService.js';
+ import { OPEN_ISSUE_ACTION_ID, OPEN_PULL_REQUEST_ACTION_ID } from '../../../common/github/types.js';
+ import { IFocusedSessionHostService, ISessionHost, ISessionHostService } from '../../../../../services/sessions/browser/sessionHost.js';
+ import { ISessionsPartService } from '../../../../../services/sessions/browser/sessionsPartService.js';
+@@ -114,6 +116,18 @@
+ 		[ISessionActivityBarActivityService, SessionActivityBarActivityService],
+ 		[IDiffEditorOptionsService, DiffEditorOptionsService],
+ 	];
++
++	test('only editor windows with a registered Changes editor bind the session context', () => {
++		const layout = (remoteAuthority: string | undefined) => {
++			const services = store.add(new TestInstantiationService());
++			services.stub(IWorkbenchLayoutService, {});
++			services.stub(IWorkbenchEnvironmentService, { remoteAuthority });
++			return services.createInstance(EditorWindowSessionsHostLayout);
++		};
++
++		assert.strictEqual(layout(undefined).editorsBindSessionContext, true);
++		assert.strictEqual(layout('code-server').editorsBindSessionContext, false);
++	});
+ 
+ 	test('registers every service to be created only as it is first used', () => {
+ 		const descriptors = getSingletonServiceDescriptors();

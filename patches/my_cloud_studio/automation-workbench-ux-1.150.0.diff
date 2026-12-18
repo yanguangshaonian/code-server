@@ -1250,36 +1250,7 @@
  
  			// Apply sorter unless we group into sections
  			if (!this.filter?.groupResults?.()) {
-@@ -1595,6 +1625,7 @@
- 		const sharedSections: IAgentSessionSection[] = [];
- 		const groups = this.cloudStudioGroups;
- 		if (groups) {
-+			const scratchPaths = new Map<string, string>();
- 			const collect = (sessions: readonly IAgentSession[], visible: boolean): ICloudStudioConversation<IAgentSession>[] => {
- 				const rows: ICloudStudioConversation<IAgentSession>[] = [];
- 				const add = (session: IAgentSession, projectPath: string, sourceParent?: string) => {
-@@ -1607,6 +1638,13 @@
- 					}
- 				};
- 				for (const session of sessions) {
-+					if (!visible && session.metadata?.workspaceless === true && typeof session.metadata.workingDirectoryPath === 'string') {
-+						const id = groups.conversationId(session.resource);
-+						const path = getCloudStudioProjectPath(URI.file(session.metadata.workingDirectoryPath));
-+						if (id && path) {
-+							scratchPaths.set(id, path);
-+						}
-+					}
- 					const projectPath = getCloudStudioAgentSessionProjectPath(session);
- 					if (projectPath && !session.isArchived()) {
- 						add(session, projectPath);
-@@ -1647,16 +1685,26 @@
- 						subtreeSessions: [...(sessionsByGroup.get(group.id) ?? []), ...subgroups.flatMap(subgroup => subgroup.subtreeSessions ?? [])],
- 					};
- 				});
--			sharedSections.push(...build(undefined, 0));
-+			const scratchGroups = scratchPaths.size ? groups.getScratchGroupIds(scratchPaths) : undefined;
-+			sharedSections.push(...build(undefined, 0).filter(section => !section.projectKey || !scratchGroups?.has(section.projectKey)
-+				|| section.subgroups?.length || section.subtreeSessions?.length));
+@@ -1651,12 +1681,20 @@
  		}
  		const projects = new Map<string, { root: URI; label: string; sessions: IAgentSession[] }>();
  		const unassigned: IAgentSession[] = [];
@@ -1300,7 +1271,7 @@
  			const projectPath = session.metadata?.projectPath ?? session.metadata?.repositoryPath;
  			const workingPath = session.metadata?.worktreePath ?? session.metadata?.workingDirectoryPath;
  			const workingFolder = typeof workingPath === 'string' && workingPath ? URI.file(workingPath) : undefined;
-@@ -1665,7 +1713,11 @@
+@@ -1665,7 +1703,11 @@
  				? URI.file(projectPath)
  				: workingFolder && (getRepositoryRootFromWorktree(workingFolder) ?? workingFolder);
  			if (!folder) {
@@ -1313,7 +1284,7 @@
  				continue;
  			}
  			const root = extUri.removeTrailingPathSeparator(folder);
-@@ -1693,6 +1745,12 @@
+@@ -1693,6 +1735,12 @@
  			sessions,
  		}))];
  		result.sort((a, b) => compareCloudStudioGroupOrder(a.cloudStudioGroup, b.cloudStudioGroup) || compareIgnoreCase(a.label, b.label));
@@ -1528,30 +1499,4 @@
 +				anchor.parentElement?.append(button);
  			}
  		}));
- 	}
---- a/lib/vscode/src/vs/workbench/contrib/sessions/browser/cloudStudioSessionGroups.ts
-+++ b/lib/vscode/src/vs/workbench/contrib/sessions/browser/cloudStudioSessionGroups.ts
-@@ -264,6 +264,23 @@
- 			: undefined;
- 	}
- 
-+	// 旧版曾将无项目对话的临时目录保存为默认组. 仅隐藏归属明确的空组, 不改动存储.
-+	getScratchGroupIds(scratchPaths: ReadonlyMap<string, string>): ReadonlySet<string> {
-+		const candidates = new Map<string, string>();
-+		const retained = new Set<string>();
-+		for (const [id, { groupId }] of this.state.placements) {
-+			const path = scratchPaths.get(id);
-+			if (!path || (candidates.has(groupId) && candidates.get(groupId) !== path)) {
-+				retained.add(groupId);
-+			} else {
-+				candidates.set(groupId, path);
-+			}
-+		}
-+		return new Set(this.groups.filter(group => !group.parentId && group.order === undefined
-+			&& !retained.has(group.id) && candidates.get(group.id) === group.projectPath
-+			&& group.name === projectName(group.projectPath)).map(group => group.id));
-+	}
-+
- 	folderUri(projectPath: string): URI {
- 		return URI.from({ scheme: Schemas.vscodeRemote, authority: this.environment.remoteAuthority, path: projectPath });
  	}

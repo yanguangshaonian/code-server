@@ -1,0 +1,365 @@
+--- a/lib/vscode/src/vs/platform/agentHost/node/codex/codexAgent.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/codex/codexAgent.ts
+@@ -8405,9 +8405,10 @@
+ 					nextMetadata.set(thread.id, cached);
+ 					return cached.metadata;
+ 				}
+-				const isDesktop = thread.modelProvider === CODEX_OPENAI_MODEL_PROVIDER
+-					? this._desktopThreadIds.has(thread.id) || (await this._desktopRolloutPrefixLimiter.queue(() => this._readCodexDesktopRolloutPrefix(thread))) !== null
+-					: this._desktopThreadIds.has(thread.id);
++				// 自定义提供方未命中缓存时来源仍未知, 由 _threadToMetadata 仅对自动生成的目录核对 Desktop 来源.
++				const isDesktop = this._desktopThreadIds.has(thread.id) || (thread.modelProvider === CODEX_OPENAI_MODEL_PROVIDER
++					? (await this._desktopRolloutPrefixLimiter.queue(() => this._readCodexDesktopRolloutPrefix(thread))) !== null
++					: undefined);
+ 				// A provider-native thread records no default chat.
+ 				const chat = URI.parse(deriveLegacyDefaultChat(sessionUri));
+ 				const result = { ...this._withWorkingDirectories(await this._threadToMetadata(thread, chat, undefined, isDesktop), liveWorkingDirectories), session: sessionUri };
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexPrewarmEviction.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexPrewarmEviction.test.ts
+@@ -580,6 +580,9 @@
+ 					{ id: 'desktop-generated', cwd: generatedWorkspace.fsPath, path: desktopGeneratedRollout.fsPath, source: 'vscode', modelProvider: 'openai', createdAt: 1, updatedAt: 2, name: 'Desktop generated' },
+ 					{ id: 'desktop-selected', cwd: selectedWorkspace.fsPath, path: desktopSelectedRollout.fsPath, source: 'vscode', modelProvider: 'openai', createdAt: 3, updatedAt: 4, name: 'Desktop selected' },
+ 					{ id: 'vscode-generated', cwd: generatedWorkspace.fsPath, path: vscodeGeneratedRollout.fsPath, source: 'vscode', modelProvider: 'openai', createdAt: 5, updatedAt: 6, name: 'VS Code generated' },
++					{ id: 'custom-desktop', cwd: generatedWorkspace.fsPath, path: desktopGeneratedRollout.fsPath, source: 'vscode', modelProvider: 'custom', createdAt: 7, updatedAt: 8 },
++					{ id: 'custom-selected', cwd: selectedWorkspace.fsPath, path: desktopSelectedRollout.fsPath, source: 'vscode', modelProvider: 'custom', createdAt: 9, updatedAt: 10 },
++					{ id: 'custom-vscode', cwd: generatedWorkspace.fsPath, path: vscodeGeneratedRollout.fsPath, source: 'vscode', modelProvider: 'custom', createdAt: 11, updatedAt: 12 },
+ 				],
+ 				nextCursor: null,
+ 			}
+@@ -595,6 +598,9 @@
+ 			{ id: 'desktop-generated', workspaceless: true, workingDirectories: [generatedWorkspace.fsPath] },
+ 			{ id: 'desktop-selected', workspaceless: false, workingDirectories: [selectedWorkspace.fsPath] },
+ 			{ id: 'vscode-generated', workspaceless: false, workingDirectories: [generatedWorkspace.fsPath] },
++			{ id: 'custom-desktop', workspaceless: true, workingDirectories: [generatedWorkspace.fsPath] },
++			{ id: 'custom-selected', workspaceless: false, workingDirectories: [selectedWorkspace.fsPath] },
++			{ id: 'custom-vscode', workspaceless: false, workingDirectories: [generatedWorkspace.fsPath] },
+ 		]);
+ 		peer.exit();
+ 	});
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostCustomizationService.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostCustomizationService.ts
+@@ -36,7 +36,7 @@
+ import { AuthenticateTargetKind } from '../../../../../../platform/agentHost/common/state/sessionProtocol.js';
+ import { ActionType } from '../../../../../../platform/agentHost/common/state/protocol/actions.js';
+ import { CustomizationEnablementKind, CustomizationLoadStatus, CustomizationType, McpServerCustomization, McpServerStatus, type Customization, type CustomizationEnablement, type McpServerState, type PluginCustomization, type RootConfigState, type SessionState } from '../../../../../../platform/agentHost/common/state/protocol/state.js';
+-import { AgentCustomization, DEFAULT_CHAT_ID, ROOT_STATE_URI, StateComponents, getSessionChatResource, readSessionFolderPickerDecision, type ISessionFolderPickerDecision } from '../../../../../../platform/agentHost/common/state/sessionState.js';
++import { AgentCustomization, DEFAULT_CHAT_ID, ROOT_STATE_URI, StateComponents, getSessionChatResource, readSessionFolderPickerDecision, readSessionWorkspaceless, type ISessionFolderPickerDecision } from '../../../../../../platform/agentHost/common/state/sessionState.js';
+ import { InstantiationType, registerSingleton } from '../../../../../../platform/instantiation/common/extensions.js';
+ import { createDecorator, IInstantiationService } from '../../../../../../platform/instantiation/common/instantiation.js';
+ import { IMcpServerConfiguration } from '../../../../../../platform/mcp/common/mcpPlatformTypes.js';
+@@ -94,6 +94,9 @@
+ 	/** The host's Folder picker decision, with its primary root in client URI space. Changes fire {@link onDidChangeCustomizations}. */
+ 	getFolderPickerDecision(sessionResource: URI): ISessionFolderPickerDecision | undefined;
+ 
++	/** 服务端尚未返回会话状态时, 沿用本地选择. */
++	isWorkspaceless(sessionResource: URI): boolean | undefined;
++
+ 	/** The primary session root in host URI space. */
+ 	getWorkingDirectory(sessionResource: URI): string | undefined;
+ 
+@@ -182,6 +185,9 @@
+ 	getFolderPickerDecision(_sessionResource: URI): ISessionFolderPickerDecision | undefined {
+ 		return undefined;
+ 	}
++	isWorkspaceless(_sessionResource: URI): boolean | undefined {
++		return undefined;
++	}
+ 	getWorkingDirectory(sessionResource: URI): string | undefined {
+ 		return undefined;
+ 	}
+@@ -223,6 +229,7 @@
+ 	readonly customizations: readonly Customization[];
+ 	readonly resourceUris: IAgentHostResourceUriMapper;
+ 	readonly folderPickerDecision?: ISessionFolderPickerDecision;
++	readonly workspaceless?: boolean;
+ 	readonly workingDirectory?: string;
+ 	/** Host-space session roots used in protocol enablement decisions. */
+ 	readonly workingDirectories?: readonly string[];
+@@ -320,6 +327,10 @@
+ 		return decision?.primary && target
+ 			? { ...decision, primary: target.resourceUris.fromAgentHost(URI.parse(decision.primary)).toString() }
+ 			: decision;
++	}
++
++	isWorkspaceless(sessionResource: URI): boolean | undefined {
++		return this._resolveTarget(sessionResource)?.workspaceless;
+ 	}
+ 
+ 	getWorkingDirectory(sessionResource: URI): string | undefined {
+@@ -1204,6 +1215,7 @@
+ 			customizations: sessionState?.customizations ?? [],
+ 			resourceUris: target.connection.resourceUris,
+ 			folderPickerDecision: readSessionFolderPickerDecision(sessionState?._meta),
++			workspaceless: sessionState && readSessionWorkspaceless(sessionState._meta),
+ 			workingDirectory: workingDirectories[0],
+ 			workingDirectories,
+ 			clientWorkingDirectories,
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostFolderPickerActionItem.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostFolderPickerActionItem.ts
+@@ -28,6 +28,7 @@
+ import { ITelemetryService } from '../../../../../../platform/telemetry/common/telemetry.js';
+ import { IWorkspaceContextService } from '../../../../../../platform/workspace/common/workspace.js';
+ import { ISCMService } from '../../../../scm/common/scm.js';
++import { isUntitledChatSession } from '../../../common/model/chatUri.js';
+ import type { IChatWidget } from '../../chat.js';
+ import { ChatInputPickerActionViewItem, IChatInputPickerOptions } from '../../widget/input/chatInputPickerActionItem.js';
+ import { IAgentHostNewSessionFolderService } from './agentHostNewSessionFolderService.js';
+@@ -107,7 +108,7 @@
+ 	) {
+ 		const actionProvider: IActionWidgetDropdownActionProvider = {
+ 			getActions: () => {
+-				const selected = this._selectedFolder();
++				const selected = this._selectedFolder() ?? undefined;
+ 				if (this._worktree.isActive()) {
+ 					return this._worktree.getActions(action, selected, () => {
+ 						if (this.element) {
+@@ -192,11 +193,13 @@
+ 		return this._widget.viewModel?.sessionResource;
+ 	}
+ 
+-	private _selectedFolder(): URI | undefined {
++	// null 表示明确无项目, undefined 表示还没有可选目录. 草稿不采用预热会话的状态.
++	private _selectedFolder(): URI | null | undefined {
+ 		const folders = this._workspaceContextService.getWorkspace().folders;
+ 		const sessionResource = this._sessionResource();
+-		if (sessionResource && this._newSessionFolderService.isNoWorkspace(sessionResource)) {
+-			return undefined;
++		const workspaceless = sessionResource && !isUntitledChatSession(sessionResource) ? this._customizationService.isWorkspaceless(sessionResource) : undefined;
++		if (sessionResource && (workspaceless ?? this._newSessionFolderService.isNoWorkspace(sessionResource))) {
++			return null;
+ 		}
+ 		const stored = sessionResource ? this._newSessionFolderService.getFolder(sessionResource) : undefined;
+ 		// Stale workspace selections are cleared by the folder service; standalone selections remain valid.
+@@ -291,9 +294,8 @@
+ 	}
+ 
+ 	/** With worktree support, the chip by its icon and name: a folder, a worktree or New Worktree, also while compact. */
+-	private _chip(selected: URI | undefined): { readonly icon: ThemeIcon; readonly label: string; readonly description: string } | undefined {
+-		const resource = this._sessionResource();
+-		if (resource && this._newSessionFolderService.isNoWorkspace(resource)) {
++	private _chip(selected: URI | null | undefined): { readonly icon: ThemeIcon; readonly label: string; readonly description: string } | undefined {
++		if (selected === null) {
+ 			const label = localize('agentHost.folderPicker.noWorkspace', "No Workspace");
+ 			return { icon: Codicon.comment, label, description: label };
+ 		}
+@@ -307,9 +309,10 @@
+ 	 * The folder the chip stands for, by its name, hover path and branch: the worktree made for a session that started in a
+ 	 * new worktree, else the selected folder, which stays the one the new worktree was made of.
+ 	 */
+-	private _displayedFolder(): URI | undefined {
+-		const started = this._worktree.isActive() && this._worktree.isNewWorktreeSelected() ? this._startedWorktree() : undefined;
+-		return started ?? this._selectedFolder();
++	private _displayedFolder(): URI | null | undefined {
++		const selected = this._selectedFolder();
++		const started = selected && this._worktree.isActive() && this._worktree.isNewWorktreeSelected() ? this._startedWorktree() : undefined;
++		return started ?? selected;
+ 	}
+ 
+ 	/**
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSessionListController.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSessionListController.ts
+@@ -355,6 +355,7 @@
+ 			adoptable: readSessionEhcliAdoptable(summary._meta),
+ 			origin: summary.origin,
+ 			workspaceless: readSessionWorkspaceless(summary._meta),
++			defaultChat: summary.defaultChat,
+ 			project: summary.project && URI.parse(summary.project.uri),
+ 			branchName: readSessionSummaryBranchName(summary),
+ 		};
+@@ -436,12 +437,14 @@
+ 		/** The session's project, as the agent host resolves it: for a git working directory, its primary worktree's root. */
+ 		project?: URI;
+ 		branchName?: string;
++		defaultChat?: string;
+ 		chat?: SessionChatSummary;
+ 		children?: readonly IChatSessionItem[];
+ 	}): IChatSessionItem {
+ 		const inProgress = opts.status !== undefined && (opts.status & SessionStatus.InProgress) !== 0;
+ 		const description = inProgress && opts.activity ? opts.activity : this._description;
+-		const metadata = this._buildMetadata(opts.workingDirectory, opts.origin, opts.workspaceless, opts.project, opts.branchName);
++		// 未打开的会话没有订阅, 拖放引用直接用列表公布的主聊天或子聊天 URI.
++		const metadata = this._buildMetadata(opts.workingDirectory, opts.origin, opts.workspaceless, opts.project, opts.branchName, opts.chat?.resource ?? opts.defaultChat);
+ 		const itemMetadata = opts.adoptable
+ 			? { ...metadata, [SESSION_META_EHCLI_ADOPTABLE_KEY]: true }
+ 			: metadata;
+@@ -516,11 +519,11 @@
+ 		return URI.from({ scheme: this._sessionType, path: `/${rawId}` });
+ 	}
+ 
+-	private _buildMetadata(workingDirectory: URI | undefined, origin: SessionSummary['origin'], workspaceless: boolean | undefined, project: URI | undefined, branchName: string | undefined): { readonly [key: string]: unknown } | undefined {
+-		if (!this._description && !workingDirectory && !workspaceless && origin?.kind !== SessionOriginKind.Automation && !project && !branchName) {
+-			return undefined;
+-		}
++	private _buildMetadata(workingDirectory: URI | undefined, origin: SessionSummary['origin'], workspaceless: boolean | undefined, project: URI | undefined, branchName: string | undefined, backendChatResource: string | undefined): { readonly [key: string]: unknown } | undefined {
+ 		const result: { [key: string]: unknown } = {};
++		if (backendChatResource) {
++			result.backendChatResource = backendChatResource;
++		}
+ 		if (this._description) {
+ 			result.remoteAgentHost = this._description;
+ 		}
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsViewer.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsViewer.ts
+@@ -28,6 +28,8 @@
+ import { ElementsDragAndDropData, getListRowDragSector, ListViewTargetSector } from '../../../../../base/browser/ui/list/listView.js';
+ import { IInstantiationService } from '../../../../../platform/instantiation/common/instantiation.js';
+ import { fillEditorsDragData } from '../../../../browser/dnd.js';
++import { clearChatReferenceDragData } from '../../../../../platform/dnd/browser/dnd.js';
++import { fillChatReferenceDragData } from '../../../sessions/browser/dnd.js';
+ import { HoverStyle, IDelayedHoverOptions } from '../../../../../base/browser/ui/hover/hover.js';
+ import { HoverPosition } from '../../../../../base/browser/ui/hover/hoverWidget.js';
+ import { IHoverService } from '../../../../../platform/hover/browser/hover.js';
+@@ -58,7 +60,7 @@
+ import { BugIndicatingError } from '../../../../../base/common/errors.js';
+ import { compareIgnoreCase } from '../../../../../base/common/strings.js';
+ import { CancellationTokenSource } from '../../../../../base/common/cancellation.js';
+-import { IChatSessionsService } from '../../common/chatSessionsService.js';
++import { IChatSessionsService, isAgentHostSessionResource } from '../../common/chatSessionsService.js';
+ import { IVoicePlaybackService } from '../../common/voicePlaybackService.js';
+ import { createPixelSpinner, IPixelSpinner } from '../../../../../base/browser/ui/pixelSpinner/pixelSpinner.js';
+ import { IAccessibilityService } from '../../../../../platform/accessibility/common/accessibility.js';
+@@ -2218,12 +2220,23 @@
+ 	onDragStart(data: IDragAndDropData, originalEvent: DragEvent): void {
+ 		this.lastHit = undefined;
+ 		const sessions = (data.getData() as AgentSessionListItem[]).filter(isAgentSession);
+-		const id = sessions.length === 1 ? this.groups?.conversationId(sessions[0].resource) : undefined;
++		// 单条会话可拖入输入框作为聊天引用, 不影响列表内部的分组移动.
++		const session = sessions.length === 1 ? sessions[0] : undefined;
++		const chat = session?.metadata?.backendChatResource;
++		if (session && isAgentHostSessionResource(session.resource) && typeof chat === 'string') {
++			fillChatReferenceDragData(originalEvent, URI.parse(chat), session.resource, session.label);
++		}
++		const id = session && this.groups?.conversationId(session.resource);
+ 		// 共享会话的列表内移动不注册编辑器拖放数据.
+ 		if (!sessions.length || (id && this.organizedRows().some(row => row.id === id))) {
+ 			return;
+ 		}
+ 		this.instantiationService.invokeFunction(accessor => fillEditorsDragData(accessor, sessions.map(session => session.resource), originalEvent));
++	}
++
++	onDragEnd(_event: DragEvent): void {
++		this.lastHit = undefined;
++		clearChatReferenceDragData();
+ 	}
+ 
+ 	getDragURI(element: AgentSessionListItem): string | null {
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentHost/agentHostFolderPickerActionItem.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentHost/agentHostFolderPickerActionItem.test.ts
+@@ -133,12 +133,12 @@
+ 		});
+ 	});
+ 	/** A chat input's secondary row of `availableWidth`, with two neighbors and the folder chip last, as in the chat input. */
+-	function createRow(availableWidth: number, itemCtor: typeof AgentHostFolderPickerActionItem = AgentHostFolderPickerActionItem) {
++	function createRow(availableWidth: number, itemCtor: typeof AgentHostFolderPickerActionItem = AgentHostFolderPickerActionItem, restored?: IAgentHostCustomizationService) {
+ 		const primary = URI.file('/work/vscode');
+ 		const longName = URI.file('/work/a-worktree-with-a-name-far-too-long-to-fit-in-the-chat-input-row');
+ 		const shortName = URI.file('/work/fix');
+-		const session = URI.from({ scheme: SessionType.AgentHostCopilot, path: '/untitled-1' });
+-		let selected = shortName;
++		const session = URI.from({ scheme: SessionType.AgentHostCopilot, path: restored ? '/saved' : '/untitled-1' });
++		let selected = restored ? undefined : shortName;
+ 		const onDidChangeFolder = store.add(new Emitter<URI>());
+ 		const instantiationService = workbenchInstantiationService(undefined, store);
+ 		instantiationService.stub(IConfigurationService, new TestConfigurationService({ [ChatConfiguration.EditorWindowEnableWorktree]: true }));
+@@ -161,7 +161,7 @@
+ 		instantiationService.stub(IAgentSessionsService, upcastPartial<IAgentSessionsService>({ model: upcastPartial<IAgentSessionsService['model']>({ onDidChangeSessions: Event.None }) }));
+ 		instantiationService.stub(IAgentHostWorktreeLocationsCache, store.add(instantiationService.createInstance(AgentHostWorktreeLocationsCache)));
+ 		instantiationService.stub(IAgentHostWorktreeSendChoiceService, upcastPartial<IAgentHostWorktreeSendChoiceService>({ pendingSendChoice: constObservable(undefined), onDidShowSendChoice: Event.None, rememberSelection: () => { } }));
+-		instantiationService.stub(IAgentHostCustomizationService, upcastPartial<IAgentHostCustomizationService>({
++		instantiationService.stub(IAgentHostCustomizationService, restored ?? upcastPartial<IAgentHostCustomizationService>({
+ 			onDidChangeCustomizations: Event.None,
+ 			getClientWorkingDirectoryUris: () => [],
+ 		}));
+@@ -211,6 +211,22 @@
+ 		return { select, chip: () => chip, lane, longName, shortName, themeService: instantiationService.get(IThemeService) as TestThemeService };
+ 	}
+ 
++	test('restored chats follow the host workspace marker, not the name of the working directory', () => {
++		const changed = store.add(new Emitter<void>());
++		let workspaceless = true;
++		const service = upcastPartial<IAgentHostCustomizationService>({
++			onDidChangeCustomizations: changed.event,
++			isWorkspaceless: () => workspaceless,
++			getClientWorkingDirectoryUris: () => [URI.file('/chats/abc-123')],
++		});
++		const { chip } = createRow(1000, AgentHostFolderPickerActionItem, service);
++		assert.strictEqual(chip()?.element?.textContent, 'No Workspace');
++		assert.strictEqual(chip()?.element?.ariaLabel, 'No Workspace');
++		workspaceless = false;
++		changed.fire();
++		assert.strictEqual(chip()?.element?.textContent, 'abc-123');
++	});
++
+ 	test('measures what it needs besides its name once while it shows the same, however often it renders or the toolbar lays it out, and again as what it shows changes', () => {
+ 		let measurements = 0;
+ 		class CountingItem extends AgentHostFolderPickerActionItem {
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentHostChatContribution.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentHostChatContribution.test.ts
+@@ -6718,6 +6718,10 @@
+ 
+ 			await listController.refresh(CancellationToken.None);
+ 
++			const [main] = listController.items;
++			assert.strictEqual(main.metadata?.backendChatResource, defaultChat.toString());
++			assert.deepStrictEqual(main.children?.map(child => child.metadata?.backendChatResource), [peerChat.toString(), sideChat.toString()]);
++
+ 			assert.deepStrictEqual(listController.items.map(item => ({
+ 				label: item.label,
+ 				resource: item.resource.toString(),
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentSessionsDataSource.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentSessionsDataSource.test.ts
+@@ -18,7 +18,8 @@
+ import { AgentSessionsGrouping, AgentSessionsSorting } from '../../../browser/agentSessions/agentSessionsFilter.js';
+ import { shouldShowSessionInPicker } from '../../../browser/agentSessions/agentSessionsPicker.js';
+ import { themeColorFromId } from '../../../../../../base/common/themables.js';
+-import { ListViewTargetSector } from '../../../../../../base/browser/ui/list/listView.js';
++import { extractChatReferenceDropData } from '../../../../../../platform/dnd/browser/dnd.js';
++import { ElementsDragAndDropData, ListViewTargetSector } from '../../../../../../base/browser/ui/list/listView.js';
+ import { workbenchInstantiationService } from '../../../../../test/browser/workbenchTestServices.js';
+ import { CloudStudioSessionGroups, CloudStudioSystemGroup, getCloudStudioProjectPath } from '../../../../sessions/browser/cloudStudioSessionGroups.js';
+ 
+@@ -376,6 +377,44 @@
+ 			assert.deepStrictEqual(groups.getChildGroups(app.id).map(group => group.id), [child.id]);
+ 		});
+ 
++		test('workspace-less chats neither create project groups nor hide saved ones', async () => {
++			const services = workbenchInstantiationService(undefined, disposables);
++			const resource = URI.parse('agent-host-codex:/saved');
++			const backendSession = URI.parse('ahp-session:/saved');
++			services.stub(IAgentHostConnectionsService, upcastPartial<IAgentHostConnectionsService>({
++				resolveSessionResourceIdentity: () => ({ backendSession, connectionAuthority: AMBIENT_AGENT_HOST_AUTHORITY, backendSessionIsAdvertised: true }),
++			}));
++			const groups = disposables.add(services.createInstance(CloudStudioSessionGroups));
++			const changed = Event.toPromise(groups.onDidChange);
++			groups.ensureDefaults([{ id: backendSession.toString(), projectPath: '/scratch', label: 'saved', value: undefined }]);
++			await changed;
++			const source = disposables.add(new AgentSessionsDataSource(createMockFilter({ groupBy: AgentSessionsGrouping.Project }), createMockSorter(), undefined, undefined, groups));
++			const chat = createMockSession({ resource, metadata: { workspaceless: true, workingDirectoryPath: '/scratch' } });
++			const sections = getSectionsFromResult(source.getChildren(createMockModel([chat])));
++			assert.deepStrictEqual(source.organizedRows, []);
++			assert.deepStrictEqual(sections.find(group => group.projectKey === CloudStudioSystemGroup.Chats)?.sessions, [chat]);
++			assert.deepStrictEqual(sections.find(group => group.projectKey === groups.groups[0].id)?.sessions, []);
++		});
++
++		test('drags a chat reference from both Chats and a shared project', () => {
++			const services = workbenchInstantiationService(undefined, disposables);
++			const resource = URI.parse('agent-host-codex:/saved#peer');
++			const chatResource = 'ahp-chat:/opaque-peer';
++			const session = createMockSession({ resource, label: 'A\n B', metadata: { backendChatResource: chatResource } });
++			const groups = upcastPartial<CloudStudioSessionGroups>({ conversationId: () => 'saved' });
++			const row = { id: 'saved', projectPath: '/project', label: session.label, value: session };
++			for (const rows of [[], [row]]) {
++				const dnd = disposables.add(services.createInstance(AgentSessionsDragAndDrop, groups, () => rows, () => 1));
++				const event = new DragEvent('dragstart', { dataTransfer: new DataTransfer() });
++				dnd.onDragStart(new ElementsDragAndDropData([session]), event);
++				try {
++					assert.deepStrictEqual(extractChatReferenceDropData(event), { clientResource: resource.toString(), chatResource, title: 'A B' });
++				} finally {
++					dnd.onDragEnd(event);
++				}
++			}
++		});
++
+ 		test('returns a session chat hierarchy', () => {
+ 			const children = [
+ 				createMockSession({ id: 'default-chat' }),
