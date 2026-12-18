@@ -1,0 +1,777 @@
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/chatWidget.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/chatWidget.ts
+@@ -111,7 +111,7 @@
+ import { ChatInputPart, IChatInputPartOptions, IChatInputStyles } from './input/chatInputPart.js';
+ import { getSandboxPlaceholder } from './input/editor/chatInputSandboxContribution.js';
+ import { setChatInputStackInputWorking } from './input/chatInputStack.js';
+-import { IChatListItemTemplate } from './chatListRenderer.js';
++import { getRequestEditMode, type IChatListItemTemplate } from './chatListRenderer.js';
+ import { ChatListWidget } from './chatListWidget.js';
+ import { ChatFindWidget, IChatFindHost } from './chatFind/chatFindWidget.js';
+ import { ChatEditorOptions, SESSIONS_CHAT_CONTENT_HORIZONTAL_PADDING } from './chatOptions.js';
+@@ -1121,7 +1121,8 @@
+ 	 * Either the inline input (when editing) or the main input part
+ 	 */
+ 	get input(): ChatInputPart {
+-		return this._scheduledRequestEdit || this.viewModel?.editing && this.configurationService.getValue<string>('chat.editRequests') !== 'input' ? this.inlineInputPart : this.inputPart;
++		const editing = this.viewModel?.editing;
++		return this._scheduledRequestEdit || editing && getRequestEditMode(editing, this.configurationService) === 'inline' ? this.inlineInputPart : this.inputPart;
+ 	}
+ 
+ 	/**
+@@ -2706,7 +2707,7 @@
+ 				this.renderScheduledRequestInput(item, item.currentElement);
+ 				return;
+ 			}
+-			if (isRequestVM(item.currentElement) && this.configurationService.getValue<string>('chat.editRequests') !== 'input') {
++			if (isRequestVM(item.currentElement) && getRequestEditMode(item.currentElement, this.configurationService) === 'inline') {
+ 				// Don't move the input into sticky scroll rows
+ 				if (dom.findParentWithClass(item.rowContainer, 'monaco-tree-sticky-row')) {
+ 					return;
+@@ -2719,6 +2720,10 @@
+ 		}));
+ 
+ 		this._register(this.listWidget.onDidDispose(() => {
++			// 排队行可以被列表回收, 底部编辑器不随它移走或重新抢焦点.
++			if (!this.inlineInputPart) {
++				return;
++			}
+ 			this.focusedInputDOM.appendChild(this.inputContainer);
+ 			this.input.focus();
+ 		}));
+@@ -2825,16 +2830,14 @@
+ 			// set states
+ 			this.viewModel?.setEditing(currentElement);
+ 			const editingStore = this._editingDisposables.value = new DisposableStore();
+-			if (item?.contextKeyService) {
+-				ChatContextKeys.currentlyEditing.bindTo(item.contextKeyService).set(true);
+-			}
+ 
+ 			const isEditingSentRequest = currentElement.pendingKind === undefined
+ 				? ChatContextKeys.EditingRequestType.Sent
+ 				: currentElement.pendingKind === ChatRequestQueueKind.Queued
+ 					? ChatContextKeys.EditingRequestType.Queue
+ 					: ChatContextKeys.EditingRequestType.Steer;
+-			const isInput = this.configurationService.getValue<string>('chat.editRequests') === 'input';
++			const editMode = getRequestEditMode(currentElement, this.configurationService);
++			const isInput = editMode !== 'inline';
+ 			this.inputPart?.setEditing(!!this.viewModel?.editing && isInput, isEditingSentRequest);
+ 
+ 			if (!isInput) {
+@@ -2843,8 +2846,8 @@
+ 				this.inputPart.element.classList.add('editing');
+ 			}
+ 			if (currentElement.modelId) {
+-				if (!isInput && this._lockedAgent?.agentHostProviderId === CODEX_AGENT_PROVIDER_ID) {
+-					// 桌面端的模型 ID 可能不在网页目录中, 不让行内编辑一直等待旧 ID.
++				if (editMode !== 'input' && this._lockedAgent?.agentHostProviderId === CODEX_AGENT_PROVIDER_ID) {
++					// 桌面端的模型 ID 可能不在网页目录中, 不让编辑器一直等待旧 ID.
+ 					this.input.switchModelByIdentifier(currentElement.modelId, false, false, currentElement.modelConfiguration);
+ 				} else {
+ 					void this.input.requestModelByIdentifier(currentElement.modelId, currentElement.modelConfiguration);
+@@ -2922,14 +2925,10 @@
+ 			this.onDidChangeItems();
+ 			this.input.inputEditor.focus();
+ 
+-			editingStore.add(this.inputPart.onDidClickOverlay(() => {
+-				if (this.viewModel?.editing && this.configurationService.getValue<string>('chat.editRequests') !== 'input') {
++			if (!isInput) {
++				editingStore.add(this.inputPart.onDidClickOverlay(() => {
+ 					void this.cancelEditing();
+-				}
+-			}));
+-
+-			// listeners
+-			if (!isInput) {
++				}));
+ 				editingStore.add(this.inlineInputPart.inputEditor.onDidChangeModelContent(() => {
+ 					this.listWidget.scrollToCurrentItem(currentElement);
+ 				}));
+@@ -3081,18 +3080,14 @@
+ 		// reset states
+ 		this._requestEditSnapshot = undefined;
+ 		this._editingAutoScrollHold.clear();
+-		const editedRequest = this.listWidget.getTemplateDataForRequestId(this.viewModel?.editing?.id);
+ 		if (this.recentlyRestoredCheckpoint) {
+ 			this.recentlyRestoredCheckpoint = false;
+ 		} else {
+ 			this.viewModel?.model.setCheckpoint(undefined);
+ 		}
+ 		this.inputPart.dnd.setDisabledOverlay(false);
+-		if (editedRequest?.contextKeyService) {
+-			ChatContextKeys.currentlyEditing.bindTo(editedRequest.contextKeyService).set(false);
+-		}
+-
+-		const isInput = this.configurationService.getValue<string>('chat.editRequests') === 'input';
++
++		const isInput = getRequestEditMode(this.viewModel?.editing, this.configurationService) !== 'inline';
+ 
+ 		if (!isInput) {
+ 			this.inputPart?.toggleChatInputOverlay(false);
+@@ -4083,13 +4078,15 @@
+ 		if (this.isInputSubmissionBlocked()) {
+ 			return undefined;
+ 		}
++		// 排队编辑和草稿共用输入框, 等待粘贴或听写时还要核对正在编辑的请求.
++		const editing = this.viewModel?.editing;
+ 		if (!options?.preserveInput) {
+ 			const input = this.input;
+ 			const viewModel = this.viewModel;
+ 			if (await CopyPasteController.get(input.inputEditor)?.finishedPaste() === false) {
+ 				throw new CancellationError();
+ 			}
+-			if (this._store.isDisposed || this.input !== input || this.viewModel !== viewModel) {
++			if (this._store.isDisposed || this.input !== input || this.viewModel !== viewModel || this.viewModel?.editing !== editing) {
+ 				throw new CancellationError();
+ 			}
+ 			if (this.isInputSubmissionBlocked()) {
+@@ -4130,6 +4127,9 @@
+ 				// requests) leave the input draft untouched, so they must not stop an
+ 				// unrelated dictation and flush its final transcript into that draft.
+ 				await stopDictationForEditor(this.inputEditor);
++				if (this.viewModel?.editing !== editing) {
++					throw new CancellationError();
++				}
+ 			}
+ 			// Dictation may flush its final transcript while stopping. Snapshot the
+ 			// owned source only after that update, immediately before submission.
+@@ -4266,9 +4266,9 @@
+ 	 * @returns `false` when the prompt metadata requested an agent switch that the
+ 	 * user cancelled, signalling that input submission should be aborted.
+ 	 */
+-	private async _applyPromptFileIfSet(requestInput: IChatRequestInputOptions, sessionResource: URI): Promise<boolean> {
++	private async _applyPromptFileIfSet(requestInput: IChatRequestInputOptions, sessionResource: URI, parsedInput = this.parsedInput): Promise<boolean> {
+ 		// first check if the input has a prompt slash command
+-		const agentSlashPromptPart = this.parsedInput.parts.find((r): r is ChatRequestSlashPromptPart => r instanceof ChatRequestSlashPromptPart);
++		const agentSlashPromptPart = parsedInput.parts.find((r): r is ChatRequestSlashPromptPart => r instanceof ChatRequestSlashPromptPart);
+ 		if (!agentSlashPromptPart) {
+ 			return true;
+ 		}
+@@ -4326,6 +4326,7 @@
+ 		if (this.isTranscriptProgressActive || this.isSubmissionBlockedByManagedSettingsRefresh()) {
+ 			return undefined;
+ 		}
++		const isEditing = this.viewModel?.editing;
+ 		if (!query && this.input.generating) {
+ 			// if the user submits the input and generation finishes quickly, just submit it for them
+ 			const generatingAutoSubmitWindow = 500;
+@@ -4340,7 +4341,7 @@
+ 			await Event.toPromise(this.onDidChangeViewModel, this._store);
+ 		}
+ 
+-		if (!this.viewModel || this.isSubmissionBlockedByManagedSettingsRefresh()) {
++		if (!this.viewModel || this.viewModel.editing !== isEditing || this.isSubmissionBlockedByManagedSettingsRefresh()) {
+ 			return;
+ 		}
+ 
+@@ -4427,7 +4428,8 @@
+ 				|| this.getInput() !== inputValue || !equals(this._getAttachmentIds(), sourceAttachments))) {
+ 				return;
+ 			}
+-			if (preSubmitResult.outcome === ChatSubmitRequestOutcome.Cancelled) {
++			// 等待期间队列可能已交给代理, 不要再发送或清空刚恢复的草稿.
++			if (this.viewModel?.editing !== isEditing || preSubmitResult.outcome === ChatSubmitRequestOutcome.Cancelled) {
+ 				return;
+ 			}
+ 			if (preSubmitResult.outcome === ChatSubmitRequestOutcome.Handled) {
+@@ -4463,11 +4465,16 @@
+ 			return;
+ 		}
+ 		const editingViewModel = this.viewModel;
+-		const isEditing = editingViewModel.editing;
++		if (editingViewModel.editing !== isEditing) {
++			return;
++		}
+ 		const submittedFromEditing = shouldUnlockChatPetRequestRevision(isEditing !== undefined, isUserQuery);
+-		// Capture the inline pickers before `finishedEditing` tears them down.
+-		const isInlineEdit = isEditing && this.configurationService.getValue<string>('chat.editRequests') !== 'input';
+-		const editedModelRequestOptions = isInlineEdit ? this.getSelectedModelRequestOptions() : undefined;
++		// 结束编辑会销毁行内输入框或恢复底部草稿. 提前取出这次编辑的内容和选择.
++		const editMode = isEditing && getRequestEditMode(isEditing, this.configurationService);
++		const queuedEdit = editMode === 'queue'
++			? { state: this.input.getCurrentInputState(), parsed: this.parsedInput } : undefined;
++		const captureEdit = editMode === 'queue' || editMode === 'inline';
++		const editedModelRequestOptions = captureEdit ? this.getSelectedModelRequestOptions() : undefined;
+ 		const editedModelId = editedModelRequestOptions?.userSelectedModelId;
+ 		const modelToKeep = isUserQuery && !options.preserveInput && editedModelId && isEditing
+ 			&& isEditing.pendingKind === undefined && editedModelId !== isEditing.modelId && this.input.hasUserSelectedModel
+@@ -4478,12 +4485,12 @@
+ 				composerModelSelectionRevision: this.inputPart.modelSelectionRevision,
+ 			}
+ 			: undefined;
+-		const editedModeKind = isInlineEdit ? this.input.currentModeKind : undefined;
+-		const editedModeInfo = isInlineEdit ? this.input.currentModeInfo : undefined;
++		const editedModeKind = captureEdit ? this.input.currentModeKind : undefined;
++		const editedModeInfo = captureEdit ? this.input.currentModeInfo : undefined;
+ 		// Tools and instruction routing belong to the mode, so they come from the same editor at the
+ 		// same moment.
+-		const editedModeRequestOptions = isInlineEdit ? this.getModeRequestOptions() : undefined;
+-		const editedInstructionRouting = isInlineEdit ? this._getInstructionRouting() : undefined;
++		const editedModeRequestOptions = captureEdit ? this.getModeRequestOptions() : undefined;
++		const editedInstructionRouting = captureEdit ? this._getInstructionRouting() : undefined;
+ 		// Inline attachment pills keep their references in the input, which the request is parsed with. They are taken
+ 		// before the input goes: the inline editor of an edited request is torn down, and the request that starts a new
+ 		// session is parsed once the session exists, after the input was cleared.
+@@ -4554,7 +4561,7 @@
+ 		// process the prompt command
+ 		// Skipped for preserveInput: parsedInput is the draft, and an agent switch can clear the session.
+ 		if (!options.preserveInput) {
+-			const promptApplied = await this._applyPromptFileIfSet(requestInputs, this.viewModel.sessionResource);
++			const promptApplied = await this._applyPromptFileIfSet(requestInputs, this.viewModel.sessionResource, queuedEdit?.parsed);
+ 			if (!promptApplied) {
+ 				return;
+ 			}
+@@ -4694,7 +4701,7 @@
+ 
+ 		// visibility sync before firing events to hide the welcome view
+ 		this.updateChatViewVisibility();
+-		this.input.acceptInput(options?.storeToHistory ?? isUserQuery, options?.preserveFocus, forkPromptSourceInput ? true : options?.preserveInput);
++		this.input.acceptInput(options?.storeToHistory ?? isUserQuery, options?.preserveFocus, forkPromptSourceInput || queuedEdit ? true : options?.preserveInput, queuedEdit?.state);
+ 
+ 		if (!options.preserveInput) {
+ 			// A maintenance command is not the user's goal.
+@@ -4928,14 +4935,15 @@
+ 		const modelId = this.input.currentLanguageModel;
+ 		const model = this.viewModel?.model;
+ 		const intendedModel = model?.inputModel.intendedModel;
+-		// An inline request edit owns its selection independently of the main composer's intent.
+-		const isInlineEdit = this.viewModel?.editing && this.configurationService.getValue<string>('chat.editRequests') !== 'input';
++		// 排队编辑和行内编辑都使用自己的选择, 不能把原草稿的模型带进请求.
++		const editing = this.viewModel?.editing;
++		const separateSelection = editing && getRequestEditMode(editing, this.configurationService) !== 'input';
+ 		const provider = this._lockedAgent?.agentHostProviderId;
+ 		// 追加消息可能没带模型. 编辑框自动显示的备选项不能替代线程的实际选择.
+-		if (isInlineEdit && provider === CODEX_AGENT_PROVIDER_ID && !this.input.hasUserSelectedModel && this.viewModel?.editing?.modelId !== modelId) {
++		if (separateSelection && provider === CODEX_AGENT_PROVIDER_ID && !this.input.hasUserSelectedModel && editing.modelId !== modelId) {
+ 			return { userSelectedModelId: undefined, userSelectedModelConfiguration: undefined };
+ 		}
+-		if (!isInlineEdit && provider && model && intendedModel && intendedModel.modelId !== modelId) {
++		if (!separateSelection && provider && model && intendedModel && intendedModel.modelId !== modelId) {
+ 			const prefix = `agent-host-${provider}:`;
+ 			if (intendedModel.modelId.startsWith(prefix)
+ 				&& isRemoteExtensionHostByokSelection(this._agentHostService, provider, intendedModel.modelId.slice(prefix.length))) {
+@@ -5226,6 +5234,10 @@
+ 	}
+ 
+ 	getInputState(): IChatModelInputState | undefined {
++		// 视图保存或重载时保留原草稿, 不把正在改的排队消息当作新草稿.
++		if (this.viewModel?.editing?.pendingKind === ChatRequestQueueKind.Queued) {
++			return this.viewModel.model.inputModel.state.get();
++		}
+ 		return this.input.getCurrentInputState();
+ 	}
+ 
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/chatListRenderer.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/chatListRenderer.ts
+@@ -250,6 +250,14 @@
+ 	readonly fragment: DocumentFragment;
+ }
+ 
++// 工具输出会把排队行推离视口. 队列借用底部输入框, 但和行内编辑一样独立保存模型选择.
++export function getRequestEditMode(request: IChatRequestViewModel | undefined, configuration: IConfigurationService): 'queue' | 'input' | 'inline' {
++	if (request?.pendingKind === ChatRequestQueueKind.Queued) {
++		return 'queue';
++	}
++	return configuration.getValue<string>('chat.editRequests') === 'input' ? 'input' : 'inline';
++}
++
+ function escapeMarkdownLinkLabel(label: string): string {
+ 	return label.replace(/\\/g, '\\\\').replace(/\]/g, '\\]');
+ }
+@@ -2445,7 +2453,9 @@
+ 		templateData.checkpointRestoreContainer.classList.toggle('hidden', !(shouldShowRestore && checkpointEnabled));
+ 
+ 		const editing = !isStickyScrollRow && element.id === this.viewModel?.editing?.id;
+-		const isInput = this.configService.getValue<string>('chat.editRequests') === 'input';
++		// 虚拟列表会回收并重用排队行. 按当前行恢复编辑状态, 避免取消按钮变成删除.
++		ChatContextKeys.currentlyEditing.bindTo(templateData.contextKeyService).set(editing);
++		const isInput = editing && getRequestEditMode(this.viewModel?.editing, this.configService) !== 'inline';
+ 
+ 		templateData.elementDisposables.add(autorun(r => {
+ 			const shouldBeBlocked = element.shouldBeBlocked.read(r);
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/input/chatInputPart.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/input/chatInputPart.ts
+@@ -853,6 +853,7 @@
+ 	private _inputModelSessionResource: URI | undefined;
+ 	/** Tracks model intent while no conversation is bound, including while editing a request inline. */
+ 	private readonly _unboundIntent = new IntendedModelSlot();
++	private _queuedEditIntent: IntendedModelSlot | undefined;
+ 
+ 	/**
+ 	 * Whether the session being switched to should restore the model remembered for its type.
+@@ -864,7 +865,7 @@
+ 
+ 	/** Whoever speaks for the intended model right now: the bound conversation, else this input part. */
+ 	private get _intentHolder(): IIntendedModelHolder {
+-		return this._inputModel ?? this._unboundIntent;
++		return this._queuedEditIntent ?? this._inputModel ?? this._unboundIntent;
+ 	}
+ 
+ 	/**
+@@ -1626,6 +1627,20 @@
+ 	}
+ 
+ 	public setEditing(enabled: boolean, editingSentRequest: ChatContextKeys.EditingRequestType | undefined) {
++		if (enabled && editingSentRequest === ChatContextKeys.EditingRequestType.Queue) {
++			// 底部输入框临时借给队列. 先保存未同步的草稿, 再隔离编辑期间的模型选择和附件.
++			this.flushInputStateToModel();
++			this._queuedEditIntent = new IntendedModelSlot();
++			this._attachmentModel.clear(true);
++			this._widget?.contribs.forEach(contrib => contrib.setInputState?.({}));
++		} else if (this._queuedEditIntent) {
++			// 编辑文本不是本地草稿, 退出时按会话模型恢复文字、选区、附件和引用.
++			this._queuedEditIntent = undefined;
++			this._syncedInputText = undefined;
++			if (this._inputModelSessionResource) {
++				this._syncFromModel(this._inputModel?.state.get(), this._inputModelSessionResource);
++			}
++		}
+ 		this.currentlyEditingInputKey?.set(enabled);
+ 		this.editingSentRequestKey?.set(editingSentRequest);
+ 	}
+@@ -2234,7 +2249,7 @@
+ 	 */
+ 	private _syncFromModel(state: IChatModelInputState | undefined, forSessionResource: URI): void {
+ 		// Prevent circular updates
+-		if (this._isSyncingToOrFromInputModel) {
++		if (this._isSyncingToOrFromInputModel || this._queuedEditIntent) {
+ 			return;
+ 		}
+ 
+@@ -2319,7 +2334,7 @@
+ 	 * Sync current input state to the input model
+ 	 */
+ 	private _syncInputStateToModel(storeMode = false): void {
+-		if (this._isSyncingToOrFromInputModel) {
++		if (this._isSyncingToOrFromInputModel || this._queuedEditIntent) {
+ 			return;
+ 		}
+ 
+@@ -3081,9 +3096,9 @@
+ 	 * Reset the input and update history.
+ 	 * @param userQuery If provided, this will be added to the history. Followups and programmatic queries should not be passed.
+ 	 */
+-	async acceptInput(isUserQuery?: boolean, preserveFocus?: boolean, preserveInput?: boolean): Promise<void> {
++	async acceptInput(isUserQuery?: boolean, preserveFocus?: boolean, preserveInput?: boolean, submittedState?: IChatModelInputState): Promise<void> {
+ 		if (isUserQuery) {
+-			const userQuery = this.getCurrentInputState();
++			const userQuery = submittedState ?? this.getCurrentInputState();
+ 			this.history.append(this._getFilteredEntry(userQuery));
+ 		}
+ 
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/input/chatQueuePickerActionItem.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/input/chatQueuePickerActionItem.ts
+@@ -73,7 +73,11 @@
+ 				() => this._runDefaultAction()
+ 			));
+ 			this._primaryAction = this._register(new ActionViewItem(undefined, primaryAction, { icon: true, label: false }));
+-			this._register(this.contextKeyService.onDidChangeContext(() => {
++			const editingKeys = new Set([ChatContextKeys.editingRequestType.key]);
++			this._register(this.contextKeyService.onDidChangeContext(e => {
++				if (e.affectsSome(editingKeys)) {
++					this._updatePrimaryAction();
++				}
+ 				primaryAction.enabled = !!this.contextKeyService.getContextKeyValue(ChatContextKeys.inputHasText.key);
+ 			}));
+ 		}
+@@ -110,7 +114,9 @@
+ 	}
+ 
+ 	private _isSteerDefault(): boolean {
+-		return this.configurationService.getValue<string>(ChatConfiguration.RequestQueueingDefaultAction) === 'steer';
++		// 复用底部按钮时, 点击和 Enter 都应提交回队列, 不抢占当前回答.
++		return ChatContextKeys.editingRequestType.getValue(this.contextKeyService) !== ChatContextKeys.EditingRequestType.Queue
++			&& this.configurationService.getValue<string>(ChatConfiguration.RequestQueueingDefaultAction) === 'steer';
+ 	}
+ 
+ 	private _isEffectiveSteer(): boolean {
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/actions/chatExecuteActions.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/actions/chatExecuteActions.ts
+@@ -999,7 +999,10 @@
+ 					id: MenuId.ChatMessageTitle,
+ 					group: 'navigation',
+ 					order: 1,
+-					when: ContextKeyExpr.and(ChatContextKeys.isRequest, ChatContextKeys.currentlyEditing, ContextKeyExpr.equals(`config.${ChatConfiguration.EditRequests}`, 'input'))
++					when: ContextKeyExpr.and(ChatContextKeys.isRequest, ChatContextKeys.currentlyEditing, ContextKeyExpr.or(
++						ContextKeyExpr.equals(`config.${ChatConfiguration.EditRequests}`, 'input'),
++						ChatContextKeys.editingRequestType.isEqualTo(ChatContextKeys.EditingRequestType.Queue),
++					))
+ 				}
+ 			],
+ 			keybinding: {
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/actions/chatQueueActions.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/actions/chatQueueActions.ts
+@@ -228,6 +228,13 @@
+ 	}
+ }
+ 
++// 底部编辑时, 原消息仍在排队. 该行只提供取消编辑, 不直接删除或发送旧内容.
++const pendingRowActions = ContextKeyExpr.and(
++	ChatContextKeys.isRequest,
++	ChatContextKeys.isPendingRequest,
++	ContextKeyExpr.or(ChatContextKeys.currentlyEditing.negate(), editingQueue.negate()),
++);
++
+ export class ChatRemovePendingRequestAction extends Action2 {
+ 	static readonly ID = 'workbench.action.chat.removePendingRequest';
+ 
+@@ -242,10 +249,7 @@
+ 				id: MenuId.ChatMessageTitle,
+ 				group: 'navigation',
+ 				order: 4,
+-				when: ContextKeyExpr.and(
+-					ChatContextKeys.isRequest,
+-					ChatContextKeys.isPendingRequest
+-				)
++				when: pendingRowActions
+ 			}]
+ 		});
+ 	}
+@@ -282,8 +286,7 @@
+ 				group: 'navigation',
+ 				order: 2,
+ 				when: ContextKeyExpr.and(
+-					ChatContextKeys.isRequest,
+-					ChatContextKeys.isPendingRequest,
++					pendingRowActions,
+ 					ContextKeyExpr.notEquals(`config.${ChatConfiguration.EditRequests}`, 'hover'),
+ 					ContextKeyExpr.notEquals(`config.${ChatConfiguration.EditRequests}`, 'input')
+ 				)
+@@ -318,10 +321,7 @@
+ 				id: MenuId.ChatMessageTitle,
+ 				group: 'navigation',
+ 				order: 3,
+-				when: ContextKeyExpr.and(
+-					ChatContextKeys.isRequest,
+-					ChatContextKeys.isPendingRequest
+-				)
++				when: pendingRowActions
+ 			}]
+ 		});
+ 	}
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widget/chatWidget.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widget/chatWidget.test.ts
+@@ -67,7 +67,7 @@
+ import { ChatAgentLocation, ChatConfiguration, ChatModeKind, ChatPermissionLevel } from '../../../common/constants.js';
+ import { IChatMode } from '../../../common/chatModes.js';
+ import { ICustomizationHarnessService } from '../../../common/customizationHarnessService.js';
+-import { ChatResponseModelChangeReason, IChatChangeEvent, IChatModel, IChatRequestModel, IChatRequestNeedsInputInfo, IChatResponseModel } from '../../../common/model/chatModel.js';
++import { ChatResponseModelChangeReason, IChatChangeEvent, IChatModel, IChatModelInputState, IChatRequestModel, IChatRequestNeedsInputInfo, IChatResponseModel } from '../../../common/model/chatModel.js';
+ import { computeChatModelIsIdle } from '../../../common/model/chatModelIdle.js';
+ import { ChatViewModel, IChatRequestViewModel, IChatScheduledRequestEditing } from '../../../common/model/chatViewModel.js';
+ import { IIntendedModelSelection, ModelSelectionReason } from '../../../common/modelSelection.js';
+@@ -1085,7 +1085,6 @@
+ 					setEditing: (request: IChatRequestViewModel | undefined) => { editing = request; },
+ 				},
+ 			},
+-			input: { value: input },
+ 			inputPart: { value: input },
+ 			contribs: { value: dynamicVariableModel ? [dynamicVariableModel] : [] },
+ 			onDidChangeItems: { value: () => { } },
+@@ -1224,6 +1223,38 @@
+ 		});
+ 		widget.startEditing(request.id);
+ 		assert.strictEqual(waiting, false);
++	});
++
++	test('edits a queued message in the main composer and cancels without removing it', async () => {
++		const configuration = new TestConfigurationService();
++		await configuration.setUserConfiguration('chat.editRequests', 'inline');
++		const input = mockObject<ChatInputPart>()({
++			element: mainWindow.document.createElement('div'),
++			inputEditor: upcastPartial<ChatInputPart['inputEditor']>({ getModel: () => null, focus: () => { } }),
++			attachmentModel: upcastPartial<ChatInputPart['attachmentModel']>({ getAttachmentIDs: () => new Set() }),
++			dnd: upcastPartial<ChatInputPart['dnd']>({ setDisabledOverlay: () => { } }),
++			onDidClickOverlay: Event.None,
++		});
++		input.getPromptText.returns('queued text');
++		const request = upcastPartial<IChatRequestViewModel>({
++			id: 'queued', pendingKind: ChatRequestQueueKind.Queued,
++			message: { text: 'queued text', parts: [] }, messageText: 'queued text', variables: [],
++		});
++		const widget = createStartEditingWidget(input, request, configuration);
++		const draft = upcastPartial<IChatModelInputState>({ inputText: 'original draft' });
++		Object.defineProperty(widget.viewModel!.model, 'inputModel', { value: { state: constObservable(draft) } });
++		Object.defineProperty(widget, 'createInlineInput', { value: () => assert.fail('queued edits must not create a transcript editor') });
++		widget.startEditing(request.id);
++		assert.strictEqual(widget.input, input);
++		assert.strictEqual(widget.getInputState(), draft);
++		assert.strictEqual(input.element.classList.contains('editing'), true);
++		assert.deepStrictEqual(input.setEditing.firstCall.args, [true, ChatContextKeys.EditingRequestType.Queue]);
++		assert.deepStrictEqual(input.setValue.firstCall.args, ['queued text', false]);
++		assert.strictEqual(input.toggleChatInputOverlay.firstCall.args[0], false);
++		await widget.cancelEditing();
++		assert.strictEqual(widget.viewModel?.editing, undefined);
++		assert.strictEqual(input.element.classList.contains('editing'), false);
++		assert.deepStrictEqual(input.setEditing.lastCall.args, [false, undefined]);
+ 	});
+ 
+ 	test('editing a steering request passes its model and configuration to the input', async () => {
+@@ -3348,6 +3379,36 @@
+ 		assert.deepStrictEqual({ requests: fixture.chatService.sendRequest.callCount }, { requests: 1 });
+ 	});
+ 
++	for (const stage of ['paste', 'pre-submit'] as const) {
++		test(`a queued edit ending during ${stage} cannot submit the restored draft`, async () => {
++			const fixture = createSubmissionWidget();
++			const queued = upcastPartial<IChatRequestViewModel>({ id: 'queued', pendingKind: ChatRequestQueueKind.Queued });
++			let editing: IChatRequestViewModel | undefined = queued;
++			Object.defineProperty(fixture.original.viewModel, 'editing', { get: () => editing });
++			const paste = new DeferredPromise<boolean>();
++			const submit = new DeferredPromise<IChatSubmitRequestResult>();
++			if (stage === 'paste') {
++				fixture.pasteController.finishedPaste.returns(paste.p);
++			} else {
++				fixture.chatSubmitRequestHandlerService.tryHandle.returns(submit.p);
++			}
++			const sending = fixture.widget.acceptInput();
++			await timeout(0);
++			editing = undefined;
++			fixture.parsedInput.text = 'Restored draft';
++			if (stage === 'paste') {
++				await paste.complete(true);
++				await assert.rejects(sending, CancellationError);
++			} else {
++				assert.strictEqual(fixture.chatSubmitRequestHandlerService.tryHandle.calledOnce, true);
++				await submit.complete({ outcome: ChatSubmitRequestOutcome.Continue });
++				await sending;
++			}
++			assert.strictEqual(fixture.chatService.sendRequest.called, false);
++			assert.strictEqual(fixture.input.acceptInput.called, false);
++		});
++	}
++
+ 	for (const scenario of ['latest', 'unchanged', 'fallback', 'older', 'queued', 'rejected', 'composer configuration changed', 'composer model switched back'] as const) {
+ 		test(`inline edit model selection on resubmit (${scenario})`, async () => {
+ 			const fixture = createSubmissionWidget();
+@@ -3391,6 +3452,7 @@
+ 				return true;
+ 			});
+ 			fixture.inputPartDisposable.value = upcastPartial<ChatInputPart>({
++				element: dom.$('div'),
+ 				get currentLanguageModel() { return composerModelId; },
+ 				get modelSelectionRevision() { return composerModelSelectionRevision; },
+ 				dnd: upcastPartial<ChatInputPart['dnd']>({ setDisabledOverlay: () => { } }),
+@@ -3434,6 +3496,7 @@
+ 					userSelectedTools: constObservable(editedTools),
+ 				}),
+ 				getPromptText: () => 'Edited request',
++				getCurrentInputState: () => upcastPartial<IChatModelInputState>({ inputText: 'Edited request' }),
+ 				dispose: () => { },
+ 			});
+ 			let editing: IChatRequestViewModel | undefined = upcastPartial<IChatRequestViewModel>({
+@@ -3483,6 +3546,13 @@
+ 				await resubmitting;
+ 			} else {
+ 				await fixture.widget.acceptInput();
++			}
++			if (scenario === 'queued') {
++				assert.strictEqual(fixture.chatService.sendRequest.firstCall.args[2].queue, ChatRequestQueueKind.Queued);
++				assert.strictEqual(fixture.chatService.cancelCurrentRequestForSession.called, false);
++				assert.strictEqual(fixture.chatService.removePendingRequest.firstCall.args[1], 'queued-request');
++				assert.strictEqual(fixture.input.acceptInput.firstCall.args[2], true);
++				assert.strictEqual(fixture.input.acceptInput.firstCall.args[3]?.inputText, 'Edited request');
+ 			}
+ 			await fixture.widget.acceptInput('Follow up', { preserveInput: true });
+ 
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widget/chatListWidget.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widget/chatListWidget.test.ts
+@@ -4180,7 +4180,9 @@
+ 
+ 	suite('persistent progress streaming', () => {
+ 		async function createStreamingProgress(fontSize: number, incrementalRendering: boolean, pendingKind?: ChatRequestQueueKind, pixelRatio?: IPixelRatioMonitor) {
+-			const { disposables, model, viewModel, container, widget } = createWidget({ paddingBottom: 32, pixelRatio }, configurationService => {
++			const { disposables, model, viewModel, container, widget } = createWidget({ paddingBottom: 32, pixelRatio }, (configurationService, instantiationService) => {
++				// 真实列表为每行创建独立的上下文, 不能让其他行覆盖正在编辑的消息状态.
++				instantiationService.stub(IContextKeyService, store.add(instantiationService.createInstance(ContextKeyService)));
+ 				configurationService.setUserConfiguration(ChatConfiguration.PersistentProgress, ChatProgressAnimation.Draw);
+ 				configurationService.setUserConfiguration(ChatConfiguration.IncrementalRendering, incrementalRendering);
+ 				configurationService.setUserConfiguration(ChatConfiguration.IncrementalRenderingBuffering, 'paragraph');
+@@ -4237,6 +4239,33 @@
+ 			});
+ 			return { disposables, model, viewModel, container, widget, request, response, progress, measure };
+ 		}
++
++		test('keeps the queued message as a normal row while tools stream above its composer edit', async () => {
++			const { model, viewModel, container, widget, request } = await createStreamingProgress(13, false, ChatRequestQueueKind.Queued);
++			const queued = viewModel.getItems().filter(isRequestVM).find(item => item.pendingKind === ChatRequestQueueKind.Queued)!;
++			viewModel.setEditing(queued);
++			widget.refresh();
++			await waitForStableLayout(widget);
++			const row = () => container.querySelector('.pending-request.editing-input');
++			assert.ok(row());
++			const before = widget.contentHeight;
++			for (const id of ['search', 'read_file', 'list_files', 'search_again']) {
++				const tool = new ChatToolInvocation(
++					{ invocationMessage: `Running ${id}` },
++					{ id, displayName: id, modelDescription: id, source: ToolDataSource.Internal },
++					id, undefined, {},
++				);
++				model.acceptResponseProgress(request, tool);
++				widget.refresh();
++				await waitForStableLayout(widget);
++			}
++			assert.ok(widget.contentHeight > before);
++			assert.ok(row());
++			assert.strictEqual(container.querySelector('.pending-request.editing'), null);
++			assert.strictEqual(viewModel.editing, queued);
++			const rowContext = widget.getTemplateDataForRequestId(queued.id)!.contextKeyService;
++			assert.strictEqual(ChatContextKeys.currentlyEditing.getValue(rowContext), true);
++		});
+ 
+ 		for (const incrementalRendering of [false, true]) {
+ 			test(`progress alignment avoids a synchronous row measurement on refresh (incremental: ${incrementalRendering})`, async () => {
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widget/input/chatInputPart.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widget/input/chatInputPart.test.ts
+@@ -44,7 +44,7 @@
+ import { ChatLayoutService } from '../../../../browser/widget/chatLayoutService.js';
+ import { ChatInputPart, getChatInputEditorMetrics, IChatInputPartOptions } from '../../../../browser/widget/input/chatInputPart.js';
+ import { ChatQueuePickerActionItem } from '../../../../browser/widget/input/chatQueuePickerActionItem.js';
+-import { ChatQueueMessageAction } from '../../../../browser/actions/chatQueueActions.js';
++import { ChatQueueMessageAction, ChatSteerWithMessageAction } from '../../../../browser/actions/chatQueueActions.js';
+ import { IChatWidget, IChatWidgetService } from '../../../../browser/chat.js';
+ import { ChatSessionWorkingSetKeptChanges } from '../../../../browser/widget/input/chatSessionWorkingSet.js';
+ import { ChatSessionReviewPreferencesService, IChatSessionReviewPreferencesService } from '../../../../common/editing/chatSessionReviewPreferences.js';
+@@ -213,6 +213,36 @@
+ 		});
+ 	}
+ 
++	test('queue edit overrides a steering default on the existing submit button until editing ends', async () => {
++		const services = workbenchInstantiationService(undefined, store);
++		const config = new TestConfigurationService({ [ChatConfiguration.RequestQueueingDefaultAction]: 'steer' });
++		const context = store.add(new ContextKeyService(config));
++		const editing = ChatContextKeys.editingRequestType.bindTo(context);
++		ChatContextKeys.inputHasText.bindTo(context).set(true);
++		const commands: string[] = [];
++		services.stub(IConfigurationService, config);
++		services.stub(IContextKeyService, context);
++		services.stub(IChatWidgetService, { lastFocusedWidget: undefined });
++		services.stub(ICommandService, new class extends mock<ICommandService>() {
++			override async executeCommand<T>(id: string): Promise<T | undefined> {
++				commands.push(id);
++				return undefined;
++			}
++		});
++		services.stub(IMenuService, store.add(services.createInstance(MenuService)));
++		const button = store.add(services.createInstance(ChatQueuePickerActionItem, store.add(new Action('test.queue', 'Queue')), {}));
++		const container = dom.$('.action-item');
++		button.render(container);
++		const primary = container.querySelector<HTMLElement>('.action-container .action-label')!;
++		editing.set(ChatContextKeys.EditingRequestType.Queue);
++		assert.ok(primary.classList.contains('codicon-add'));
++		primary.click();
++		editing.reset();
++		primary.click();
++		await timeout(0);
++		assert.deepStrictEqual(commands, [ChatQueueMessageAction.ID, ChatSteerWithMessageAction.ID]);
++	});
++
+ 	test('component metrics override the configured chat font size', () => {
+ 		assert.deepStrictEqual([
+ 			getChatInputEditorMetrics(undefined, 13),
+@@ -264,7 +294,7 @@
+ 		assert.deepStrictEqual([before.inputText, before.mode.id, draft.get().mode.id], ['draft', savedMode.id, ChatMode.Agent.id]);
+ 	});
+ 
+-	test('preserves an unsynced local draft through stale model updates and still accepts a later remote clear', () => {
++	function createDraftInput() {
+ 		const sessionResource = URI.parse('test:/draft');
+ 		const editorModel = store.add(createTextModel(''));
+ 		const state = observableValue<IChatModelInputState>('draft', {
+@@ -275,6 +305,11 @@
+ 			state,
+ 			setState: update => state.set({ ...state.get(), ...update, origin: update.origin }, undefined),
+ 		});
++		const attachments = {
++			attachments: state.get().attachments,
++			clear() { this.attachments = []; },
++			clearAndSetContext(...entries: IChatModelInputState['attachments']) { this.attachments = entries; },
++		};
+ 		const input: ChatInputPart = Object.assign(Object.create(ChatInputPart.prototype), {
+ 			_inputModel: inputModel,
+ 			_inputModelSessionResource: sessionResource,
+@@ -282,7 +317,7 @@
+ 				getModel: () => editorModel,
+ 				setValue: (value: string) => editorModel.setValue(value),
+ 			},
+-			_attachmentModel: { attachments: [], clear: () => { } },
++			_attachmentModel: attachments,
+ 			_currentModeObservable: constObservable(ChatMode.Agent),
+ 			_currentLanguageModel: constObservable(undefined),
+ 			_currentPermissionLevel: constObservable(ChatPermissionLevel.Default),
+@@ -291,7 +326,7 @@
+ 			getPermittedPermissionLevel: (level: ChatPermissionLevel) => level,
+ 			logService: new NullLogService(),
+ 			getCurrentInputState: (): IChatModelInputState => ({
+-				...state.get(), inputText: editorModel.getValue(), origin: undefined,
++				...state.get(), inputText: editorModel.getValue(), attachments: attachments.attachments, origin: undefined,
+ 			}),
+ 		});
+ 		const scheduler = store.add(new RunOnceScheduler(() => input.flushInputStateToModel(), 150));
+@@ -299,7 +334,29 @@
+ 		const syncFromModel = Reflect.get(ChatInputPart.prototype, '_syncFromModel') as (this: ChatInputPart, state: IChatModelInputState, resource: URI) => void;
+ 		store.add(autorun(reader => syncFromModel.call(input, state.read(reader), sessionResource)));
+ 		store.add(editorModel.onDidChangeContent(() => scheduler.schedule()));
+-
++		return { input, inputModel, editorModel, state, scheduler, attachments };
++	}
++
++	test('queued edits keep unsent text and attachments out of the edit and restore the draft', () => {
++		const { input, editorModel, state, scheduler, attachments } = createDraftInput();
++		editorModel.setValue('draft text');
++		const file = { id: 'draft', kind: 'file' as const, name: 'draft.txt', value: URI.file('/draft.txt') };
++		attachments.clearAndSetContext(file);
++		input.setEditing(true, ChatContextKeys.EditingRequestType.Queue);
++		assert.deepStrictEqual(attachments.attachments, []);
++		editorModel.setValue('edited queue');
++		attachments.clearAndSetContext({ ...file, id: 'edited' });
++		scheduler.flush();
++		assert.strictEqual(state.get().inputText, 'draft text');
++		assert.deepStrictEqual(state.get().attachments, [file]);
++		input.setEditing(false, undefined);
++		assert.strictEqual(editorModel.getValue(), 'draft text');
++		assert.deepStrictEqual(attachments.attachments, [file]);
++		assert.strictEqual(scheduler.isScheduled(), false);
++	});
++
++	test('preserves an unsynced local draft through stale model updates and still accepts a later remote clear', () => {
++		const { inputModel, editorModel, state, scheduler } = createDraftInput();
+ 		editorModel.setValue('unsent draft');
+ 		inputModel.setState({ modelConfiguration: { thinkingLevel: 'high' } });
+ 		inputModel.setState({ inputText: '', origin: ChatInputStateOrigin.Remote });
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/actions/chatQueueActions.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/actions/chatQueueActions.test.ts
+@@ -24,7 +24,8 @@
+ import { INotificationService } from '../../../../../../platform/notification/common/notification.js';
+ import { TestNotificationService } from '../../../../../../platform/notification/test/common/testNotificationService.js';
+ import { IChatWidget, IChatWidgetService } from '../../../browser/chat.js';
+-import { ChatAskInSideChatAction, ChatQueueMessageAction, ChatSteerWithMessageAction, registerChatQueueActions } from '../../../browser/actions/chatQueueActions.js';
++import { CancelEdit } from '../../../browser/actions/chatExecuteActions.js';
++import { ChatAskInSideChatAction, ChatEditPendingRequestAction, ChatQueueMessageAction, ChatRemovePendingRequestAction, ChatSendPendingImmediatelyAction, ChatSteerWithMessageAction, registerChatQueueActions } from '../../../browser/actions/chatQueueActions.js';
+ import { ChatContextKeys } from '../../../common/actions/chatContextKeys.js';
+ import { IChatSideChatService } from '../../../common/chatSideChatService.js';
+ import { ChatConfiguration } from '../../../common/constants.js';
+@@ -92,6 +93,23 @@
+ 				dispose();
+ 			}
+ 		}
++	});
++
++	test('editing a queued row offers cancel instead of removing or dispatching the original message', () => {
++		const context = disposables.add(new ContextKeyService(new TestConfigurationService({ [ChatConfiguration.EditRequests]: 'inline' })));
++		const actions = [new CancelEdit(), new ChatEditPendingRequestAction(), new ChatSendPendingImmediatelyAction(), new ChatRemovePendingRequestAction()];
++		const visibleActions = (editing: boolean) => {
++			const row = context.createOverlay([
++				[ChatContextKeys.isRequest.key, true],
++				[ChatContextKeys.isPendingRequest.key, true],
++				[ChatContextKeys.currentlyEditing.key, editing],
++				[ChatContextKeys.editingRequestType.key, editing ? ChatContextKeys.EditingRequestType.Queue : undefined],
++			]);
++			return actions.filter(({ desc }) => Array.isArray(desc.menu) && desc.menu.some(item =>
++				item.id === MenuId.ChatMessageTitle && row.contextMatchesRules(item.when))).map(action => action.desc.id);
++		};
++		assert.deepStrictEqual(visibleActions(true), [CancelEdit.ID]);
++		assert.deepStrictEqual(visibleActions(false), [ChatEditPendingRequestAction.ID, ChatSendPendingImmediatelyAction.ID, ChatRemovePendingRequestAction.ID]);
+ 	});
+ 
+ 	test('attachment-only busy inputs expose contributed send options without changing the default menu', () => {

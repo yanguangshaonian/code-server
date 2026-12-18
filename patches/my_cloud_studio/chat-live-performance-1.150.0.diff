@@ -1,0 +1,1629 @@
+--- a/lib/vscode/src/vs/platform/agentHost/common/meta/vscode/agentUsageMeta.ts
++++ b/lib/vscode/src/vs/platform/agentHost/common/meta/vscode/agentUsageMeta.ts
+@@ -107,10 +107,113 @@
+ 	readonly model?: string;
+ 	readonly inputTokens?: number;
+ 	readonly cacheReadTokens?: number;
++	readonly outputTokens?: number;
++	readonly reasoningTokens?: number;
++	readonly timeToFirstTokenMs?: number;
++	readonly observed?: true;
++	readonly agentId?: string;
+ 	readonly durationMs?: number;
+ 	/** 调用完成的墙上时间, 毫秒时间戳. 旧记录没有时间戳时不带这个字段. */
+ 	readonly endedAt?: number;
+ 	readonly kind?: 'subagent' | 'compaction';
++}
++
++export interface ITurnActivity {
++	readonly firstTextMs?: number;
++	readonly tools: number;
++	readonly failedTools: number;
++	readonly toolMs: number;
++	readonly waitMs: number;
++}
++
++// 明细之外只携带固定大小的累加器. 按样本数和生成时间合并, 不平均各轮的平均值.
++export function createCallPerformance() {
++	return {
++		latencyMs: 0, latencySamples: 0, observedSamples: 0,
++		timedTokens: 0, generationMs: 0, speedSamples: 0, reasoningTokens: 0,
++		agents: 0, subagentCalls: 0, subagentOutput: 0, compactions: 0,
++	};
++}
++
++export function createUsagePerformance() {
++	return {
++		...createCallPerformance(), turns: 0,
++		firstTextMs: 0, firstTextSamples: 0, tools: 0, failedTools: 0, toolMs: 0, waitMs: 0,
++		elapsedMs: 0, elapsedOutput: 0,
++	};
++}
++
++type CallPerformance = ReturnType<typeof createCallPerformance>;
++export type IUsagePerformance = ReturnType<typeof createUsagePerformance>;
++
++export function addPerformance<T extends Record<string, number>>(target: T, source: Record<string, unknown>): T {
++	const counts: Record<string, number> = target;
++	for (const key of Object.keys(target)) {
++		const value = source[key];
++		if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
++			counts[key] += value;
++		}
++	}
++	return target;
++}
++
++export function addCallPerformance(summary: CallPerformance, call: IAgentTurnModelCallUsage): void {
++	if (call.kind === 'subagent') {
++		summary.subagentCalls += 1;
++		summary.subagentOutput += call.outputTokens ?? 0;
++	} else if (call.kind === 'compaction') {
++		summary.compactions += 1;
++	}
++	summary.reasoningTokens += call.reasoningTokens ?? 0;
++	const { durationMs, timeToFirstTokenMs: first, outputTokens } = call;
++	if (first === undefined || first < 0 || (durationMs !== undefined && first > durationMs)) {
++		return;
++	}
++	summary.latencySamples += 1;
++	summary.latencyMs += first;
++	summary.observedSamples += call.observed ? 1 : 0;
++	// 首个 token 已包含在首字延迟中, 仅合计其后的生成时间和产出.
++	if (durationMs !== undefined && durationMs > first && outputTokens !== undefined && outputTokens > 1) {
++		summary.timedTokens += outputTokens - 1;
++		summary.generationMs += durationMs - first;
++		summary.speedSamples += 1;
++	}
++}
++
++export type TurnReport = Pick<UsageInfoMeta, 'turnModelCalls' | 'turnModelCallsIncomplete' | 'turnModelCallCount' | 'turnActivity' | 'turnCallOverflow'>;
++
++export function addTurnPerformance(summary: IUsagePerformance, report: TurnReport | undefined, elapsedMs?: number, totals?: readonly ITurnTokenTotal[]): void {
++	const calls = report?.turnModelCalls;
++	const activity = report?.turnActivity;
++	if (!calls?.length && !totals?.length) {
++		return;
++	}
++	summary.turns += 1;
++	if (elapsedMs && elapsedMs > 0 && totals?.length) {
++		summary.elapsedMs += elapsedMs;
++		summary.elapsedOutput += totals.reduce((sum, row) => sum + row.outputTokens, 0);
++	}
++	if (activity) {
++		summary.tools += activity.tools;
++		summary.failedTools += activity.failedTools;
++		summary.toolMs += activity.toolMs;
++		summary.waitMs += activity.waitMs;
++		if (activity.firstTextMs !== undefined) {
++			summary.firstTextSamples += 1;
++			summary.firstTextMs += activity.firstTextMs;
++		}
++	}
++	if (report?.turnCallOverflow) {
++		addPerformance(summary, report.turnCallOverflow);
++	}
++	const agents = new Set<string>();
++	for (const call of calls ?? []) {
++		addCallPerformance(summary, call);
++		if (call.kind === 'subagent' && call.agentId) {
++			agents.add(call.agentId);
++		}
++	}
++	summary.agents += agents.size;
+ }
+ 
+ /**
+@@ -185,8 +288,11 @@
+ 	turnModelCallsIncomplete?: true;
+ 	/** 仅在明细被截断时额外保留真实的已上报调用数. */
+ 	turnModelCallCount?: number;
++	turnActivity?: ITurnActivity;
++	/** 超出明细上限的调用仍参与整轮计算. */
++	turnCallOverflow?: CallPerformance;
+ 	/** 当前页之前的汇总, 不属于该轮本身. */
+-	olderUsage?: { models: readonly ITurnTokenTotal[]; calls: number; incomplete: boolean };
++	olderUsage?: { models: readonly ITurnTokenTotal[]; calls: number; incomplete: boolean; performance?: IUsagePerformance };
+ 	/** Per-model token totals for this turn only, excluding descendant sub-agents (sum a tree without double-counting). */
+ 	directTurnTokenTotals?: readonly ITurnTokenTotal[];
+ 	/** Copilot usage for this turn only. The root's {@link copilotUsage} stays inclusive of descendants. */
+@@ -269,6 +375,11 @@
+ 			model: typeof call.model === 'string' && call.model ? call.model : undefined,
+ 			inputTokens: isTokenCount(call.inputTokens) ? call.inputTokens : undefined,
+ 			cacheReadTokens: isTokenCount(call.cacheReadTokens) ? call.cacheReadTokens : undefined,
++			...(isTokenCount(call.outputTokens) ? { outputTokens: call.outputTokens } : {}),
++			...(isTokenCount(call.reasoningTokens) ? { reasoningTokens: call.reasoningTokens } : {}),
++			...(typeof call.timeToFirstTokenMs === 'number' && Number.isFinite(call.timeToFirstTokenMs) && call.timeToFirstTokenMs >= 0 ? { timeToFirstTokenMs: call.timeToFirstTokenMs } : {}),
++			...(call.observed === true ? { observed: true as const } : {}),
++			...(typeof call.agentId === 'string' && call.agentId ? { agentId: call.agentId } : {}),
+ 			durationMs: typeof call.durationMs === 'number' && Number.isFinite(call.durationMs) && call.durationMs >= 0 ? call.durationMs : undefined,
+ 			endedAt: typeof call.endedAt === 'number' && Number.isFinite(call.endedAt) && call.endedAt > 0 ? call.endedAt : undefined,
+ 			kind: call.kind === 'subagent' || call.kind === 'compaction' ? call.kind : undefined,
+@@ -280,10 +391,24 @@
+ 	if (isTokenCount(meta.turnModelCallCount)) {
+ 		result.turnModelCallCount = meta.turnModelCallCount;
+ 	}
++	const activity = meta.turnActivity;
++	if (isMetadataRecord(activity) && isTokenCount(activity.tools) && isTokenCount(activity.failedTools)
++		&& isTokenCount(activity.toolMs) && isTokenCount(activity.waitMs)) {
++		result.turnActivity = {
++			tools: activity.tools, failedTools: activity.failedTools, toolMs: activity.toolMs, waitMs: activity.waitMs,
++			...(isTokenCount(activity.firstTextMs) ? { firstTextMs: activity.firstTextMs } : {}),
++		};
++	}
++	if (isMetadataRecord(meta.turnCallOverflow)) {
++		result.turnCallOverflow = addPerformance(createCallPerformance(), meta.turnCallOverflow);
++	}
+ 	const older = meta.olderUsage;
+ 	if (isMetadataRecord(older) && isTokenCount(older.calls) && Array.isArray(older.models)) {
+ 		const models = readTurnTokenTotals(older.models) ?? [];
+ 		result.olderUsage = { models, calls: older.calls, incomplete: older.incomplete !== false || models.length !== older.models.length };
++		if (isMetadataRecord(older.performance)) {
++			result.olderUsage.performance = addPerformance(createUsagePerformance(), older.performance);
++		}
+ 	}
+ 	const directTurnTokenTotals = readTurnTokenTotals(meta.directTurnTokenTotals);
+ 	if (directTurnTokenTotals) {
+--- a/lib/vscode/src/vs/platform/agentHost/common/meta/agentUsageMeta.ts
++++ b/lib/vscode/src/vs/platform/agentHost/common/meta/agentUsageMeta.ts
+@@ -10,7 +10,7 @@
+ import { readCopilotContextUsage, readCopilotUsageDetail } from './copilotd/copilotdMetadataReader.js';
+ 
+ export { compactAutoModeResolved, compactContextAttribution, createLocalModelTurnExecutionMeta, isAiCreditsStatus, readChatUsage, readLocalModelTurnExecution, withChatUsage, type AiCreditsStatus, type IAgentChatUsage } from './vscode/agentUsageMeta.js';
+-export type { IAgentTurnModelCallUsage } from './vscode/agentUsageMeta.js';
++export { createCallPerformance, addCallPerformance, addPerformance, type TurnReport, createUsagePerformance, addTurnPerformance, type IUsagePerformance, type ITurnActivity, type IAgentTurnModelCallUsage } from './vscode/agentUsageMeta.js';
+ 
+ export interface IAgentLatestModelCall {
+ 	readonly cost?: number;
+@@ -44,7 +44,7 @@
+ 	readonly toolDefinitionsTokens?: number;
+ }
+ 
+-const vscodeUsageKeys = ['cost', 'autoModeResolved', 'modelRouted', 'modelRouterUnrouted', 'copilotUsage', 'quotaSnapshots', 'contextAttribution', 'turnTokenTotals', 'turnModelCalls', 'turnModelCallsIncomplete', 'turnModelCallCount', 'olderUsage', 'directTurnTokenTotals', 'directCopilotUsage', 'vscode.modelCall', LOCAL_MODEL_META_KEY] as const;
++const vscodeUsageKeys = ['cost', 'autoModeResolved', 'modelRouted', 'modelRouterUnrouted', 'copilotUsage', 'quotaSnapshots', 'contextAttribution', 'turnTokenTotals', 'turnModelCalls', 'turnModelCallsIncomplete', 'turnModelCallCount', 'turnActivity', 'turnCallOverflow', 'olderUsage', 'directTurnTokenTotals', 'directCopilotUsage', 'vscode.modelCall', LOCAL_MODEL_META_KEY] as const;
+ 
+ export function readUsageInfoMeta(usage: UsageInfo | undefined): UsageInfoMeta {
+ 	if (hasAgentMetadata(usage, vscodeUsageKeys)) {
+--- a/lib/vscode/src/vs/platform/agentHost/common/state/sessionState.ts
++++ b/lib/vscode/src/vs/platform/agentHost/common/state/sessionState.ts
+@@ -22,7 +22,7 @@
+ import { getWorkingDirectoryKey, getWorkingDirectoryScopeId } from '../agentHostWorkingDirectories.js';
+ import { isAgentWorkspaceContinuationMessage } from '../meta/agentWorkspaceContinuationMeta.js';
+ import { readToolCallMeta } from '../meta/agentToolCallMeta.js';
+-import { readUsageInfoMeta, type UsageInfoMeta } from '../meta/agentUsageMeta.js';
++import { addPerformance, readUsageInfoMeta, type UsageInfoMeta } from '../meta/agentUsageMeta.js';
+ import { isMessageHiddenFromTranscript, isMessageRequestHiddenFromTranscript } from '../meta/agentMessageMeta.js';
+ import { readWorkingDirectoryKeyPolicy } from '../meta/agentWorkingDirectoryKeyPolicyMeta.js';
+ export { readUsageInfoMeta, type UsageInfoMeta } from '../meta/agentUsageMeta.js';
+@@ -169,6 +169,9 @@
+ 			},
+ 		} : {}),
+ 		...(turnTokenTotals ? { turnTokenTotals } : {}),
++		...(previousMeta.turnCallOverflow && currentMeta.turnCallOverflow ? {
++			turnCallOverflow: addPerformance({ ...previousMeta.turnCallOverflow }, currentMeta.turnCallOverflow),
++		} : {}),
+ 		...(turnModelCallCount > turnModelCalls.length ? { turnModelCallCount } : {}),
+ 		...(turnModelCalls.length ? { turnModelCalls, ...(turnModelCallsIncomplete ? { turnModelCallsIncomplete: true } : {}) } : {}),
+ 		...(directTotalNanoAiu !== undefined ? { directCopilotUsage: { totalNanoAiu: directTotalNanoAiu } } : {}),
+--- a/lib/vscode/src/vs/platform/agentHost/node/agentHostTurnTracker.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/agentHostTurnTracker.ts
+@@ -7,6 +7,8 @@
+ import { getErrorMessage } from '../../../base/common/errors.js';
+ import { Emitter, Event } from '../../../base/common/event.js';
+ import { Disposable, DisposableMap, type IDisposable, toDisposable } from '../../../base/common/lifecycle.js';
++import type { Mutable } from '../../../base/common/types.js';
++import type { ITurnActivity } from '../common/meta/agentUsageMeta.js';
+ import { StopWatch } from '../../../base/common/stopwatch.js';
+ import { AgentHostProviderTiming } from '../common/agentHostProviderTiming.js';
+ import { createDecorator } from '../../instantiation/common/instantiation.js';
+@@ -77,6 +79,8 @@
+ 
+ /** Per-turn timing state, keyed by `session:turnId`. */
+ interface ITurnTiming {
++	readonly activity: Mutable<ITurnActivity>;
++	activityAt: number;
+ 	readonly stopWatch: StopWatch;
+ 	readonly providerTiming: AgentHostProviderTiming;
+ 	readonly agent: IAgent;
+@@ -192,6 +196,8 @@
+ 	turnStarted(agent: IAgent, session: string, owner: string, turnId: string, model: string | undefined, modelTelemetryKind: AgentHostModelTelemetryKind | undefined, modelSelectionKind: AgentHostModelSelectionKind, permissionLevel: string | undefined, interactionMode: SessionMode | undefined, clientContext?: IAgentHostClientTelemetryContext, initiatorClientId?: string, parentTurnId?: string, parentToolCallId?: string, messageOriginKind?: AgentHostMessageOriginTelemetryKind, subagentTaskModelSource?: AgentSubagentTaskModelSource, providerChat?: URI, subagentKind?: AgentSubagentKind): void;
+ 	setTitleGenerationStrategy(session: string, turnId: string, strategy: AutomaticTitleGenerationStrategy): void;
+ 	markFirstProgress(session: string, turnId: string): void;
++	markFirstText(session: string, turnId: string): void;
++	getTurnActivity(session: string, turnId: string): ITurnActivity | undefined;
+ 	markFirstSubstantiveProgress(session: string, turnId: string): void;
+ 	markSendStage(session: string, turnId: string, stage: AgentHostTurnSendStage): void;
+ 	markSendDispatched(session: string, turnId: string): void;
+@@ -201,7 +207,7 @@
+ 	setCurrentStage(session: string, turnId: string, stage: AgentHostTurnFailureStage): void;
+ 	toolCallStarted(session: string, turnId: string, toolCallId: string, toolName: string, contributor: ToolCallContributor | undefined, mcpSourceKind?: McpServerSource): void;
+ 	toolCallMetadataUpdated(session: string, turnId: string, toolCallId: string, contributor: ToolCallContributor | undefined, mcpSourceKind?: McpServerSource): void;
+-	toolCallEnded(session: string, turnId: string, toolCallId: string): void;
++	toolCallEnded(session: string, turnId: string, toolCallId: string, failed?: boolean): void;
+ 	turnBlocked(session: string, turnId: string, requestId: string, kind: SessionInputRequestKind, toolCallId: string | undefined): void;
+ 	turnUnblocked(session: string, requestId: string): void;
+ 	updateModel(session: string, turnId: string, model: string, modelTelemetryKind: AgentHostModelTelemetryKind): void;
+@@ -341,6 +347,8 @@
+ 			openProviderStage: undefined,
+ 			quietStopWatch: StopWatch.create(false),
+ 			lastActivityKind: TURN_ACTIVITY_NONE,
++			activity: { tools: 0, failedTools: 0, toolMs: 0, waitMs: 0 },
++			activityAt: 0,
+ 			inFlightToolCalls: new Map(),
+ 			blockers: new Map(),
+ 			reportedHangReasons: new Set(),
+@@ -595,7 +603,15 @@
+ 	 * only fires for blocked tool calls — cannot see them at all.
+ 	 */
+ 	toolCallStarted(session: string, turnId: string, toolCallId: string, toolName: string, contributor: ToolCallContributor | undefined, mcpSourceKind?: McpServerSource): void {
+-		this._turnTimings.get(this._key(session, turnId))?.inFlightToolCalls.set(toolCallId, {
++		const timing = this._turnTimings.get(this._key(session, turnId));
++		if (!timing) {
++			return;
++		}
++		this._accountActivity(timing);
++		if (!timing.inFlightToolCalls.has(toolCallId)) {
++			timing.activity.tools += 1;
++		}
++		timing.inFlightToolCalls.set(toolCallId, {
+ 			toolId: toolName,
+ 			contributor,
+ 			toolSourceKind: toolSourceKindFromContributor(contributor),
+@@ -618,8 +634,14 @@
+ 		}
+ 	}
+ 
+-	toolCallEnded(session: string, turnId: string, toolCallId: string): void {
+-		this._turnTimings.get(this._key(session, turnId))?.inFlightToolCalls.delete(toolCallId);
++	toolCallEnded(session: string, turnId: string, toolCallId: string, failed = false): void {
++		const timing = this._turnTimings.get(this._key(session, turnId));
++		if (timing) {
++			this._accountActivity(timing);
++			if (timing.inFlightToolCalls.delete(toolCallId) && failed) {
++				timing.activity.failedTools += 1;
++			}
++		}
+ 	}
+ 
+ 	/**
+@@ -644,6 +666,7 @@
+ 		if (!timing) {
+ 			return;
+ 		}
++		this._accountActivity(timing);
+ 		timing.blockers.set(requestId, { kind, toolCallId });
+ 		this._blockerTurnKeys.set(this._key(session, requestId), turnKey);
+ 		// A request appearing or being answered is itself a state change, so it
+@@ -666,6 +689,7 @@
+ 		if (!timing) {
+ 			return;
+ 		}
++		this._accountActivity(timing);
+ 		timing.blockers.delete(requestId);
+ 		this._touch(turnKey, timing);
+ 	}
+@@ -1084,6 +1108,34 @@
+ 		return this._clientConnections.isClientConnected(clientId) ? 'connected' : 'disconnected';
+ 	}
+ 
++	// 记录墙钟区间而非逐个工具求和. 并行只算一次, 用户确认优先于工具执行.
++	private _accountActivity(timing: ITurnTiming): void {
++		const now = timing.stopWatch.elapsed();
++		const elapsed = Math.max(0, now - timing.activityAt);
++		if (this._firstUserBlocker(timing)) {
++			timing.activity.waitMs += elapsed;
++		} else if (timing.inFlightToolCalls.size) {
++			timing.activity.toolMs += elapsed;
++		}
++		timing.activityAt = now;
++	}
++
++	markFirstText(session: string, turnId: string): void {
++		const timing = this._turnTimings.get(this._key(session, turnId));
++		if (timing) {
++			timing.activity.firstTextMs ??= Math.max(0, timing.stopWatch.elapsed());
++		}
++	}
++
++	getTurnActivity(session: string, turnId: string): ITurnActivity | undefined {
++		const timing = this._turnTimings.get(this._key(session, turnId));
++		if (timing) {
++			this._accountActivity(timing);
++			return { ...timing.activity };
++		}
++		return undefined;
++	}
++
+ 	/**
+ 	 * The first outstanding request that blocks on the user, or `undefined`
+ 	 * when none does. See {@link turnBlocked} for why client tool execution is
+--- a/lib/vscode/src/vs/platform/agentHost/node/agentSideEffects.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/agentSideEffects.ts
+@@ -999,6 +999,24 @@
+ 				return;
+ 			}
+ 		}
++		// 首次响应只认非空正文, 不把工具调用、思考和空占位当成用户看到的回答.
++		if ((action.type === ActionType.ChatDelta && action.content.trim())
++			|| (action.type === ActionType.ChatResponsePart && action.part.kind === ResponsePartKind.Markdown && action.part.content.trim())) {
++			this._turnTracker.markFirstText(sessionKey, turnId);
++		}
++		if (action.type === ActionType.ChatTurnComplete || action.type === ActionType.ChatTurnCancelled || action.type === ActionType.ChatError) {
++			const active = this._stateManager.getChatState(sessionKey)?.activeTurn;
++			const usage = active?.id === turnId ? active.usage : undefined;
++			// 最后一份用量可能先于最后一个工具结束. 只补发有变化的同轮快照.
++			if (usage?._meta?.turnActivity) {
++				const turnActivity = this._turnTracker.getTurnActivity(sessionKey, turnId);
++				if (turnActivity && !equals(turnActivity, usage._meta.turnActivity)) {
++					this._stateManager.dispatchServerAction(sessionKey, {
++						type: ActionType.ChatUsage, turnId, usage: { ...usage, _meta: { ...usage._meta, turnActivity } },
++					});
++				}
++			}
++		}
+ 		const attemptUsage = action.type === ActionType.ChatUsage ? action.usage : undefined;
+ 		const resumedExecution = this._resumedTurnExecutions.get(this._resumedTurnExecutionKey(sessionKey, turnId));
+ 		if (resumedExecution) {
+@@ -1042,6 +1060,12 @@
+ 		}
+ 		if (action.type === ActionType.ChatUsage) {
+ 			const usageMeta = readUsageInfoMeta(attemptUsage ?? action.usage);
++			if (usageMeta.turnModelCalls?.length) {
++				const turnActivity = this._turnTracker.getTurnActivity(sessionKey, turnId);
++				if (turnActivity) {
++					action = { ...action, usage: { ...action.usage, _meta: { ...action.usage._meta, turnActivity } } };
++				}
++			}
+ 			this._turnTracker.updateDirectUsage(
+ 				sessionKey,
+ 				action.turnId,
+@@ -1141,7 +1165,7 @@
+ 		}
+ 
+ 		if (action.type === ActionType.ChatToolCallComplete) {
+-			this._turnTracker.toolCallEnded(sessionKey, turnId, action.toolCallId);
++			this._turnTracker.toolCallEnded(sessionKey, turnId, action.toolCallId, !action.result.success);
+ 
+ 			// Emit `languageModelToolInvoked` telemetry for the completed tool
+ 			// call. `action.result` carries `success`/`error.code` even after the
+--- a/lib/vscode/src/vs/platform/agentHost/node/chatHistoryView.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/chatHistoryView.ts
+@@ -3,6 +3,7 @@
+  *  Licensed under the MIT License. See License.txt in the project root for license information.
+  *--------------------------------------------------------------------------------------------*/
+ 
++import { addTurnPerformance, createUsagePerformance } from '../common/meta/agentUsageMeta.js';
+ import { generateUuid } from '../../../base/common/uuid.js';
+ import { ActionType } from '../common/state/sessionActions.js';
+ import { JsonRpcErrorCodes, ProtocolError } from '../common/state/sessionProtocol.js';
+@@ -117,17 +118,19 @@
+ 		// 只把未加载的前缀汇总附在页首. 翻页后客户端只认最早一页, 不重复计算重叠区间.
+ 		if (start > 0 && page.length) {
+ 			let models: UsageInfoMeta['turnTokenTotals'];
++			const performance = createUsagePerformance();
+ 			let calls = 0;
+ 			let incomplete = false;
+ 			for (let i = 0; i < start; i += 1) {
+ 				const meta = readUsageInfoMeta(turns[i].usage);
++				addTurnPerformance(performance, meta, turns[i].duration, meta.turnTokenTotals);
+ 				models = mergeTurnTokenTotals(models, meta.turnTokenTotals);
+ 				calls += meta.turnModelCallCount ?? meta.turnModelCalls?.length ?? 0;
+ 				incomplete ||= !meta.turnTokenTotals?.length || !!meta.turnModelCallsIncomplete
+ 					|| !!meta.turnModelCalls?.some(call => call.inputTokens === undefined || call.cacheReadTokens === undefined || call.cacheReadTokens > call.inputTokens);
+ 			}
+ 			const first = page[page.length - 1];
+-			const olderUsage = { models: models ?? [], calls, incomplete };
++			const olderUsage = { models: models ?? [], calls, incomplete, performance };
+ 			const usage = { ...first.usage, _meta: { ...first.usage?._meta, olderUsage } };
+ 			// 汇总不能让本已接近传输上限的一页超限.
+ 			if ((models || calls) && bytes + Buffer.byteLength(JSON.stringify(usage)) + 12 <= maximumBytes) {
+--- a/lib/vscode/src/vs/platform/agentHost/node/chatContributions/persistedTurnUsage/persistedTurnUsageContribution.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/chatContributions/persistedTurnUsage/persistedTurnUsageContribution.ts
+@@ -152,9 +152,11 @@
+ 			}
+ 			const persisted = parsed as UsageInfo;
+ 			if (hasReportedUsage(turn.usage)) {
+-				// 调用明细有条数上限. 直接比较整轮与主线程总量, 仅在子线程有贡献时采用工作台记录.
++				// rollout 不含观测计时. 没有子线程时, 只在总量一致时恢复计时, 不覆盖更新的用量.
+ 				const saved = readUsageInfoMeta(persisted);
+-				if (!saved.turnTokenTotals?.length || equals(saved.turnTokenTotals, saved.directTurnTokenTotals)) {
++				const direct = equals(saved.turnTokenTotals, saved.directTurnTokenTotals);
++				const measured = saved.turnActivity || saved.turnModelCalls?.some(call => call.timeToFirstTokenMs !== undefined);
++				if (!saved.turnTokenTotals?.length || (direct && (!measured || !equals(saved.turnTokenTotals, readUsageInfoMeta(turn.usage).turnTokenTotals)))) {
+ 					return turn;
+ 				}
+ 			}
+--- a/lib/vscode/src/vs/platform/agentHost/node/codex/codexUsage.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/codex/codexUsage.ts
+@@ -3,7 +3,7 @@
+  *  Licensed under the MIT License. See License.txt in the project root for license information.
+  *--------------------------------------------------------------------------------------------*/
+ 
+-import type { IAgentTurnModelCallUsage } from '../../common/meta/agentUsageMeta.js';
++import { createCallPerformance, addCallPerformance, type IAgentTurnModelCallUsage } from '../../common/meta/agentUsageMeta.js';
+ import { mergeTurnTokenTotals, type UsageInfoMeta } from '../../common/state/sessionState.js';
+ import type { UsageInfo } from '../../common/state/protocol/state.js';
+ import type { ThreadTokenUsage } from './protocol/generated/v2/ThreadTokenUsage.js';
+@@ -15,16 +15,54 @@
+ 	private readonly _previous = new Map<string | undefined, { turnId: string; total: TokenUsageBreakdown }>();
+ 	private _calls: IAgentTurnModelCallUsage[] = [];
+ 	private _callCount = 0;
++	private _overflow?: UsageInfoMeta['turnCallOverflow'];
+ 	private _incomplete = false;
+ 	private _context: UsageInfo = {};
+ 	private _totals: UsageInfoMeta['turnTokenTotals'];
+ 	private _direct: UsageInfoMeta['turnTokenTotals'];
+ 
+-	update(turnId: string, { last, total, modelContextWindow }: ThreadTokenUsage, model?: string, childThreadId?: string): UsageInfo {
++	// Codex 只有线程累计快照. 用本线程可观测的文本增量计时, 不能当成服务端 TTFT.
++	private _started?: number;
++	private _first?: number;
++	private _pending?: Partial<IAgentTurnModelCallUsage>;
++
++	startCall(now = Date.now()): void {
++		this._started = now;
++		this._first = undefined;
++	}
++
++	observeText(now = Date.now()): void {
++		if (this._started !== undefined) {
++			this._first ??= now;
++		}
++	}
++
++	pauseForTool(now = Date.now()): void {
++		// 工具可能先于用量通知完成. 冻结上一段, 不让工具等待或下一段覆盖计时.
++		if (this._started !== undefined) {
++			this._pending = this._measurement(now);
++			this._started = this._first = undefined;
++		}
++	}
++
++	private _measurement(end: number): Partial<IAgentTurnModelCallUsage> {
++		if (this._started === undefined || this._first === undefined || this._first < this._started || end < this._first) {
++			return { endedAt: end };
++		}
++		return { observed: true, endedAt: end, durationMs: end - this._started, timeToFirstTokenMs: this._first - this._started };
++	}
++
++	startTurn(): void {
++		this._pending = undefined;
++		this.startCall();
++	}
++
++	update(turnId: string, { last, total, modelContextWindow }: ThreadTokenUsage, model?: string, childThreadId?: string, clock?: CodexTurnUsage, now = Date.now()): UsageInfo {
+ 		if (this._turnId !== turnId) {
+ 			this._turnId = turnId;
+ 			this._calls = [];
+ 			this._callCount = 0;
++			this._overflow = undefined;
+ 			this._incomplete = false;
+ 			this._totals = this._direct = undefined;
+ 			this._context = {};
+@@ -49,9 +87,10 @@
+ 				cachedTokens: prior ? Math.max(0, total.cachedInputTokens - prior.cachedInputTokens) : last.cachedInputTokens,
+ 				outputTokens: prior ? Math.max(0, total.outputTokens - prior.outputTokens) : last.outputTokens,
+ 			};
+-			if (before && (total.inputTokens - before.inputTokens !== last.inputTokens
++			const gap = before && (total.inputTokens - before.inputTokens !== last.inputTokens
+ 				|| total.cachedInputTokens - before.cachedInputTokens !== last.cachedInputTokens
+-				|| total.outputTokens - before.outputTokens !== last.outputTokens)) {
++				|| total.outputTokens - before.outputTokens !== last.outputTokens);
++			if (gap) {
+ 				this._incomplete = true;
+ 			}
+ 			this._totals = mergeTurnTokenTotals(this._totals, [delta]);
+@@ -59,8 +98,29 @@
+ 				this._direct = mergeTurnTokenTotals(this._direct, [delta]);
+ 			}
+ 			this._callCount += 1;
++			const call: IAgentTurnModelCallUsage = {
++				model, inputTokens: last.inputTokens, cacheReadTokens: last.cachedInputTokens, outputTokens: last.outputTokens,
++				...(last.reasoningOutputTokens ? { reasoningTokens: last.reasoningOutputTokens } : {}),
++				...(childThreadId ? { kind: 'subagent', agentId: childThreadId } : {}),
++				// 快照跳号时无法把观测区间与最后一次请求对应.
++				...(clock && !gap ? clock._pending ?? clock._measurement(now) : {}),
++			};
+ 			if (this._calls.length < 256) {
+-				this._calls.push({ model, inputTokens: last.inputTokens, cacheReadTokens: last.cachedInputTokens, ...(childThreadId ? { kind: 'subagent' } : {}) });
++				this._calls.push(call);
++			} else {
++				this._overflow ??= createCallPerformance();
++				addCallPerformance(this._overflow, call);
++				if (childThreadId && !prior) {
++					this._overflow.agents += 1;
++				}
++			}
++			// 父线程先读取子线程的测量值. 只在子线程自身消费新快照时结束本次计时.
++			if (clock === this) {
++				if (this._pending) {
++					this._pending = undefined;
++				} else {
++					this._started = this._first = undefined;
++				}
+ 			}
+ 		}
+ 		this._previous.set(childThreadId, { turnId, total });
+@@ -71,7 +131,7 @@
+ 				...(this._totals ? { turnTokenTotals: this._totals } : {}),
+ 				...(this._direct ? { directTurnTokenTotals: this._direct } : {}),
+ 				...(this._calls.length ? { turnModelCalls: this._calls.slice() } : {}),
+-				...(this._callCount > this._calls.length ? { turnModelCallCount: this._callCount } : {}),
++				...(this._overflow ? { turnModelCallCount: this._callCount, turnCallOverflow: { ...this._overflow } } : {}),
+ 				...(this._incomplete ? { turnModelCallsIncomplete: true } : {}),
+ 			},
+ 		};
+--- a/lib/vscode/src/vs/platform/agentHost/node/codex/codexMapAppServerEvents.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/codex/codexMapAppServerEvents.ts
+@@ -443,6 +443,7 @@
+ ): (SessionAction | ChatAction)[] {
+ 	state.currentTurnId = params.turn.id;
+ 	resetCodexTurnMapState(state);
++	state.tokenUsage.startTurn();
+ 	let userText = fallbackUserText;
+ 	const first = params.turn.items?.[0];
+ 	if (first && first.type === 'userMessage') {
+@@ -477,6 +478,9 @@
+ 	state: ICodexSessionMapState,
+ 	params: ReasoningSummaryTextDeltaNotification,
+ ): (SessionAction | ChatAction)[] {
++	if (params.delta.trim()) {
++		state.tokenUsage.observeText();
++	}
+ 	const ensured = ensureReasoningPart(state, params.turnId, reasoningKey(params.itemId, 'summary', params.summaryIndex));
+ 	return deferResponseWhileToolCallIsOpen(state, [
+ 		...ensured.actions,
+@@ -488,6 +492,9 @@
+ 	state: ICodexSessionMapState,
+ 	params: ReasoningTextDeltaNotification,
+ ): (SessionAction | ChatAction)[] {
++	if (params.delta.trim()) {
++		state.tokenUsage.observeText();
++	}
+ 	const ensured = ensureReasoningPart(state, params.turnId, reasoningKey(params.itemId, 'text', params.contentIndex));
+ 	return deferResponseWhileToolCallIsOpen(state, [
+ 		...ensured.actions,
+@@ -503,11 +510,11 @@
+ 	}
+ }
+ 
+-export function mapTokenUsageUpdated(state: ICodexSessionMapState, params: ThreadTokenUsageUpdatedNotification, modelId?: string): (SessionAction | ChatAction)[] {
++export function mapTokenUsageUpdated(state: ICodexSessionMapState, params: ThreadTokenUsageUpdatedNotification, modelId?: string, now = Date.now()): (SessionAction | ChatAction)[] {
+ 	return [{
+ 		type: ActionType.ChatUsage,
+ 		turnId: params.turnId,
+-		usage: state.tokenUsage.update(params.turnId, params.tokenUsage, modelId),
++		usage: state.tokenUsage.update(params.turnId, params.tokenUsage, modelId, undefined, state.tokenUsage, now),
+ 	}];
+ }
+ 
+@@ -554,6 +561,7 @@
+ 		const pending = state.pendingPreflight;
+ 		if (pending && pending.turnId === params.turnId && pending.command === (params.item.command ?? '')) {
+ 			state.pendingPreflight = undefined;
++			state.tokenUsage.pauseForTool();
+ 			state.itemToToolCall.set(params.item.id, {
+ 				toolCallId: pending.toolCallId,
+ 				turnId: params.turnId,
+@@ -568,6 +576,9 @@
+ 	const flushed = flushPendingPreflight(state);
+ 	const deferredResponseActions = flushDeferredResponseActions(state);
+ 	const body = mapItemStartedBody(state, params);
++	if (state.itemToToolCall.has(params.item.id)) {
++		state.tokenUsage.pauseForTool();
++	}
+ 	const orderedBody = params.item.type === 'agentMessage'
+ 		? deferResponseWhileToolCallIsOpen(state, body)
+ 		: body;
+@@ -1015,6 +1026,9 @@
+ 		// when `item/completed` arrives with the full `text` field.
+ 		return [];
+ 	}
++	if (params.delta.trim()) {
++		state.tokenUsage.observeText();
++	}
+ 	return deferResponseWhileToolCallIsOpen(state, [
+ 		{
+ 			type: ActionType.ChatDelta,
+@@ -1065,6 +1079,9 @@
+ 		return [];
+ 	}
+ 	state.itemToToolCall.delete(params.item.id);
++	if (state.itemToToolCall.size === 0) {
++		state.tokenUsage.startCall();
++	}
+ 	const declined = state.declinedToolCalls.delete(entry.toolCallId)
+ 		|| (params.item.type === 'commandExecution' && params.item.status === 'declined');
+ 	if (params.item.type === 'contextCompaction') {
+--- a/lib/vscode/src/vs/platform/agentHost/node/codex/codexAgent.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/codex/codexAgent.ts
+@@ -4109,7 +4109,7 @@
+ 		if (owner) {
+ 			const parent = this._sessions.get(owner.parentSessionId);
+ 			if (parent?.currentTurnId === owner.hostTurnId) {
+-				const usage = parent.mapState.tokenUsage.update(owner.hostTurnId, params.tokenUsage, subagent?.session.model?.id ?? owner.modelId, params.threadId);
++				const usage = parent.mapState.tokenUsage.update(owner.hostTurnId, params.tokenUsage, subagent?.session.model?.id ?? owner.modelId, params.threadId, subagent?.session.mapState.tokenUsage);
+ 				this._fire(parent.sessionUri, { type: ActionType.ChatUsage, turnId: owner.hostTurnId, usage });
+ 			}
+ 			if (!subagent) {
+--- a/lib/vscode/src/vs/platform/agentHost/node/copilot/copilotAgentSession.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/copilot/copilotAgentSession.ts
+@@ -13694,7 +13694,14 @@
+ 			if (turn && e.data.interactionType !== 'conversation-compaction') {
+ 				const callId = e.data.apiCallId ?? e.id;
+ 				const previous = turn.modelCalls.get(callId);
++				const reasoningTokens = e.data.reasoningTokens ?? previous?.reasoningTokens;
++				const first = modelCall?.timeToFirstTokenMs ?? modelCall?.outputTtftMs ?? previous?.timeToFirstTokenMs;
++				const agentId = e.agentId ?? parentToolCallId ?? previous?.agentId;
+ 				turn.modelCalls.set(callId, {
++					outputTokens: eventContext.outputTokens ?? previous?.outputTokens,
++					...(first !== undefined ? { timeToFirstTokenMs: first } : {}),
++					...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
++					...(agentId ? { agentId } : {}),
+ 					model: eventContext.model ?? previous?.model,
+ 					inputTokens: eventContext.inputTokens ?? previous?.inputTokens,
+ 					cacheReadTokens: eventContext.cacheReadTokens ?? previous?.cacheReadTokens,
+@@ -13921,6 +13928,7 @@
+ 							model: tokens?.model,
+ 							inputTokens: tokens?.inputTokens,
+ 							cacheReadTokens: tokens?.cacheReadTokens,
++							...(tokens?.outputTokens !== undefined ? { outputTokens: tokens.outputTokens } : {}),
+ 							endedAt: readEventWallClock(e),
+ 							kind: 'compaction',
+ 						});
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexMapAppServerEvents.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexMapAppServerEvents.test.ts
+@@ -8,7 +8,7 @@
+ import { applyPersistedTurnUsage } from '../../../node/chatContributions/persistedTurnUsage/persistedTurnUsageContribution.js';
+ import { upcastPartial } from '../../../../../base/test/common/mock.js';
+ import type { Turn as HostTurn } from '../../../common/state/sessionState.js';
+-import { readAgentContextUsage, readUsageInfoMeta } from '../../../common/meta/agentUsageMeta.js';
++import { createUsagePerformance, readAgentContextUsage, readUsageInfoMeta } from '../../../common/meta/agentUsageMeta.js';
+ import { hasKey } from '../../../../../base/common/types.js';
+ import { URI } from '../../../../../base/common/uri.js';
+ import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../base/test/common/utils.js';
+@@ -249,6 +249,87 @@
+ 		});
+ 	});
+ 
++	test('preserves an observed call across a fast tool completion before usage arrives', () => {
++		const clock = createCodexSessionMapState().tokenUsage;
++		const sample = (n: number) => ({ inputTokens: 10 * n, cachedInputTokens: 4 * n, cacheWriteInputTokens: 0, outputTokens: 6 * n, reasoningOutputTokens: 0, totalTokens: 16 * n });
++		const report = (n: number, now: number) => readUsageInfoMeta(clock.update('turn', {
++			last: sample(1), total: sample(n), modelContextWindow: null,
++		}, 'm', undefined, clock, now)).turnModelCalls!;
++		clock.startCall(100);
++		clock.observeText(200);
++		clock.pauseForTool(400);
++		clock.startCall(600);
++		assert.strictEqual(report(1, 650)[0].durationMs, 300);
++		clock.observeText(700);
++		assert.strictEqual(report(2, 900)[1].timeToFirstTokenMs, 100);
++	});
++
++	test('keeps measured samples beyond the detail limit without repeating a child', () => {
++		const parent = createCodexSessionMapState().tokenUsage;
++		const clock = createCodexSessionMapState().tokenUsage;
++		const sample = (n: number) => ({ inputTokens: 10 * n, cachedInputTokens: 4 * n, cacheWriteInputTokens: 0, outputTokens: 6 * n, reasoningOutputTokens: n, totalTokens: 16 * n });
++		const report = (n: number) => {
++			clock.startCall(100);
++			clock.observeText(200);
++			const tokens = { last: sample(1), total: sample(n), modelContextWindow: null };
++			const usage = parent.update('a', tokens, 'm', 'child', clock, 500);
++			clock.update('b', tokens, 'm', undefined, clock, 500);
++			return usage;
++		};
++		for (let n = 1; n < 258; n += 1) {
++			report(n);
++		}
++		const turns = [upcastPartial<HostTurn>({ id: 'a', usage: report(258) }), upcastPartial<HostTurn>({ id: 'b' })];
++		const page = new ChatHistoryView(1, turn => turn).baseline(turns, 0);
++		const meta = readUsageInfoMeta(page.turns[0].usage).olderUsage;
++		assert.strictEqual(meta?.calls, 258);
++		assert.strictEqual(meta?.performance?.agents, 1);
++		assert.strictEqual(meta?.performance?.latencySamples, 258);
++		assert.strictEqual(meta?.performance?.timedTokens, 1290);
++		assert.strictEqual(meta?.performance?.subagentOutput, 1548);
++	});
++
++	test('times observed Codex generation without charging a tool wait, ignoring repeated snapshots', () => {
++		const state = createCodexSessionMapState();
++		const sample = (n: number) => ({ inputTokens: n * 40, cachedInputTokens: n * 25, cacheWriteInputTokens: 0, outputTokens: n * 16, reasoningOutputTokens: n * 5, totalTokens: n * 56 });
++		const report = (n: number, now: number) => readUsageInfoMeta(state.tokenUsage.update('a', {
++			last: sample(1), total: sample(n), modelContextWindow: 10000,
++		}, 'model', undefined, state.tokenUsage, now)).turnModelCalls!;
++		state.tokenUsage.startCall(1000);
++		state.tokenUsage.observeText(1250);
++		state.tokenUsage.pauseForTool(2250);
++		const first = report(1, 3000);
++		assert.strictEqual(first[0].durationMs, 1250);
++		assert.strictEqual(first[0].timeToFirstTokenMs, 250);
++		assert.strictEqual(first[0].outputTokens, 16);
++		assert.strictEqual(first[0].reasoningTokens, 5);
++		assert.strictEqual(first[0].observed, true);
++		state.tokenUsage.startCall(10000);
++		report(1, 10100);
++		state.tokenUsage.observeText(10500);
++		const next = report(2, 11000);
++		assert.strictEqual(next.length, 2);
++		assert.strictEqual(next[1].durationMs, 1000);
++		assert.strictEqual(next[1].timeToFirstTokenMs, 500);
++		assert.strictEqual(next[1].endedAt, 11000);
++		state.tokenUsage.startCall(12000);
++		state.tokenUsage.observeText(12100);
++		const gap = report(4, 13000);
++		assert.strictEqual(gap[2].timeToFirstTokenMs, undefined);
++		assert.strictEqual(gap[2].outputTokens, 16);
++	});
++
++	test('restores measured performance only for the same direct usage', () => {
++		const totals = [{ model: 'm', inputTokens: 50, cachedTokens: 20, outputTokens: 4 }];
++		const usage = { inputTokens: 50, _meta: { codexContextTokens: 54, turnTokenTotals: totals, directTurnTokenTotals: totals } };
++		const saved = { _meta: { ...usage._meta, turnModelCalls: [{ timeToFirstTokenMs: 123, observed: true }] } };
++		const restored = (outputTokens: number) => applyPersistedTurnUsage([upcastPartial<HostTurn>({
++			id: 'a', usage: { inputTokens: 50, _meta: { ...usage._meta, turnTokenTotals: [{ ...totals[0], outputTokens }] } },
++		})], new Map([['a', JSON.stringify(saved)]]));
++		assert.strictEqual(readUsageInfoMeta(restored(4)[0].usage).turnModelCalls?.[0].timeToFirstTokenMs, 123);
++		assert.strictEqual(readUsageInfoMeta(restored(9)[0].usage).turnTokenTotals?.[0].outputTokens, 9);
++	});
++
+ 	test('thread/tokenUsage/updated emits ChatUsage for the turn', () => {
+ 		const actions = mapTokenUsageUpdated(createCodexSessionMapState(), {
+ 			threadId: 'thr_1',
+@@ -258,7 +339,7 @@
+ 				total: { inputTokens: 100, cachedInputTokens: 40, cacheWriteInputTokens: 0, outputTokens: 60, reasoningOutputTokens: 20, totalTokens: 160 },
+ 				modelContextWindow: 200000,
+ 			},
+-		}, 'codex-model:openai:gpt-5.6-sol');
++		}, 'codex-model:openai:gpt-5.6-sol', 12345);
+ 		assert.deepStrictEqual(actions, [{
+ 			type: ActionType.ChatUsage,
+ 			turnId: 'turn_a',
+@@ -271,7 +352,7 @@
+ 					reasoningOutputTokens: 2,
+ 					modelContextWindow: 200000,
+ 					codexContextTokens: 16,
+-					turnModelCalls: [{ model: 'codex-model:openai:gpt-5.6-sol', inputTokens: 10, cacheReadTokens: 4 }],
++					turnModelCalls: [{ model: 'codex-model:openai:gpt-5.6-sol', inputTokens: 10, cacheReadTokens: 4, outputTokens: 6, reasoningTokens: 2, endedAt: 12345 }],
+ 					turnTokenTotals: [{ model: 'codex-model:openai:gpt-5.6-sol', inputTokens: 10, cachedTokens: 4, outputTokens: 6 }],
+ 					directTurnTokenTotals: [{ model: 'codex-model:openai:gpt-5.6-sol', inputTokens: 10, cachedTokens: 4, outputTokens: 6 }],
+ 				},
+@@ -369,7 +450,7 @@
+ 		const view = new ChatHistoryView(1, turn => turn);
+ 		const page = view.baseline(turns, 0);
+ 		const hidden = readUsageInfoMeta(page.turns[0].usage).olderUsage;
+-		assert.deepStrictEqual(hidden, { models: [{ model: 'm', inputTokens: 100, cachedTokens: 40, outputTokens: 8 }], calls: 2, incomplete: false });
++		assert.deepStrictEqual(hidden, { models: [{ model: 'm', inputTokens: 100, cachedTokens: 40, outputTokens: 8 }], calls: 2, incomplete: false, performance: { ...createUsagePerformance(), turns: 2 } });
+ 		const older = view.fetch(turns, page.turnsNextCursor, 0);
+ 		assert.strictEqual(readUsageInfoMeta(older.turns[0].usage).olderUsage?.calls, 1);
+ 		assert.strictEqual(readUsageInfoMeta(view.fetch(turns, older.turnsNextCursor, 0).turns[0].usage).olderUsage, undefined);
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexRolloutMetadata.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexRolloutMetadata.test.ts
+@@ -36,7 +36,7 @@
+ 		await files.writeFile(resource, VSBuffer.fromString(records.map(payload => JSON.stringify({ type: 'event_msg', payload })).join('\n')));
+ 		const result = await readCodexRolloutMetadata(files, resource.fsPath);
+ 		assert.deepStrictEqual([...(result.usageByTurnId?.keys() ?? [])], ['a']);
+-		assert.deepStrictEqual(result.usageByTurnId?.get('a')?._meta?.turnModelCalls, [{ model: undefined, inputTokens: 40, cacheReadTokens: 25 }]);
++		assert.deepStrictEqual(result.usageByTurnId?.get('a')?._meta?.turnModelCalls, [{ model: undefined, inputTokens: 40, cacheReadTokens: 25, outputTokens: 16 }]);
+ 	});
+ 
+ 	test('restores create-thread and send-message targets from completed rollout tool calls', async () => {
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/copilotAgentSession.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/copilotAgentSession.test.ts
+@@ -10023,12 +10023,12 @@
+ 		mockSession.fire('assistant.usage', {
+ 			model: 'claude-opus-4.6',
+ 			inputTokens: 5,
+-			outputTokens: 6,
++			outputTokens: 6, reasoningTokens: 2, duration: 450, timeToFirstTokenMs: 120,
+ 		} as unknown as SessionEventPayload<'assistant.usage'>['data'], { id: 'child-usage', agentId: 'child' });
+ 		await timeout(0);
+ 
+ 		assert.deepStrictEqual(parentUsages().at(-1)?._meta?.contextAttribution, parentAttribution, 'the parent aggregate re-emitted for the subagent event still carries it');
+-		assert.deepStrictEqual(readUsageInfoMeta(parentUsages().at(-1)).turnModelCalls?.map(c => [c.kind, c.inputTokens]), [[undefined, 10], ['subagent', 5]]);
++		assert.deepStrictEqual(readUsageInfoMeta(parentUsages().at(-1)).turnModelCalls?.map(c => [c.kind, c.inputTokens, c.agentId, c.timeToFirstTokenMs, c.reasoningTokens]), [[undefined, 10, undefined, undefined, undefined], ['subagent', 5, 'child', 120, 2]]);
+ 		const child = signals.find(s => s.kind === 'action' && s.parentToolCallId === 'task' && s.action.type === ActionType.ChatUsage);
+ 		assert.ok(child?.kind === 'action' && child.action.type === ActionType.ChatUsage);
+ 		assert.strictEqual(child.action.usage._meta?.turnModelCalls, undefined);
+@@ -10056,7 +10056,7 @@
+ 		const turnModelCalls = meta.turnModelCalls;
+ 		delete meta.turnModelCalls;
+ 		assert.deepStrictEqual(turnModelCalls?.map(({ endedAt, ...call }) => call), [
+-			{ model: 'claude-sonnet-4.6', inputTokens: 9000, cacheReadTokens: undefined, kind: 'compaction' },
++			{ model: 'claude-sonnet-4.6', inputTokens: 9000, cacheReadTokens: undefined, outputTokens: 400, kind: 'compaction' },
+ 		]);
+ 		assert.strictEqual(typeof turnModelCalls?.at(0)?.endedAt, 'number');
+ 		assert.deepStrictEqual({ ...lastUsage, usage: { ...lastUsage?.usage, _meta: meta } }, {
+@@ -10104,7 +10104,7 @@
+ 			_meta: {
+ 				copilotUsage: { totalNanoAiu: 750_000_000, sessionTotalNanoAiu: 750_000_000 },
+ 				turnModelCalls: [
+-					{ model: 'claude-sonnet-4.6', inputTokens: 10, cacheReadTokens: undefined, durationMs: undefined, kind: undefined },
++					{ model: 'claude-sonnet-4.6', inputTokens: 10, outputTokens: 20, cacheReadTokens: undefined, durationMs: undefined, kind: undefined },
+ 					{ model: 'claude-sonnet-4.6', inputTokens: undefined, cacheReadTokens: undefined, kind: 'compaction' },
+ 				],
+ 				// The compaction call reported no tokens of its own, so only the model call shows.
+@@ -10164,7 +10164,7 @@
+ 			_meta: {
+ 				// The turn bills only its own call; the compaction is visible in the session total.
+ 				copilotUsage: { totalNanoAiu: 500_000_000, sessionTotalNanoAiu: 133_968_375_000 },
+-				turnModelCalls: [{ model: 'claude-opus-4.6', inputTokens: 10, cacheReadTokens: undefined, durationMs: undefined, kind: undefined }],
++				turnModelCalls: [{ model: 'claude-opus-4.6', inputTokens: 10, outputTokens: 20, cacheReadTokens: undefined, durationMs: undefined, kind: undefined }],
+ 				turnTokenTotals: [{ model: 'claude-opus-4.6', inputTokens: 10, cachedTokens: 0, outputTokens: 20 }],
+ 				directTurnTokenTotals: [{ model: 'claude-opus-4.6', inputTokens: 10, cachedTokens: 0, outputTokens: 20 }],
+ 				directCopilotUsage: { totalNanoAiu: 500_000_000 },
+@@ -10194,7 +10194,7 @@
+ 		const usageActions = getActions(signals).filter(a => a.type === ActionType.ChatUsage) as ChatUsageAction[];
+ 		assert.deepStrictEqual(withoutModelCallDiagnostics(usageActions.at(-1)?.usage)?._meta, {
+ 			copilotUsage: { totalNanoAiu: 1_000_000_000, sessionTotalNanoAiu: 3_000_000_000 },
+-			turnModelCalls: [{ model: 'claude-opus-4.6', inputTokens: 1, cacheReadTokens: undefined, durationMs: undefined, kind: undefined }],
++			turnModelCalls: [{ model: 'claude-opus-4.6', inputTokens: 1, outputTokens: 1, cacheReadTokens: undefined, durationMs: undefined, kind: undefined }],
+ 			turnTokenTotals: [{ model: 'claude-opus-4.6', inputTokens: 1, cachedTokens: 0, outputTokens: 1 }],
+ 			directTurnTokenTotals: [{ model: 'claude-opus-4.6', inputTokens: 1, cachedTokens: 0, outputTokens: 1 }],
+ 			directCopilotUsage: { totalNanoAiu: 1_000_000_000 },
+@@ -12338,8 +12338,8 @@
+ 				cost: 2,
+ 				copilotUsage: { totalNanoAiu: 1_250_000_000, sessionTotalNanoAiu: 1_250_000_000 },
+ 				turnModelCalls: [
+-					{ model: 'claude-sonnet-4.6', inputTokens: 10, cacheReadTokens: 5, durationMs: undefined, kind: undefined },
+-					{ model: 'claude-sonnet-4.6', inputTokens: 30, cacheReadTokens: undefined, durationMs: undefined, kind: undefined },
++					{ model: 'claude-sonnet-4.6', inputTokens: 10, outputTokens: 20, cacheReadTokens: 5, durationMs: undefined, kind: undefined },
++					{ model: 'claude-sonnet-4.6', inputTokens: 30, outputTokens: 40, cacheReadTokens: undefined, durationMs: undefined, kind: undefined },
+ 				],
+ 				turnTokenTotals: [{ model: 'claude-sonnet-4.6', inputTokens: 40, cachedTokens: 5, outputTokens: 60 }],
+ 				directTurnTokenTotals: [{ model: 'claude-sonnet-4.6', inputTokens: 40, cachedTokens: 5, outputTokens: 60 }],
+@@ -12567,7 +12567,7 @@
+ 					_meta: {
+ 						cost: 2,
+ 						autoModeResolved,
+-						turnModelCalls: [{ model: 'claude-opus-4.8', inputTokens: 10, cacheReadTokens: undefined, durationMs: undefined, kind: undefined }],
++						turnModelCalls: [{ model: 'claude-opus-4.8', inputTokens: 10, outputTokens: 20, cacheReadTokens: undefined, durationMs: undefined, kind: undefined }],
+ 						turnTokenTotals: [{ model: 'claude-opus-4.8', inputTokens: 10, cachedTokens: 0, outputTokens: 20 }],
+ 						directTurnTokenTotals: [{ model: 'claude-opus-4.8', inputTokens: 10, cachedTokens: 0, outputTokens: 20 }],
+ 					},
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/agentHostTurnHangTelemetry.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/agentHostTurnHangTelemetry.test.ts
+@@ -499,6 +499,47 @@
+ 		assert.deepStrictEqual({ hangs: hangEvents(), recoveries: hangRecoveryEvents() }, { hangs: [], recoveries: [] });
+ 	}));
+ 
++	test('records a late first visible text on completion without adding tokens twice', () => runWithFakedTimers({}, async () => {
++		setupSession();
++		const turnId = 'timed';
++		startTurn(turnId);
++		responsePart(turnId);
++		delta(turnId, ' ');
++		fire({ type: ActionType.ChatUsage, turnId, usage: { inputTokens: 10, _meta: { turnModelCalls: [{ inputTokens: 10 }] } } });
++		await timeout(250);
++		delta(turnId, 'text');
++		fire(chatTurnComplete(turnId, 250));
++		const usage = stateManager.getChatState(defaultChatUri)?.turns.at(-1)?.usage;
++		assert.strictEqual(usage?.inputTokens, 10);
++		assert.deepStrictEqual(usage?._meta?.turnActivity, { tools: 0, failedTools: 0, toolMs: 0, waitMs: 0, firstTextMs: 250 });
++	}));
++
++	test('measures first text separately and excludes overlapping tools and approval waits', () => runWithFakedTimers({}, async () => {
++		const tracker = disposables.add(new AgentHostTurnTracker(
++			new AgentHostTelemetryReporter(telemetry),
++			disposables.add(new AgentHostClientConnectionService()),
++			new NullLogService(),
++		));
++		const session = AgentSession.uri('mock', 'usage').toString();
++		tracker.turnStarted(agent, session, session, 'turn', undefined, undefined, 'default', undefined, undefined);
++		tracker.toolCallStarted(session, 'turn', 'a', 'tool', undefined);
++		await timeout(100);
++		tracker.toolCallStarted(session, 'turn', 'b', 'tool', undefined);
++		tracker.turnBlocked(session, 'turn', 'ask', SessionInputRequestKind.ToolConfirmation, 'b');
++		await timeout(200);
++		tracker.turnUnblocked(session, 'ask');
++		tracker.toolCallEnded(session, 'turn', 'a');
++		tracker.markFirstText(session, 'turn');
++		await timeout(50);
++		tracker.markFirstText(session, 'turn');
++		tracker.toolCallEnded(session, 'turn', 'b', true);
++		assert.deepStrictEqual(tracker.getTurnActivity(session, 'turn'), {
++			firstTextMs: 300, tools: 2, failedTools: 1, toolMs: 150, waitMs: 200,
++		});
++		tracker.turnCompleted(session, 'turn', 'cancelled');
++		assert.strictEqual(tracker.getTurnActivity(session, 'turn'), undefined);
++	}));
++
+ 	test('reports the active stage', () => runWithFakedTimers({}, async () => {
+ 		const tracker = disposables.add(new AgentHostTurnTracker(
+ 			new AgentHostTelemetryReporter(telemetry),
+--- a/lib/vscode/src/vs/workbench/contrib/chat/common/chatService/chatService.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/common/chatService/chatService.ts
+@@ -207,6 +207,8 @@
+ 	turnModelCalls?: readonly IAgentTurnModelCallUsage[];
+ 	turnModelCallsIncomplete?: true;
+ 	turnModelCallCount?: number;
++	turnActivity?: UsageInfoMeta['turnActivity'];
++	turnCallOverflow?: UsageInfoMeta['turnCallOverflow'];
+ 	olderUsage?: UsageInfoMeta['olderUsage'];
+ 	/**
+ 	 * The whole session's Copilot credit cost as reported by the backend, rather
+--- a/lib/vscode/src/vs/workbench/contrib/chat/common/model/chatModel.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/common/model/chatModel.ts
+@@ -1973,6 +1973,8 @@
+ 			&& equals(currentUsage.contextUsage, usage.contextUsage)
+ 			&& equals(currentUsage.latestModelCall, usage.latestModelCall)
+ 			&& equals(currentUsage.olderUsage, usage.olderUsage)
++			&& equals(currentUsage.turnActivity, usage.turnActivity)
++			&& equals(currentUsage.turnCallOverflow, usage.turnCallOverflow)
+ 			&& currentUsage.turnModelCallCount === usage.turnModelCallCount
+ 			&& equals(currentUsage.turnModelCalls, usage.turnModelCalls)
+ 			&& currentUsage.turnModelCallsIncomplete === usage.turnModelCallsIncomplete
+@@ -2131,6 +2133,8 @@
+ 			copilotCredits: this.usage?.copilotCredits,
+ 			modelTotals: this.usage?.modelTotals,
+ 			turnModelCallCount: this.usage?.turnModelCallCount,
++			turnActivity: this.usage?.turnActivity,
++			turnCallOverflow: this.usage?.turnCallOverflow,
+ 			...(this.usage?.turnModelCalls !== undefined ? { turnModelCalls: this.usage.turnModelCalls } : {}),
+ 			...(this.usage?.turnModelCallsIncomplete !== undefined ? { turnModelCallsIncomplete: this.usage.turnModelCallsIncomplete } : {}),
+ 			sessionCopilotCredits: this.usage?.sessionCopilotCredits,
+@@ -2266,6 +2270,8 @@
+ 	copilotCredits?: number;
+ 	modelTotals?: readonly IChatUsageModelTotal[];
+ 	turnModelCallCount?: number;
++	turnActivity?: IChatUsage['turnActivity'];
++	turnCallOverflow?: IChatUsage['turnCallOverflow'];
+ 	turnModelCalls?: IChatUsage['turnModelCalls'];
+ 	turnModelCallsIncomplete?: IChatUsage['turnModelCallsIncomplete'];
+ 	sessionCopilotCredits?: number;
+@@ -3564,6 +3570,8 @@
+ 					copilotCredits: raw.copilotCredits,
+ 					modelTotals: raw.modelTotals,
+ 					turnModelCallCount: raw.turnModelCallCount,
++					turnActivity: raw.turnActivity,
++					turnCallOverflow: raw.turnCallOverflow,
+ 					turnModelCalls: raw.turnModelCalls,
+ 					turnModelCallsIncomplete: raw.turnModelCallsIncomplete,
+ 					sessionCopilotCredits: raw.sessionCopilotCredits,
+--- a/lib/vscode/src/vs/workbench/contrib/chat/common/model/chatSessionOperationLog.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/common/model/chatSessionOperationLog.ts
+@@ -173,6 +173,8 @@
+ 	copilotCredits: Adapt.v(m => m.response?.usage?.copilotCredits),
+ 	modelTotals: Adapt.v(m => m.response?.usage?.modelTotals, objectsEqual),
+ 	turnModelCallCount: Adapt.v(m => m.response?.usage?.turnModelCallCount),
++	turnActivity: Adapt.v(m => m.response?.usage?.turnActivity, objectsEqual),
++	turnCallOverflow: Adapt.v(m => m.response?.usage?.turnCallOverflow, objectsEqual),
+ 	turnModelCalls: Adapt.v(m => m.response?.usage?.turnModelCalls, objectsEqual),
+ 	turnModelCallsIncomplete: Adapt.v(m => m.response?.usage?.turnModelCallsIncomplete),
+ 	sessionCopilotCredits: Adapt.v(m => m.response?.usage?.sessionCopilotCredits),
+--- a/lib/vscode/src/vs/workbench/contrib/chat/common/chatUsage.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/common/chatUsage.ts
+@@ -3,6 +3,9 @@
+  *  Licensed under the MIT License. See License.txt in the project root for license information.
+  *--------------------------------------------------------------------------------------------*/
+ 
++import { getNLSLanguage, localize } from '../../../../nls.js';
++import { addTurnPerformance, createUsagePerformance, type IUsagePerformance, type TurnReport } from '../../../../platform/agentHost/common/meta/agentUsageMeta.js';
++import { formatOutputTokenCount } from './chatProgressFormatting.js';
+ import { IChatUsage } from './chatService/chatService.js';
+ 
+ export interface IChatUsageModelSummary {
+@@ -72,11 +75,12 @@
+ 	readonly totals?: IChatUsageSummary;
+ 	readonly calls: NonNullable<IChatUsage['turnModelCalls']>;
+ 	readonly callCount: number;
++	readonly performance: IUsagePerformance;
+ 	readonly incomplete: boolean;
+ }
+ 
+ /** 只合计各轮的模型总量. 最后一次请求的窗口计数不能替代整轮输入和输出. */
+-export function getChatSessionUsage(usages: readonly (IChatUsage | undefined)[], hasOlder: boolean): IChatSessionUsage | undefined {
++export function getChatSessionUsage(usages: readonly (IChatUsage | undefined)[], hasOlder: boolean, elapsed?: readonly (number | undefined)[]): IChatSessionUsage | undefined {
+ 	const older = hasOlder ? usages[0]?.olderUsage : undefined;
+ 	const reports = usages.filter((usage): usage is IChatUsage => !!usage?.modelTotals?.length);
+ 	if (older?.models.length) {
+@@ -91,7 +95,9 @@
+ 	const incomplete = (hasOlder && (!older || older.incomplete))
+ 		|| usages.some(usage => !usage?.modelTotals?.length || !!usage.turnModelCallsIncomplete)
+ 		|| (calls.length > 0 && !getTurnPromptCacheUsage(calls));
+-	return { totals, calls, callCount, incomplete };
++	const performance = { ...createUsagePerformance(), ...older?.performance };
++	usages.forEach((usage, index) => addTurnPerformance(performance, usage, elapsed?.[index], usage?.modelTotals));
++	return { totals, calls, callCount, incomplete, performance };
+ }
+ 
+ export function getTurnPromptCacheUsage(calls: NonNullable<IChatUsage['turnModelCalls']>): { inputTokens: number; cachedTokens: number } | undefined {
+@@ -106,6 +112,64 @@
+ 		cachedTokens += call.cacheReadTokens;
+ 	}
+ 	return inputTokens > 0 ? { inputTokens, cachedTokens } : undefined;
++}
++
++function seconds(ms: number): string {
++	return (ms / 1000).toFixed(2) + 's';
++}
++
++function speed(tokens: number, ms: number): string {
++	return Number((tokens * 1000 / ms).toFixed(1)) + ' t/s';
++}
++
++// 进度、完成底栏和会话面板共享口径. 缺少计时的调用只贡献 token 和次数.
++export function formatUsagePerformance(p: IUsagePerformance, count: number, session = false) {
++	const zh = getNLSLanguage() === 'zh-cn';
++	const approximate = p.observedSamples ? '≈' : '';
++	const measurements = [
++		p.generationMs && approximate + speed(p.timedTokens, p.generationMs),
++		p.latencySamples && (zh ? '平均首字 ' : 'Avg TTFT ') + approximate + seconds(p.latencyMs / p.latencySamples),
++	].filter(Boolean).join(' · ');
++	const summary = [
++		measurements,
++		count && (zh ? `${count} 次调用` : `${count} ${count === 1 ? 'call' : 'calls'}`),
++		p.agents ? (zh ? `子代理 ${p.agents}${session ? ' 人次' : ''}` : `${p.agents} subagent${session ? '-turn' : ''}${p.agents === 1 ? '' : 's'}`)
++			: p.subagentCalls && (zh ? `子调用 ${p.subagentCalls}` : `${p.subagentCalls} child calls`),
++	].filter(Boolean).join(' · ');
++	const details = [
++		[p.firstTextSamples && (zh ? (session ? '平均首次响应 ' : '首次响应 ') : (session ? 'Avg first text ' : 'First text ')) + seconds(p.firstTextMs / p.firstTextSamples),
++			p.elapsedMs && (zh ? '整轮吞吐 ' : 'Turn throughput ') + speed(p.elapsedOutput, p.elapsedMs)].filter(Boolean).join(' · '),
++		(p.latencySamples || p.speedSamples) && (zh ? `首字样本 ${p.latencySamples}/${count} · 速率样本 ${p.speedSamples}/${count}` : `TTFT samples ${p.latencySamples}/${count} · Speed samples ${p.speedSamples}/${count}`),
++		p.observedSamples && (zh ? '≈ 按文本或推理增量观测, 非服务端计时' : '≈ Observed from text or reasoning, not server timing'),
++		[p.subagentCalls && (zh ? `子调用 ${p.subagentCalls}` : `Child calls ${p.subagentCalls}`) + (p.subagentOutput ? ` ↓ ${formatOutputTokenCount(p.subagentOutput).toUpperCase()}` : ''),
++			p.reasoningTokens && (zh ? '推理 ' : 'Reasoning ') + formatOutputTokenCount(p.reasoningTokens).toUpperCase(),
++			p.compactions && (zh ? '压缩 ' : 'Compactions ') + p.compactions].filter(Boolean).join(' · '),
++		[p.tools && (zh ? `工具 ${p.tools} 次` : `${p.tools} tools`) + ' ' + seconds(p.toolMs),
++			p.failedTools && (zh ? '失败 ' : 'Failed ') + p.failedTools,
++			p.waitMs && (zh ? '等待确认 ' : 'User wait ') + seconds(p.waitMs)].filter(Boolean).join(' · '),
++	].filter((line): line is string => !!line);
++	return { summary, details };
++}
++
++export function formatTurnUsage(modelTotals: readonly IChatUsageModelSummary[], report?: TurnReport, elapsedMs?: number) {
++	let inputTokens = 0;
++	let outputTokens = 0;
++	let cachedTokens = 0;
++	for (const row of modelTotals) {
++		inputTokens += row.inputTokens;
++		outputTokens += row.outputTokens;
++		cachedTokens += row.cachedTokens;
++	}
++	const calls = report?.turnModelCalls;
++	const hasRate = inputTokens > 0 && cachedTokens <= inputTokens && !report?.turnModelCallsIncomplete
++		&& (!calls?.length || !!getTurnPromptCacheUsage(calls));
++	const rate = hasRate ? (cachedTokens * 100 / inputTokens).toFixed(1) + '%' : '—';
++	const cacheLabel = getNLSLanguage() === 'zh-cn' ? '缓存' : localize('chat.responseCache', "Cache");
++	const performance = createUsagePerformance();
++	addTurnPerformance(performance, report, elapsedMs, modelTotals);
++	const { summary, details } = formatUsagePerformance(performance, report?.turnModelCallCount ?? calls?.length ?? 0);
++	const footerText = [`↑ ${formatOutputTokenCount(inputTokens).toUpperCase()} ↓ ${formatOutputTokenCount(outputTokens).toUpperCase()} · ${cacheLabel} ${rate}`, summary].filter(Boolean).join(' · ');
++	return { inputTokens, outputTokens, cachedTokens, hasRate, rate, cacheLabel, footerText, summary, details };
+ }
+ 
+ /** Output tokens per second of the latest model call, or `undefined` when the provider did not time it. */
+--- a/lib/vscode/src/vs/workbench/contrib/chat/common/chatProgressFormatting.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/common/chatProgressFormatting.ts
+@@ -72,7 +72,7 @@
+  * thousand (`1.1k`), then with four digits of a million or a billion (`1.234m`, `12.34m`), so that
+  * a large count still moves with each model call. Never rounded up: a count shows what was reached.
+  */
+-function formatOutputTokenCount(tokens: number): string {
++export function formatOutputTokenCount(tokens: number): string {
+ 	if (tokens < 1_000) {
+ 		return tokenCountFormatter.value.format(tokens);
+ 	}
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/stateToProgressAdapter.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/stateToProgressAdapter.ts
+@@ -1234,6 +1234,8 @@
+ 			...total,
+ 			model: modelDisplayNameResolver?.(total.model) ?? total.model,
+ 		})),
++		...(metadata.turnActivity ? { turnActivity: metadata.turnActivity } : {}),
++		...(metadata.turnCallOverflow ? { turnCallOverflow: metadata.turnCallOverflow } : {}),
+ 		...(metadata.olderUsage ? { olderUsage: {
+ 			...metadata.olderUsage,
+ 			models: metadata.olderUsage.models.map(total => ({ ...total, model: modelDisplayNameResolver?.(total.model) ?? total.model })),
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSessionHandler.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSessionHandler.ts
+@@ -4959,6 +4959,9 @@
+ 					// A subagent's call leaves the parent's own token counts unchanged, so
+ 					// without comparing the whole-turn totals its contribution never lands.
+ 					&& equals(lastUsage.modelTotals, usage.modelTotals)
++					&& equals(lastUsage.turnActivity, usage.turnActivity)
++					&& equals(lastUsage.turnCallOverflow, usage.turnCallOverflow)
++					&& equals(lastUsage.olderUsage, usage.olderUsage)
+ 					&& lastUsage.turnModelCallCount === usage.turnModelCallCount
+ 					&& equals(lastUsage.turnModelCalls, usage.turnModelCalls)
+ 					&& lastUsage.turnModelCallsIncomplete === usage.turnModelCallsIncomplete
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/chatLiveResponseStats.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/chatLiveResponseStats.ts
+@@ -14,9 +14,18 @@
+ import { IHoverService } from '../../../../../platform/hover/browser/hover.js';
+ import { observableConfigValue } from '../../../../../platform/observable/common/platformObservableUtils.js';
+ import { formatChatResponseStats, formatElapsedTime } from '../../common/chatProgressFormatting.js';
+-import { getLatestModelCallTokensPerSecond } from '../../common/chatUsage.js';
++import { formatTurnUsage, getLatestModelCallTokensPerSecond } from '../../common/chatUsage.js';
+ import { ChatConfiguration, ChatResponseStats, ChatResponseStatsTokens } from '../../common/constants.js';
+ import { IChatResponseModel } from '../../common/model/chatModel.js';
++
++// 标签与数值作为一个换行单位, 避免窄侧栏把箭头和计数分到两行.
++export function renderChatTurnMetrics(container: HTMLElement, text: string): void {
++	if (container.textContent !== text) {
++		reset(container, ...text.split(' · ').flatMap((part, index) => index
++			? [' ', $('span.chat-turn-metric', undefined, '· ' + part)]
++			: [$('span.chat-turn-metric', undefined, part)]));
++	}
++}
+ 
+ /**
+  * Shows how long a running response has been working and its output tokens, while
+@@ -44,7 +53,14 @@
+ 		// Unknown values show the speed.
+ 		const countsTokens = observableConfigValue<ChatResponseStatsTokens>(ChatConfiguration.ResponseStatsTokens, ChatResponseStatsTokens.Speed, configurationService)
+ 			.map(tokens => tokens === ChatResponseStatsTokens.Count);
++		const elapsed = $('span');
++		const metrics = $('span');
++		const separator = () => $('span.chat-live-response-stats-separator', undefined, ' · ');
++		let turnHover: string | undefined;
+ 		this._register(hoverService.setupDelayedHover(this.element, () => {
++			if (turnHover) {
++				return { content: turnHover, style: HoverStyle.Pointer };
++			}
+ 			const meaning = countsTokens.get()
+ 				? localize('chat.liveResponseStats.countHover', "Time spent working and the output tokens of the response so far")
+ 				: localize('chat.liveResponseStats.hover', "Time spent working and the output speed of the latest model call");
+@@ -70,16 +86,36 @@
+ 			}
+ 			const startedAt = running.confirmationAdjustedTimestamp.read(reader);
+ 			const waitingSince = running.isPendingConfirmation.read(reader)?.startedWaitingAt;
+-			// Only what shows is looked up.
+-			const outputTokens = countsTokens.read(reader) ? running.completionTokenCountObs.read(reader) : undefined;
+-			const tokensPerSecond = countsTokens.read(reader) ? undefined : getLatestModelCallTokensPerSecond(running.usageObs.read(reader));
++			const usage = running.usageObs.read(reader);
++			const totals = location !== ChatResponseStats.Title ? usage?.modelTotals : undefined;
++			const turn = totals?.length ? formatTurnUsage(totals, usage) : undefined;
++			const model = usage?.turnModelCalls?.length ? usage.turnModelCalls.find(call => !call.kind)?.model : totals?.[0]?.model;
++			this.element.classList.toggle('chat-turn-stats', !!turn);
++			if (turn) {
++				// 用量通知才更新统计. 秒钟单独刷新, 不重建当前活动或消息节点.
++				const text = [model, turn.footerText].filter(Boolean).join(' · ');
++				renderChatTurnMetrics(metrics, text);
++				if (elapsed.parentNode !== this.element) {
++					reset(this.element, elapsed, separator(), metrics);
++				}
++				turnHover = [text, ...turn.details].join('\n');
++			} else {
++				turnHover = undefined;
++			}
++			const outputTokens = !turn && countsTokens.read(reader) ? running.completionTokenCountObs.read(reader) : undefined;
++			const tokensPerSecond = turn || countsTokens.read(reader) ? undefined : getLatestModelCallTokensPerSecond(usage);
+ 			const nextSecond = reader.store.add(new RunOnceScheduler(() => update(), 1000));
+ 			const update = () => {
+ 				const elapsedMs = Math.max(0, (waitingSince ?? Date.now()) - startedAt);
+-				const stats = formatChatResponseStats(formatElapsedTime(elapsedMs), tokensPerSecond, outputTokens);
+-				// Each separator is an element, so a host can size it.
+-				reset(this.element, ...(stats?.parts ?? []).flatMap((part, index) => index === 0 ? [part] : [$('span.chat-live-response-stats-separator', undefined, ' \u00b7 '), part]));
+-				this.element.ariaLabel = stats?.ariaLabel ?? null;
++				const time = formatElapsedTime(elapsedMs);
++				if (turn) {
++					elapsed.textContent = time;
++					this.element.ariaLabel = this.element.textContent;
++				} else {
++					const stats = formatChatResponseStats(time, tokensPerSecond, outputTokens);
++					reset(this.element, ...(stats?.parts ?? []).flatMap((part, index) => index === 0 ? [part] : [separator(), part]));
++					this.element.ariaLabel = stats?.ariaLabel ?? null;
++				}
+ 				// The time stands still while the response waits for a confirmation.
+ 				if (waitingSince === undefined) {
+ 					nextSecond.schedule(1000 - elapsedMs % 1000);
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/media/chat.css
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/media/chat.css
+@@ -501,6 +501,7 @@
+ 	.chat-response-token-usage {
+ 		font-variant-numeric: tabular-nums;
+ 		white-space: normal;
++		text-wrap: pretty;
+ 	}
+ }
+ 
+@@ -4027,6 +4028,24 @@
+ 	font-size: var(--vscode-chat-font-size-body-s);
+ }
+ 
++.chat-turn-metric {
++	box-sizing: border-box;
++	display: inline-block;
++	max-width: 100%;
++	word-break: keep-all;
++	overflow-wrap: anywhere;
++}
++
++/* 整轮统计在窄栏内换行, 保留活动标签和固定宽度的时间数字. */
++.chat-working-progress > .chat-live-response-stats.chat-turn-stats {
++	box-sizing: border-box;
++	flex-shrink: 1;
++	min-width: 0;
++	white-space: normal;
++	overflow-wrap: anywhere;
++	text-wrap: pretty;
++}
++
+ /* Leading stats take the place of a generic working phrase, and lead a label or activities that name a state. */
+ .chat-working-progress-generic-label > .chat-working-progress-leading-stats:not([hidden]) ~ .rendered-markdown.progress-step {
+ 	display: none;
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/chatListRenderer.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/chatListRenderer.ts
+@@ -64,8 +64,9 @@
+ import { IChatProgressResponseContent, IChatTextEditGroup, isBatchedResponseChange } from '../../common/model/chatModel.js';
+ import { chatSubcommandLeader, IParsedChatRequest } from '../../common/requestParser/chatParserTypes.js';
+ import { TerminalToolId } from '../../common/tools/terminalToolIds.js';
+-import { getTurnPromptCacheUsage } from '../../common/chatUsage.js';
+-import { ChatAgentVoteDirection, ChatErrorLevel, ChatRequestQueueKind, ElicitationState, IChatConfirmation, IChatContentReference, IChatDisabledClaudeHooksPart, IChatElicitationRequest, IChatElicitationRequestSerialized, IChatExtensionsContent, IChatExternalEdit, IChatFollowup, IChatHookPart, IChatMarkdownContent, IChatMcpServersStarting, IChatMcpServersStartingSerialized, IChatMultiDiffData, IChatMultiDiffDataSerialized, IChatPlanReview, IChatPlanReviewResult, IChatPullRequestContent, IChatQuestionAnswerValue, IChatQuestionAnswers, IChatQuestionCarousel, IChatService, IChatTask, IChatTaskSerialized, IChatThinkingPart, IChatToolInvocation, IChatToolInvocationSerialized, IChatTreeData, IChatUndoStop, IChatUsage, IChatUsageModelTotal, isChatFollowup } from '../../common/chatService/chatService.js';
++import type { TurnReport } from '../../../../../platform/agentHost/common/meta/agentUsageMeta.js';
++import { formatTurnUsage } from '../../common/chatUsage.js';
++import { ChatAgentVoteDirection, ChatErrorLevel, ChatRequestQueueKind, ElicitationState, IChatConfirmation, IChatContentReference, IChatDisabledClaudeHooksPart, IChatElicitationRequest, IChatElicitationRequestSerialized, IChatExtensionsContent, IChatExternalEdit, IChatFollowup, IChatHookPart, IChatMarkdownContent, IChatMcpServersStarting, IChatMcpServersStartingSerialized, IChatMultiDiffData, IChatMultiDiffDataSerialized, IChatPlanReview, IChatPlanReviewResult, IChatPullRequestContent, IChatQuestionAnswerValue, IChatQuestionAnswers, IChatQuestionCarousel, IChatService, IChatTask, IChatTaskSerialized, IChatThinkingPart, IChatToolInvocation, IChatToolInvocationSerialized, IChatTreeData, IChatUndoStop, IChatUsageModelTotal, isChatFollowup } from '../../common/chatService/chatService.js';
+ import { ChatPlanReviewData } from '../../common/model/chatProgressTypes/chatPlanReviewData.js';
+ import { ChatQuestionCarouselData, maskPasswordAnswers } from '../../common/model/chatProgressTypes/chatQuestionCarouselData.js';
+ import { localChatSessionType } from '../../common/chatSessionsService.js';
+@@ -119,6 +120,7 @@
+ import { ChatMcpServersStartingContentPart } from './chatContentParts/chatMcpServersStartingContentPart.js';
+ import { ChatDisabledClaudeHooksContentPart } from './chatContentParts/chatDisabledClaudeHooksContentPart.js';
+ import { ChatMultiDiffContentPart } from './chatContentParts/chatMultiDiffContentPart.js';
++import { renderChatTurnMetrics } from './chatLiveResponseStats.js';
+ import { ChatProgressContentPart, ChatWorkingProgressContentPart } from './chatContentParts/chatProgressContentPart.js';
+ import { ChatPullRequestContentPart } from './chatContentParts/chatPullRequestContentPart.js';
+ import { ChatQuotaExceededPart } from './chatContentParts/chatQuotaExceededPart.js';
+@@ -492,7 +494,7 @@
+  * carries a footer label with exact counts but no completion time, since the
+  * verbose footer already includes it in its accessible name.
+  */
+-export function formatResponseTokenStats(modelTotals: readonly IChatUsageModelTotal[] | undefined, completedAt?: number, report?: Pick<IChatUsage, 'turnModelCalls' | 'turnModelCallsIncomplete' | 'turnModelCallCount'>): { readonly footerText: string; readonly markdown: MarkdownString; readonly markdownNotSupportedFallback: string; readonly footerAriaLabel: string } | undefined {
++export function formatResponseTokenStats(modelTotals: readonly IChatUsageModelTotal[] | undefined, completedAt?: number, report?: TurnReport, elapsedMs?: number): { readonly footerText: string; readonly markdown: MarkdownString; readonly markdownNotSupportedFallback: string; readonly footerAriaLabel: string } | undefined {
+ 	if (!modelTotals?.length) {
+ 		return undefined;
+ 	}
+@@ -512,26 +514,12 @@
+ 		markdown.appendMarkdown(`${escapeMarkdownSyntaxTokens(completed)}\n\n`);
+ 	}
+ 
+-	// 每轮总量包含子代理. 缓存读取是输入的一部分, 不再与输入相加.
+-	let inputTokens = 0;
+-	let outputTokens = 0;
+-	let cachedTokens = 0;
+-	for (const row of modelTotals) {
+-		inputTokens += row.inputTokens;
+-		outputTokens += row.outputTokens;
+-		cachedTokens += row.cachedTokens;
+-	}
+-	const calls = report?.turnModelCalls;
+-	const hasRate = inputTokens > 0 && cachedTokens <= inputTokens && !report?.turnModelCallsIncomplete
+-		&& (!calls?.length || !!getTurnPromptCacheUsage(calls));
+-	const rate = hasRate ? (cachedTokens * 100 / inputTokens).toFixed(1) + '%' : '—';
+ 	const zh = getNLSLanguage() === 'zh-cn';
+-	const cacheLabel = zh ? '缓存' : localize('chat.responseCache', "Cache");
+-	const footerText = `↑ ${formatTokenCount(inputTokens)} ↓ ${formatTokenCount(outputTokens)} · ${cacheLabel} ${rate}`;
++	const { inputTokens, outputTokens, cachedTokens, hasRate, rate, cacheLabel, footerText, summary: performance, details } = formatTurnUsage(modelTotals, report, elapsedMs);
+ 	if (report) {
+-		const count = report.turnModelCallCount ?? calls?.length;
+ 		const summary = [
+-			count !== undefined && (zh ? localize('responseCallsZh', "已上报调用: {0}", count) : localize('responseCalls', "Reported calls: {0}", count)),
++			performance,
++			...details,
+ 			zh ? localize('responseTotalZh', "总计: {0} tokens", inputTokens + outputTokens) : localize('responseTotal', "Total: {0} tokens", inputTokens + outputTokens),
+ 			cacheLabel + ': ' + (hasRate ? rate : zh ? '数据不完整' : localize('incompleteCache', "Incomplete data")),
+ 			hasRate && (zh ? localize('uncachedZh', "未命中: {0}", inputTokens - cachedTokens) : localize('uncached', "Uncached input: {0}", inputTokens - cachedTokens)),
+@@ -562,6 +550,18 @@
+ 		markdown.appendMarkdown('\n');
+ 	}
+ 
++	const calls = report?.turnModelCalls;
++	if (calls?.length) {
++		markdown.appendText(zh ? '调用明细' : 'Model calls');
++		markdown.appendMarkdown('\n\n');
++		for (const call of calls) {
++			const kind = call.kind === 'subagent' ? (zh ? '子代理' : 'Subagent') : call.kind === 'compaction' ? (zh ? '压缩' : 'Compaction') : undefined;
++			const line = [call.model, kind, `↑ ${call.inputTokens ?? '—'} ↓ ${call.outputTokens ?? '—'}`,
++				call.timeToFirstTokenMs !== undefined && (zh ? '首字 ' : 'TTFT ') + (call.observed ? '≈' : '') + call.timeToFirstTokenMs + 'ms',
++				call.durationMs !== undefined && call.durationMs + 'ms'].filter(Boolean).join(' · ');
++			markdown.appendMarkdown(`- ${escapeMarkdownSyntaxTokens(line)}\n`);
++		}
++	}
+ 	const footerAriaLabel = [title, ...tokenDetailsAriaParts].join('. ');
+ 	const markdownNotSupportedFallback = [title, completed, ...tokenDetailsAriaParts].filter(value => value !== undefined).join('. ');
+ 	return { footerText, markdown, markdownNotSupportedFallback, footerAriaLabel };
+@@ -702,7 +702,7 @@
+ 	}
+ 
+ 	if (footerText) {
+-		dom.append(container, $('span.chat-response-token-usage', undefined, footerText));
++		renderChatTurnMetrics(dom.append(container, $('span.chat-response-token-usage')), footerText);
+ 	}
+ 
+ 	const accessibleTiming = completion
+@@ -2262,9 +2262,9 @@
+ 			// Providers report usage asynchronously, often after the footer has already
+ 			// rendered, so the breakdown is recomputed on every render pass. Sessions
+ 			// whose provider reports no totals get no hover rather than an empty one.
+-			const tokenStats = isResponseVM(element)
++			const tokenStats = isResponseVM(element) && element.isComplete
+ 				&& !rendersInlineSystemNotificationTiming
+-				? formatResponseTokenStats(element.model.usage?.modelTotals, element.model.completionTimestamp, element.model.usage)
++				? formatResponseTokenStats(element.model.usage?.modelTotals, element.model.completionTimestamp, element.model.usage, element.model.elapsedMs)
+ 				: undefined;
+ 			const responseStats = this.configService.getValue<ChatResponseStats>(ChatConfiguration.ResponseStats);
+ 			const workingTime = isResponseVM(element) && !rendersInlineSystemNotificationTiming && element.isComplete
+@@ -2280,7 +2280,7 @@
+ 				isResponseVM(element) && this.configService.getValue<boolean>(ChatConfiguration.Verbose),
+ 				tokenStats?.footerAriaLabel,
+ 				workingTime,
+-				isResponseVM(element) && element.isComplete ? tokenStats?.footerText : undefined,
++				tokenStats?.footerText,
+ 			);
+ 			// The container (rather than the stat span) is the hover target because it
+ 			// is the focusable element, which keeps the breakdown reachable by keyboard
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/chatContextUsageWidget.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/chatContextUsageWidget.ts
+@@ -414,11 +414,12 @@
+ 		const usage = response.usage;
+ 		// 窗口始终跟随当前回答. 会话总量按回答聚合, 不因翻页或当前轮的重复通知而重复相加.
+ 		const session = response.session;
+-		const usages = session.getRequests().filter(request => request.response !== response).map(request => request.response?.usage);
++		const responses = session.getRequests().filter(request => request.response !== response).map(request => request.response);
+ 		if (usage?.turnModelCalls?.length || usage?.modelTotals?.length || response.isComplete) {
+-			usages.push(usage);
+-		}
+-		const sessionUsage = getChatSessionUsage(usages, session.olderHistoryCursor?.get() !== undefined || !!session.olderHistoryUnavailable?.get());
++			responses.push(response);
++		}
++		const sessionUsage = getChatSessionUsage(responses.map(item => item?.usage),
++			session.olderHistoryCursor?.get() !== undefined || !!session.olderHistoryUnavailable?.get(), responses.map(item => item?.elapsedMs));
+ 
+ 		// The denominator (context window) follows the currently selected model so switching models updates the widget
+ 		// immediately; the numerator (usage) still comes from the last response. A meta-model such as "auto" has no
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/chatContextUsageDetails.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/chatContextUsageDetails.ts
+@@ -21,7 +21,8 @@
+ import { IHoverService } from '../../../../../../platform/hover/browser/hover.js';
+ import { defaultButtonStyles } from '../../../../../../platform/theme/browser/defaultStyles.js';
+ import { formatCopilotCreditsLabel, type IChatUsage } from '../../../common/chatService/chatService.js';
+-import { getTurnPromptCacheUsage, type IChatSessionUsage } from '../../../common/chatUsage.js';
++import { renderChatTurnMetrics } from '../../widget/chatLiveResponseStats.js';
++import { formatUsagePerformance, getTurnPromptCacheUsage, type IChatSessionUsage } from '../../../common/chatUsage.js';
+ import type { IChatWidget } from '../../chat.js';
+ 
+ const $ = dom.$;
+@@ -88,7 +89,7 @@
+ 
+ 		// Top-level header
+ 		const topHeader = this.domNode.appendChild($('div.header'));
+-		topHeader.textContent = localize('sessionInfo', "Session Info");
++		topHeader.textContent = getNLSLanguage() === 'zh-cn' ? '会话信息' : localize('sessionInfo', "Session Info");
+ 
+ 		this.sessionTotals = this.domNode.appendChild($('div.session-token-totals'));
+ 
+@@ -101,7 +102,7 @@
+ 		this.sessionCostValue = sessionCostRow.appendChild($('span.session-cost-value'));
+ 
+ 		const contextWindowHeader = this.domNode.appendChild($('div.header'));
+-		contextWindowHeader.textContent = localize('contextWindow', "Context Window");
++		contextWindowHeader.textContent = getNLSLanguage() === 'zh-cn' ? '上下文窗口' : localize('contextWindow', "Context Window");
+ 		this.contextUsageUnavailable = this.domNode.appendChild($('div.description'));
+ 		this.contextUsageUnavailable.textContent = localize('contextUsageUnavailable', "Context window usage unavailable.");
+ 
+@@ -300,7 +301,7 @@
+ 			const count = (totals.inputTokens + totals.outputTokens).toLocaleString();
+ 			const title = this.sessionTotals.appendChild($('div.session-cost-value'));
+ 			title.textContent = isSimplifiedChinese ? `会话累计 ${count} tokens` : localize('sessionTokens', "Session total: {0} tokens", count);
+-			for (const total of [totals, ...totals.models]) {
++			for (const total of totals.models.length === 1 ? totals.models : [totals, ...totals.models]) {
+ 				if ('model' in total) {
+ 					this.sessionTotals.appendChild($('div.session-cost-value')).textContent = total.model;
+ 				}
+@@ -311,9 +312,15 @@
+ 					? localize('sessionTokensZh', "输入 {0} (含缓存 {1}) · 输出 {2}", input, cached, output)
+ 					: localize('sessionTokenCounts', "Input {0} ({1} cached) · Output {2}", input, cached, output);
+ 			}
+-			if (usage?.callCount) {
+-				this.sessionTotals.appendChild($('div')).textContent = isSimplifiedChinese
+-					? localize('sessionCallsZh', "已上报调用: {0}", usage.callCount) : localize('sessionCalls', "Reported calls: {0}", usage.callCount);
++			if (usage) {
++				const p = usage.performance;
++				const { summary, details } = formatUsagePerformance(p, usage.callCount, true);
++				const turns = isSimplifiedChinese ? `已统计 ${p.turns} 轮` : `${p.turns} turns reported`;
++				for (const line of [turns, summary, ...details]) {
++					if (line) {
++						renderChatTurnMetrics(this.sessionTotals.appendChild($('div')), line);
++					}
++				}
+ 			}
+ 		}
+ 		this.sessionUsageSection.style.display = usage ? '' : 'none';
+@@ -351,10 +358,12 @@
+ 			}
+ 			const input = call.inputTokens === undefined ? unavailable : this.formatTokenCount(call.inputTokens, 1);
+ 			const cached = call.cacheReadTokens === undefined ? unavailable : this.formatTokenCount(call.cacheReadTokens, 1);
++			const output = call.outputTokens === undefined ? unavailable : this.formatTokenCount(call.outputTokens, 1);
++			const first = call.timeToFirstTokenMs === undefined ? '' : (isSimplifiedChinese ? ' · 首字 ' : ' · TTFT ') + (call.observed ? '≈' : '') + call.timeToFirstTokenMs + 'ms';
+ 			const duration = call.durationMs === undefined ? unavailable : getDurationString(call.durationMs);
+ 			item.appendChild($('div.model-call-measurements')).textContent = isSimplifiedChinese
+-				? `输入 ${input} · 缓存 ${cached} · ${duration}`
+-				: localize('modelCallMeasurements', "Input {0} · Cached {1} · {2}", input, cached, duration);
++				? `输入 ${input} · 缓存 ${cached} · 输出 ${output} · ${duration}${first}`
++				: localize('modelCallTiming', "Input {0} · Cached {1} · Output {2} · {3}{4}", input, cached, output, duration, first);
+ 		}
+ 		// 序号画在列表项外侧, 位数随调用数量变化, 同步给样式留出宽度, 否则多位数会被裁掉.
+ 		this.modelCallsList.style.setProperty('--model-call-digits', String(String(calls.length).length));
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/media/chatContextUsageDetails.css
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/media/chatContextUsageDetails.css
+@@ -56,7 +56,9 @@
+ .chat-context-usage-details .session-token-totals:not(:empty) {
+ 	margin-bottom: 8px;
+ 	max-width: min(320px, calc(100vw - 40px));
++	word-break: keep-all;
+ 	overflow-wrap: anywhere;
++	font-variant-numeric: tabular-nums;
+ }
+ 
+ .chat-context-usage-details .turn-usage-section {
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/common/chatUsage.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/common/chatUsage.test.ts
+@@ -6,10 +6,33 @@
+ import assert from 'assert';
+ import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../base/test/common/utils.js';
+ import { IChatUsage } from '../../common/chatService/chatService.js';
+-import { aggregateChatUsage, getLatestModelCallTokensPerSecond, getTurnPromptCacheUsage } from '../../common/chatUsage.js';
++import { aggregateChatUsage, getChatSessionUsage, getLatestModelCallTokensPerSecond, getTurnPromptCacheUsage } from '../../common/chatUsage.js';
+ 
+ suite('Chat usage aggregation', () => {
+ 	ensureNoDisposablesAreLeakedInTestSuite();
++
++	test('pools timed tokens and individual latency samples across pages, without counting nested calls twice', () => {
++		const totals = [{ model: 'm', inputTokens: 100, cachedTokens: 50, outputTokens: 1002 }];
++		const first = { ...usage(totals), turnModelCalls: [
++			{ outputTokens: 101, timeToFirstTokenMs: 1000, durationMs: 2000 },
++			{ outputTokens: 901, timeToFirstTokenMs: 2000, durationMs: 32000, kind: 'subagent' as const, agentId: 'child' },
++		] };
++		const second = { ...usage([{ ...totals[0], outputTokens: 80 }]), turnModelCalls: [
++			{ outputTokens: 50, timeToFirstTokenMs: 3000 },
++			{ outputTokens: 30 },
++		] };
++		const summary = getChatSessionUsage([first, second], false)!;
++		assert.strictEqual(summary.callCount, 4);
++		assert.strictEqual(summary.performance.latencyMs / summary.performance.latencySamples, 2000);
++		assert.strictEqual(summary.performance.timedTokens, 1000);
++		assert.strictEqual(summary.performance.generationMs, 31000);
++		assert.strictEqual(summary.performance.subagentCalls, 1);
++		assert.strictEqual(summary.performance.agents, 1);
++		const olderUsage = { models: totals, calls: 2, incomplete: false, performance: getChatSessionUsage([first], false)!.performance };
++		const paged = getChatSessionUsage([{ ...second, olderUsage }], true)!;
++		assert.deepStrictEqual(paged.performance, summary.performance);
++		assert.strictEqual(getChatSessionUsage([{ ...second, olderUsage }], false)?.performance.latencySamples, 1);
++	});
+ 
+ 	test('aggregates whole-turn totals by model', () => {
+ 		const summary = aggregateChatUsage([
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widget/chatListRenderer.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widget/chatListRenderer.test.ts
+@@ -955,6 +955,29 @@
+ 			});
+ 		});
+ 
++		test('shows observed samples as approximate and does not invent timing for historical calls', () => {
++			const totals = [{ model: 'm', inputTokens: 128500, cachedTokens: 119000, outputTokens: 8200 }];
++			const stats = formatResponseTokenStats(totals, undefined, {
++				turnModelCalls: [{ inputTokens: 128500, cacheReadTokens: 119000, timeToFirstTokenMs: 500, observed: true }],
++			})!;
++			assert.match(stats.footerText, /128\.5K.*8\.2K.*92\.6%.*≈0\.50s/);
++			assert.doesNotMatch(stats.footerText, /t(?:ok)?\/s/);
++			assert.doesNotMatch(formatResponseTokenStats(totals)!.footerText, /TTFT|t(?:ok)?\/s|≈/);
++		});
++
++		test('reports the same aggregate speed and average TTFT in the footer and hover', () => {
++			const stats = formatResponseTokenStats([{ model: 'm', inputTokens: 100, cachedTokens: 50, outputTokens: 32 }], undefined, {
++				turnModelCalls: [
++					{ model: 'm', inputTokens: 60, cacheReadTokens: 30, outputTokens: 11, timeToFirstTokenMs: 200, durationMs: 1200 },
++					{ model: 'm', inputTokens: 40, cacheReadTokens: 20, outputTokens: 21, timeToFirstTokenMs: 600, durationMs: 2600, kind: 'subagent', agentId: 'a' },
++				],
++			});
++			assert.match(stats!.footerText, /10 t\/s/);
++			assert.match(stats!.footerText, /0\.40s/);
++			assert.match(stats!.markdown.value, /0\.40s/);
++			assert.match(stats!.footerAriaLabel, /10 t\/s/);
++		});
++
+ 		test('shows weighted cache hits and all model tokens in the completed response footer', () => {
+ 			const container = document.createElement('div');
+ 			const totals = [
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widget/chatLiveResponseStats.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widget/chatLiveResponseStats.test.ts
+@@ -101,6 +101,15 @@
+ 		const nextResponse = { title: shown(), progress: shownIn(progressStats) };
+ 		await configure(ChatResponseStats.Progress);
+ 		const progress = { title: shown(), progress: shownIn(progressStats) };
++		model.acceptResponseProgress(nextRequest, {
++			kind: 'usage', promptTokens: 50, completionTokens: 5,
++			modelTotals: [{ model: 'sample', inputTokens: 100, cachedTokens: 50, outputTokens: 21 }],
++			turnModelCalls: [{ model: 'sample', inputTokens: 100, cacheReadTokens: 50, outputTokens: 21, durationMs: 2200, timeToFirstTokenMs: 200 }],
++		});
++		assert.match(progressStats.element.textContent!, /sample.*↑ 100.*↓ 21.*50\.0%.*10 t\/s.*0\.20s/);
++		const statsNode = progressStats.element.lastChild;
++		await timeout(1000);
++		assert.strictEqual(progressStats.element.lastChild, statsNode);
+ 		await configure('unknown');
+ 		const unknownValue = { title: shown(), progress: shownIn(progressStats) };
+ 		await configure(ChatResponseStats.Title);
+@@ -147,6 +156,7 @@
+ 			confirmationAdjustedTimestamp: constObservable(1000),
+ 			isPendingConfirmation: constObservable({ startedWaitingAt: 164_000 }),
+ 			completionTokenCountObs: constObservable(12_840),
++			usageObs: constObservable(undefined),
+ 		});
+ 		const stats = store.add(instantiationService.createInstance(ChatLiveResponseStats, ChatResponseStats.ProgressWithMessage, constObservable(response)));
+ 		const row = append(mainWindow.document.body, $('div', { style: 'display: flex; width: 400px;' }));
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/common/model/chatModel.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/common/model/chatModel.test.ts
+@@ -310,15 +310,19 @@
+ 		const metadata = { 'copilot.visibility': 'internal', opaque: { value: true } };
+ 		const model = testDisposables.add(instantiationService.createInstance(ChatModel, undefined, { initialLocation: ChatAgentLocation.Chat, canUseTools: true }));
+ 		const request = model.addRequest({ text: 'display', parts: [] }, { variables: [] }, 0, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, metadata);
+-		model.acceptResponseProgress(request, { kind: 'usage', promptTokens: 10, completionTokens: 2, latestModelCall: { cost: 0.5 }, contextUsage: { currentTokens: 5, tokenLimit: 100 } });
++		const turnActivity = { firstTextMs: 123, tools: 2, failedTools: 0, toolMs: 200, waitMs: 0 };
++		const turnModelCalls = [{ durationMs: 500, timeToFirstTokenMs: 100, outputTokens: 2 }];
++		model.acceptResponseProgress(request, { kind: 'usage', promptTokens: 10, completionTokens: 2, turnActivity, turnModelCalls, latestModelCall: { cost: 0.5 }, contextUsage: { currentTokens: 5, tokenLimit: 100 } });
+ 		const restored = testDisposables.add(instantiationService.createInstance(ChatModel, { value: model.toJSON(), serializer: undefined! }, { initialLocation: ChatAgentLocation.Chat, canUseTools: true }));
+ 		const [roundTrip] = restored.getRequests();
+ 		assert.deepStrictEqual({
+ 			metadata: roundTrip.agentHostMetadata,
++			turnActivity: roundTrip.response?.usage?.turnActivity,
++			turnModelCalls: roundTrip.response?.usage?.turnModelCalls,
+ 			latest: roundTrip.response?.usage?.latestModelCall,
+ 			context: roundTrip.response?.usage?.contextUsage,
+ 			cost: roundTrip.response?.usage?.copilotCredits,
+-		}, { metadata, latest: { cost: 0.5 }, context: { currentTokens: 5, tokenLimit: 100 }, cost: undefined });
++		}, { metadata, turnActivity, turnModelCalls, latest: { cost: 0.5 }, context: { currentTokens: 5, tokenLimit: 100 }, cost: undefined });
+ 	});
+ 
+ 	test('context occupancy and latest-call changes notify the response model when token counts stay unchanged', () => {
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widgetHosts/viewPane/chatContextUsageDetails.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widgetHosts/viewPane/chatContextUsageDetails.test.ts
+@@ -7,6 +7,7 @@
+ import type { IHoverOptions } from '../../../../../../../base/browser/ui/hover/hover.js';
+ import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../../../base/test/common/utils.js';
+ import { observableValue } from '../../../../../../../base/common/observable.js';
++import { createUsagePerformance } from '../../../../../../../platform/agentHost/common/meta/agentUsageMeta.js';
+ import { IHoverService } from '../../../../../../../platform/hover/browser/hover.js';
+ import { NullHoverService } from '../../../../../../../platform/hover/test/browser/nullHoverService.js';
+ import { workbenchInstantiationService } from '../../../../../../test/browser/workbenchTestServices.js';
+@@ -39,11 +40,11 @@
+ 
+ 	test('shows session-wide model totals and clears them on session change', () => {
+ 		const { details, observable } = createDetails(data({
+-			sessionUsage: { totals: { inputTokens: 230, cachedTokens: 180, outputTokens: 70, isComplete: true,
++			sessionUsage: { performance: { ...createUsagePerformance(), turns: 2, latencyMs: 1200, latencySamples: 3, generationMs: 5000, timedTokens: 50, speedSamples: 2 }, totals: { inputTokens: 230, cachedTokens: 180, outputTokens: 70, isComplete: true,
+ 				models: [{ model: 'gpt-test', inputTokens: 230, cachedTokens: 180, outputTokens: 70 }] }, calls: [], callCount: 3, incomplete: false },
+ 		}));
+ 		const summary = details.domNode.querySelector('.session-token-totals')!;
+-		for (const value of ['gpt-test', '230', '180', '70']) {
++		for (const value of ['gpt-test', '230', '180', '70', '10 t/s', '0.40s', '2/3']) {
+ 			assert.ok(summary.textContent?.includes(value), value);
+ 		}
+ 		observable.set(data(), undefined);
+@@ -84,7 +85,7 @@
+ 	test('opens reported calls in a separate hover anchored to the session info', () => {
+ 		const hovers: IHoverOptions[] = [];
+ 		const { details, observable } = createDetails(data({
+-			sessionUsage: { calls: [{ model: 'test-model', inputTokens: 200, cacheReadTokens: 120 }], callCount: 1, incomplete: false },
++			sessionUsage: { performance: createUsagePerformance(), calls: [{ model: 'test-model', inputTokens: 200, cacheReadTokens: 120 }], callCount: 1, incomplete: false },
+ 		}), {
+ 			...NullHoverService,
+ 			showInstantHover: options => {
+@@ -108,7 +109,7 @@
+ 			{ model: 'test-model', inputTokens: 200, cacheReadTokens: 120 },
+ 			{ model: 'second-model', inputTokens: 100, cacheReadTokens: 30 },
+ 		];
+-		observable.set(data({ sessionUsage: { calls: turnModelCalls, callCount: 2, incomplete: false } }), undefined);
++		observable.set(data({ sessionUsage: { performance: createUsagePerformance(), calls: turnModelCalls, callCount: 2, incomplete: false } }), undefined);
+ 		const label = details.domNode.querySelector('.turn-usage-section .session-cost-label');
+ 		assert.strictEqual(label?.textContent, 'Session Cache Hit Rate');
+ 		assert.strictEqual(details.domNode.querySelector('.turn-usage-section .session-cost-value')?.textContent, '50.0% (150 / 300)');
+@@ -117,7 +118,7 @@
+ 		assert.strictEqual(hovers.length, 1);
+ 		assert.strictEqual(button.getAttribute('aria-expanded'), 'true');
+ 
+-		observable.set(data({ sessionUsage: { calls: turnModelCalls, callCount: 2, incomplete: false } }), undefined);
++		observable.set(data({ sessionUsage: { performance: createUsagePerformance(), calls: turnModelCalls, callCount: 2, incomplete: false } }), undefined);
+ 		assert.strictEqual(label?.textContent, 'Session Cache Hit Rate');
+ 		assert.strictEqual(button.getAttribute('aria-expanded'), 'true');
+ 		observable.set(data(), undefined);

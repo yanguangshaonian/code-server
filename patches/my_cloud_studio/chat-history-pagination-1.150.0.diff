@@ -1,15 +1,14 @@
 --- a/lib/vscode/src/vs/platform/agentHost/browser/agentHostProtocolClient.ts
 +++ b/lib/vscode/src/vs/platform/agentHost/browser/agentHostProtocolClient.ts
-@@ -161,7 +161,7 @@
-  */
+@@ -162,6 +162,7 @@
  const PING_INTERVAL_MS = 5_000;
  
--const relayChatPageTurns = 10;
-+const chatPageTurns = 10;
+ const relayChatPageTurns = 10;
++const webChatPageTurns = 5;
  
  /**
   * Total inbound silence (ping interval + this) before the watchdog force-closes
-@@ -278,6 +278,8 @@
+@@ -278,6 +279,8 @@
  
  /** Optional configuration for an {@link AgentHostProtocolClient}. */
  export interface IAgentHostProtocolClientOptions {
@@ -18,7 +17,7 @@
  	/** Maps client and host resource identities for non-local connections. */
  	readonly resourceUris?: IAgentHostResourceUriMapper;
  	/** Seals relay credentials only after independently authenticating the requested recipient key. */
-@@ -573,6 +575,7 @@
+@@ -573,6 +576,7 @@
  	private readonly _relayKeepAliveTimer = this._register(new IntervalTimer());
  	private _relayKeepAlivePending: Promise<unknown> | undefined;
  	private readonly _clientInfo: Implementation | undefined;
@@ -26,7 +25,7 @@
  	private readonly _reconnectPolicy: IRemoteAgentHostReconnectPolicy;
  	private readonly _prepareReconnect: (() => Promise<void>) | undefined;
  	private readonly _prepareAuthentication: (() => Promise<void>) | undefined;
-@@ -711,6 +714,7 @@
+@@ -711,6 +715,7 @@
  			this._register(options.onDidResume(() => this._resumeReconnectDeadline()));
  		}
  		this._clientInfo = options?.clientInfo;
@@ -34,7 +33,7 @@
  		this._reconnectPolicy = options?.reconnectPolicy ?? DEFAULT_RECONNECT_POLICY;
  		this._prepareReconnect = options?.prepareReconnect;
  		this._prepareAuthentication = options?.prepareAuthentication;
-@@ -1315,7 +1319,7 @@
+@@ -1315,7 +1320,7 @@
  			this._recordInboundTraffic();
  
  			const resources = this._subscriptionManager.currentSubscriptionUris();
@@ -43,7 +42,7 @@
  			const chats = resources.filter(resource => this._usesPagedChatHistory(resource) && !this._subscriptionsAwaitingRestore.has(resource.toString())
  				&& this._subscriptionManager.getSubscriptionUnmanaged(resource)?.verifiedValue);
  			const resumeChat = chats.find(resource => this._subscriptionManager.getSubscriptionUnmanaged(resource)?.hasPendingActions) ?? chats[0];
-@@ -2317,21 +2321,23 @@
+@@ -2317,21 +2322,24 @@
  	}
  
  	private _usesPagedChatHistory(resource: URI): boolean {
@@ -56,12 +55,13 @@
 -		const receive = !isAhpRootChannel(channel) && !this._isWebPubSubRelay() ? agentHostStateReceiveLimits : undefined;
 +		// 分页快照由现有的 subscribe 响应返回, 其他状态通道继续使用流控.
 +		const paged = this._usesPagedChatHistory(resource);
++		const turns = this._pagedChatHistory ? webChatPageTurns : relayChatPageTurns;
 +		const receive = !paged && !isAhpRootChannel(channel) && !this._isWebPubSubRelay() ? agentHostStateReceiveLimits : undefined;
  		let pending: Promise<IStateSnapshot> | undefined;
  		const result = await this._subscribeWindowedChannel(channel, receive, flowControl => {
  			pending = this._acceptStateChannel(channel, flowControl);
 -		}, { bypassReconnectGate, view: this._usesPagedChatHistory(resource) ? { turns: relayChatPageTurns } : undefined });
-+		}, { bypassReconnectGate, view: paged ? { turns: chatPageTurns } : undefined });
++		}, { bypassReconnectGate, view: paged ? { turns } : undefined });
  		const snapshot = pending ? await pending : result.snapshot;
  		if (!snapshot) {
  			throw new Error(`subscribe to ${channel} returned no snapshot`);
@@ -91,7 +91,7 @@
  			));
  			return { client, transports, configurationService };
  		}
-@@ -6651,11 +6651,11 @@
+@@ -6651,11 +6651,12 @@
  			await connectPromise;
  		}
  
@@ -102,12 +102,13 @@
  				const fresh = recovery === 'fresh';
 -				const kind = fresh ? AgentHostClientConnectionKind.MissionControl : AgentHostClientConnectionKind.WebPubSub;
 -				const { client, transports } = createFactoryClient(undefined, undefined, undefined, { autoRestore: true, initialDelayMs: 1, maxDelayMs: 1, maxAttempts: 1 }, undefined, undefined, undefined, undefined, kind);
++				const pageTurns = remoteIpc ? 5 : 10;
 +				const kind = remoteIpc ? AgentHostClientConnectionKind.RemoteExtensionHost : fresh ? AgentHostClientConnectionKind.MissionControl : AgentHostClientConnectionKind.WebPubSub;
 +				const { client, transports } = createFactoryClient(undefined, undefined, undefined, { autoRestore: true, initialDelayMs: 1, maxDelayMs: 1, maxAttempts: 1 }, undefined, undefined, undefined, undefined, kind, remoteIpc);
  				const connecting = client.connect();
  				await completeHandshake(transports[0], connecting);
  				const chat = URI.parse('store://other-host/conversations/not-a-local-id');
-@@ -6689,10 +6689,13 @@
+@@ -6689,11 +6690,14 @@
  					const initialize = await waitForRequestAtWithin(transport, 'initialize', 0);
  					assert.deepStrictEqual((initialize.params as InitializeParams).initialSubscriptions, [ROOT_STATE_URI]);
  					transport.fireWireMessage({ jsonrpc: '2.0', id: initialize.id, result: { protocolVersion: PROTOCOL_VERSION, serverSeq: 6, snapshots: [] } });
@@ -115,6 +116,7 @@
 -					assert.deepStrictEqual(root.params, { channel: ROOT_STATE_URI });
 -					transport.fireWireMessage({ jsonrpc: '2.0', id: root.id, result: { snapshot: { resource: ROOT_STATE_URI, fromSeq: 6, state: { agents: [] } } } });
 -					const restore = await waitForRequestAtWithin(transport, 'subscribe', 1);
+-					assert.deepStrictEqual(restore.params, { channel, view: { turns: 10 } });
 +					// Relay clients refresh root after authentication; remote IPC restores only the chat.
 +					if (!remoteIpc) {
 +						const root = await waitForRequestAtWithin(transport, 'subscribe', 0);
@@ -122,10 +124,20 @@
 +						transport.fireWireMessage({ jsonrpc: '2.0', id: root.id, result: { snapshot: { resource: ROOT_STATE_URI, fromSeq: 6, state: { agents: [] } } } });
 +					}
 +					const restore = await waitForRequestAtWithin(transport, 'subscribe', remoteIpc ? 0 : 1);
- 					assert.deepStrictEqual(restore.params, { channel, view: { turns: 10 } });
++					assert.deepStrictEqual(restore.params, { channel, view: { turns: pageTurns } });
  					// A host that ignores the advisory view is also valid.
  					transport.fireWireMessage({ jsonrpc: '2.0', id: restore.id, result: { snapshot } });
-@@ -6721,7 +6724,7 @@
+ 				} else if (recovery === 'oversize') {
+@@ -6702,7 +6706,7 @@
+ 					assert.deepStrictEqual((reduced.params as ReconnectParams).subscriptions, [ROOT_STATE_URI]);
+ 					transport.fireWireMessage({ jsonrpc: '2.0', id: reduced.id, result: { type: ReconnectResultType.Replay, actions: [], missing: [] } });
+ 					const restore = await waitForRequestAtWithin(transport, 'subscribe', 0);
+-					assert.deepStrictEqual(restore.params, { channel, view: { turns: 10 } });
++					assert.deepStrictEqual(restore.params, { channel, view: { turns: pageTurns } });
+ 					transport.fireWireMessage({ jsonrpc: '2.0', id: restore.id, result: { snapshot: { ...snapshot, state: { ...state, turns: prior, turnsNextCursor: 'older' } } } });
+ 				} else if (recovery === 'snapshotHiddenEcho' || recovery === 'snapshotLostRequest') {
+ 					const cursor = recovery === 'snapshotHiddenEcho' ? '' : 'check';
+@@ -6721,10 +6725,10 @@
  				assert.ok(restored && !(restored instanceof Error));
  				assert.deepStrictEqual({
  					first: first.params, previous: page.params, handshake: (reconnect.params as ReconnectParams).subscriptions,
@@ -133,7 +145,11 @@
 +					retries: transport.sentMessages.filter(m => hasKey(m, { method: true, params: true }) && m.method === 'dispatchAction' && (m.params as { channel?: string } | undefined)?.channel === channel),
  					resource: restored.resource, cursor: restored.turnsNextCursor, turns: restored.turns.map(t => t.id),
  				}, {
- 					first: { channel, view: { turns: 10 } }, previous: { channel, cursor: 'opaque previous page' }, handshake: [ROOT_STATE_URI, channel],
+-					first: { channel, view: { turns: 10 } }, previous: { channel, cursor: 'opaque previous page' }, handshake: [ROOT_STATE_URI, channel],
++					first: { channel, view: { turns: pageTurns } }, previous: { channel, cursor: 'opaque previous page' }, handshake: [ROOT_STATE_URI, channel],
+ 					retries: fresh || recovery === 'oversize' || recovery === 'replayLostRequest' || recovery === 'snapshotLostRequest' ? [original] : [],
+ 					resource: channel, cursor: fresh ? undefined : 'older', turns: fresh ? [] : recovery === 'snapshotHiddenEcho' ? ['pending'] : ['earlier'],
+ 				});
 --- a/lib/vscode/src/vs/platform/agentHost/test/node/protocolServerHandler.test.ts
 +++ b/lib/vscode/src/vs/platform/agentHost/test/node/protocolServerHandler.test.ts
 @@ -4652,6 +4652,51 @@
@@ -143,8 +159,8 @@
 +		test('keeps pages consistent across live turns, unsubscribe and reopen', async () => {
 +			const turns = seed(Array.from({ length: 35 }, (_, i) => `message ${i}`));
 +			const client = connectClient('live-page-switch');
-+			const initial = await subscribe(client, 10);
-+			assert.deepStrictEqual(initial.turns, turns.slice(-10));
++			const initial = await subscribe(client, 5);
++			assert.deepStrictEqual(initial.turns, turns.slice(-5));
 +			assert.ok(initial.turnsNextCursor);
 +			const append = (id: string) => {
 +				stateManager.dispatchServerAction(channel, chatTurnStarted(id, id));
@@ -154,11 +170,11 @@
 +			await call(client, 'fetchTurns', { channel, cursor: initial.turnsNextCursor });
 +			const page = actions(client).at(-1)!.action;
 +			assert.ok(page.type === ActionType.ChatTurnsLoaded && page.turnsNextCursor);
-+			assert.deepStrictEqual(page.turns, turns.slice(15, 25));
++			assert.deepStrictEqual(page.turns, turns.slice(25, 30));
 +			client.simulateMessage(notification('unsubscribe', { channel }));
 +			const other = makeSessionSummary('copilot:/other-session');
 +			stateManager.createSession(other);
-+			const otherResponse = await call(client, 'subscribe', { channel: other.defaultChat, view: { turns: 10 } });
++			const otherResponse = await call(client, 'subscribe', { channel: other.defaultChat, view: { turns: 5 } });
 +			assert.ok(hasKey(otherResponse, { result: true }));
 +			const otherState = (otherResponse.result as SubscribeResult).snapshot!.state as ChatState;
 +			assert.deepStrictEqual(otherState.turns, []);
@@ -167,13 +183,13 @@
 +			assert.strictEqual(actions(client).length, actionCount);
 +			client.simulateMessage(notification('unsubscribe', { channel: other.defaultChat }));
 +			client.sent.length = 0;
-+			const reopened = await subscribe(client, 10);
++			const reopened = await subscribe(client, 5);
 +			const all = stateManager.getChatState(channel)!.turns;
-+			assert.deepStrictEqual(reopened.turns, all.slice(-10));
++			assert.deepStrictEqual(reopened.turns, all.slice(-5));
 +			assert.ok(reopened.turnsNextCursor && reopened.turnsNextCursor !== page.turnsNextCursor);
 +			const loaded = [...reopened.turns];
 +			let cursor: string | undefined = reopened.turnsNextCursor;
-+			for (let i = 0; i < 3; i += 1) {
++			for (let i = 0; i < 7; i += 1) {
 +				assert.ok(cursor);
 +				await call(client, 'fetchTurns', { channel, cursor });
 +				const next = actions(client).at(-1)!.action;

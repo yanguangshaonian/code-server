@@ -1,0 +1,184 @@
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/chatContentParts/toolInvocationParts/chatToolInvocationPart.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/chatContentParts/toolInvocationParts/chatToolInvocationPart.ts
+@@ -214,7 +214,10 @@
+ 				previousDataKind = dataKind;
+ 				previousToolSpecificData = toolSpecificData;
+ 				previousIcon = toolInvocation.icon;
+-				if (stateChanged || dataKindChanged || dataChanged || confirmationMessagesChanged || imageGenerationProgressSuppressed !== this.imageGenerationProgressSuppressed) {
++				const updatedOutput = dataChanged && !stateChanged && state.type === IChatToolInvocation.StateKind.Executing
++					&& toolSpecificData?.kind === 'terminal' && this.subPart instanceof ChatTerminalToolProgressPart
++					&& this.subPart.tryUpdateOutput(toolSpecificData);
++				if (stateChanged || dataKindChanged || (dataChanged && !updatedOutput) || confirmationMessagesChanged || imageGenerationProgressSuppressed !== this.imageGenerationProgressSuppressed) {
+ 					render();
+ 				} else if (iconChanged) {
+ 					updateToolIcon();
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/chatContentParts/toolInvocationParts/chatTerminalToolProgressPart.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/chatContentParts/toolInvocationParts/chatTerminalToolProgressPart.ts
+@@ -7,6 +7,7 @@
+ import { createPixelSpinner } from '../../../../../../../base/browser/ui/pixelSpinner/pixelSpinner.js';
+ import { isMarkdownString, MarkdownString } from '../../../../../../../base/common/htmlContent.js';
+ import { hash } from '../../../../../../../base/common/hash.js';
++import { equals } from '../../../../../../../base/common/objects.js';
+ import { IConfigurationService } from '../../../../../../../platform/configuration/common/configuration.js';
+ import { IInstantiationService } from '../../../../../../../platform/instantiation/common/instantiation.js';
+ import { ChatConfiguration } from '../../../../common/constants.js';
+@@ -304,6 +305,7 @@
+ 	public readonly domNode: HTMLElement;
+ 	public fullOutputAction: IAction | undefined;
+ 
++	private readonly _container: HTMLElement;
+ 	private readonly _titleElement: HTMLElement;
+ 	private readonly _outputView: ChatTerminalToolOutputSection;
+ 	private readonly _terminalOutputContextKey: IContextKey<boolean>;
+@@ -322,7 +324,7 @@
+ 	private _actionBar: ActionBar | undefined;
+ 	private readonly _actionBarActions = new DisposableStore();
+ 
+-	private readonly _terminalData: IChatTerminalToolInvocationData;
++	private _terminalData: IChatTerminalToolInvocationData;
+ 	private _terminalCommandUri: URI | undefined;
+ 	private readonly _commandText: string;
+ 	private readonly _isSerializedInvocation: boolean;
+@@ -399,6 +401,7 @@
+ 			]),
+ 			h('.chat-terminal-content-message@message')
+ 		]);
++		this._container = elements.container;
+ 		this._titleElement = elements.title;
+ 
+ 		const command = (terminalData.commandLine.forDisplay ?? terminalData.commandLine.userEdited ?? terminalData.commandLine.toolEdited ?? terminalData.commandLine.original).trimStart();
+@@ -658,6 +661,27 @@
+ 		}));
+ 
+ 		return wrapper.domNode;
++	}
++
++	/** 只有输出快照变化时保留命令卡片和终端, 避免重建期间输出区高度归零. */
++	public tryUpdateOutput(data: IChatTerminalToolInvocationData | ILegacyChatTerminalToolInvocationData): boolean {
++		if (!('terminalCommandOutput' in data) || !data.terminalCommandOutput || data.terminalToolSessionId
++			|| !equals({ ...this._terminalData, terminalCommandOutput: data.terminalCommandOutput }, data)) {
++			return false;
++		}
++
++		this._terminalData = data;
++		// 首批输出到达时补挂输出区, 后续快照不改变用户选择的展开状态.
++		if (!this._outputView.domNode.parentElement) {
++			this._container.append(this._outputView.domNode);
++			this._updateToolbarContextKeys();
++			if (this._thinkingCollapsibleWrapper?.expanded.get() ?? this._forceExpandTerminalOutput) {
++				this._restoreOutputWhenVisible();
++				return true;
++			}
++		}
++		void this._outputView.refresh().catch(onUnexpectedError);
++		return true;
+ 	}
+ 
+ 	public expandCollapsibleWrapper(): void {
+@@ -1585,7 +1609,8 @@
+ 
+ 	public async refresh(): Promise<void> {
+ 		this.updateAriaLabel();
+-		if (this.isExpanded) {
++		// 首次展开等待终端加载时, 新快照也要送入镜像, 否则会漏掉最后一批输出.
++		if (this.isExpanded || (this._expandRequested && !this._hasTerminalSession)) {
+ 			await this._updateTerminalContent();
+ 		} else {
+ 			await this._renderCollapsedStream();
+@@ -1897,8 +1922,9 @@
+ 		dom.clearNode(this._terminalContainer);
+ 		this._snapshotMirror = this._register(this._instantiationService.createInstance(DetachedTerminalSnapshotMirror, snapshot, this._getStoredTheme, this._getSnapshotScrollback()));
+ 		this._register(this._snapshotMirror.onDidChangeRowHeight(() => this._handleMirrorRowHeightChange()));
++		// 在异步挂载前设置快照, 避免挂载完成后覆盖期间收到的新内容.
++		this._snapshotMirror.setOutput(snapshot, position);
+ 		await this._snapshotMirror.attach(this._terminalContainer);
+-		this._snapshotMirror.setOutput(snapshot, position);
+ 		await this._layoutMirrorWidth(this._snapshotMirror);
+ 		const result = await this._snapshotMirror.render();
+ 		const hasText = !!snapshot.text && snapshot.text.length > 0;
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widget/chatListRenderer.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widget/chatListRenderer.test.ts
+@@ -5,6 +5,7 @@
+ 
+ import assert from 'assert';
+ import * as sinon from 'sinon';
++import { importAMDNodeModule } from '../../../../../../amdX.js';
+ import * as dom from '../../../../../../base/browser/dom.js';
+ import type { IManagedHoverContentOrFactory } from '../../../../../../base/browser/ui/hover/hover.js';
+ import type { IHoverDelegate } from '../../../../../../base/browser/ui/hover/hoverDelegate.js';
+@@ -156,7 +157,8 @@
+ import { AgentEditorCommentsBridge, IAgentEditorCommentsBridge } from '../../../../../services/agentEditorComments/common/agentEditorComments.js';
+ import { IAgentHostCustomizationService } from '../../../browser/agentSessions/agentHost/agentHostCustomizationService.js';
+ import { ChatPlanReviewPart, IChatPlanReviewPartOptions } from '../../../browser/widget/chatContentParts/chatPlanReviewPart.js';
+-import { ITerminalChatService, ITerminalConfigurationService, ITerminalService } from '../../../../terminal/browser/terminal.js';
++import { type IDetachedXTermOptions, ITerminalChatService, ITerminalConfigurationService, ITerminalService } from '../../../../terminal/browser/terminal.js';
++import { createFakeDetachedTerminal } from '../../../../terminal/test/browser/chatTerminalMirrorTestUtils.js';
+ import { AccessibilityWorkbenchSettingId } from '../../../../accessibility/browser/accessibilityConfiguration.js';
+ import { MockChatSessionsService } from '../../common/mockChatSessionsService.js';
+ import '../../../../../browser/media/style.css';
+@@ -10161,6 +10163,65 @@
+ 		});
+ 		request.response?.complete();
+ 		renderer.renderElement(node, 0, template);
++	});
++
++	test('running terminal snapshots keep the card and show the latest output even while opening', async () => {
++		const setup = createPersistentProgressRenderer({ chatMode: ChatModeKind.Agent });
++		configureTerminalProgressRenderer(setup);
++		const { instantiationService, configurationService, model, request, renderer, template, node } = setup;
++		configurationService.setUserConfiguration(ChatConfiguration.TerminalToolsInThinking, false);
++		configurationService.setUserConfiguration(ChatConfiguration.SimpleTerminalCollapsible, true);
++		const Terminal = (await importAMDNodeModule<typeof import('@xterm/xterm')>('@xterm/xterm', 'lib/xterm.js')).Terminal;
++		const ready = new DeferredPromise<void>();
++		const mirrors: ReturnType<typeof createFakeDetachedTerminal>[] = [];
++		instantiationService.stub(ITerminalService, new class extends mock<ITerminalService>() {
++			override readonly whenConnected = Promise.resolve();
++			override async createDetachedTerminal(options: IDetachedXTermOptions) {
++				const mirror = createFakeDetachedTerminal(Terminal, options);
++				mirrors.push(mirror);
++				await ready.p;
++				return mirror.instance;
++			}
++		}());
++
++		const data = { kind: 'terminal', commandLine: { original: 'npm test' }, language: 'plaintext' } as const;
++		const terminal = new ChatToolInvocation(
++			{ invocationMessage: 'Running tests', toolSpecificData: data },
++			{ id: 'run_in_terminal', displayName: 'Terminal', modelDescription: 'Terminal', source: ToolDataSource.Internal },
++			'terminal', undefined, {},
++		);
++		model.acceptResponseProgress(request, terminal);
++		renderer.renderElement(node, 0, template);
++		const card = template.value.querySelector('.chat-terminal-thinking-collapsible');
++		assert.ok(card);
++		const update = (text: string, original = 'npm test') => {
++			const current = terminal.toolSpecificData;
++			assert.ok(current?.kind === 'terminal');
++			terminal.toolSpecificData = { ...current, commandLine: { original }, terminalCommandOutput: { text } };
++			terminal.notifyToolSpecificDataChanged();
++		};
++		update('one');
++		await retry(async () => assert.ok(mirrors.length), 10, 50);
++		update('one two');
++		await ready.complete();
++		await retry(async () => assert.ok(template.value.querySelector('.chat-terminal-output-container.expanded')), 10, 50);
++		assert.strictEqual(template.value.querySelector('.chat-terminal-thinking-collapsible'), card);
++		const firstLine = () => mirrors[0].raw.buffer.active.getLine(0)?.translateToString(true);
++		await retry(async () => assert.strictEqual(firstLine(), 'one two'), 10, 50);
++		update('one two three');
++		await retry(async () => assert.strictEqual(firstLine(), 'one two three'), 10, 50);
++		assert.strictEqual(mirrors.length, 1);
++
++		const button = card.querySelector<HTMLElement>('.chat-used-context-label .monaco-button');
++		assert.ok(button);
++		button.click();
++		update('replacement');
++		assert.ok(card.querySelector('.chat-terminal-output-container.collapsed'));
++		button.click();
++		await retry(async () => assert.strictEqual(firstLine(), 'replacement'), 10, 50);
++		update('new command', 'npm run build');
++		assert.ok(template.value.querySelector('.chat-terminal-command-block')?.textContent?.includes('npm run build'));
++		request.response?.complete();
+ 	});
+ 
+ 	for (const type of ['terminal', 'mcp'] as const) {

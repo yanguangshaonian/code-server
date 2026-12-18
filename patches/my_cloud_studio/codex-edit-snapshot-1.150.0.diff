@@ -1,0 +1,169 @@
+--- a/lib/vscode/src/vs/platform/agentHost/node/codex/codexAgent.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/codex/codexAgent.ts
+@@ -3508,6 +3508,14 @@
+ 				} finally {
+ 					database.dispose();
+ 				}
++			}, async path => {
++				const cwd = session.workingDirectory;
++				if (!cwd) {
++					return undefined;
++				}
++				// 删除、移动或暂时读不到文件时, 沿用轮次结束时的原生重建流程.
++				const file = await this._fileService.readFile(URI.file(resolve(cwd.fsPath, path))).catch(() => undefined);
++				return file?.value.toString();
+ 			});
+ 			this._turnDiffs.set(session, tracker);
+ 		}
+--- a/lib/vscode/src/vs/platform/agentHost/node/codex/codexTurnDiff.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/codex/codexTurnDiff.ts
+@@ -34,7 +34,7 @@
+ 	readonly diff: string;
+ 	readonly startSequence: number;
+ 	readonly sequence: number;
+-	readonly fileSequences: ReadonlyMap<string, { readonly first: number; readonly last: number }>;
++	readonly fileSequences: ReadonlyMap<string, { readonly first: number; readonly last: number; readonly content?: Promise<string | undefined> }>;
+ }
+ 
+ export interface ICodexTurnDiffCapture {
+@@ -181,11 +181,26 @@
+ 	...context.relatedDiffs.flatMap(diff => parseTurnDiff(diff, context.cwd))];
+ 	const paths = new Set(files.flatMap(file => [file.beforePath, file.afterPath].filter(path => path !== undefined)));
+ 	const contents = new Map<string, string>();
++	const disk = new Map<string, string>();
+ 	const key = (path: string, hash: string) => `${path}\0${hash}`;
+ 	const warn = (path: string, error: unknown) => context.logService.warn(`[Codex] Failed to capture turn diff for ${path}`, error);
++	// 提前读取的文本只能作为候选, 仍以原生 diff 的路径和 blob 哈希校验两端.
++	for (const capture of parsed) {
++		for (const snapshot of capture.snapshots) {
++			for (const file of snapshot.files) {
++				if (file.afterPath && file.beforePath === file.afterPath) {
++					const text = await snapshot.fileSequences.get(file.afterPath)?.content;
++					if (text !== undefined && blobHash(text) === file.afterHash) {
++						contents.set(key(file.afterPath, file.afterHash), text);
++					}
++				}
++			}
++		}
++	}
+ 	await Promise.all([...paths].map(async path => {
+ 		try {
+ 			const content = (await context.fileService.readFile(URI.file(path))).value.toString();
++			disk.set(path, content);
+ 			contents.set(key(path, blobHash(content)), content);
+ 		} catch (error) {
+ 			if (toFileOperationResult(error) !== FileOperationResult.FILE_NOT_FOUND) {
+@@ -200,8 +215,22 @@
+ 	while (pending.length) {
+ 		const unresolved: IFileDiff[] = [];
+ 		for (const file of pending) {
+-			const after = file.afterPath ? contents.get(key(file.afterPath, file.afterHash)) : '';
++			let after = file.afterPath ? contents.get(key(file.afterPath, file.afterHash)) : '';
+ 			const before = file.beforePath ? contents.get(key(file.beforePath, file.beforeHash)) : '';
++			// 格式化可能先于读取增删了末尾换行. 只恢复原生编辑同一路径上哈希完全相符的文本.
++			if (after === undefined && before === undefined && file.afterPath && file.beforePath === file.afterPath) {
++				const text = disk.get(file.afterPath);
++				if (text !== undefined) {
++					const candidates = [text + '\n', text + '\r\n'];
++					if (text.endsWith('\n')) {
++						candidates.push(text.slice(0, text.endsWith('\r\n') ? -2 : -1));
++					}
++					after = candidates.find(candidate => blobHash(candidate) === file.afterHash);
++					if (after !== undefined) {
++						contents.set(key(file.afterPath, file.afterHash), after);
++					}
++				}
++			}
+ 			const source = after ?? before;
+ 			if (source === undefined) {
+ 				unresolved.push(file);
+--- a/lib/vscode/src/vs/platform/agentHost/node/codex/codexTurnDiffTracker.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/codex/codexTurnDiffTracker.ts
+@@ -14,7 +14,7 @@
+ 	readonly initialDiffs: Map<string, string>;
+ 	/** Paths this native turn has touched, including ones a later update reverted. */
+ 	readonly paths: Set<string>;
+-	readonly fileSequences: Map<string, { readonly first: number; readonly last: number }>;
++	readonly fileSequences: Map<string, { readonly first: number; readonly last: number; readonly content?: Promise<string | undefined> }>;
+ 	notification: TurnDiffUpdatedNotification;
+ 	hostTurnId: string;
+ 	startSequence: number;
+@@ -44,7 +44,10 @@
+ 	/** While events are replayed into a reserved slot, the last sequence taken from it. */
+ 	private _replaySequence: number | undefined;
+ 
+-	constructor(private readonly _store: (captures: readonly ICodexTurnDiffCapture[], relatedDiffs: readonly string[], discardedTurnIds: ReadonlySet<string>) => Promise<void>) { }
++	constructor(
++		private readonly _store: (captures: readonly ICodexTurnDiffCapture[], relatedDiffs: readonly string[], discardedTurnIds: ReadonlySet<string>) => Promise<void>,
++		private readonly _readEditedFile?: (path: string) => Promise<string | undefined>,
++	) { }
+ 
+ 	/** Sequences order edits across native turns, so events processed later than they arrived take them from a reserved slot. */
+ 	private _nextSequence(): number {
+@@ -139,7 +142,9 @@
+ 			const sequence = this._nextSequence();
+ 			turn.sequence = sequence;
+ 			for (const path of paths) {
+-				turn.fileSequences.set(path, { first: turn.fileSequences.get(path)?.first ?? sequence, last: sequence });
++				// 原生编辑结束即读取, 不等同轮后续命令或格式化改写磁盘. 同一文件只保留本段最新版本.
++				const content = this._readEditedFile?.(path);
++				turn.fileSequences.set(path, { first: turn.fileSequences.get(path)?.first ?? sequence, last: sequence, content });
+ 			}
+ 		}
+ 	}
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexTurnDiff.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexTurnDiff.test.ts
+@@ -129,6 +129,33 @@
+ 			{ path: expectedPath('source.txt'), kind: FileEditKind.Delete, before: 'apple\n', after: undefined },
+ 			{ path: expectedPath('destination.txt'), kind: FileEditKind.Create, before: undefined, after: 'pear\n' },
+ 		]);
++	});
++
++	test('keeps only the native edit when a formatter writes again before turn completion', async () => {
++		const before = 'old\nuntouched\n';
++		const after = 'new\nuntouched\n';
++		const formatted = 'new\nreformatted elsewhere\n';
++		await database.setTurnEventId('host-turn', 'native-turn');
++		await write(after);
++		let disk = after;
++		const tracker = disposables.add(new CodexTurnDiffTracker(
++			captures => storeCodexTurnDiffs(captures, { relatedDiffs: [], cwd, nativeCwd: cwd, storeFileEdit, fileService, logService }),
++			async path => path === join(cwd.fsPath, 'edit.txt') ? disk : undefined,
++		));
++		tracker.start('thread', 'native-turn', 'host-turn');
++		tracker.markEdited('native-turn', [join(cwd.fsPath, 'edit.txt')]);
++		tracker.update({ threadId: 'thread', turnId: 'native-turn', diff: diff(before, after, '@@ -1 +1 @@\n-old\n+new\n') });
++		disk = formatted;
++		await write(formatted);
++		await tracker.complete('native-turn');
++		assert.deepStrictEqual(await snapshots(), [{ path: expectedPath('edit.txt'), kind: FileEditKind.Edit, before, after }]);
++		assert.strictEqual((await fileService.readFile(URI.joinPath(cwd, 'edit.txt'))).value.toString(), formatted);
++	});
++
++	test('recovers a changed final newline only when the exact native blob matches', async () => {
++		await write('after');
++		await capture(diff('before\n', 'after\n', '@@ -1 +1 @@\n-before\n+after\n'));
++		assert.deepStrictEqual(await snapshots(), [{ path: expectedPath('edit.txt'), kind: FileEditKind.Edit, before: 'before\n', after: 'after\n' }]);
+ 	});
+ 
+ 	test('does not include edits made outside the reported patch', async () => {
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/agentHostDiscardChangesOperationHandler.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/agentHostDiscardChangesOperationHandler.test.ts
+@@ -757,6 +757,17 @@
+ 		await harness.diskFileService.writeFile(resource, VSBuffer.fromString('a\nB\n'));
+ 		return { ...harness, chat, channel: buildTurnChangesetUri(chat, 'turn-1') };
+ 	}
++
++	test('keeps later formatting outside the discarded native hunk', async () => {
++		const { handler, diskFileService, channel } = await setupLastTurn();
++		await diskFileService.writeFile(target, VSBuffer.fromString('  a\nB\n'));
++		await handler.invoke({
++			channel,
++			operationId: AgentHostDiscardChangesOperationHandler.OPERATION_DISCARD_CHANGES,
++			target: makeResourceTarget(target),
++		}, CancellationToken.None);
++		assert.strictEqual((await diskFileService.readFile(target)).value.toString(), '  a\nb\n');
++	});
+ 
+ 	test('reverts the turn\'s edits to the file and records the discard', async () => {
+ 		const { handler, diskFileService, trackedDb, discardedTurns, chat, channel } = await setupLastTurn();
