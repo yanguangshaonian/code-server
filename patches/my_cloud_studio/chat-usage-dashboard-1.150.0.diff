@@ -1,12 +1,12 @@
 --- a/lib/vscode/src/vs/base/node/automationsZhCn.ts
 +++ b/lib/vscode/src/vs/base/node/automationsZhCn.ts
-@@ -609,6 +609,61 @@
+@@ -609,6 +609,60 @@
  	"vs/workbench/contrib/sessions/browser/automations/sessionAutomationIndicator": {
  		"sessionAutomations": "管理本会话的自动化（已启用 {0}/{1}）"
  	},
 +	"vs/sessions/contrib/automations/browser/usageDashboard": {
 +		"unknown": "未归属",
-+		"undated": "日期未知",
++		"undated": "未归日期用量",
 +		"allModels": "全部模型",
 +		"daySummary": "{0} · {1} t · {2} 次调用 · 缓存 {3}",
 +		"title": "用量统计",
@@ -29,10 +29,10 @@
 +		"subagent": "子代理调用 {0} 次",
 +		"compaction": "压缩 {0} 次",
 +		"credits": "Copilot 积分: {0}",
-+		"samples": "首字 {0} 个样本, 速率 {1} 个样本. ≈ 含观测计时.",
++		"timingSamples": "首字 {0} 个样本, 其中 {2} 个为观测计时. 速率 {1} 个样本.",
 +		"empty": "暂无上报的用量.",
-+		"noDate": "日期未知 {0} t",
-+		"incomplete": "部分记录缺少明细或无法回填. 日期未知的用量不计入区间.",
++		"noDate": "{0} t 缺少可靠日期, 不计入日期区间. 点击单独查看.",
++		"incomplete": "部分历史记录或调用明细不可用.",
 +		"emptyRange": "所选日期没有上报用量.",
 +		"models": "模型用量",
 +		"share": "模型 / 占比",
@@ -44,7 +44,6 @@
 +		"sessions": "会话排行",
 +		"deleted": "不可用会话 · {0}",
 +		"scope": "仅统计已上报用量. 总量 = 输入 + 输出, 缓存读取已计入输入.",
-+		"moveCard": "移动{0}: 拖动或使用方向键",
 +		"overview": "用量概览",
 +		"activity": "每日用量",
 +		"month": "近 30 天",
@@ -132,7 +131,7 @@
  	setAssistantResponseParts(turnId: string, responseId: string, parts: readonly StoredAssistantResponsePart[]): Promise<void>;
 --- /dev/null
 +++ b/lib/vscode/src/vs/platform/agentHost/common/usageDashboard.ts
-@@ -0,0 +1,188 @@
+@@ -0,0 +1,236 @@
 +/*---------------------------------------------------------------------------------------------
 + *  Copyright (c) Microsoft Corporation. All rights reserved.
 + *  Licensed under the MIT License. See License.txt in the project root for license information.
@@ -152,6 +151,7 @@
 +}
 +
 +export interface IUsageSnapshot {
++	readonly restoredKey?: string;
 +	readonly session: string;
 +	readonly provider: string;
 +	readonly project?: string;
@@ -270,6 +270,44 @@
 +	readonly model: string;
 +}
 +
++// Copilot 恢复执行会把旧用量并入新快照. 先用同一聊天的 SDK 事件 ID 确认身份,
++// 再按模型核对累计值, 避免把只上报续段的记录当成整轮覆盖.
++function coversPrevious(previous: IUsageSnapshot, restored: IUsageSnapshot): boolean {
++	if (previous.session !== restored.session || previous.provider !== restored.provider
++		|| (previous.nanoAiu ?? 0) > (restored.nanoAiu ?? 0)) {
++		return false;
++	}
++	// 新版合并后会保留旧调用明细. 有明细时逐次核对, 旧版只有总量时才只比较模型汇总.
++	const remaining = new Map<string, { input: number; cached: number; output: number; calls: IUsageSample[] }>();
++	for (const sample of restored.samples) {
++		const value = remaining.get(sample.model) ?? { input: 0, cached: 0, output: 0, calls: [] };
++		if (sample.calls === 1 && !sample.overflow) {
++			value.calls.push(sample);
++		}
++		value.input += sample.inputTokens;
++		value.cached += sample.cacheReadTokens;
++		value.output += sample.outputTokens;
++		remaining.set(sample.model, value);
++	}
++	for (const sample of previous.samples) {
++		const value = remaining.get(sample.model);
++		if (!value || value.input < sample.inputTokens || value.cached < sample.cacheReadTokens || value.output < sample.outputTokens) {
++			return false;
++		}
++		if (sample.calls === 1 && !sample.overflow) {
++			const call = value.calls.shift();
++			if (!call || call.endedAt !== sample.endedAt || call.inputTokens !== sample.inputTokens
++				|| call.cacheReadTokens !== sample.cacheReadTokens || call.outputTokens !== sample.outputTokens) {
++				return false;
++			}
++		}
++		value.input -= sample.inputTokens;
++		value.cached -= sample.cacheReadTokens;
++		value.output -= sample.outputTokens;
++	}
++	return true;
++}
++
 +export function summarizeUsage(rows: Iterable<IUsagePage['rows'][number]>, filter: IUsageFilter) {
 +	const days = new Map<string, UsageTotals>();
 +	const trend = new Map<string, Map<string, number>>();
@@ -284,7 +322,16 @@
 +		bucket.add(key, sample);
 +		group.set(id, bucket);
 +	};
++	// 两条物理记录可能跨增量页、逆序到达. 在日期和模型过滤前按最终快照去重.
++	const snapshots = new Map<string, IUsagePage['rows'][number]>();
 +	for (const row of rows) {
++		snapshots.set(row.key, row);
++	}
++	for (const row of snapshots.values()) {
++		const restored = row.restoredKey && snapshots.get(row.restoredKey);
++		if (restored && coversPrevious(row, restored)) {
++			continue;
++		}
 +		if (filter.provider && filter.provider !== row.provider) {
 +			continue;
 +		}
@@ -327,7 +374,7 @@
  	 * `chatAgentProvider:<chat>`, outside every validated catalog payload, so older builds never see them.
  	 */
  	readChatAgentProviders?(): Promise<ReadonlyMap<string, string>>;
-+	setUsageSnapshot(storage: string, turn: string, snapshot: string, backfill: boolean): Promise<void>;
++	setUsageSnapshot(storage: string, turn: string, snapshot: string, backfill: boolean, expectedRevision?: number): Promise<void>;
 +	readUsageSnapshots(after: number): Promise<readonly { revision: number; storage: string; turn: string; snapshot: string }[]>;
  	/** Records the agent of a chat whose agent differs from its session's. */
  	recordChatAgentProvider?(chat: string, provider: string): Promise<void>;
@@ -349,13 +396,13 @@
 +		return db;
 +	}
 +
-+	setUsageSnapshot(storage: string, turn: string, snapshot: string, backfill: boolean): Promise<void> {
-+		// 实时报表整轮替换, 相同快照不推进游标. 并发回填只填空位.
++	setUsageSnapshot(storage: string, turn: string, snapshot: string, backfill: boolean, expectedRevision?: number): Promise<void> {
++		// 实时报表整轮替换, 相同快照不推进游标. 历史导入只填空位, 补日期只能更新读到的旧版本.
 +		return this._transactionSequencer.queue(async () => {
 +			const db = await this._usageTable();
 +			await run(db, `INSERT INTO usage_snapshots (storage, turn, snapshot) VALUES (?, ?, ?)
 +				ON CONFLICT(storage, turn) DO UPDATE SET snapshot = excluded.snapshot, revision = excluded.revision
-+				WHERE ? = 0 AND snapshot != excluded.snapshot`, [storage, turn, snapshot, Number(backfill)]);
++				WHERE (? = 0 OR revision = ?) AND snapshot != excluded.snapshot`, [storage, turn, snapshot, Number(backfill), expectedRevision ?? null]);
 +		});
 +	}
 +
@@ -391,7 +438,7 @@
  		this._sessionRegistry = core.sessionRegistry;
  		void this._whenProvisionalSessionKeysLoaded();
  		this._stateManager = core.stateManager;
-+		this._usageLedger = new UsageLedger(this._orchestratorDatabase, this._sessionDataService, this._stateManager, this._logService);
++		this._usageLedger = new UsageLedger(this._orchestratorDatabase, this._sessionDataService, this._stateManager, this._logService, this._environmentService.userHome.fsPath);
 +		this._register(this._stateManager.onDidEmitEnvelope(e => {
 +			if (e.action.type === ActionType.ChatUsage && !e.rejectionReason && isAhpChatChannel(e.channel)) {
 +				this._usageLedger.record(e.channel, e.action.turnId, e.action.usage).catch(error => this._logService.warn('[UsageLedger] 无法保存用量', error));
@@ -491,8 +538,204 @@
  				}
  			}
 --- /dev/null
++++ b/lib/vscode/src/vs/platform/agentHost/node/usageHistory.ts
+@@ -0,0 +1,193 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import { createReadStream } from 'fs';
++import { readdir } from 'fs/promises';
++import { createInterface } from 'readline';
++import { join } from '../../../base/common/path.js';
++import { isUUID } from '../../../base/common/uuid.js';
++import { getCopilotHomePath } from '../../environment/common/copilotHome.js';
++import type { ILogService } from '../../log/common/log.js';
++import { AgentHostCodexAgentCodexHomeEnvVar } from '../common/agentService.js';
++import type { IUsageSample } from '../common/usageDashboard.js';
++import { readCodexTokenCount } from './codex/codexUsage.js';
++
++type Lines = AsyncIterable<string> | Iterable<string>;
++
++interface ICall {
++	readonly inputTokens: number;
++	readonly cachedInputTokens: number;
++	readonly outputTokens: number;
++	readonly endedAt: number;
++}
++
++interface IUsageEvent {
++	readonly type?: string;
++	readonly id?: string;
++	readonly timestamp?: string;
++	readonly payload?: { type?: string; turn_id?: string; info?: unknown };
++	readonly data?: { turnId?: string; interactionId?: string; apiCallId?: string };
++}
++
++// 只解析定位轮次和用量需要的事件. 不保存原始行, 跳过写到一半的尾行.
++function parseEvent(line: string): IUsageEvent | undefined {
++	try {
++		return JSON.parse(line);
++	} catch {
++		return undefined;
++	}
++}
++
++export class CodexUsageHistory {
++	private readonly calls = new Map<string, Map<string, ICall>>();
++
++	constructor(private readonly wanted: ReadonlySet<string>) { }
++
++	async read(lines: Lines): Promise<void> {
++		let active: string | undefined;
++		let previous: string | undefined;
++		for await (const line of lines) {
++			if (!line.includes('"event_msg"') || !/"(?:task_started|task_complete|turn_aborted|token_count)"/.test(line)) {
++				continue;
++			}
++			const record = parseEvent(line);
++			const event = record?.payload;
++			if (record?.type !== 'event_msg' || !event) {
++				continue;
++			}
++			if (event.type === 'task_started') {
++				active = event.turn_id;
++			} else if (event.type === 'task_complete' || event.type === 'turn_aborted') {
++				active = undefined;
++			} else if (event.type === 'token_count') {
++				const usage = readCodexTokenCount(event.info);
++				if (!usage) {
++					continue;
++				}
++				// 同一个累计值可能在下一轮开头重发, 分叉的文件也可能复制整段历史.
++				const { total, last } = usage;
++				const key = [total.inputTokens, total.cachedInputTokens, total.outputTokens].join(':');
++				const repeated = previous === key;
++				previous = key;
++				const endedAt = typeof record.timestamp === 'string' && Date.parse(record.timestamp);
++				if (repeated || !active || !this.wanted.has(active) || (event.turn_id && event.turn_id !== active) || !endedAt || !last.totalTokens) {
++					continue;
++				}
++				const calls = this.calls.get(active) ?? new Map<string, ICall>();
++				calls.set(key, { ...last, endedAt });
++				this.calls.set(active, calls);
++			}
++		}
++	}
++
++	restore(eventId: string, samples: readonly IUsageSample[]): IUsageSample[] | undefined {
++		const calls = [...this.calls.get(eventId)?.values() ?? []];
++		const parts = samples.filter(sample => sample.calls === 1);
++		// 旧版有逐次输入和缓存, 输出只报整段差额. 不拆分多模型、溢出或已部分计时的记录.
++		if (!parts.length || samples.some(sample => sample.model !== parts[0].model || sample.endedAt || sample.overflow
++			|| sample.calls > 1 || (!sample.calls && (sample.inputTokens || sample.cacheReadTokens)))) {
++			return undefined;
++		}
++		// 同一个原生轮次可能被追加指令拆成多段. 要求连续序列及整段输出都唯一匹配.
++		const output = samples.reduce((sum, sample) => sum + sample.outputTokens, 0);
++		let match: IUsageSample[] | undefined;
++		for (let start = 0; start + parts.length <= calls.length; start += 1) {
++			if (!parts.every((part, i) => part.inputTokens === calls[start + i].inputTokens
++				&& part.cacheReadTokens === calls[start + i].cachedInputTokens
++				&& (!part.outputTokens || part.outputTokens === calls[start + i].outputTokens))) {
++				continue;
++			}
++			const segment = calls.slice(start, start + parts.length);
++			if (segment.reduce((sum, call) => sum + call.outputTokens, 0) !== output) {
++				continue;
++			}
++			if (match) {
++				return undefined;
++			}
++			match = parts.map((part, i) => ({ ...part, outputTokens: segment[i].outputTokens, endedAt: segment[i].endedAt }));
++		}
++		return match;
++	}
++}
++
++// Copilot 的一次用户请求可包含多次模型调用. 用 interactionId 和 turnId 关联, 不把交错请求的结束时间串到上一轮.
++export async function readCopilotDates(lines: Lines, wanted: ReadonlySet<string> = new Set()) {
++	const messages = new Map<string, string>();
++	const turns = new Map<string, { message?: string; ids: Set<string> }>();
++	const requests = new Map<string, number>();
++	const calls = new Map<string, number | undefined>();
++	for await (const line of lines) {
++		if (!/"(?:user\.message|assistant\.turn_start|assistant\.turn_end)"/.test(line) && !(wanted.size && line.includes('"assistant.message"'))) {
++			continue;
++		}
++		const record = parseEvent(line);
++		const { turnId, interactionId, apiCallId } = record?.data ?? {};
++		if (record?.type === 'user.message' && interactionId && record.id) {
++			messages.set(interactionId, record.id);
++		} else if (record?.type === 'assistant.turn_start' && turnId) {
++			// 会话恢复后 turnId 可复用, 匹配范围仅限本次 start 到 end.
++			turns.set(turnId, { message: interactionId ? messages.get(interactionId) : undefined, ids: new Set() });
++		} else if (record?.type === 'assistant.message' && turnId && apiCallId && wanted.has(apiCallId)) {
++			turns.get(turnId)?.ids.add(apiCallId);
++		} else if (record?.type === 'assistant.turn_end' && turnId) {
++			const turn = turns.get(turnId);
++			turns.delete(turnId);
++			const end = typeof record.timestamp === 'string' && Date.parse(record.timestamp);
++			if (!turn || !end) {
++				continue;
++			}
++			if (turn.message) {
++				requests.set(turn.message, end);
++			}
++			// 同次调用可分多条消息. 跨轮重复出现的 ID 无法唯一定位, 不补日期.
++			for (const id of turn.ids) {
++				calls.set(id, calls.has(id) ? undefined : end);
++			}
++		}
++	}
++	return { requests, calls };
++}
++
++export async function loadUsageHistory(home: string, codexIds: ReadonlySet<string>, copilotIds: ReadonlyMap<string, ReadonlySet<string>>, log: ILogService) {
++	const codex = new CodexUsageHistory(codexIds);
++	const copilot = new Map<string, Awaited<ReturnType<typeof readCopilotDates>>>();
++	// 原生日志可以独立清理. 单个文件缺失不影响其他会话和已有用量.
++	async function* lines(file: string) {
++		const stream = createReadStream(file);
++		try {
++			yield* createInterface({ input: stream, crlfDelay: Infinity });
++		} catch (error) {
++			if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
++				log.warn('[UsageLedger] 无法读取用量事件', (error as NodeJS.ErrnoException).code);
++			}
++		} finally {
++			stream.destroy();
++		}
++	}
++	for (const [id, wanted] of copilotIds) {
++		if (typeof id === 'string' && isUUID(id)) {
++			const file = join(getCopilotHomePath(home, process.env), 'session-state', id, 'events.jsonl');
++			copilot.set(id, await readCopilotDates(lines(file), wanted));
++		}
++	}
++	// Codex 会话恢复后可能切换线程, 不能只按当前 threadId 查找. 没有缺日期的轮次就不扫描文件.
++	if (codexIds.size) {
++		const root = process.env[AgentHostCodexAgentCodexHomeEnvVar] || join(home, '.codex');
++		for (const directory of ['sessions', 'archived_sessions']) {
++			try {
++				for (const entry of await readdir(join(root, directory), { recursive: true, withFileTypes: true })) {
++					if (entry.isFile() && /^rollout-.*\.jsonl$/.test(entry.name)) {
++						await codex.read(lines(join(entry.parentPath, entry.name)));
++					}
++				}
++			} catch (error) {
++				if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
++					log.warn('[UsageLedger] 无法读取 Codex 历史目录', (error as NodeJS.ErrnoException).code);
++				}
++			}
++		}
++	}
++	return { codex, copilot };
++}
+--- /dev/null
 +++ b/lib/vscode/src/vs/platform/agentHost/node/usageLedger.ts
-@@ -0,0 +1,139 @@
+@@ -0,0 +1,264 @@
 +/*---------------------------------------------------------------------------------------------
 + *  Copyright (c) Microsoft Corporation. All rights reserved.
 + *  Licensed under the MIT License. See License.txt in the project root for license information.
@@ -502,12 +745,25 @@
 +import { URI } from '../../../base/common/uri.js';
 +import type { ILogService } from '../../log/common/log.js';
 +import { CODEX_AGENT_PROVIDER_ID, COPILOT_CLI_AGENT_PROVIDER_ID } from '../common/agent.js';
++import { type IAgentModelCallDiagnostics, readAgentModelCallDiagnostics } from '../common/meta/agentModelCallMeta.js';
 +import type { ISessionDataService } from '../common/sessionDataService.js';
 +import { readUsageInfoMeta, type UsageInfo } from '../common/state/sessionState.js';
 +import { type IUsagePage, type IUsageSnapshot, usageSamples } from '../common/usageDashboard.js';
 +import { decodeAgentHostCatalogPayloadData } from './agentHostCatalogProjection.js';
 +import type { IAgentHostDatabase, IAgentHostDatabaseChatV2NormalizationChat } from './agentHostDatabase.js';
 +import type { AgentHostStateManager } from './agentHostStateManager.js';
++import { loadUsageHistory } from './usageHistory.js';
++
++interface IUsageSource {
++	readonly uri: URI;
++	readonly chat: IAgentHostDatabaseChatV2NormalizationChat;
++	readonly calls: ReadonlyMap<string, IAgentModelCallDiagnostics>;
++}
++
++// 同一存储内, Copilot 实时轮次用宿主 ID, 恢复后的累计快照用原始 user.message 的事件 ID.
++function restoredKey(storage: string, turn: string, eventId: string | undefined): string | undefined {
++	return eventId && eventId !== turn ? JSON.stringify([storage, eventId]) : undefined;
++}
 +
 +export class UsageLedger {
 +	private _backfill?: Promise<boolean>;
@@ -517,6 +773,7 @@
 +		private readonly _data: ISessionDataService,
 +		private readonly _state: AgentHostStateManager,
 +		private readonly _log: ILogService,
++		private readonly _userHome?: string,
 +	) { }
 +
 +	// 和 turn_usage 使用同一个聊天存储身份. 子线程用量已折入父轮, 不另记一笔.
@@ -529,22 +786,36 @@
 +		const storage = URI.parse(this._state.resolveChatStorageResource(session, chat));
 +		const state = this._state.getSessionState(session);
 +		const project = state?.project?.uri ?? state?.workingDirectories?.[0];
-+		await this._save(storage, turn, { session, provider, project }, usage, false);
++		let eventId: string | undefined;
++		if (provider === COPILOT_CLI_AGENT_PROVIDER_ID) {
++			let ref;
++			try {
++				ref = this._data.openDatabase(storage);
++				eventId = await ref.object.getTurnEventId(turn);
++			} catch {
++				// 身份查询失败仍保存本次用量, 下次导入历史时再补关联.
++				this._log.warn('[UsageLedger] 无法读取 Copilot 轮次关联');
++			} finally {
++				ref?.dispose();
++			}
++		}
++		await this._save(storage, turn, { session, provider, project }, usage, false, eventId);
 +	}
 +
-+	private async _save(storage: URI, turn: string, owner: Omit<IUsageSnapshot, 'samples'>, usage: UsageInfo, backfill: boolean): Promise<void> {
++	private async _save(storage: URI, turn: string, owner: Omit<IUsageSnapshot, 'samples'>, usage: UsageInfo, backfill: boolean, eventId?: string): Promise<void> {
 +		const samples = usageSamples(usage);
 +		if (samples.length) {
 +			// 映射后的目录名不随工作台的 URI 表示变化, 也不会泄露本地数据根目录.
 +			const key = basename(this._data.getSessionDataDir(storage));
 +			const nanoAiu = owner.provider === COPILOT_CLI_AGENT_PROVIDER_ID ? readUsageInfoMeta(usage).copilotUsage?.totalNanoAiu : undefined;
-+			await this._db.setUsageSnapshot(key, turn, JSON.stringify({ ...owner, samples, nanoAiu }), backfill);
++			await this._db.setUsageSnapshot(key, turn, JSON.stringify({ ...owner, samples, nanoAiu, restoredKey: restoredKey(key, turn, eventId) }), backfill);
 +		}
 +	}
 +
-+	// 首次查询才读历史, 多个窗口共用一次回填. 不恢复对话, 不请求模型或读取聊天正文.
++	// 首次查询才读历史, 多个窗口共用一次回填. 不恢复对话或请求模型.
 +	private async _importHistory(): Promise<boolean> {
 +		const providers = await this._db.readChatAgentProviders?.();
++		const sources = new Map<string, IUsageSource>();
 +		let incomplete = false;
 +		for (const entry of await this._db.readCatalogSnapshot()) {
 +			if (entry.isChatBacking || entry.provisional) {
@@ -574,15 +845,23 @@
 +						continue;
 +					}
 +					let usages: Map<string, string>;
++					const calls = new Map<string, IAgentModelCallDiagnostics>();
 +					try {
 +						usages = await ref.object.getTurnUsages(true);
++						sources.set(basename(this._data.getSessionDataDir(storage)), { uri: storage, chat, calls });
 +					} finally {
 +						ref.dispose();
 +					}
 +					const project = summary?.project?.uri ?? chat.workingDirectories?.[0] ?? summary?.workingDirectories?.[0];
 +					for (const [turn, raw] of usages) {
 +						try {
-+							await this._save(storage, turn, { session, project, provider }, JSON.parse(raw), true);
++							const usage: UsageInfo = JSON.parse(raw);
++							// 复用本次导入已读到的最后一次调用标识, 不写入看板快照.
++							const call = provider === COPILOT_CLI_AGENT_PROVIDER_ID && readAgentModelCallDiagnostics(usage);
++							if (call && call.apiCallId) {
++								calls.set(turn, call);
++							}
++							await this._save(storage, turn, { session, project, provider }, usage, true);
 +						} catch (error) {
 +							incomplete = true;
 +							this._log.warn('[UsageLedger] 无法导入历史轮次', error);
@@ -594,7 +873,96 @@
 +				}
 +			}
 +		}
++		try {
++			await this._reconcileHistory(sources);
++		} catch {
++			incomplete = true;
++			this._log.warn('[UsageLedger] 无法恢复历史用量的日期或轮次关联');
++		}
 +		return incomplete;
++	}
++
++	// 已补日期的旧快照也可能缺少 Copilot 的恢复关系. 只补元数据, 不删改原始用量.
++	private async _reconcileHistory(sources: ReadonlyMap<string, IUsageSource>): Promise<void> {
++		type Pending = { turn: string; revision: number; snapshot: IUsageSnapshot; needsDate: boolean; eventId?: string; sdk?: string; apiCallId?: string };
++		const pending = new Map<string, Pending[]>();
++		let cursor = 0;
++		while (true) {
++			const page = await this._db.readUsageSnapshots(cursor);
++			for (const { storage, turn, snapshot, revision } of page) {
++				if (sources.has(storage)) {
++					const value = JSON.parse(snapshot) as IUsageSnapshot;
++					const needsDate = !!this._userHome && value.samples.some(sample => !sample.endedAt);
++					if (needsDate || (value.provider === COPILOT_CLI_AGENT_PROVIDER_ID && !value.restoredKey)) {
++						const list = pending.get(storage) ?? [];
++						list.push({ turn, revision, snapshot: value, needsDate });
++						pending.set(storage, list);
++					}
++				}
++				cursor = revision;
++			}
++			if (page.length < 200) {
++				break;
++			}
++		}
++		const codexIds = new Set<string>();
++		const copilotIds = new Map<string, Set<string>>();
++		for (const [key, rows] of pending) {
++			const { uri, chat, calls } = sources.get(key)!;
++			let ref;
++			try {
++				ref = await this._data.tryOpenDatabase(uri);
++				if (!ref) {
++					continue;
++				}
++				let sdk: string | undefined;
++				if (rows[0].snapshot.provider === COPILOT_CLI_AGENT_PROVIDER_ID && rows.some(row => row.needsDate)) {
++					const raw = chat.providerData ?? (await this._db.getChatV2ProviderDetail(chat.chat))?.providerData
++						?? await ref.object.getMetadata('defaultChatProviderData');
++					sdk = raw && JSON.parse(raw)?.sdkSessionId;
++				}
++				for (const row of rows) {
++					row.eventId = await ref.object.getTurnEventId(row.turn);
++					if (row.eventId && row.snapshot.provider === CODEX_AGENT_PROVIDER_ID) {
++						codexIds.add(row.eventId);
++					} else if (sdk && row.needsDate) {
++						// 只有请求事件缺失时才按同一 SDK 会话内的调用 ID 回查.
++						const call = calls.get(row.turn);
++						if (!row.eventId && call?.sdkSessionId === sdk) {
++							row.apiCallId = call.apiCallId;
++						}
++						if (row.eventId || row.apiCallId) {
++							row.sdk = sdk;
++							const wanted = copilotIds.get(sdk) ?? new Set<string>();
++							if (row.apiCallId) {
++								wanted.add(row.apiCallId);
++							}
++							copilotIds.set(sdk, wanted);
++						}
++					}
++				}
++			} catch {
++				this._log.warn('[UsageLedger] 无法关联历史轮次');
++			} finally {
++				ref?.dispose();
++			}
++		}
++
++		const history = this._userHome ? await loadUsageHistory(this._userHome, codexIds, copilotIds, this._log) : undefined;
++		for (const [key, rows] of pending) {
++			for (const { eventId, sdk, apiCallId, turn, revision, snapshot } of rows) {
++				// Copilot 旧记录只到整轮, 仅用最后一次关联的调用结束时间补差额, 保留已有逐次时间.
++				const dates = sdk ? history?.copilot.get(sdk) : undefined;
++				const endedAt = eventId ? dates?.requests.get(eventId) : apiCallId && dates?.calls.get(apiCallId);
++				const samples = snapshot.provider === CODEX_AGENT_PROVIDER_ID && eventId ? history?.codex.restore(eventId, snapshot.samples)
++					: endedAt ? snapshot.samples.map(sample => sample.endedAt ? sample : { ...sample, endedAt }) : undefined;
++				const alias = snapshot.provider === COPILOT_CLI_AGENT_PROVIDER_ID ? restoredKey(key, turn, eventId) : undefined;
++				if (samples || (alias && !snapshot.restoredKey)) {
++					const updated = { ...snapshot, samples: samples ?? snapshot.samples, restoredKey: snapshot.restoredKey ?? alias };
++					await this._db.setUsageSnapshot(key, turn, JSON.stringify(updated), true, revision);
++				}
++			}
++		}
 +	}
 +
 +	async read(after: number): Promise<IUsagePage> {
@@ -685,7 +1053,7 @@
  			provider: 'copilot',
 --- /dev/null
 +++ b/lib/vscode/src/vs/platform/agentHost/test/node/usageDashboard.test.ts
-@@ -0,0 +1,159 @@
+@@ -0,0 +1,315 @@
 +/*---------------------------------------------------------------------------------------------
 + *  Copyright (c) Microsoft Corporation. All rights reserved.
 + *  Licensed under the MIT License. See License.txt in the project root for license information.
@@ -693,9 +1061,10 @@
 +
 +import assert from 'assert';
 +import { NullLogService } from '../../../log/common/log.js';
-+import { buildChatUri, buildDefaultChatUri, ChatOriginKind, SessionStatus, type UsageInfo } from '../../common/state/sessionState.js';
++import { buildChatUri, buildDefaultChatUri, ChatOriginKind, mergeLogicalTurnUsage, SessionStatus, type UsageInfo } from '../../common/state/sessionState.js';
 +import { recentUsageRange, summarizeUsage, usageRange, usageSamples } from '../../common/usageDashboard.js';
 +import { AgentHostStateManager } from '../../node/agentHostStateManager.js';
++import { CodexUsageHistory, readCopilotDates } from '../../node/usageHistory.js';
 +import { UsageLedger } from '../../node/usageLedger.js';
 +import { createSessionDataService } from '../common/sessionTestHelpers.js';
 +import { AgentHostDatabase } from '../../node/agentHostDatabase.js';
@@ -744,6 +1113,88 @@
 +			assert.strictEqual(summarizeUsage(page.rows, { ...range, provider: 'codex' }).total.calls, 0);
 +		} finally {
 +			state.dispose();
++			await db.close();
++		}
++	});
++
++	test('Copilot resume replaces the original usage across incremental pages, in either arrival order', async () => {
++		const partial: UsageInfo = { _meta: { turnTokenTotals: [totals[0]], turnModelCalls: [calls[0]], copilotUsage: { totalNanoAiu: 400000000 } } };
++		const resumed = mergeLogicalTurnUsage(partial, { _meta: { turnTokenTotals: [totals[1]], turnModelCalls: [calls[1]], copilotUsage: { totalNanoAiu: 1100000000 } } })!;
++		for (const reverse of [false, true]) {
++			const log = new NullLogService();
++			const state = new AgentHostStateManager(log);
++			const db = new AgentHostDatabase(':memory:');
++			const storage = await SessionDatabase.open(':memory:');
++			const session = 'copilotcli:/resume';
++			const chat = buildDefaultChatUri(session);
++			const now = new Date().toISOString();
++			try {
++				state.createSession({ resource: session, defaultChat: chat, provider: 'copilotcli', title: 'Resume', createdAt: now, modifiedAt: now, status: SessionStatus.Idle, workingDirectories: ['file:///repo'] });
++				const ledger = new UsageLedger(db, createSessionDataService(storage), state, log);
++				await storage.setTurnEventId('live', 'sdk');
++				await ledger.record(chat, reverse ? 'sdk' : 'live', reverse ? resumed : partial);
++				const first = await ledger.read(0);
++				assert.strictEqual(summarizeUsage(first.rows, range).total.total, reverse ? 117 : 15);
++				await ledger.record(chat, reverse ? 'live' : 'sdk', reverse ? partial : resumed);
++				const second = await ledger.read(first.cursor);
++				const rows = [...first.rows, ...second.rows];
++				const result = summarizeUsage(rows, range);
++				assert.deepStrictEqual([result.total.total, result.total.cached, result.total.calls, result.total.turns.size, result.credits], [117, 80, 2, 1, 1.5]);
++				assert.strictEqual(result.total.performance.latencySamples, 2);
++				assert.strictEqual(summarizeUsage(rows, { ...range, model: 'a' }).total.total, 15);
++				assert.strictEqual(summarizeUsage(rows, { ...range, to: range.from }).credits, undefined);
++				// 相同用量、相同时间的独立请求仍须计入. 迟到的旧报告也不能覆盖恢复后的累计值.
++				await ledger.record(chat, 'independent', partial);
++				await ledger.record(chat, 'live', partial);
++				assert.strictEqual(summarizeUsage((await ledger.read(0)).rows, range).total.total, 132);
++				// 恢复关系读取失败时, 不能丢掉一笔独立的实时用量.
++				storage.getTurnEventId = async () => { throw new Error('missing link'); };
++				await ledger.record(chat, 'other', partial);
++				assert.strictEqual(summarizeUsage((await ledger.read(0)).rows, range).total.total, 147);
++			} finally {
++				state.dispose();
++				await storage.close();
++				await db.close();
++			}
++		}
++	});
++
++	test('an SDK link alone cannot discard a separate continuation or a snapshot from another chat', () => {
++		const [first, second] = usageSamples(usage);
++		const prior = { key: 'original', restoredKey: 'sdk', session: 's', provider: 'copilotcli', samples: [first] };
++		const other = { key: 'sdk', session: 's', provider: 'copilotcli', samples: [second] };
++		assert.strictEqual(summarizeUsage([prior, other], range).total.total, 117);
++		// 同模型、更多 token 的新调用也可能只是续段, 不能替代带有独立结束时间的明细.
++		const next = { ...second, model: first.model };
++		assert.strictEqual(summarizeUsage([prior, { ...other, samples: [next] }], range).total.total, 117);
++		assert.strictEqual(summarizeUsage([prior, { ...other, session: 'second', samples: [first] }], range).total.total, 30);
++		assert.strictEqual(summarizeUsage([prior, { ...other, provider: 'codex', samples: [first] }], range).total.total, 30);
++	});
++
++	test('already dated Copilot aliases reconcile without changing raw history or relying on row order', async () => {
++		const log = new NullLogService();
++		const state = new AgentHostStateManager(log);
++		const db = new AgentHostDatabase(':memory:');
++		const storage = await SessionDatabase.open(':memory:');
++		const session = 'copilotcli:/prior';
++		try {
++			await db.registerRuntimeSession(session, { provider: 'copilotcli', startTime: 1, source: 'explicit' }, { checkTombstone: false });
++			const partial = { _meta: { turnTokenTotals: [totals[0]], turnModelCalls: [calls[0]] } };
++			await storage.setTurnEventId('original', 'sdk');
++			for (const [turn, report] of [['sdk', usage], ['original', partial]] as const) {
++				await storage.setTurnUsage(turn, JSON.stringify(report));
++				await db.setUsageSnapshot('prior', turn, JSON.stringify({ session, provider: 'copilotcli', samples: usageSamples(report) }), false);
++			}
++			const read = () => new UsageLedger(db, createSessionDataService(storage), state, log).read(0);
++			const page = await read();
++			assert.strictEqual(summarizeUsage(page.rows, range).total.total, 117);
++			assert.strictEqual((await storage.getTurnUsages(true)).size, 2);
++			assert.deepStrictEqual(await read(), page);
++			await db.tombstoneAndUnregisterSession(session);
++			assert.strictEqual(summarizeUsage((await read()).rows, range).total.total, 117);
++		} finally {
++			state.dispose();
++			await storage.close();
 +			await db.close();
 +		}
 +	});
@@ -823,6 +1274,79 @@
 +		}
 +	});
 +
++	test('Codex dates match the unique call sequence including split host turns and copied rollouts', async () => {
++		const history = new CodexUsageHistory(new Set(['t']));
++		const start = (turn_id: string) => JSON.stringify({ type: 'event_msg', payload: { type: 'task_started', turn_id } });
++		const count = (at: number, input: number, output: number, total: number) => {
++			const last = { input_tokens: input, cached_input_tokens: 3, output_tokens: output, total_tokens: input + output };
++			const info = { last_token_usage: last, total_token_usage: { ...last, input_tokens: total } };
++			return JSON.stringify({ type: 'event_msg', timestamp: new Date(at).toISOString(), payload: { type: 'token_count', info } });
++		};
++		const [first, second] = calls.map(c => c.endedAt);
++		const lines = [start('prev'), count(first, 10, 2, 10), start('t'), count(first, 10, 2, 10),
++			count(first, 10, 2, 20), count(second, 20, 4, 40), '{"type":"event_msg","payload":{"type":"task_complete"}}', count(second, 30, 5, 70)];
++		await history.read(lines);
++		await history.read(lines);
++		const part = (inputTokens: number) => ({ model: 'a', inputTokens, cacheReadTokens: 3, calls: 1, outputTokens: 0, incomplete: true });
++		const gap = (outputTokens: number) => ({ model: 'a', inputTokens: 0, cacheReadTokens: 0, calls: 0, outputTokens, incomplete: true });
++		const samples = history.restore('t', [part(10), part(20), gap(6)])!;
++		assert.deepStrictEqual(samples.map(c => [c.endedAt, c.outputTokens]), [[first, 2], [second, 4]]);
++		const data = summarizeUsage([{ provider: 'codex', session: 's', key: 'k', samples }], range);
++		assert.deepStrictEqual([data.days.get(range.from)?.total, data.days.get(range.to)?.total, data.total.calls, data.total.cached], [12, 24, 2, 6]);
++		assert.strictEqual(history.restore('t', [part(20), gap(4)])?.[0].endedAt, second);
++		assert.strictEqual(history.restore('t', [part(20), gap(5)]), undefined);
++		assert.strictEqual(history.restore('t', [{ ...part(20), cacheReadTokens: 0 }, gap(4)]), undefined);
++		assert.strictEqual(history.restore('t', [part(30), gap(5)]), undefined);
++		await history.read([start('t'), count(second, 10, 2, 90)]);
++		assert.strictEqual(history.restore('t', [part(10), gap(2)]), undefined);
++	});
++
++	test('Copilot uses the final matched turn end, not message time or another interaction', async () => {
++		const event = (type: string, id: string, interactionId: string, turnId: string, at: number) =>
++			JSON.stringify({ type, data: { interactionId, turnId }, id, timestamp: new Date(at).toISOString() });
++		const dates = await readCopilotDates([
++			event('user.message', 'one', 'A', '', 10), event('assistant.turn_start', '', 'A', 'x', 20),
++			event('assistant.turn_end', '', '', 'x', 30), event('assistant.turn_start', '', 'A', 'y', 40),
++			event('user.message', 'two', 'B', '', 50), event('assistant.turn_start', '', 'B', 'z', 60),
++			event('assistant.turn_end', '', '', 'y', 70), event('assistant.turn_end', '', '', 'z', 80),
++			event('user.message', 'three', 'B', '', 90), '{"type":"assistant.turn_end",',
++		]);
++		assert.deepStrictEqual([...dates.requests], [['one', 70], ['two', 80]]);
++	});
++
++	test('Copilot matches a missing request by its own final API call, including resumed turns', async () => {
++		const start = '{"type":"assistant.turn_start","data":{"turnId":"0","interactionId":"i"}}';
++		const message = (apiCallId: string) => JSON.stringify({ type: 'assistant.message', data: { turnId: '0', apiCallId } });
++		const end = (at: number) => JSON.stringify({ type: 'assistant.turn_end', data: { turnId: '0' }, timestamp: new Date(at).toISOString() });
++		const dates = await readCopilotDates([
++			start, message('first'), message('first'), end(10),
++			start, message('second'), end(20),
++			start, message('reused'), end(30), start, message('reused'), end(40),
++			start, message('stopped'), start, message('unrelated'), end(50),
++		], new Set(['first', 'second', 'reused', 'stopped']));
++		assert.strictEqual(dates.calls.get('first'), 10);
++		assert.strictEqual(dates.calls.get('second'), 20);
++		assert.ok(!dates.calls.get('reused'));
++		assert.ok(!dates.calls.get('stopped'));
++		assert.ok(!dates.calls.get('unrelated'));
++	});
++
++	test('dating an existing snapshot advances the cursor once and cannot overwrite newer live usage', async () => {
++		const db = new AgentHostDatabase(':memory:');
++		try {
++			await db.setUsageSnapshot('s', 'a', 'old', true);
++			const [original] = await db.readUsageSnapshots(0);
++			await db.setUsageSnapshot('s', 'a', 'dated', true, original.revision);
++			const changed = await db.readUsageSnapshots(original.revision);
++			assert.deepStrictEqual(changed.map(row => row.snapshot), ['dated']);
++			await db.setUsageSnapshot('s', 'a', 'live', false);
++			await db.setUsageSnapshot('s', 'a', 'dated', true, changed[0].revision);
++			assert.deepStrictEqual((await db.readUsageSnapshots(changed[0].revision)).map(row => row.snapshot), ['live']);
++		} finally {
++			await db.close();
++		}
++	});
++
 +	test('snapshots replace, backfill cannot overwrite live usage, deletion retains spending', async () => {
 +		const db = new AgentHostDatabase(':memory:');
 +		const chat = await SessionDatabase.open(':memory:');
@@ -857,7 +1381,7 @@
  // Agents 窗口的入口文件自己注册这个设置并默认关闭, 两个窗口互不影响.
 --- /dev/null
 +++ b/lib/vscode/src/vs/sessions/contrib/automations/browser/media/usageDashboard.css
-@@ -0,0 +1,302 @@
+@@ -0,0 +1,285 @@
 +/* 只作用于原生模态编辑器, 颜色随当前工作台主题切换. */
 +.usage-editor {
 +	container-type: inline-size;
@@ -885,9 +1409,9 @@
 +.usage-board h3 { font-size: 14px; font-weight: 600; }
 +.usage-board small, .usage-board .usage-status, .usage-board .usage-foot,
 +.usage-board .usage-timing { color: var(--subtle); font-size: 12px; }
-+.usage-board .usage-status.error, .usage-board .usage-note { color: var(--vscode-editorWarning-foreground); }
++.usage-board .usage-status.error { color: var(--vscode-editorWarning-foreground); }
 +.usage-board header, .usage-board .usage-line, .usage-board .usage-rank, .usage-board .usage-legend,
-+.usage-board .usage-timing, .usage-board .usage-note {
++.usage-board .usage-timing {
 +	display: flex;
 +	align-items: center;
 +	justify-content: space-between;
@@ -907,7 +1431,7 @@
 +}
 +
 +.usage-board button:disabled { cursor: default; }
-+.usage-board button:enabled:hover { background-color: var(--vscode-toolbar-hoverBackground); }
++.usage-board button:enabled:not(.usage-cell):hover { background-color: var(--vscode-toolbar-hoverBackground); }
 +.usage-board button:focus-visible, .usage-board input:focus-visible {
 +	outline: 1px solid var(--vscode-focusBorder);
 +	outline-offset: 2px;
@@ -971,31 +1495,6 @@
 +.usage-board .usage-card[data-card="calendar"], .usage-board .usage-card[data-card="models"],
 +.usage-board .usage-empty, .usage-board .usage-foot { flex-basis: 100%; }
 +.usage-board .usage-card[data-card="calendar"] { user-select: none; }
-+.usage-board .usage-card h3 { display: flex; align-items: center; gap: 6px; }
-+.usage-board .usage-card.moving { opacity: 0.55; }
-+.usage-board .usage-card.drop-target {
-+	border-color: var(--vscode-focusBorder);
-+	box-shadow: inset 0 0 0 1px var(--vscode-focusBorder);
-+}
-+
-+.usage-board .usage-grip {
-+	display: grid;
-+	place-items: center;
-+	width: 20px;
-+	height: 24px;
-+	margin-left: -4px;
-+	cursor: grab;
-+	touch-action: none;
-+	color: var(--subtle);
-+}
-+
-+.usage-board .usage-grip:active { cursor: grabbing; }
-+.usage-board .usage-grip::before {
-+	content: "";
-+	width: 10px;
-+	height: 15px;
-+	background: radial-gradient(circle, currentColor 1.2px, transparent 1.4px) 0 0 / 5px 5px;
-+}
 +
 +.usage-board .usage-stats {
 +	display: grid;
@@ -1020,7 +1519,7 @@
 +	margin: 6px 0 9px;
 +}
 +
-+.usage-board button.usage-cell { touch-action: none; }
++.usage-board button.usage-cell { position: relative; touch-action: none; }
 +.usage-board .usage-calendar > * { grid-area: var(--area); }
 +.usage-board .usage-calendar small { white-space: nowrap; font-size: 11px; }
 +.usage-board .usage-cell {
@@ -1038,17 +1537,26 @@
 +.usage-board .usage-cell[data-level="2"] { background: color-mix(in srgb, var(--vscode-charts-green) 49%, var(--tint)); }
 +.usage-board .usage-cell[data-level="3"] { background: color-mix(in srgb, var(--vscode-charts-green) 72%, var(--tint)); }
 +.usage-board .usage-cell[data-level="4"] { background: var(--vscode-charts-green); }
-+.usage-board .usage-cell[aria-pressed="true"] { box-shadow: inset 0 0 0 1px var(--accent); }
-+.usage-board .usage-cell[data-edge], .usage-board .usage-cell:enabled:hover {
-+	outline: 1px solid var(--vscode-foreground);
-+	outline-offset: 1px;
++/* 描边占用格子之间的空隙, 悬停和选中都不改变用量底色. */
++.usage-board .usage-cell[aria-pressed="true"]::after {
++	content: "";
++	position: absolute;
++	inset: -2.5px;
++	pointer-events: none;
++	border: solid var(--vscode-focusBorder, var(--accent));
++	border-width: var(--edges);
++	border-radius: var(--corners);
++}
++.usage-board .usage-cell:enabled:hover {
++	outline: 1px solid var(--vscode-focusBorder, var(--accent));
++	outline-offset: -1px;
 +}
 +
 +.usage-board .usage-legend { gap: 4px; font-size: 12px; color: var(--subtle); }
 +.usage-board .usage-interval { color: var(--vscode-foreground); margin-right: 8px; }
 +.usage-board .usage-legend span { margin-right: auto; }
 +.usage-board .usage-legend i { width: 10px; }
-+.usage-board .usage-note { margin-top: 10px; font-size: 12px; justify-content: flex-start; }
++.usage-board .usage-timing button[aria-pressed="true"] { text-decoration: underline; }
 +.usage-board .usage-empty { padding: 50px 12px; color: var(--subtle); text-align: center; }
 +.usage-board .usage-plot {
 +	height: 94px;
@@ -1124,10 +1632,10 @@
 +.usage-board .usage-model button[aria-pressed="true"] { color: var(--accent); }
 +.usage-board .usage-rank strong { font-weight: 500; }
 +
-+/* 大屏将两组排行放在模型表旁, 窄屏按卡片内容宽度折行. */
-+@container (min-width: 1220px) {
-+	.usage-board .usage-card[data-card="models"] { flex-basis: 50%; }
-+	.usage-board .usage-card[data-card="projects"], .usage-board .usage-card[data-card="sessions"] { flex-basis: calc(25% - 12px); }
++/* 保留模型表的输入和输出列, 两组排行平分剩余宽度. */
++@container (min-width: 960px) {
++	.usage-board .usage-card[data-card="models"] { flex: 0 0 max(50%, 540px); }
++	.usage-board .usage-card[data-card="projects"], .usage-board .usage-card[data-card="sessions"] { flex-basis: 0; }
 +}
 +
 +@container (max-width: 1040px) {
@@ -1138,15 +1646,13 @@
 +	.usage-board { padding: 12px 14px; }
 +	.usage-board .usage-card { flex-basis: 100%; padding: 10px; }
 +	.usage-board .usage-calendar { gap: 2px; }
++	.usage-board .usage-cell[aria-pressed="true"]::after { inset: -2px; }
 +}
 +
 +@container (max-width: 500px) {
 +	.usage-board .usage-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 +	.usage-board .usage-stats > div { padding: 8px 10px; }
 +	.usage-board .usage-stats strong { font-size: 20px; }
-+}
-+
-+@container (max-width: 580px) {
 +	.usage-board .usage-model { font-size: 12px; gap: 4px; grid-template-columns: minmax(0, 2.8fr) repeat(3, minmax(0, 1fr)); }
 +	.usage-board .usage-model > :nth-child(3), .usage-board .usage-model > :nth-child(4) { display: none; }
 +}
@@ -1156,6 +1662,7 @@
 +	.usage-board .usage-options > span, .usage-board .usage-interval { width: 100%; }
 +	.usage-board .usage-calendar { grid-template-columns: repeat(27, minmax(0, 1fr)); }
 +	.usage-board .usage-calendar > * { grid-area: var(--half-area); }
++	.usage-board .usage-cell[aria-pressed="true"]::after { border-width: var(--half-edges); border-radius: var(--half-corners); }
 +	.usage-board .usage-cell { border-radius: 1px; }
 +	.usage-board .usage-model small { display: none; }
 +	.usage-board .usage-model { grid-template-columns: minmax(0, 1fr) 48px 48px 32px; }
@@ -1271,7 +1778,7 @@
 +});
 --- /dev/null
 +++ b/lib/vscode/src/vs/sessions/contrib/automations/browser/usageDashboard.ts
-@@ -0,0 +1,587 @@
+@@ -0,0 +1,526 @@
 +/*---------------------------------------------------------------------------------------------
 + *  Copyright (c) Microsoft Corporation. All rights reserved.
 + *  Licensed under the MIT License. See License.txt in the project root for license information.
@@ -1289,7 +1796,7 @@
 +const { $, append } = dom;
 +const palette = ['blue', 'green', 'purple', 'orange', 'yellow', 'red'];
 +const unknown = localize('unknown', "Unattributed");
-+const undated = localize('undated', "Unknown date");
++const undated = localize('undated', "Undated usage");
 +const allModels = localize('allModels', "All models");
 +const number = new Intl.NumberFormat();
 +const monthName = new Intl.DateTimeFormat(undefined, { month: 'short' });
@@ -1328,11 +1835,7 @@
 +	return [...group].sort((a, b) => b[1].total - a[1].total || a[0].localeCompare(b[0]));
 +}
 +
-+const layoutKey = 'chat.usageDashboard.cardOrder';
-+
 +export class UsageDashboard extends Disposable {
-+	private layout = ['calendar', 'summary', 'trend', 'models', 'projects', 'sessions'];
-+	private moving?: { id: number; source: HTMLElement; target?: HTMLElement };
 +	private readonly root: HTMLElement;
 +	private readonly status: HTMLElement;
 +	private readonly content: HTMLElement;
@@ -1353,7 +1856,12 @@
 +		super();
 +		this._register(hold);
 +		this.root = append(parent, $('.usage-board'));
-+		this.readLayout();
++		// 工作台会取消冒泡到根节点的滚轮事件. 保留列表及外层看板的原生纵向滚动和边界接力.
++		this._register(dom.addDisposableListener(this.root, dom.EventType.WHEEL, (event: WheelEvent) => {
++			if (!event.ctrlKey && !event.shiftKey && Math.abs(event.deltaY) > Math.abs(event.deltaX)) {
++				event.stopPropagation();
++			}
++		}, { passive: true }));
 +		const header = append(this.root, $('header'));
 +		append(header, $('h2', {}, localize('title', "Token usage")));
 +		this.status = append(header, $('.usage-status', { role: 'status' }, localize('loading', "Loading usage…")));
@@ -1382,7 +1890,7 @@
 +
 +		this._register(dom.addDisposableListener(this.content, 'click', event => {
 +			const target = (event.target as HTMLElement).closest('button');
-+			if (!target || target.dataset.move) {
++			if (!target) {
 +				return;
 +			}
 +			const { model, day, year } = target.dataset;
@@ -1402,20 +1910,11 @@
 +			}
 +			this.render();
 +		}));
-+		this.bindCards();
 +		this.bindCalendar();
 +		this._register(dom.addDisposableListener(this.content, 'keydown', event => {
 +			const target = event.target as HTMLButtonElement;
 +			const delta = new Map([['ArrowDown', 1], ['ArrowUp', -1], ['ArrowLeft', -7], ['ArrowRight', 7]]).get(event.key);
-+			if (delta && target.dataset.move) {
-+				event.preventDefault();
-+				const grips = Array.from(this.content.querySelectorAll<HTMLButtonElement>('button[data-move]'));
-+				const neighbor = grips[grips.indexOf(target) + Math.sign(delta)];
-+				if (neighbor) {
-+					this.moveCard(target.dataset.move, neighbor.dataset.move!);
-+					this.content.querySelector<HTMLElement>('button[data-move]:focus')?.scrollIntoView({ block: 'nearest' });
-+				}
-+			} else if (delta && target.classList.contains('usage-cell')) {
++			if (delta && target.classList.contains('usage-cell')) {
 +				event.preventDefault();
 +				const cells = this.content.querySelectorAll<HTMLButtonElement>('.usage-cell:not(:disabled)');
 +				const next = cells[Array.from(cells).indexOf(target) + delta];
@@ -1434,92 +1933,17 @@
 +		this.root.remove();
 +	}
 +
-+	// 只记录本标签页内的卡片顺序. 浏览器禁用存储时, 仍可在本次打开期间调整.
-+	private readLayout(): void {
-+		try {
-+			const order = dom.getWindow(this.root).sessionStorage.getItem(layoutKey)?.split(',');
-+			if (order && order.length === this.layout.length && this.layout.every(id => order.includes(id))) {
-+				this.layout = order;
-+			}
-+		} catch {
-+			// 保留默认顺序.
-+		}
-+	}
-+
-+	private moveCard(from: string, to: string): void {
-+		if (from !== to) {
-+			const index = this.layout.indexOf(to);
-+			this.layout.splice(this.layout.indexOf(from), 1);
-+			this.layout.splice(index, 0, from);
-+			try {
-+				dom.getWindow(this.root).sessionStorage.setItem(layoutKey, this.layout.join(','));
-+			} catch {
-+				// 本次打开的看板继续使用内存里的顺序.
-+			}
-+		}
-+		this.render();
-+	}
-+
-+	private bindCards(): void {
-+		this._register(dom.addDisposableListener(this.content, 'pointerdown', event => {
-+			const handle = (event.target as HTMLElement).closest<HTMLButtonElement>('button[data-move]');
-+			if (!handle || !event.isPrimary || event.button !== 0 || this.drag || this.moving) {
-+				return;
-+			}
-+			// 只有抓手启动排序, 不拦截热力图拉选、模型点击和列表滚动.
-+			handle.setPointerCapture(event.pointerId);
-+			const source = handle.closest<HTMLElement>('.usage-card')!;
-+			source.classList.add('moving');
-+			this.moving = { id: event.pointerId, source };
-+		}));
-+		const update = (event: PointerEvent) => {
-+			const move = this.moving;
-+			if (!move || event.pointerId !== move.id) {
-+				return;
-+			}
-+			const hit = this.root.ownerDocument.elementFromPoint(event.clientX, event.clientY);
-+			const card = hit?.closest<HTMLElement>('.usage-card');
-+			const target = card && card !== move.source && this.content.contains(card) ? card : undefined;
-+			if (move.target !== target) {
-+				move.target?.classList.remove('drop-target');
-+				move.target = target;
-+				target?.classList.add('drop-target');
-+			}
-+		};
-+		this._register(dom.addDisposableListener(this.content, 'pointermove', update));
-+		const finish = (event: PointerEvent) => {
-+			const move = this.moving;
-+			if (move?.id !== event.pointerId) {
-+				return;
-+			}
-+			update(event);
-+			this.moving = undefined;
-+			const from = move.source.dataset.card!;
-+			this.moveCard(from, event.type === 'pointerup' ? move.target?.dataset.card ?? from : from);
-+		};
-+		this._register(dom.addDisposableListener(this.content, 'pointerup', finish));
-+		this._register(dom.addDisposableListener(this.content, 'pointercancel', finish));
-+		this._register(dom.addDisposableListener(this.content, 'lostpointercapture', finish));
-+	}
-+
 +	private card(body: HTMLElement, id: string, title: string) {
-+		const section = $('section.usage-card', { 'data-card': id });
-+		// 按实际可见卡片排序, 空数据时省略的卡片不会丢失原来的位置.
-+		const before = Array.from(body.querySelectorAll<HTMLElement>('.usage-card'))
-+			.find(other => this.layout.indexOf(other.dataset.card!) > this.layout.indexOf(id));
-+		body.insertBefore(section, before ?? null);
++		const section = append(body, $('section.usage-card', { 'data-card': id }));
 +		const heading = append(section, $('.usage-line'));
-+		const name = append(heading, $('h3'));
-+		const grip = button(name, localize('moveCard', "Move {0}: drag or use arrow keys", title), 'move', id);
-+		grip.className = 'usage-grip';
-+		append(name, $('span', {}, title));
++		append(heading, $('h3', {}, title));
 +		return { section, heading };
 +	}
 +
 +	private bindCalendar(): void {
 +		this._register(dom.addDisposableListener(this.content, 'pointerdown', event => {
 +			const cell = (event.target as HTMLElement).closest<HTMLButtonElement>('button.usage-cell:enabled');
-+			if (!cell || !event.isPrimary || event.button !== 0 || this.drag || this.moving) {
++			if (!cell || !event.isPrimary || event.button !== 0 || this.drag) {
 +				return;
 +			}
 +			// 捕获在稳定的容器上, 跨列、跨月或移出日历后仍能收到松开事件.
@@ -1562,13 +1986,32 @@
 +	}
 +
 +	private highlight(parent: HTMLElement, range: IUsageRange): void {
-+		for (const cell of parent.querySelectorAll<HTMLButtonElement>('button.usage-cell')) {
-+			const day = cell.dataset.day!;
-+			const selected = day >= range.from && day <= range.to;
++		const cells = parent.querySelectorAll<HTMLButtonElement>('button.usage-cell');
++		const offset = (new Date(this.year, 0, 1).getDay() + 6) % 7;
++		const inside = (index: number) => {
++			const day = cells[index]?.dataset.day;
++			return !!day && day >= range.from && day <= range.to;
++		};
++		const july = this.year + '-07-01';
++		for (const [index, cell] of cells.entries()) {
++			const selected = inside(index);
 +			if (cell.ariaPressed !== String(selected)) {
 +				cell.ariaPressed = String(selected);
 +			}
-+			cell.toggleAttribute('data-edge', day === range.from || day === range.to);
++			if (!selected) {
++				continue;
++			}
++			// 周一到周日纵向排列. 只画没有相邻选中日期的外沿, 窄屏在七月另起一行.
++			const row = (index + offset) % 7;
++			const outline = (prefix: string, split: boolean) => {
++				const linked = (delta: number) => inside(index + delta) && (!split
++					|| (cell.dataset.day! < july) === (cells[index + delta].dataset.day! < july));
++				const sides = [row > 0 && linked(-1), linked(7), row < 6 && linked(1), linked(-7)];
++				cell.style.setProperty(prefix + 'edges', sides.map(link => link ? '0' : '1px').join(' '));
++				cell.style.setProperty(prefix + 'corners', sides.map((link, i) => link || sides[(i + 3) % 4] ? '0' : '3px').join(' '));
++			};
++			outline('--', false);
++			outline('--half-', true);
 +		}
 +		parent.querySelector<HTMLElement>('.usage-interval')!.textContent = interval(range);
 +	}
@@ -1609,8 +2052,8 @@
 +	}
 +
 +	private render(live = false): void {
-+		// 数据刷新不能替换正在拖动的卡片或日历. 松手或取消时会用最新快照重绘.
-+		if (this.drag || this.moving) {
++		// 日期拖选期间不替换日历. 松手或取消时会用最新快照重绘.
++		if (this.drag) {
 +			return;
 +		}
 +		const names = new Set<string>();
@@ -1656,8 +2099,7 @@
 +			const controls = body.querySelectorAll<HTMLElement>('button:enabled');
 +			const match = Array.from(controls).find(el => el.className === active.className
 +				&& el.dataset.day === active.dataset.day && el.dataset.model === active.dataset.model
-+				&& el.dataset.year === active.dataset.year && el.dataset.reset === active.dataset.reset
-+				&& el.dataset.move === active.dataset.move);
++				&& el.dataset.year === active.dataset.year && el.dataset.reset === active.dataset.reset);
 +			(match ?? this.root.querySelector<HTMLInputElement>('input:checked'))?.focus({ preventScroll: true });
 +		}
 +		// 短选区可能只剩一行甚至没有数据. 只补足当前视口, 避免滚动上限骤减让日历从鼠标下跳走.
@@ -1672,6 +2114,12 @@
 +
 +	private renderData(body: HTMLElement, data: ReturnType<typeof summarizeUsage>, range: IUsageRange): void {
 +		const { total, days, models, projects, sessions, titles } = data;
++		if (days.size) {
++			this.renderHeatmap(body, days, range);
++		}
++		this.status.title = this.incomplete || total.incomplete
++			? localize('incomplete', "Some history or call details are unavailable.") : '';
++
 +		const { section: summary, heading } = this.card(body, 'summary', localize('overview', "Overview"));
 +		append(heading, $('small', {}, interval(range)));
 +		const stats = append(summary, $('.usage-stats'));
@@ -1684,15 +2132,23 @@
 +		metric(localize('output', "Output"), total.output, localize('reasoning', "{0} reasoning", total.performance.reasoningTokens ? count(total.performance.reasoningTokens) : '—'));
 +		metric(localize('cached', "Cache reads"), total.cached, localize('hit', "Hit rate {0}", rate(total.hitRate)));
 +		const perf = total.performance;
-+		const latency = perf.latencySamples ? (perf.observedSamples ? '≈ ' : '') + Math.round(perf.latencyMs / perf.latencySamples) + ' ms' : '—';
-+		const speed = perf.generationMs ? (perf.observedSamples ? '≈ ' : '') + (perf.timedTokens * 1000 / perf.generationMs).toFixed(1) + ' t/s' : '—';
++		const latency = perf.latencySamples ? Math.round(perf.latencyMs / perf.latencySamples) + ' ms' : '—';
++		const speed = perf.generationMs ? (perf.timedTokens * 1000 / perf.generationMs).toFixed(1) + ' t/s' : '—';
 +		const timing = append(summary, $('.usage-timing'));
 +		append(timing, $('span', {}, localize('first', "Avg. first token {0}", latency)), $('span', {}, localize('speed', "Generation {0}", speed)),
 +			$('span', {}, localize('subagent', "{0} subagent calls", perf.subagentCalls)), $('span', {}, localize('compaction', "{0} compactions", perf.compactions)));
 +		if (data.credits !== undefined) {
 +			append(timing, $('span', {}, localize('credits', "Copilot credits: {0}", data.credits.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 }))));
 +		}
-+		timing.title = localize('samples', "Latency: {0} samples. Speed: {1} samples. ≈ indicates observed timings.", perf.latencySamples, perf.speedSamples);
++		timing.title = localize('timingSamples', "Latency: {0} samples ({2} observed). Speed: {1} samples.", perf.latencySamples, perf.speedSamples, perf.observedSamples);
++		// 未归日期用量独立查看, 不把全时段的差额显示在每个日期选区旁.
++		const missing = days.get('');
++		if (missing) {
++			const label = localize('noDate', "{0} t excluded from date ranges. View undated usage.", number.format(missing.total));
++			const link = button(timing, label, 'day', '');
++			link.textContent = undated;
++			link.ariaPressed = String(!range.from);
++		}
 +		if (!days.size) {
 +			append(body, $('p.usage-empty', {}, localize('empty', "No reported usage yet.")));
 +			return;
@@ -1700,15 +2156,6 @@
 +
 +		if (range.from) {
 +			this.renderTrend(body, data, range.from, range.to);
-+		}
-+		const calendar = this.renderHeatmap(body, days, range);
-+		if (days.has('') || total.incomplete || this.incomplete) {
-+			const notice = append(calendar, $('.usage-note'));
-+			if (days.has('')) {
-+				const label = localize('noDate', "{0} t without a date", count(days.get('')!.total));
-+				button(notice, label, 'day', '').textContent = label;
-+			}
-+			append(notice, $('span', {}, localize('incomplete', "Partial history. Undated usage is excluded from date ranges.")));
 +		}
 +		if (!total.turns.size) {
 +			append(body, $('p.usage-empty', {}, localize('emptyRange', "No reported usage for this period.")));
@@ -1749,7 +2196,7 @@
 +		append(body, $('p.usage-foot', {}, localize('scope', "Reported usage only. Total = input + output. Cache reads are included in input.")));
 +	}
 +
-+	private renderHeatmap(body: HTMLElement, days: Map<string, UsageTotals>, range: IUsageRange): HTMLElement {
++	private renderHeatmap(body: HTMLElement, days: Map<string, UsageTotals>, range: IUsageRange): void {
 +		const { section, heading } = this.card(body, 'calendar', localize('activity', "Daily activity"));
 +		const years = new Set([String(this.today.getFullYear()), String(this.year)]);
 +		let peak = 0;
@@ -1821,7 +2268,6 @@
 +		}
 +		append(legend, $('small', {}, localize('high', "More")));
 +		this.highlight(section, range);
-+		return section;
 +	}
 +
 +	private renderTrend(body: HTMLElement, data: ReturnType<typeof summarizeUsage>, from: string, to: string): void {
@@ -1859,6 +2305,52 @@
 +		}
 +	}
 +}
+--- /dev/null
++++ b/lib/vscode/src/vs/sessions/contrib/automations/test/browser/usageDashboard.test.ts
+@@ -0,0 +1,43 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import assert from 'assert';
++import * as dom from '../../../../../base/browser/dom.js';
++import { Disposable, toDisposable } from '../../../../../base/common/lifecycle.js';
++import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../base/test/common/utils.js';
++import { usageDay } from '../../../../../platform/agentHost/common/usageDashboard.js';
++import { UsageDashboard } from '../../browser/usageDashboard.js';
++
++suite('Usage dashboard calendar', () => {
++	const store = ensureNoDisposablesAreLeakedInTestSuite();
++
++	test('native scrolling survives workbench wheel cancellation; undated totals remain separately accessible', async () => {
++		const parent = dom.append(dom.getActiveDocument().body, dom.$('div'));
++		store.add(toDisposable(() => parent.remove()));
++		store.add(dom.addDisposableListener(parent, dom.EventType.WHEEL, event => event.preventDefault(), { passive: false }));
++		const today = new Date();
++		const sample = { model: 'a', calls: 1, inputTokens: 12, outputTokens: 3, cacheReadTokens: 4, durationMs: 750, timeToFirstTokenMs: 250, observed: true as const };
++		const rows = [{ key: 't', provider: 'codex', session: 's', samples: [{ ...sample, endedAt: today.getTime() }, { ...sample, inputTokens: 25 }] }];
++		store.add(new UsageDashboard(parent, async () => ({ cursor: 1, more: false, incomplete: false, rows }), Disposable.None));
++		await Promise.resolve();
++
++		const calendar = parent.querySelector<HTMLElement>('[data-card="calendar"]')!;
++		const cell = calendar.querySelector<HTMLButtonElement>(`button[data-day="${usageDay(today)}"]`)!;
++		const wheel = (target: HTMLElement, init: WheelEventInit) => target.dispatchEvent(new WheelEvent('wheel', { bubbles: true, cancelable: true, ...init }));
++		assert.ok(wheel(cell, { deltaY: 80 }));
++		assert.ok(wheel(parent.querySelector<HTMLElement>('.usage-ranking')!, { deltaY: -80 }));
++		assert.ok(!wheel(cell, { deltaX: 80 }));
++		assert.ok(!wheel(cell, { deltaY: 80, ctrlKey: true }));
++		assert.strictEqual(calendar.querySelector('[data-day=""]'), null);
++		const timings = parent.querySelectorAll('.usage-timing span');
++		assert.deepStrictEqual([timings[0].textContent, timings[1].textContent], ['Avg. first token 250 ms', 'Generation 4.0 t/s']);
++		const total = () => parent.querySelector('.usage-stats strong')?.textContent;
++		assert.strictEqual(total(), '15');
++		parent.querySelector<HTMLButtonElement>('button[data-day=""]')!.click();
++		assert.strictEqual(total(), '28');
++		parent.querySelector<HTMLButtonElement>('[data-reset]')!.click();
++		assert.strictEqual(total(), '15');
++	});
++});
 --- a/lib/vscode/src/vs/workbench/services/agentHost/browser/editorRemoteAgentHostServiceClient.ts
 +++ b/lib/vscode/src/vs/workbench/services/agentHost/browser/editorRemoteAgentHostServiceClient.ts
 @@ -374,6 +374,10 @@

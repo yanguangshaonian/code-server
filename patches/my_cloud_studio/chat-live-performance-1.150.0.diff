@@ -1028,12 +1028,10 @@
  }
  
  export function getTurnPromptCacheUsage(calls: NonNullable<IChatUsage['turnModelCalls']>): { inputTokens: number; cachedTokens: number } | undefined {
-@@ -106,6 +112,64 @@
- 		cachedTokens += call.cacheReadTokens;
- 	}
+@@ -108,6 +114,68 @@
  	return inputTokens > 0 ? { inputTokens, cachedTokens } : undefined;
-+}
-+
+ }
+ 
 +function seconds(ms: number): string {
 +	return (ms / 1000).toFixed(2) + 's';
 +}
@@ -1042,25 +1040,24 @@
 +	return Number((tokens * 1000 / ms).toFixed(1)) + ' t/s';
 +}
 +
-+// 进度、完成底栏和会话面板共享口径. 缺少计时的调用只贡献 token 和次数.
++// 整轮吞吐包含工具和模型等待, 使用与工作时间相同的计时区间. 不拿局部采样速率代替整轮.
 +export function formatUsagePerformance(p: IUsagePerformance, count: number, session = false) {
 +	const zh = getNLSLanguage() === 'zh-cn';
-+	const approximate = p.observedSamples ? '≈' : '';
-+	const measurements = [
-+		p.generationMs && approximate + speed(p.timedTokens, p.generationMs),
-+		p.latencySamples && (zh ? '平均首字 ' : 'Avg TTFT ') + approximate + seconds(p.latencyMs / p.latencySamples),
-+	].filter(Boolean).join(' · ');
++	const throughput = p.elapsedMs > 0 ? speed(p.elapsedOutput, p.elapsedMs) : undefined;
++	const first = p.latencySamples ? seconds(p.latencyMs / p.latencySamples) : undefined;
++	const measurements = [throughput, first && (zh ? '首字 ' : 'TTFT ') + first].filter(Boolean).join(' · ');
 +	const summary = [
 +		measurements,
 +		count && (zh ? `${count} 次调用` : `${count} ${count === 1 ? 'call' : 'calls'}`),
 +		p.agents ? (zh ? `子代理 ${p.agents}${session ? ' 人次' : ''}` : `${p.agents} subagent${session ? '-turn' : ''}${p.agents === 1 ? '' : 's'}`)
 +			: p.subagentCalls && (zh ? `子调用 ${p.subagentCalls}` : `${p.subagentCalls} child calls`),
 +	].filter(Boolean).join(' · ');
++	// 文本增量出现前可能已经生成了推理 token. 只用提供方计时展示纯生成速率.
++	const generation = !p.observedSamples && p.speedSamples && p.generationMs > 0;
 +	const details = [
-+		[p.firstTextSamples && (zh ? (session ? '平均首次响应 ' : '首次响应 ') : (session ? 'Avg first text ' : 'First text ')) + seconds(p.firstTextMs / p.firstTextSamples),
-+			p.elapsedMs && (zh ? '整轮吞吐 ' : 'Turn throughput ') + speed(p.elapsedOutput, p.elapsedMs)].filter(Boolean).join(' · '),
-+		(p.latencySamples || p.speedSamples) && (zh ? `首字样本 ${p.latencySamples}/${count} · 速率样本 ${p.speedSamples}/${count}` : `TTFT samples ${p.latencySamples}/${count} · Speed samples ${p.speedSamples}/${count}`),
-+		p.observedSamples && (zh ? '≈ 按文本或推理增量观测, 非服务端计时' : '≈ Observed from text or reasoning, not server timing'),
++		p.firstTextSamples && (zh ? (session ? '平均首次响应 ' : '首次响应 ') : (session ? 'Avg first text ' : 'First text ')) + seconds(p.firstTextMs / p.firstTextSamples),
++		p.latencySamples && (zh ? `首字样本 ${p.latencySamples}/${count}` : `TTFT samples ${p.latencySamples}/${count}`),
++		generation && (zh ? '生成速率 ' : 'Generation ') + speed(p.timedTokens, p.generationMs) + ` (${p.speedSamples}/${count})`,
 +		[p.subagentCalls && (zh ? `子调用 ${p.subagentCalls}` : `Child calls ${p.subagentCalls}`) + (p.subagentOutput ? ` ↓ ${formatOutputTokenCount(p.subagentOutput).toUpperCase()}` : ''),
 +			p.reasoningTokens && (zh ? '推理 ' : 'Reasoning ') + formatOutputTokenCount(p.reasoningTokens).toUpperCase(),
 +			p.compactions && (zh ? '压缩 ' : 'Compactions ') + p.compactions].filter(Boolean).join(' · '),
@@ -1068,7 +1065,7 @@
 +			p.failedTools && (zh ? '失败 ' : 'Failed ') + p.failedTools,
 +			p.waitMs && (zh ? '等待确认 ' : 'User wait ') + seconds(p.waitMs)].filter(Boolean).join(' · '),
 +	].filter((line): line is string => !!line);
-+	return { summary, details };
++	return { summary, details, throughput, first };
 +}
 +
 +export function formatTurnUsage(modelTotals: readonly IChatUsageModelSummary[], report?: TurnReport, elapsedMs?: number) {
@@ -1087,12 +1084,19 @@
 +	const cacheLabel = getNLSLanguage() === 'zh-cn' ? '缓存' : localize('chat.responseCache', "Cache");
 +	const performance = createUsagePerformance();
 +	addTurnPerformance(performance, report, elapsedMs, modelTotals);
-+	const { summary, details } = formatUsagePerformance(performance, report?.turnModelCallCount ?? calls?.length ?? 0);
++	const callCount = report?.turnModelCallCount ?? calls?.length ?? 0;
++	const { summary, details } = formatUsagePerformance(performance, callCount);
 +	const footerText = [`↑ ${formatOutputTokenCount(inputTokens).toUpperCase()} ↓ ${formatOutputTokenCount(outputTokens).toUpperCase()} · ${cacheLabel} ${rate}`, summary].filter(Boolean).join(' · ');
-+	return { inputTokens, outputTokens, cachedTokens, hasRate, rate, cacheLabel, footerText, summary, details };
- }
- 
++	const usage: IChatSessionUsage = {
++		totals: { inputTokens, outputTokens, cachedTokens, models: modelTotals, isComplete: hasRate },
++		calls: calls ?? [], callCount, performance, incomplete: !hasRate,
++	};
++	return { inputTokens, outputTokens, cachedTokens, hasRate, rate, cacheLabel, footerText, summary, details, usage };
++}
++
  /** Output tokens per second of the latest model call, or `undefined` when the provider did not time it. */
+ export function getLatestModelCallTokensPerSecond(usage: IChatUsage | undefined): number | undefined {
+ 	const durationMs = usage?.latestModelCall?.duration;
 --- a/lib/vscode/src/vs/workbench/contrib/chat/common/chatProgressFormatting.ts
 +++ b/lib/vscode/src/vs/workbench/contrib/chat/common/chatProgressFormatting.ts
 @@ -72,7 +72,7 @@
@@ -1129,7 +1133,17 @@
  					&& lastUsage.turnModelCallsIncomplete === usage.turnModelCallsIncomplete
 --- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/chatLiveResponseStats.ts
 +++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/chatLiveResponseStats.ts
-@@ -14,9 +14,18 @@
+@@ -5,18 +5,39 @@
+ 
+ import './media/chatLiveResponseStats.css';
+ import { $, reset } from '../../../../../base/browser/dom.js';
+-import { HoverStyle } from '../../../../../base/browser/ui/hover/hover.js';
+ import { RunOnceScheduler } from '../../../../../base/common/async.js';
+ import { Disposable } from '../../../../../base/common/lifecycle.js';
+ import { autorun, derived, IObservable } from '../../../../../base/common/observable.js';
+-import { localize } from '../../../../../nls.js';
++import { getNLSLanguage, localize } from '../../../../../nls.js';
+ import { IConfigurationService } from '../../../../../platform/configuration/common/configuration.js';
  import { IHoverService } from '../../../../../platform/hover/browser/hover.js';
  import { observableConfigValue } from '../../../../../platform/observable/common/platformObservableUtils.js';
  import { formatChatResponseStats, formatElapsedTime } from '../../common/chatProgressFormatting.js';
@@ -1137,34 +1151,59 @@
 +import { formatTurnUsage, getLatestModelCallTokensPerSecond } from '../../common/chatUsage.js';
  import { ChatConfiguration, ChatResponseStats, ChatResponseStatsTokens } from '../../common/constants.js';
  import { IChatResponseModel } from '../../common/model/chatModel.js';
++import { ChatUsageHover } from './chatUsageDetails.js';
 +
 +// 标签与数值作为一个换行单位, 避免窄侧栏把箭头和计数分到两行.
 +export function renderChatTurnMetrics(container: HTMLElement, text: string): void {
-+	if (container.textContent !== text) {
-+		reset(container, ...text.split(' · ').flatMap((part, index) => index
++	if (container.textContent === text) {
++		return;
++	}
++	// 时钟和吞吐每秒变化. 保留原有指标节点, 避免移除鼠标所在的悬停目标.
++	const parts = text.split(' · ');
++	if (container.children.length !== parts.length) {
++		reset(container, ...parts.flatMap((part, index) => index
 +			? [' ', $('span.chat-turn-metric', undefined, '· ' + part)]
 +			: [$('span.chat-turn-metric', undefined, part)]));
++		return;
++	}
++	for (const [index, part] of parts.entries()) {
++		const value = index ? '· ' + part : part;
++		if (container.children[index].textContent !== value) {
++			container.children[index].textContent = value;
++		}
 +	}
 +}
  
  /**
   * Shows how long a running response has been working and its output tokens, while
-@@ -44,7 +53,14 @@
+@@ -44,16 +65,16 @@
  		// Unknown values show the speed.
  		const countsTokens = observableConfigValue<ChatResponseStatsTokens>(ChatConfiguration.ResponseStatsTokens, ChatResponseStatsTokens.Speed, configurationService)
  			.map(tokens => tokens === ChatResponseStatsTokens.Count);
+-		this._register(hoverService.setupDelayedHover(this.element, () => {
 +		const elapsed = $('span');
 +		const metrics = $('span');
 +		const separator = () => $('span.chat-live-response-stats-separator', undefined, ' · ');
-+		let turnHover: string | undefined;
- 		this._register(hoverService.setupDelayedHover(this.element, () => {
-+			if (turnHover) {
-+				return { content: turnHover, style: HoverStyle.Pointer };
-+			}
++		const hover = this._register(new ChatUsageHover(this.element, hoverService, () => {
  			const meaning = countsTokens.get()
  				? localize('chat.liveResponseStats.countHover', "Time spent working and the output tokens of the response so far")
  				: localize('chat.liveResponseStats.hover', "Time spent working and the output speed of the latest model call");
-@@ -70,16 +86,36 @@
+ 			// Stats that do not fit their host can still be read in full.
+ 			const truncated = this.element.scrollWidth > this.element.clientWidth;
+-			return {
+-				content: truncated ? `${this.element.textContent}\n${meaning}` : meaning,
+-				style: HoverStyle.Pointer,
+-			};
++			return truncated ? `${this.element.textContent}\n${meaning}` : meaning;
+ 		}));
+ 
+ 		const runningResponse = derived(this, reader => {
+@@ -66,20 +87,44 @@
+ 			const running = runningResponse.read(reader);
+ 			this.element.hidden = !running;
+ 			if (!running) {
++				hover.update(undefined, '');
+ 				return;
  			}
  			const startedAt = running.confirmationAdjustedTimestamp.read(reader);
  			const waitingSince = running.isPendingConfirmation.read(reader)?.startedWaitingAt;
@@ -1172,24 +1211,21 @@
 -			const outputTokens = countsTokens.read(reader) ? running.completionTokenCountObs.read(reader) : undefined;
 -			const tokensPerSecond = countsTokens.read(reader) ? undefined : getLatestModelCallTokensPerSecond(running.usageObs.read(reader));
 +			const usage = running.usageObs.read(reader);
-+			const totals = location !== ChatResponseStats.Title ? usage?.modelTotals : undefined;
-+			const turn = totals?.length ? formatTurnUsage(totals, usage) : undefined;
-+			const model = usage?.turnModelCalls?.length ? usage.turnModelCalls.find(call => !call.kind)?.model : totals?.[0]?.model;
-+			this.element.classList.toggle('chat-turn-stats', !!turn);
-+			if (turn) {
-+				// 用量通知才更新统计. 秒钟单独刷新, 不重建当前活动或消息节点.
-+				const text = [model, turn.footerText].filter(Boolean).join(' · ');
-+				renderChatTurnMetrics(metrics, text);
-+				if (elapsed.parentNode !== this.element) {
-+					reset(this.element, elapsed, separator(), metrics);
-+				}
-+				turnHover = [text, ...turn.details].join('\n');
-+			} else {
-+				turnHover = undefined;
++			const totals = usage?.modelTotals;
++			const model = usage?.turnModelCalls?.find(call => !call.kind)?.model ?? totals?.[0]?.model;
++			// 标题位置保留原生短文本, 有整轮用量时和进度区共用明细.
++			const expanded = !!totals?.length && location !== ChatResponseStats.Title;
++			this.element.classList.toggle('chat-turn-stats', !!totals?.length);
++			this.element.tabIndex = totals?.length ? 0 : -1;
++			if (!totals?.length) {
++				hover.update(undefined, '');
++			} else if (expanded && elapsed.parentNode !== this.element) {
++				reset(this.element, elapsed, separator(), metrics);
 +			}
-+			const outputTokens = !turn && countsTokens.read(reader) ? running.completionTokenCountObs.read(reader) : undefined;
-+			const tokensPerSecond = turn || countsTokens.read(reader) ? undefined : getLatestModelCallTokensPerSecond(usage);
++			const outputTokens = !expanded && countsTokens.read(reader) ? running.completionTokenCountObs.read(reader) : undefined;
++			const tokensPerSecond = expanded || countsTokens.read(reader) ? undefined : getLatestModelCallTokensPerSecond(usage);
  			const nextSecond = reader.store.add(new RunOnceScheduler(() => update(), 1000));
++			let clockOnly = false;
  			const update = () => {
  				const elapsedMs = Math.max(0, (waitingSince ?? Date.now()) - startedAt);
 -				const stats = formatChatResponseStats(formatElapsedTime(elapsedMs), tokensPerSecond, outputTokens);
@@ -1197,8 +1233,14 @@
 -				reset(this.element, ...(stats?.parts ?? []).flatMap((part, index) => index === 0 ? [part] : [$('span.chat-live-response-stats-separator', undefined, ' \u00b7 '), part]));
 -				this.element.ariaLabel = stats?.ariaLabel ?? null;
 +				const time = formatElapsedTime(elapsedMs);
++				const turn = totals?.length ? formatTurnUsage(totals, usage, elapsedMs) : undefined;
 +				if (turn) {
++					hover.update(turn.usage, getNLSLanguage() === 'zh-cn' ? '进行中 · ' + time : localize('working', "In progress · {0}", time), clockOnly);
++					clockOnly = true;
++				}
++				if (expanded && turn) {
 +					elapsed.textContent = time;
++					renderChatTurnMetrics(metrics, [model, turn.footerText].filter(Boolean).join(' · '));
 +					this.element.ariaLabel = this.element.textContent;
 +				} else {
 +					const stats = formatChatResponseStats(time, tokensPerSecond, outputTokens);
@@ -1245,6 +1287,37 @@
  	display: none;
 --- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/chatListRenderer.ts
 +++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/chatListRenderer.ts
+@@ -10,7 +10,7 @@
+ import { alert } from '../../../../../base/browser/ui/aria/aria.js';
+ import { ButtonBar } from '../../../../../base/browser/ui/button/button.js';
+ import { createInstantHoverDelegate, getDefaultHoverDelegate } from '../../../../../base/browser/ui/hover/hoverDelegateFactory.js';
+-import { HoverStyle, IManagedHover } from '../../../../../base/browser/ui/hover/hover.js';
++import { HoverStyle } from '../../../../../base/browser/ui/hover/hover.js';
+ import { CachedListVirtualDelegate, IListElementRenderDetails } from '../../../../../base/browser/ui/list/list.js';
+ import { IStickyScrollNodeSourceRange } from '../../../../../base/browser/ui/tree/abstractTree.js';
+ import { ITreeNode, ITreeRenderer } from '../../../../../base/browser/ui/tree/tree.js';
+@@ -23,7 +23,7 @@
+ import { canceledName } from '../../../../../base/common/errors.js';
+ import { Emitter, Event } from '../../../../../base/common/event.js';
+ import { FuzzyScore } from '../../../../../base/common/filters.js';
+-import { IMarkdownString, MarkdownString, escapeMarkdownSyntaxTokens } from '../../../../../base/common/htmlContent.js';
++import { IMarkdownString, MarkdownString } from '../../../../../base/common/htmlContent.js';
+ import { Iterable } from '../../../../../base/common/iterator.js';
+ import { KeyCode } from '../../../../../base/common/keyCodes.js';
+ import { Disposable, DisposableMap, DisposableStore, IDisposable, MutableDisposable, dispose, toDisposable } from '../../../../../base/common/lifecycle.js';
+@@ -32,10 +32,10 @@
+ import { marked } from '../../../../../base/common/marked/marked.js';
+ import { ScrollEvent } from '../../../../../base/common/scrollable.js';
+ import { FileAccess, Schemas } from '../../../../../base/common/network.js';
+-import { clamp, formatTokenCount } from '../../../../../base/common/numbers.js';
++import { clamp } from '../../../../../base/common/numbers.js';
+ import { ThemeIcon } from '../../../../../base/common/themables.js';
+ import { URI } from '../../../../../base/common/uri.js';
+-import { getNLSLanguage, localize } from '../../../../../nls.js';
++import { localize } from '../../../../../nls.js';
+ import { MenuEntryActionViewItem, createActionViewItem } from '../../../../../platform/actions/browser/menuEntryActionViewItem.js';
+ import { MenuWorkbenchToolBar, WorkbenchToolBar } from '../../../../../platform/actions/browser/toolbar.js';
+ import { MenuId, MenuItemAction } from '../../../../../platform/actions/common/actions.js';
 @@ -64,8 +64,9 @@
  import { IChatProgressResponseContent, IChatTextEditGroup, isBatchedResponseChange } from '../../common/model/chatModel.js';
  import { chatSubcommandLeader, IParsedChatRequest } from '../../common/requestParser/chatParserTypes.js';
@@ -1257,27 +1330,63 @@
  import { ChatPlanReviewData } from '../../common/model/chatProgressTypes/chatPlanReviewData.js';
  import { ChatQuestionCarouselData, maskPasswordAnswers } from '../../common/model/chatProgressTypes/chatQuestionCarouselData.js';
  import { localChatSessionType } from '../../common/chatSessionsService.js';
-@@ -119,6 +120,7 @@
+@@ -119,6 +120,8 @@
  import { ChatMcpServersStartingContentPart } from './chatContentParts/chatMcpServersStartingContentPart.js';
  import { ChatDisabledClaudeHooksContentPart } from './chatContentParts/chatDisabledClaudeHooksContentPart.js';
  import { ChatMultiDiffContentPart } from './chatContentParts/chatMultiDiffContentPart.js';
 +import { renderChatTurnMetrics } from './chatLiveResponseStats.js';
++import { ChatUsageHover } from './chatUsageDetails.js';
  import { ChatProgressContentPart, ChatWorkingProgressContentPart } from './chatContentParts/chatProgressContentPart.js';
  import { ChatPullRequestContentPart } from './chatContentParts/chatPullRequestContentPart.js';
  import { ChatQuotaExceededPart } from './chatContentParts/chatQuotaExceededPart.js';
-@@ -492,7 +494,7 @@
-  * carries a footer label with exact counts but no completion time, since the
-  * verbose footer already includes it in its accessible name.
-  */
+@@ -207,9 +210,9 @@
+ 	/**
+ 	 * Token-usage breakdown hover for the response footer's model/credits stat.
+ 	 * Template-scoped because the focusable footer container is reused across
+-	 * element renders, allowing its managed hover to be updated in place.
++	 * element renders, allowing its usage table to update in place.
+ 	 */
+-	readonly responseTokenStatsHover: MutableDisposable<IManagedHover>;
++	readonly responseTokenStatsHover: MutableDisposable<ChatUsageHover>;
+ 
+ 	/** Drag handle element for reordering pending requests, if currently rendered. */
+ 	dragHandle?: HTMLElement;
+@@ -482,89 +485,28 @@
+ 	return visibleItemCount;
+ }
+ 
+-/**
+- * Response details shown when hovering the response footer's model and credits
+- * stat. Provider call-level token reports are aggregated by model for the whole
+- * turn.
+- *
+- * Returns `undefined` when the provider reported no totals, in which case no
+- * hover should be shown at all. The result doubles as managed-hover content and
+- * carries a footer label with exact counts but no completion time, since the
+- * verbose footer already includes it in its accessible name.
+- */
 -export function formatResponseTokenStats(modelTotals: readonly IChatUsageModelTotal[] | undefined, completedAt?: number, report?: Pick<IChatUsage, 'turnModelCalls' | 'turnModelCallsIncomplete' | 'turnModelCallCount'>): { readonly footerText: string; readonly markdown: MarkdownString; readonly markdownNotSupportedFallback: string; readonly footerAriaLabel: string } | undefined {
-+export function formatResponseTokenStats(modelTotals: readonly IChatUsageModelTotal[] | undefined, completedAt?: number, report?: TurnReport, elapsedMs?: number): { readonly footerText: string; readonly markdown: MarkdownString; readonly markdownNotSupportedFallback: string; readonly footerAriaLabel: string } | undefined {
++// 完成时间已由底栏单独朗读. 精确计数保留在无障碍标签中, 表格由实时和完成状态共同渲染.
++export function formatResponseTokenStats(modelTotals: readonly IChatUsageModelTotal[] | undefined, completedAt?: number, report?: TurnReport, elapsedMs?: number) {
  	if (!modelTotals?.length) {
  		return undefined;
  	}
-@@ -512,26 +514,12 @@
- 		markdown.appendMarkdown(`${escapeMarkdownSyntaxTokens(completed)}\n\n`);
- 	}
- 
+-
+-	const title = localize('chat.responseTokenStats.title', "Response details");
+-	const markdown = new MarkdownString();
+-	markdown.appendMarkdown(`**${escapeMarkdownSyntaxTokens(title)}**\n\n`);
+-
+-	const formatInputTokens = (count: number | string) => localize('chat.responseTokenStats.input', "Input tokens: {0}", count);
+-	const formatOutputTokens = (count: number | string) => localize('chat.responseTokenStats.output', "Output tokens: {0}", count);
+-	const formatCachedInputTokens = (count: number | string) => localize('chat.responseTokenStats.cachedInput', "Cached input tokens: {0}", count);
+-	const tokenDetailsAriaParts: string[] = [];
+-	const completion = formatChatRequestTimestamp(completedAt);
+-	let completed: string | undefined;
+-	if (completion) {
+-		completed = localize('chat.responseTokenStats.completed', "Completed: {0}", completion.fullText);
+-		markdown.appendMarkdown(`${escapeMarkdownSyntaxTokens(completed)}\n\n`);
+-	}
+-
 -	// 每轮总量包含子代理. 缓存读取是输入的一部分, 不再与输入相加.
 -	let inputTokens = 0;
 -	let outputTokens = 0;
@@ -1291,39 +1400,62 @@
 -	const hasRate = inputTokens > 0 && cachedTokens <= inputTokens && !report?.turnModelCallsIncomplete
 -		&& (!calls?.length || !!getTurnPromptCacheUsage(calls));
 -	const rate = hasRate ? (cachedTokens * 100 / inputTokens).toFixed(1) + '%' : '—';
- 	const zh = getNLSLanguage() === 'zh-cn';
+-	const zh = getNLSLanguage() === 'zh-cn';
 -	const cacheLabel = zh ? '缓存' : localize('chat.responseCache', "Cache");
 -	const footerText = `↑ ${formatTokenCount(inputTokens)} ↓ ${formatTokenCount(outputTokens)} · ${cacheLabel} ${rate}`;
-+	const { inputTokens, outputTokens, cachedTokens, hasRate, rate, cacheLabel, footerText, summary: performance, details } = formatTurnUsage(modelTotals, report, elapsedMs);
++	const turn = formatTurnUsage(modelTotals, report, elapsedMs);
++	const parts = [localize('chat.responseTokenStats.title', "Response details")];
  	if (report) {
 -		const count = report.turnModelCallCount ?? calls?.length;
- 		const summary = [
+-		const summary = [
 -			count !== undefined && (zh ? localize('responseCallsZh', "已上报调用: {0}", count) : localize('responseCalls', "Reported calls: {0}", count)),
-+			performance,
-+			...details,
- 			zh ? localize('responseTotalZh', "总计: {0} tokens", inputTokens + outputTokens) : localize('responseTotal', "Total: {0} tokens", inputTokens + outputTokens),
- 			cacheLabel + ': ' + (hasRate ? rate : zh ? '数据不完整' : localize('incompleteCache', "Incomplete data")),
- 			hasRate && (zh ? localize('uncachedZh', "未命中: {0}", inputTokens - cachedTokens) : localize('uncached', "Uncached input: {0}", inputTokens - cachedTokens)),
-@@ -562,6 +550,18 @@
- 		markdown.appendMarkdown('\n');
+-			zh ? localize('responseTotalZh', "总计: {0} tokens", inputTokens + outputTokens) : localize('responseTotal', "Total: {0} tokens", inputTokens + outputTokens),
+-			cacheLabel + ': ' + (hasRate ? rate : zh ? '数据不完整' : localize('incompleteCache', "Incomplete data")),
+-			hasRate && (zh ? localize('uncachedZh', "未命中: {0}", inputTokens - cachedTokens) : localize('uncached', "Uncached input: {0}", inputTokens - cachedTokens)),
+-		].filter(Boolean).join(' · ');
+-		tokenDetailsAriaParts.push(summary);
+-		markdown.appendText(summary);
+-		markdown.appendMarkdown('\n\n');
++		parts.push([turn.footerText, ...turn.details].join(' · '));
  	}
- 
-+	const calls = report?.turnModelCalls;
-+	if (calls?.length) {
-+		markdown.appendText(zh ? '调用明细' : 'Model calls');
-+		markdown.appendMarkdown('\n\n');
-+		for (const call of calls) {
-+			const kind = call.kind === 'subagent' ? (zh ? '子代理' : 'Subagent') : call.kind === 'compaction' ? (zh ? '压缩' : 'Compaction') : undefined;
-+			const line = [call.model, kind, `↑ ${call.inputTokens ?? '—'} ↓ ${call.outputTokens ?? '—'}`,
-+				call.timeToFirstTokenMs !== undefined && (zh ? '首字 ' : 'TTFT ') + (call.observed ? '≈' : '') + call.timeToFirstTokenMs + 'ms',
-+				call.durationMs !== undefined && call.durationMs + 'ms'].filter(Boolean).join(' · ');
-+			markdown.appendMarkdown(`- ${escapeMarkdownSyntaxTokens(line)}\n`);
+-
+ 	for (const total of modelTotals) {
+-		const model = localize('chat.responseTokenStats.model', "Model: {0}", total.model);
+-		const input = formatInputTokens(formatTokenCount(total.inputTokens));
+-		markdown.appendMarkdown(`${escapeMarkdownSyntaxTokens(model)}\n\n`);
+-		markdown.appendMarkdown(`- ${escapeMarkdownSyntaxTokens(input)}\n`);
+-
+-		const exactInput = formatInputTokens(total.inputTokens);
+-		tokenDetailsAriaParts.push(model, exactInput);
++		parts.push(localize('chat.responseTokenStats.model', "Model: {0}", total.model),
++			localize('chat.responseTokenStats.input', "Input tokens: {0}", total.inputTokens));
+ 		if (total.cachedTokens > 0) {
+-			const cachedInput = formatCachedInputTokens(formatTokenCount(total.cachedTokens));
+-			const exactCachedInput = formatCachedInputTokens(total.cachedTokens);
+-			markdown.appendMarkdown(`- ${escapeMarkdownSyntaxTokens(cachedInput)}\n`);
+-			tokenDetailsAriaParts.push(exactCachedInput);
+-		}
+-		const output = formatOutputTokens(formatTokenCount(total.outputTokens));
+-		const exactOutput = formatOutputTokens(total.outputTokens);
+-		markdown.appendMarkdown(`- ${escapeMarkdownSyntaxTokens(output)}\n`);
+-		tokenDetailsAriaParts.push(exactOutput);
+-		markdown.appendMarkdown('\n');
++			parts.push(localize('chat.responseTokenStats.cachedInput', "Cached input tokens: {0}", total.cachedTokens));
 +		}
-+	}
- 	const footerAriaLabel = [title, ...tokenDetailsAriaParts].join('. ');
- 	const markdownNotSupportedFallback = [title, completed, ...tokenDetailsAriaParts].filter(value => value !== undefined).join('. ');
- 	return { footerText, markdown, markdownNotSupportedFallback, footerAriaLabel };
-@@ -702,7 +702,7 @@
++		parts.push(localize('chat.responseTokenStats.output', "Output tokens: {0}", total.outputTokens));
+ 	}
+-
+-	const footerAriaLabel = [title, ...tokenDetailsAriaParts].join('. ');
+-	const markdownNotSupportedFallback = [title, completed, ...tokenDetailsAriaParts].filter(value => value !== undefined).join('. ');
+-	return { footerText, markdown, markdownNotSupportedFallback, footerAriaLabel };
++	const completion = formatChatRequestTimestamp(completedAt);
++	const completed = completion ? localize('chat.responseTokenStats.completed', "Completed: {0}", completion.fullText) : undefined;
++	const status = [completed, elapsedMs !== undefined ? formatChatResponseElapsedTime(elapsedMs) : undefined].filter(Boolean).join(' · ');
++	return { footerText: turn.footerText, footerAriaLabel: parts.join('. '), usage: turn.usage, status };
+ }
+ 
+ export function shouldCollapseCompletedResponsePart(part: IChatRendererContent): boolean {
+@@ -702,7 +644,7 @@
  	}
  
  	if (footerText) {
@@ -1332,7 +1464,16 @@
  	}
  
  	const accessibleTiming = completion
-@@ -2262,9 +2262,9 @@
+@@ -1909,7 +1851,7 @@
+ 		const elementDisposables = templateDisposables.add(new DisposableStore());
+ 		const completedResponseDisclosureDisposables = templateDisposables.add(new DisposableStore());
+ 		const scheduledRequestDisposables = templateDisposables.add(new DisposableStore());
+-		const responseTokenStatsHover = templateDisposables.add(new MutableDisposable<IManagedHover>());
++		const responseTokenStatsHover = templateDisposables.add(new MutableDisposable<ChatUsageHover>());
+ 
+ 		const footerToolbarContainer = dom.append(rowContainer, $('.chat-footer-toolbar'));
+ 		if (this.rendererOptions.noFooter) {
+@@ -2262,9 +2204,9 @@
  			// Providers report usage asynchronously, often after the footer has already
  			// rendered, so the breakdown is recomputed on every render pass. Sessions
  			// whose provider reports no totals get no hover rather than an empty one.
@@ -1344,15 +1485,34 @@
  				: undefined;
  			const responseStats = this.configService.getValue<ChatResponseStats>(ChatConfiguration.ResponseStats);
  			const workingTime = isResponseVM(element) && !rendersInlineSystemNotificationTiming && element.isComplete
-@@ -2280,7 +2280,7 @@
+@@ -2280,21 +2222,15 @@
  				isResponseVM(element) && this.configService.getValue<boolean>(ChatConfiguration.Verbose),
  				tokenStats?.footerAriaLabel,
  				workingTime,
 -				isResponseVM(element) && element.isComplete ? tokenStats?.footerText : undefined,
 +				tokenStats?.footerText,
  			);
- 			// The container (rather than the stat span) is the hover target because it
- 			// is the focusable element, which keeps the breakdown reachable by keyboard
+-			// The container (rather than the stat span) is the hover target because it
+-			// is the focusable element, which keeps the breakdown reachable by keyboard
+-			// as well as by pointer. It is created once per template and survives the
+-			// re-render above, so an existing hover is updated in place: replacing it
+-			// would re-key the hover service's target map and leave the container
+-			// unregistered for `workbench.action.showHover`.
++			// 焦点和悬停跟随稳定的底栏容器, 重绘统计时不替换已打开的弹层.
+ 			const tokenStatsHover = templateData.responseTokenStatsHover;
+-			if (!tokenStats) {
+-				tokenStatsHover.clear();
+-			} else if (tokenStatsHover.value) {
+-				tokenStatsHover.value.update(tokenStats);
++			if (tokenStats) {
++				tokenStatsHover.value ??= new ChatUsageHover(templateData.footerDetailsContainer, this.hoverService);
++				tokenStatsHover.value.update(tokenStats.usage, tokenStats.status);
+ 			} else {
+-				tokenStatsHover.value = this.hoverService.setupManagedHover(getDefaultHoverDelegate('element'), templateData.footerDetailsContainer, tokenStats);
++				tokenStatsHover.clear();
+ 			}
+ 			if (!completedAtElement) {
+ 				responseTimingListeners.clear();
 --- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/chatContextUsageWidget.ts
 +++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/chatContextUsageWidget.ts
 @@ -414,11 +414,12 @@
@@ -1374,17 +1534,32 @@
  		// immediately; the numerator (usage) still comes from the last response. A meta-model such as "auto" has no
 --- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/chatContextUsageDetails.ts
 +++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/chatContextUsageDetails.ts
-@@ -21,7 +21,8 @@
+@@ -9,7 +9,6 @@
+ import type { IHoverWidget } from '../../../../../../base/browser/ui/hover/hover.js';
+ import { HoverPosition } from '../../../../../../base/browser/ui/hover/hoverWidget.js';
+ import { toAction, type IAction } from '../../../../../../base/common/actions.js';
+-import { getDurationString } from '../../../../../../base/common/date.js';
+ import { Disposable, MutableDisposable } from '../../../../../../base/common/lifecycle.js';
+ import { autorun, type IObservable } from '../../../../../../base/common/observable.js';
+ import { getNLSLanguage, localize } from '../../../../../../nls.js';
+@@ -21,6 +20,7 @@
  import { IHoverService } from '../../../../../../platform/hover/browser/hover.js';
  import { defaultButtonStyles } from '../../../../../../platform/theme/browser/defaultStyles.js';
  import { formatCopilotCreditsLabel, type IChatUsage } from '../../../common/chatService/chatService.js';
--import { getTurnPromptCacheUsage, type IChatSessionUsage } from '../../../common/chatUsage.js';
-+import { renderChatTurnMetrics } from '../../widget/chatLiveResponseStats.js';
-+import { formatUsagePerformance, getTurnPromptCacheUsage, type IChatSessionUsage } from '../../../common/chatUsage.js';
++import { ChatUsageCalls, renderUsageSummary, usageTable } from '../../widget/chatUsageDetails.js';
+ import { getTurnPromptCacheUsage, type IChatSessionUsage } from '../../../common/chatUsage.js';
  import type { IChatWidget } from '../../chat.js';
  
- const $ = dom.$;
-@@ -88,7 +89,7 @@
+@@ -60,7 +60,7 @@
+ 	private readonly cacheRateLabel: HTMLElement;
+ 	private readonly cacheRateValue: HTMLElement;
+ 	private readonly modelCallsButton: Button;
+-	private readonly modelCallsList: HTMLElement;
++	private readonly modelCalls = this._register(new ChatUsageCalls());
+ 	private readonly modelCallsHover = this._register(new MutableDisposable<IHoverWidget>());
+ 	private renderedModelCalls: IChatUsage['turnModelCalls'];
+ 	private readonly contextUsageUnavailable: HTMLElement;
+@@ -88,7 +88,7 @@
  
  		// Top-level header
  		const topHeader = this.domNode.appendChild($('div.header'));
@@ -1393,7 +1568,7 @@
  
  		this.sessionTotals = this.domNode.appendChild($('div.session-token-totals'));
  
-@@ -101,7 +102,7 @@
+@@ -101,7 +101,7 @@
  		this.sessionCostValue = sessionCostRow.appendChild($('span.session-cost-value'));
  
  		const contextWindowHeader = this.domNode.appendChild($('div.header'));
@@ -1402,72 +1577,336 @@
  		this.contextUsageUnavailable = this.domNode.appendChild($('div.description'));
  		this.contextUsageUnavailable.textContent = localize('contextUsageUnavailable', "Context window usage unavailable.");
  
-@@ -300,7 +301,7 @@
- 			const count = (totals.inputTokens + totals.outputTokens).toLocaleString();
- 			const title = this.sessionTotals.appendChild($('div.session-cost-value'));
- 			title.textContent = isSimplifiedChinese ? `会话累计 ${count} tokens` : localize('sessionTokens', "Session total: {0} tokens", count);
--			for (const total of [totals, ...totals.models]) {
-+			for (const total of totals.models.length === 1 ? totals.models : [totals, ...totals.models]) {
- 				if ('model' in total) {
- 					this.sessionTotals.appendChild($('div.session-cost-value')).textContent = total.model;
- 				}
-@@ -311,9 +312,15 @@
- 					? localize('sessionTokensZh', "输入 {0} (含缓存 {1}) · 输出 {2}", input, cached, output)
- 					: localize('sessionTokenCounts', "Input {0} ({1} cached) · Output {2}", input, cached, output);
+@@ -140,19 +140,6 @@
+ 		this.cacheRateValue = cacheRateRow.appendChild($('span.session-cost-value'));
+ 		this.modelCallsButton = this._register(new Button(this.sessionUsageSection, { ...defaultButtonStyles, secondary: true, small: true }));
+ 		this.modelCallsButton.element.setAttribute('aria-expanded', 'false');
+-		this.modelCallsList = $('ol.chat-context-usage-model-calls', { tabindex: '0' });
+-		// 悬停框的滚动容器会接管滚轮, 列表自己能滚动时先让列表滚, 滚到边界才交给悬停框.
+-		this._register(dom.addDisposableListener(this.modelCallsList, dom.EventType.MOUSE_WHEEL, e => {
+-			const list = this.modelCallsList;
+-			if (list.scrollHeight <= list.clientHeight) {
+-				return;
+-			}
+-			const atTop = list.scrollTop <= 0 && e.deltaY < 0;
+-			const atBottom = list.scrollTop + list.clientHeight >= list.scrollHeight - 1 && e.deltaY > 0;
+-			if (!atTop && !atBottom) {
+-				e.stopPropagation();
+-			}
+-		}));
+ 		this._register(this.modelCallsButton.onDidClick(() => {
+ 			if (this.modelCallsHover.value) {
+ 				this.modelCallsHover.clear();
+@@ -160,7 +147,7 @@
  			}
+ 
+ 			this.modelCallsHover.value = hoverService.showInstantHover({
+-				content: this.modelCallsList,
++				content: this.modelCalls.element,
+ 				target: this.domNode,
+ 				position: { hoverPosition: HoverPosition.RIGHT },
+ 				appearance: { compact: true, showPointer: true },
+@@ -168,7 +155,7 @@
+ 				trapFocus: true,
+ 				onDidHide: () => {
+ 					this.modelCallsHover.clearAndLeak();
+-					this.modelCallsList.remove();
++					this.modelCalls.element.remove();
+ 					this.modelCallsButton.element.setAttribute('aria-expanded', 'false');
+ 				},
+ 			}, true);
+@@ -284,7 +271,8 @@
+ 		}
+ 
+ 		// Render token details breakdown if available
+-		this.renderTokenDetails(promptTokenDetails, percentage);
++		const promptTokens = Math.max(0, usedTokens - (data.completionTokens ?? 0));
++		this.renderTokenDetails(promptTokenDetails, promptTokens, totalContextWindow);
+ 
+ 		// Show/hide warning message
+ 		this.warningMessage.style.display = percentage >= 75 ? '' : 'none';
+@@ -295,28 +283,14 @@
+ 		const calls = usage?.calls;
+ 		const totals = usage?.totals;
+ 		const isSimplifiedChinese = getNLSLanguage() === 'zh-cn';
+-		dom.clearNode(this.sessionTotals);
+-		if (totals) {
+-			const count = (totals.inputTokens + totals.outputTokens).toLocaleString();
+-			const title = this.sessionTotals.appendChild($('div.session-cost-value'));
+-			title.textContent = isSimplifiedChinese ? `会话累计 ${count} tokens` : localize('sessionTokens', "Session total: {0} tokens", count);
+-			for (const total of [totals, ...totals.models]) {
+-				if ('model' in total) {
+-					this.sessionTotals.appendChild($('div.session-cost-value')).textContent = total.model;
+-				}
+-				const input = total.inputTokens.toLocaleString();
+-				const cached = total.cachedTokens?.toLocaleString() ?? '—';
+-				const output = total.outputTokens.toLocaleString();
+-				this.sessionTotals.appendChild($('div')).textContent = isSimplifiedChinese
+-					? localize('sessionTokensZh', "输入 {0} (含缓存 {1}) · 输出 {2}", input, cached, output)
+-					: localize('sessionTokenCounts', "Input {0} ({1} cached) · Output {2}", input, cached, output);
+-			}
 -			if (usage?.callCount) {
 -				this.sessionTotals.appendChild($('div')).textContent = isSimplifiedChinese
 -					? localize('sessionCallsZh', "已上报调用: {0}", usage.callCount) : localize('sessionCalls', "Reported calls: {0}", usage.callCount);
-+			if (usage) {
-+				const p = usage.performance;
-+				const { summary, details } = formatUsagePerformance(p, usage.callCount, true);
-+				const turns = isSimplifiedChinese ? `已统计 ${p.turns} 轮` : `${p.turns} turns reported`;
-+				for (const line of [turns, summary, ...details]) {
-+					if (line) {
-+						renderChatTurnMetrics(this.sessionTotals.appendChild($('div')), line);
-+					}
-+				}
- 			}
+-			}
++		if (usage) {
++			renderUsageSummary(this.sessionTotals, usage, true);
++		} else {
++			dom.clearNode(this.sessionTotals);
  		}
  		this.sessionUsageSection.style.display = usage ? '' : 'none';
-@@ -351,10 +358,12 @@
- 			}
- 			const input = call.inputTokens === undefined ? unavailable : this.formatTokenCount(call.inputTokens, 1);
- 			const cached = call.cacheReadTokens === undefined ? unavailable : this.formatTokenCount(call.cacheReadTokens, 1);
-+			const output = call.outputTokens === undefined ? unavailable : this.formatTokenCount(call.outputTokens, 1);
-+			const first = call.timeToFirstTokenMs === undefined ? '' : (isSimplifiedChinese ? ' · 首字 ' : ' · TTFT ') + (call.observed ? '≈' : '') + call.timeToFirstTokenMs + 'ms';
- 			const duration = call.durationMs === undefined ? unavailable : getDurationString(call.durationMs);
- 			item.appendChild($('div.model-call-measurements')).textContent = isSimplifiedChinese
++		// 累计表已有缓存命中率. 只有纯调用明细时才需要额外的缓存行.
++		this.cacheRateLabel.parentElement!.hidden = !!totals;
+ 		this.cacheRateLabel.textContent = isSimplifiedChinese ? '会话缓存命中率' : localize('sessionCacheRate', "Session Cache Hit Rate");
+ 		const cache = usage?.incomplete ? undefined : totals ?? (calls && getTurnPromptCacheUsage(calls));
+ 		this.cacheRateValue.textContent = cache && cache.inputTokens > 0 && cache.cachedTokens !== undefined && cache.cachedTokens <= cache.inputTokens
+@@ -327,7 +301,7 @@
+ 		if (!calls?.length) {
+ 			this.modelCallsHover.clear();
+ 			this.renderedModelCalls = undefined;
+-			dom.clearNode(this.modelCallsList);
++			this.modelCalls.update([]);
+ 			return;
+ 		}
+ 		if (calls === this.renderedModelCalls) {
+@@ -335,29 +309,7 @@
+ 		}
+ 		this.renderedModelCalls = calls;
+ 		this.modelCallsButton.label = isSimplifiedChinese ? `已加载的调用明细（${calls.length}）` : localize('loadedModelCalls', "Loaded model calls ({0})", calls.length);
+-		dom.clearNode(this.modelCallsList);
+-
+-		const unavailable = isSimplifiedChinese ? "不可用" : localize('modelCallMeasurementUnavailable', "Unavailable");
+-		for (const call of calls) {
+-			const item = this.modelCallsList.appendChild($('li'));
+-			const model = call.model ?? (isSimplifiedChinese ? "未知模型" : localize('unknownCallModel', "Unknown model"));
+-			const title = item.appendChild($('div'));
+-			title.textContent = call.kind === 'subagent'
+-				? isSimplifiedChinese ? `${model}（子代理）` : localize('subagentCallModel', "{0} (subagent)", model)
+-				: call.kind === 'compaction' ? isSimplifiedChinese ? `${model}（压缩）` : localize('compactionCallModel', "{0} (compaction)", model) : model;
+-			// 调用完成的墙上时间, 旧记录没有时间戳时不显示.
+-			if (call.endedAt !== undefined) {
+-				title.appendChild($('span.model-call-time')).textContent = ` · ${new Date(call.endedAt).toLocaleTimeString(undefined, { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' })}`;
+-			}
+-			const input = call.inputTokens === undefined ? unavailable : this.formatTokenCount(call.inputTokens, 1);
+-			const cached = call.cacheReadTokens === undefined ? unavailable : this.formatTokenCount(call.cacheReadTokens, 1);
+-			const duration = call.durationMs === undefined ? unavailable : getDurationString(call.durationMs);
+-			item.appendChild($('div.model-call-measurements')).textContent = isSimplifiedChinese
 -				? `输入 ${input} · 缓存 ${cached} · ${duration}`
 -				: localize('modelCallMeasurements', "Input {0} · Cached {1} · {2}", input, cached, duration);
-+				? `输入 ${input} · 缓存 ${cached} · 输出 ${output} · ${duration}${first}`
-+				: localize('modelCallTiming', "Input {0} · Cached {1} · Output {2} · {3}{4}", input, cached, output, duration, first);
+-		}
+-		// 序号画在列表项外侧, 位数随调用数量变化, 同步给样式留出宽度, 否则多位数会被裁掉.
+-		this.modelCallsList.style.setProperty('--model-call-digits', String(String(calls.length).length));
++		this.modelCalls.update(calls);
+ 	}
+ 
+ 	private formatTokenCount(count: number, decimals: number): string {
+@@ -372,7 +324,7 @@
+ 		return count.toString();
+ 	}
+ 
+-	private renderTokenDetails(details: readonly IChatContextUsagePromptTokenDetail[] | undefined, contextWindowPercentage: number): void {
++	private renderTokenDetails(details: readonly IChatContextUsagePromptTokenDetail[] | undefined, promptTokens: number, totalContextWindow: number): void {
+ 		// Clear previous content
+ 		dom.clearNode(this.tokenDetailsContainer);
+ 
+@@ -402,39 +354,30 @@
+ 			]);
  		}
- 		// 序号画在列表项外侧, 位数随调用数量变化, 同步给样式留出宽度, 否则多位数会被裁掉.
- 		this.modelCallsList.style.setProperty('--model-call-digits', String(String(calls.length).length));
+ 
+-		// Render each category
++		// SDK 只提供分类比例. 数量按提示用量估算, 占比仍以整个上下文窗口为分母.
++		const zh = getNLSLanguage() === 'zh-cn';
++		const table = usageTable(zh ? '上下文组成' : localize('breakdown', "Context breakdown"), [
++			zh ? '类别' : localize('category', "Category"), zh ? '内容' : localize('detail', "Content"),
++			zh ? '估算用量' : localize('tokens', "Est. tokens"), zh ? '占窗口' : localize('share', "Window %"),
++		]);
+ 		for (const [category, items] of categoryMap) {
+-			// Filter out items with 0% usage
+-			const visibleItems = items.filter(item => {
+-				const contextRelativePercentage = (item.percentageOfPrompt / 100) * contextWindowPercentage;
+-				return contextRelativePercentage >= 0.05; // Show if at least 0.1% when rounded
+-			});
+-
+-			if (visibleItems.length === 0) {
+-				continue;
+-			}
+-
+-			const categorySection = this.tokenDetailsContainer.appendChild($('.token-category'));
+-
+-			// Category header
+-			const categoryHeader = categorySection.appendChild($('.token-category-header'));
+-			categoryHeader.textContent = category;
+-
+-			// Category items
+-			for (const item of visibleItems) {
+-				const itemRow = categorySection.appendChild($('.token-detail-item'));
+-
+-				const itemLabel = itemRow.appendChild($('.token-detail-label'));
+-				itemLabel.textContent = item.label;
+-
+-				// Calculate percentage relative to context window
+-				// E.g., if context window is at 10% and item uses 10% of prompt, show 1%
+-				const contextRelativePercentage = (item.percentageOfPrompt / 100) * contextWindowPercentage;
+-
+-				const itemValue = itemRow.appendChild($('.token-detail-value'));
+-				itemValue.textContent = `${contextRelativePercentage.toFixed(1)}%`;
++			for (const item of items) {
++				const share = item.percentageOfPrompt / 100;
++				const estimated = share * promptTokens;
++				const windowShare = estimated / totalContextWindow * 100;
++				if (windowShare < 0.05) {
++					continue;
++				}
++				const row = table.tBodies[0].insertRow();
++				row.insertCell().textContent = category;
++				row.insertCell().textContent = item.label;
++				row.insertCell().textContent = this.formatTokenCount(Math.round(estimated), 1);
++				row.insertCell().textContent = windowShare.toFixed(1) + '%';
+ 			}
+ 		}
++		if (table.tBodies[0].rows.length) {
++			this.tokenDetailsContainer.appendChild(table);
++		}
+ 	}
+ 
+ 	focus(): void {
 --- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/media/chatContextUsageDetails.css
 +++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/media/chatContextUsageDetails.css
-@@ -56,7 +56,9 @@
+@@ -17,13 +17,16 @@
+ 	flex-direction: column;
+ 	margin-top: 4px;
+ 	margin-bottom: 4px;
+-	min-width: 200px;
++	width: min(490px, calc(100vw - 48px));
++	max-width: 100%;
+ }
+ 
+ .chat-context-usage-details:focus {
+ 	outline: none;
+ }
+ 
++.chat-context-usage-details .session-cost-row[hidden] { display: none; }
++
+ /* Section headers — matching ChatStatusDashboard */
+ .chat-context-usage-details div.header {
+ 	display: flex;
+@@ -55,8 +58,9 @@
+ 
  .chat-context-usage-details .session-token-totals:not(:empty) {
  	margin-bottom: 8px;
- 	max-width: min(320px, calc(100vw - 40px));
+-	max-width: min(320px, calc(100vw - 40px));
 +	word-break: keep-all;
  	overflow-wrap: anywhere;
 +	font-variant-numeric: tabular-nums;
  }
  
  .chat-context-usage-details .turn-usage-section {
+@@ -67,31 +71,6 @@
+ 	margin-top: 4px;
+ }
+ 
+-.chat-context-usage-model-calls {
+-	box-sizing: border-box;
+-	max-width: min(360px, calc(100vw - 32px));
+-	max-height: 160px;
+-	overflow: auto;
+-	margin: 4px 0;
+-	/* 序号画在列表项外侧, 起始内边距按位数留够, 否则多位数会被滚动容器裁掉. */
+-	padding-inline-start: calc(var(--model-call-digits, 2) * 1ch + 0.75em);
+-}
+-
+-.chat-context-usage-model-calls li {
+-	padding-bottom: 4px;
+-	overflow-wrap: anywhere;
+-}
+-
+-.chat-context-usage-model-calls .model-call-measurements {
+-	color: var(--vscode-descriptionForeground);
+-	font-size: 11px;
+-}
+-
+-.chat-context-usage-model-calls .model-call-time {
+-	color: var(--vscode-descriptionForeground);
+-	font-size: 11px;
+-}
+-
+ /* Quota indicator — matching ChatStatusDashboard */
+ .chat-context-usage-details .quota-indicator .quota-label {
+ 	display: flex;
+@@ -226,37 +205,9 @@
+ }
+ 
+ /* Token details breakdown */
+-.chat-context-usage-details .token-category {
+-	margin-bottom: 6px;
+-}
+-
+-.chat-context-usage-details .token-category-header {
+-	display: flex;
+-	align-items: center;
+-	color: var(--vscode-descriptionForeground);
+-	margin-top: 16px;
+-	margin-bottom: 4px;
+-	font-weight: 600;
+-}
+-
+-.chat-context-usage-details .token-category:first-child .token-category-header {
+-	margin-top: 8px;
+-}
+-
+-.chat-context-usage-details .token-detail-item {
+-	display: flex;
+-	justify-content: space-between;
+-	align-items: center;
+-	gap: 20px;
+-	margin-bottom: 2px;
+-}
+-
+-.chat-context-usage-details .token-detail-label {
+-	color: var(--vscode-foreground);
+-}
+-
+-.chat-context-usage-details .token-detail-value {
+-	color: var(--vscode-descriptionForeground);
++.chat-context-usage-details .token-details-container :is(th, td):nth-child(2) {
++	text-align: left;
++	width: 32%;
+ }
+ 
+ /* Actions section */
 --- a/lib/vscode/src/vs/workbench/contrib/chat/test/common/chatUsage.test.ts
 +++ b/lib/vscode/src/vs/workbench/contrib/chat/test/common/chatUsage.test.ts
-@@ -6,10 +6,33 @@
+@@ -6,11 +6,56 @@
  import assert from 'assert';
  import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../base/test/common/utils.js';
  import { IChatUsage } from '../../common/chatService/chatService.js';
 -import { aggregateChatUsage, getLatestModelCallTokensPerSecond, getTurnPromptCacheUsage } from '../../common/chatUsage.js';
-+import { aggregateChatUsage, getChatSessionUsage, getLatestModelCallTokensPerSecond, getTurnPromptCacheUsage } from '../../common/chatUsage.js';
++import { aggregateChatUsage, formatTurnUsage, getChatSessionUsage, getLatestModelCallTokensPerSecond, getTurnPromptCacheUsage } from '../../common/chatUsage.js';
  
  suite('Chat usage aggregation', () => {
  	ensureNoDisposablesAreLeakedInTestSuite();
+ 
++	test('uses all output and working time instead of extrapolating one observed fragment', () => {
++		const totals = [{ model: 'm', inputTokens: 4000, cachedTokens: 3000, outputTokens: 1600 }];
++		const calls = [
++			{ model: 'm', inputTokens: 800, cacheReadTokens: 600, outputTokens: 240, durationMs: 14000, timeToFirstTokenMs: 13600, observed: true as const },
++			...Array.from({ length: 8 }, () => ({ model: 'm', inputTokens: 400, cacheReadTokens: 300, outputTokens: 170 })),
++		];
++		const result = formatTurnUsage(totals, { turnModelCalls: calls }, 100000);
++		assert.match(result.footerText, / · 16 t\/s · TTFT 13\.60s/);
++		assert.doesNotMatch(result.details.join(' '), /597\.5 t\/s/);
++		assert.deepStrictEqual(result.details, ['TTFT samples 1/9']);
++		assert.doesNotMatch(formatTurnUsage(totals, { turnModelCalls: calls }).footerText, /t\/s/);
++		assert.doesNotMatch(formatTurnUsage(totals, { turnModelCalls: calls }, 0).footerText, /t\/s/);
++	});
++
++	test('shows provider generation speed only in details and keeps total throughput separate', () => {
++		const result = formatTurnUsage([{ model: 'm', inputTokens: 100, cachedTokens: 50, outputTokens: 21 }], {
++			turnModelCalls: [{ model: 'm', inputTokens: 100, cacheReadTokens: 50, outputTokens: 21, timeToFirstTokenMs: 200, durationMs: 2200 }],
++		}, 7000);
++		assert.match(result.footerText, / · 3 t\/s · TTFT 0\.20s/);
++		assert.match(result.details.join(' '), /10 t\/s/);
++	});
 +
 +	test('pools timed tokens and individual latency samples across pages, without counting nested calls twice', () => {
 +		const totals = [{ model: 'm', inputTokens: 100, cachedTokens: 50, outputTokens: 1002 }];
@@ -1491,44 +1930,136 @@
 +		assert.deepStrictEqual(paged.performance, summary.performance);
 +		assert.strictEqual(getChatSessionUsage([{ ...second, olderUsage }], false)?.performance.latencySamples, 1);
 +	});
- 
++
  	test('aggregates whole-turn totals by model', () => {
  		const summary = aggregateChatUsage([
+ 			usage([
 --- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widget/chatListRenderer.test.ts
 +++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widget/chatListRenderer.test.ts
-@@ -955,6 +955,29 @@
+@@ -98,6 +98,7 @@
+ import { ChatCollapsibleContentPart } from '../../../browser/widget/chatContentParts/chatCollapsibleContentPart.js';
+ import { IChatMarkdownAnchorService } from '../../../browser/widget/chatContentParts/chatMarkdownAnchorService.js';
+ import { ChatRequestQueueKind, ConfirmedReason, ElicitationState, IChatConfirmation, IChatMcpAuthenticationRequired, IChatMcpAuthenticationRequiredServer, IChatMcpServersStartingSlow, IChatPlanReview, IChatQuestionAnswers, IChatQuestionCarousel, IChatService, IChatSubagentToolInvocationData, IChatTask, IChatTerminalToolInvocationData, IChatToolInputInvocationData, IChatToolInvocation, IChatToolInvocationSerialized, ToolConfirmKind } from '../../../common/chatService/chatService.js';
++import { ChatUsageHover } from '../../../browser/widget/chatUsageDetails.js';
+ import { formatChatRequestTimestamp, formatChatResponseDetails, formatChatResponseStats, formatElapsedTime } from '../../../common/chatProgressFormatting.js';
+ import { CHAT_OPEN_AGENT_HOST_CHAT_COMMAND_ID, ChatAgentLocation, ChatConfiguration, ChatModeKind, ChatPermissionLevel, ChatProgressAnimation, ChatProgressVerbosity, ChatResponseStats, CollapsedToolsDisplayMode, ThinkingDisplayMode } from '../../../common/constants.js';
+ import { IChatSessionsService, SessionType } from '../../../common/chatSessionsService.js';
+@@ -167,6 +168,24 @@
+ suite('ChatListRenderer', () => {
+ 	const store = ensureNoDisposablesAreLeakedInTestSuite();
+ 
++	function openDetails(stats: NonNullable<ReturnType<typeof formatResponseTokenStats>>): HTMLElement {
++		let content: unknown;
++		const target = document.createElement('div');
++		const hover = store.add(new ChatUsageHover(target, {
++			...NullHoverService,
++			showInstantHover: options => {
++				assert.strictEqual(options.persistence?.hideOnHover, false);
++				assert.strictEqual(options.persistence?.sticky, true);
++				content = options.content;
++				return undefined;
++			},
++		}));
++		hover.update(stats.usage, stats.status);
++		target.click();
++		assert.ok(content instanceof HTMLElement);
++		return content;
++	}
++
+ 	/** Turns the tool confirmation carousel on, telling the renderers that observe the setting, as the configuration service does. */
+ 	function enableToolConfirmationCarousel(configurationService: TestConfigurationService): void {
+ 		configurationService.setUserConfiguration(ChatConfiguration.ToolConfirmationCarousel, true);
+@@ -955,6 +974,32 @@
  			});
  		});
  
-+		test('shows observed samples as approximate and does not invent timing for historical calls', () => {
++		test('shows plain observed latency in the footer and call table without inventing historical timing', () => {
 +			const totals = [{ model: 'm', inputTokens: 128500, cachedTokens: 119000, outputTokens: 8200 }];
 +			const stats = formatResponseTokenStats(totals, undefined, {
 +				turnModelCalls: [{ inputTokens: 128500, cacheReadTokens: 119000, timeToFirstTokenMs: 500, observed: true }],
 +			})!;
-+			assert.match(stats.footerText, /128\.5K.*8\.2K.*92\.6%.*≈0\.50s/);
++			assert.match(stats.footerText, /128\.5K.*8\.2K.*92\.6%.*TTFT 0\.50s/);
 +			assert.doesNotMatch(stats.footerText, /t(?:ok)?\/s/);
-+			assert.doesNotMatch(formatResponseTokenStats(totals)!.footerText, /TTFT|t(?:ok)?\/s|≈/);
++			assert.strictEqual(openDetails(stats).querySelector('.chat-usage-calls tbody td:nth-child(7)')?.textContent, '0.50s');
++			assert.doesNotMatch(formatResponseTokenStats(totals)!.footerText, /TTFT|t(?:ok)?\/s/);
 +		});
 +
-+		test('reports the same aggregate speed and average TTFT in the footer and hover', () => {
++		test('reports whole-turn throughput and average TTFT, keeping generation speed in details', () => {
 +			const stats = formatResponseTokenStats([{ model: 'm', inputTokens: 100, cachedTokens: 50, outputTokens: 32 }], undefined, {
 +				turnModelCalls: [
 +					{ model: 'm', inputTokens: 60, cacheReadTokens: 30, outputTokens: 11, timeToFirstTokenMs: 200, durationMs: 1200 },
 +					{ model: 'm', inputTokens: 40, cacheReadTokens: 20, outputTokens: 21, timeToFirstTokenMs: 600, durationMs: 2600, kind: 'subagent', agentId: 'a' },
 +				],
-+			});
-+			assert.match(stats!.footerText, /10 t\/s/);
-+			assert.match(stats!.footerText, /0\.40s/);
-+			assert.match(stats!.markdown.value, /0\.40s/);
-+			assert.match(stats!.footerAriaLabel, /10 t\/s/);
++			}, 8000)!;
++			assert.match(stats.footerText, /4 t\/s · TTFT 0\.40s/);
++			const content = openDetails(stats);
++			assert.match(content.textContent!, /0\.40s/);
++			assert.match(content.textContent!, /10 t\/s/);
++			assert.strictEqual(content.querySelectorAll('.chat-usage-calls tbody tr').length, 2);
++			assert.match(stats.footerAriaLabel, /4 t\/s/);
 +		});
 +
  		test('shows weighted cache hits and all model tokens in the completed response footer', () => {
  			const container = document.createElement('div');
  			const totals = [
+@@ -966,7 +1011,7 @@
+ 			] });
+ 			renderChatResponseDetails(container, 'main', undefined, undefined, false, stats?.footerAriaLabel, '24s', stats?.footerText);
+ 			assert.match(container.textContent!, /main.*24s.*↑ 400.*↓ 40.*65\.0%/);
+-			assert.match(stats!.markdown.value, /440/);
++			assert.match(openDetails(stats!).textContent!, /440/);
+ 			assert.match(stats!.footerAriaLabel, /65\.0%/);
+ 			assert.doesNotMatch(formatResponseTokenStats(totals, undefined, { turnModelCallsIncomplete: true })!.footerText, /%/);
+ 			renderChatResponseDetails(container, 'next', undefined, undefined, false);
+@@ -981,13 +1026,13 @@
+ 				{ model: 'gpt-5.5', inputTokens: 40, cachedTokens: 0, outputTokens: 12 },
+ 			], completedAt);
+ 
+-			assert.deepStrictEqual({
+-				markdown: stats?.markdown.value,
+-				markdownNotSupportedFallback: stats?.markdownNotSupportedFallback,
+-				footerAriaLabel: stats?.footerAriaLabel,
+-			}, {
+-				markdown: `**Response details**\n\nCompleted: ${completedAtText}\n\nModel: Claude Opus 4.8\n\n- Input tokens: 12K\n- Cached input tokens: 9K\n- Output tokens: 830\n\nModel: gpt-5.5\n\n- Input tokens: 40\n- Output tokens: 12\n\n`,
+-				markdownNotSupportedFallback: `Response details. Completed: ${completedAtText}. Model: Claude Opus 4.8. Input tokens: 12400. Cached input tokens: 9000. Output tokens: 830. Model: gpt-5.5. Input tokens: 40. Output tokens: 12`,
++			const content = openDetails(stats!);
++			assert.strictEqual(content.querySelector('.chat-usage-status')?.textContent, `Completed: ${completedAtText}`);
++			assert.deepStrictEqual(Array.from(content.querySelectorAll<HTMLTableRowElement>('.chat-usage-models tbody tr'), row => Array.from(row.cells, td => td.textContent)), [
++				['Claude Opus 4.8', '12.4K', '9.0K', '830', '72.6%', '13.2K'],
++				['gpt-5.5', '40', '0', '12', '0.0%', '52'],
++			]);
++			assert.deepStrictEqual({ footerAriaLabel: stats?.footerAriaLabel }, {
+ 				footerAriaLabel: 'Response details. Model: Claude Opus 4.8. Input tokens: 12400. Cached input tokens: 9000. Output tokens: 830. Model: gpt-5.5. Input tokens: 40. Output tokens: 12',
+ 			});
+ 		});
+@@ -1092,13 +1137,11 @@
+ 					dateTime: response?.getAttribute('datetime'),
+ 					label: responseContainer.ariaLabel,
+ 				},
+-				hover: stats?.markdown.value,
+-				hoverFallback: stats?.markdownNotSupportedFallback,
++				hover: openDetails(stats!).querySelector('.chat-usage-status')?.textContent,
+ 			}, {
+ 				request: { text, dateTime, label: `Sent ${fullText}`, hover: fullText },
+ 				response: { text, dateTime, label: `Completed ${fullText}, Elapsed time 1m 23s, Test model` },
+-				hover: `**Response details**\n\nCompleted: ${fullText}\n\nModel: Test model\n\n- Input tokens: 40\n- Output tokens: 12\n\n`,
+-				hoverFallback: `Response details. Completed: ${fullText}. Model: Test model. Input tokens: 40. Output tokens: 12`,
++				hover: `Completed: ${fullText}`,
+ 			});
+ 		});
+ 
 --- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widget/chatLiveResponseStats.test.ts
 +++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widget/chatLiveResponseStats.test.ts
-@@ -101,6 +101,15 @@
+@@ -25,7 +25,7 @@
+ import { IExtensionService } from '../../../../../services/extensions/common/extensions.js';
+ import { TestExtensionService, TestStorageService } from '../../../../../test/common/workbenchTestServices.js';
+ import { ChatLiveResponseStats } from '../../../browser/widget/chatLiveResponseStats.js';
+-import { IChatService, IChatToolInvocation, ToolConfirmKind } from '../../../common/chatService/chatService.js';
++import { IChatService, IChatToolInvocation, IChatUsage, ToolConfirmKind } from '../../../common/chatService/chatService.js';
+ import { ChatAgentLocation, ChatConfiguration, ChatResponseStats, ChatResponseStatsTokens } from '../../../common/constants.js';
+ import { ChatModel, IChatModel, IChatResponseModel } from '../../../common/model/chatModel.js';
+ import { ChatToolInvocation } from '../../../common/model/chatProgressTypes/chatToolInvocation.js';
+@@ -101,6 +101,18 @@
  		const nextResponse = { title: shown(), progress: shownIn(progressStats) };
  		await configure(ChatResponseStats.Progress);
  		const progress = { title: shown(), progress: shownIn(progressStats) };
@@ -1537,14 +2068,77 @@
 +			modelTotals: [{ model: 'sample', inputTokens: 100, cachedTokens: 50, outputTokens: 21 }],
 +			turnModelCalls: [{ model: 'sample', inputTokens: 100, cacheReadTokens: 50, outputTokens: 21, durationMs: 2200, timeToFirstTokenMs: 200 }],
 +		});
-+		assert.match(progressStats.element.textContent!, /sample.*↑ 100.*↓ 21.*50\.0%.*10 t\/s.*0\.20s/);
++		assert.match(progressStats.element.textContent!, /sample.*↑ 100.*↓ 21.*50\.0%.*21 t\/s.*0\.20s/);
 +		const statsNode = progressStats.element.lastChild;
++		const stableMetric = progressStats.element.querySelector('.chat-turn-metric');
 +		await timeout(1000);
 +		assert.strictEqual(progressStats.element.lastChild, statsNode);
++		assert.strictEqual(progressStats.element.querySelector('.chat-turn-metric'), stableMetric);
++		assert.match(progressStats.element.textContent!, /10\.5 t\/s/);
  		await configure('unknown');
  		const unknownValue = { title: shown(), progress: shownIn(progressStats) };
  		await configure(ChatResponseStats.Title);
-@@ -147,6 +156,7 @@
+@@ -127,6 +139,59 @@
+ 		});
+ 	}));
+ 
++	test('live usage keeps a scrollable table while new calls arrive, freezes on confirmation and pins on click', async () => {
++		const config = new TestConfigurationService();
++		await config.setUserConfiguration(ChatConfiguration.ResponseStats, ChatResponseStats.Progress);
++		let options: (() => IDelayedHoverOptions) | IDelayedHoverOptions | undefined;
++		const pinned: IDelayedHoverOptions[] = [];
++		const service: IHoverService = {
++			...NullHoverService,
++			setupDelayedHover: (_target, factory) => { options = factory; return Disposable.None; },
++			showInstantHover: value => { pinned.push(value); return undefined; },
++		};
++		const call = { model: 'main', inputTokens: 60, cacheReadTokens: 30, outputTokens: 12, durationMs: 1300, timeToFirstTokenMs: 200 };
++		const usage = observableValue<IChatUsage>('usage', {
++			kind: 'usage', promptTokens: 60, completionTokens: 12,
++			modelTotals: [{ model: 'main', inputTokens: 60, cachedTokens: 30, outputTokens: 12 }], turnModelCalls: [call],
++		});
++		const response = upcastPartial<IChatResponseModel>({
++			isIncomplete: constObservable(true), confirmationAdjustedTimestamp: constObservable(1000),
++			isPendingConfirmation: constObservable({ startedWaitingAt: 5000 }), usageObs: usage,
++		});
++		const stats = store.add(new ChatLiveResponseStats(ChatResponseStats.Progress, constObservable(response), config, service));
++		const hover = typeof options === 'function' ? options() : options;
++		assert.strictEqual(hover?.persistence?.hideOnHover, false);
++		assert.ok(hover.content instanceof HTMLElement);
++		const list = hover.content.querySelector<HTMLElement>('.chat-usage-calls')!;
++		assert.strictEqual(list.querySelectorAll('tbody tr').length, 1);
++		assert.match(hover.content.textContent!, /3 t\/s/);
++		const first = list.querySelector('tbody tr');
++		usage.set({ kind: 'usage', promptTokens: 60, completionTokens: 24,
++			modelTotals: [{ model: 'main', inputTokens: 120, cachedTokens: 60, outputTokens: 24 }],
++			turnModelCalls: [call, { ...call, kind: 'subagent' }],
++		}, undefined);
++		assert.strictEqual(hover.content.querySelector('.chat-usage-calls'), list);
++		assert.strictEqual(list.querySelector('tbody tr'), first);
++		assert.strictEqual(list.querySelectorAll('tbody tr').length, 2);
++		assert.match(list.textContent!, /Subagent/);
++		assert.match(hover.content.textContent!, /6 t\/s/);
++		stats.element.click();
++		assert.strictEqual(pinned[0].persistence?.sticky, true);
++		assert.strictEqual(pinned[0].persistence?.hideOnHover, false);
++
++		// 标题位置仍显示短文本, 悬停或按键时也能看见整轮统计.
++		await config.setUserConfiguration(ChatConfiguration.ResponseStats, ChatResponseStats.Title);
++		const title = store.add(new ChatLiveResponseStats(ChatResponseStats.Title, constObservable(response), config, service));
++		assert.strictEqual(title.element.textContent, '4s');
++		const details = typeof options === 'function' ? options() : options;
++		assert.ok(details?.content instanceof HTMLElement);
++		assert.strictEqual(details.content.querySelectorAll('.chat-usage-calls tbody tr').length, 2);
++		for (const key of ['Enter', ' ']) {
++			title.element.dispatchEvent(new KeyboardEvent('keydown', { key }));
++		}
++		assert.deepStrictEqual(pinned.map(item => item.persistence?.sticky), [true, true, true]);
++	});
++
+ 	test('its hover shows the stats in full while its host truncates them', async () => {
+ 		const instantiationService = store.add(new TestInstantiationService());
+ 		const configurationService = new TestConfigurationService();
+@@ -147,6 +212,7 @@
  			confirmationAdjustedTimestamp: constObservable(1000),
  			isPendingConfirmation: constObservable({ startedWaitingAt: 164_000 }),
  			completionTokenCountObs: constObservable(12_840),
@@ -1586,7 +2180,7 @@
  import { IHoverService } from '../../../../../../../platform/hover/browser/hover.js';
  import { NullHoverService } from '../../../../../../../platform/hover/test/browser/nullHoverService.js';
  import { workbenchInstantiationService } from '../../../../../../test/browser/workbenchTestServices.js';
-@@ -39,11 +40,11 @@
+@@ -39,17 +40,27 @@
  
  	test('shows session-wide model totals and clears them on session change', () => {
  		const { details, observable } = createDetails(data({
@@ -1596,11 +2190,27 @@
  		}));
  		const summary = details.domNode.querySelector('.session-token-totals')!;
 -		for (const value of ['gpt-test', '230', '180', '70']) {
++		assert.ok(summary.querySelector('table.chat-usage-models'));
 +		for (const value of ['gpt-test', '230', '180', '70', '10 t/s', '0.40s', '2/3']) {
  			assert.ok(summary.textContent?.includes(value), value);
  		}
  		observable.set(data(), undefined);
-@@ -84,7 +85,7 @@
+ 		assert.strictEqual(summary.textContent, '');
+ 	});
+ 
++	test('context rows use the prompt share, excluding generated output, and clear on update', () => {
++		const { details, observable } = createDetails(data({ promptTokenDetails: [{ category: 'User', label: 'Messages', percentageOfPrompt: 50 }] }));
++		const rows = details.domNode.querySelectorAll('.token-details-container tbody tr');
++		assert.strictEqual(rows.length, 2);
++		assert.deepStrictEqual(Array.from(rows[0].querySelectorAll('td'), td => td.textContent), ['User', 'Messages', '23.0K', '23.0%']);
++		observable.set(data(), undefined);
++		assert.strictEqual(details.domNode.querySelector('.token-details-container table'), null);
++	});
++
+ 	test('renders the initial data on construction', () => {
+ 		const { details } = createDetails(data({ percentage: 42 }));
+ 		assert.strictEqual(tokenText(details), '42%');
+@@ -84,7 +95,7 @@
  	test('opens reported calls in a separate hover anchored to the session info', () => {
  		const hovers: IHoverOptions[] = [];
  		const { details, observable } = createDetails(data({
@@ -1609,7 +2219,7 @@
  		}), {
  			...NullHoverService,
  			showInstantHover: options => {
-@@ -108,7 +109,7 @@
+@@ -108,16 +119,16 @@
  			{ model: 'test-model', inputTokens: 200, cacheReadTokens: 120 },
  			{ model: 'second-model', inputTokens: 100, cacheReadTokens: 30 },
  		];
@@ -1618,7 +2228,9 @@
  		const label = details.domNode.querySelector('.turn-usage-section .session-cost-label');
  		assert.strictEqual(label?.textContent, 'Session Cache Hit Rate');
  		assert.strictEqual(details.domNode.querySelector('.turn-usage-section .session-cost-value')?.textContent, '50.0% (150 / 300)');
-@@ -117,7 +118,7 @@
+-		assert.strictEqual(hover.content.querySelectorAll('li').length, 2);
++		assert.strictEqual(hover.content.querySelectorAll('table tbody tr').length, 2);
+ 		assert.match(hover.content.textContent ?? '', /second-model/);
  		assert.strictEqual(hovers.length, 1);
  		assert.strictEqual(button.getAttribute('aria-expanded'), 'true');
  
@@ -1627,3 +2239,373 @@
  		assert.strictEqual(label?.textContent, 'Session Cache Hit Rate');
  		assert.strictEqual(button.getAttribute('aria-expanded'), 'true');
  		observable.set(data(), undefined);
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/chatUsageDetails.ts
+@@ -0,0 +1,245 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import './media/chatUsageDetails.css';
++import * as dom from '../../../../../base/browser/dom.js';
++import { HoverStyle, type IDelayedHoverOptions, type IHoverWidget } from '../../../../../base/browser/ui/hover/hover.js';
++import { Disposable, MutableDisposable } from '../../../../../base/common/lifecycle.js';
++import { equals } from '../../../../../base/common/objects.js';
++import { generateUuid } from '../../../../../base/common/uuid.js';
++import { getNLSLanguage, localize } from '../../../../../nls.js';
++import type { IHoverService } from '../../../../../platform/hover/browser/hover.js';
++import { formatOutputTokenCount } from '../../common/chatProgressFormatting.js';
++import { formatUsagePerformance, type IChatSessionUsage } from '../../common/chatUsage.js';
++
++const { $, append } = dom;
++const zh = getNLSLanguage() === 'zh-cn';
++const modelLabel = zh ? '模型' : localize('model', "Model");
++const inputLabel = zh ? '输入' : localize('input', "Input");
++const outputLabel = zh ? '输出' : localize('output', "Output");
++const cacheLabel = zh ? '缓存命中' : localize('hit', "Cache hit");
++const firstLabel = zh ? '首字' : localize('ttft', "TTFT");
++const callsLabel = zh ? '调用明细' : localize('calls', "Model calls");
++const tokens = (n: number | undefined) => n === undefined ? '—' : formatOutputTokenCount(n).toUpperCase();
++const hit = (input?: number, cached?: number) => input && cached !== undefined && cached <= input ? (100 * cached / input).toFixed(1) + '%' : '—';
++const seconds = (ms?: number) => ms === undefined ? '—' : (ms / 1000).toFixed(2) + 's';
++
++export function usageTable(label: string, headings: readonly string[]): HTMLTableElement {
++	const table = $<HTMLTableElement>('table.chat-usage-table', { 'aria-label': label });
++	const row = table.createTHead().insertRow();
++	for (const heading of headings) {
++		append(row, $('th', { scope: 'col' }, heading));
++	}
++	table.createTBody();
++	return table;
++}
++
++// 数字紧凑显示, 精确值保留在单元格中. 不解析模型名称中的 Markdown 或 HTML.
++function cell(row: HTMLTableRowElement, text: string, title?: string): HTMLTableCellElement {
++	const td = row.insertCell();
++	td.textContent = text;
++	if (title) {
++		td.title = title;
++	}
++	return td;
++}
++
++export function renderUsageSummary(parent: HTMLElement, usage: IChatSessionUsage, session: boolean): void {
++	const { totals, performance: p, callCount, incomplete } = usage;
++	if (!totals) {
++		dom.clearNode(parent);
++		return;
++	}
++	const { throughput, first, details } = formatUsagePerformance(p, callCount, session);
++	const { inputTokens, outputTokens, cachedTokens, models } = totals;
++	const total = inputTokens + outputTokens;
++	const summary = $('.chat-usage-summary');
++	const caption = append(summary, $('.chat-usage-caption'));
++	append(caption, $('strong', {}, total.toLocaleString() + ' t'));
++	const parts = [
++		session && (zh ? `${p.turns} 轮` : localize('turns', "{0} turns", p.turns)),
++		callCount && (zh ? `${callCount} 次调用` : localize('count', "{0} calls", callCount)),
++		p.agents && (zh ? `子代理 ${p.agents}${session ? ' 人次' : ''}` : localize('agents', "{0} subagents", p.agents)),
++	].filter(Boolean);
++	append(caption, $('span', {}, parts.join(' · ')));
++
++	const stats = append(summary, $('dl.chat-usage-metrics'));
++	const metric = (name: string, value: string, title?: string) => {
++		const block = append(stats, $('div'));
++		append(block, $('dt', {}, name));
++		const dd = append(block, $('dd', {}, value));
++		if (title) {
++			dd.title = title;
++		}
++		return dd;
++	};
++	metric(inputLabel, tokens(inputTokens), inputTokens.toLocaleString());
++	metric(outputLabel, tokens(outputTokens), outputTokens.toLocaleString());
++	const cache = !incomplete && cachedTokens !== undefined && cachedTokens <= inputTokens;
++	metric(cacheLabel, cache ? hit(inputTokens, cachedTokens) : '—', cache
++		? (zh ? '未命中 ' : localize('miss', "Uncached ")) + (inputTokens - cachedTokens).toLocaleString()
++		: zh ? '数据不完整' : localize('partial', "Incomplete data"));
++	metric(zh ? (session ? '平均吞吐' : '整轮吞吐') : localize('throughput', "Throughput"), throughput ?? '—').className = 'chat-usage-throughput';
++	metric(firstLabel, first ?? '—', zh ? '已计时调用的平均首字延迟' : localize('avg', "Mean time to first token for timed calls"));
++
++	const table = usageTable(zh ? '模型用量' : localize('models', "Model usage"),
++		[modelLabel, inputLabel, zh ? '缓存读取' : localize('cached', "Cached"), outputLabel, cacheLabel, zh ? '合计' : localize('total', "Total")]);
++	table.classList.add('chat-usage-models');
++	for (const model of models) {
++		const row = table.tBodies[0].insertRow();
++		cell(row, model.model, model.model);
++		cell(row, tokens(model.inputTokens), model.inputTokens.toLocaleString());
++		cell(row, tokens(model.cachedTokens), model.cachedTokens.toLocaleString());
++		cell(row, tokens(model.outputTokens), model.outputTokens.toLocaleString());
++		cell(row, incomplete ? '—' : hit(model.inputTokens, model.cachedTokens));
++		cell(row, tokens(model.inputTokens + model.outputTokens), (model.inputTokens + model.outputTokens).toLocaleString());
++	}
++	append(summary, table);
++	if (details.length) {
++		append(summary, $('.chat-usage-notes', {}, details.join(' · ')));
++	}
++	dom.reset(parent, summary);
++}
++
++// 两处明细共用同一个可滚动表格. 更新时保留滚动容器、已读行和文字选择.
++export class ChatUsageCalls extends Disposable {
++	readonly element = $('.chat-usage-calls', { tabindex: '0', role: 'region', 'aria-label': callsLabel });
++	private readonly body: HTMLTableSectionElement;
++	private calls: IChatSessionUsage['calls'] = [];
++
++	constructor() {
++		super();
++		const table = usageTable(callsLabel, ['#', modelLabel, zh ? '类型' : localize('type', "Type"), inputLabel, outputLabel, cacheLabel, firstLabel, zh ? '用时' : localize('duration', "Time")]);
++		this.body = table.tBodies[0];
++		append(this.element, table);
++		this._register(dom.addDisposableListener(this.element, dom.EventType.WHEEL, (event: WheelEvent) => {
++			const list = this.element;
++			// 列表内部使用原生滚动, 到边界后让工作台悬浮框继续滚动.
++			if (!event.ctrlKey && !event.shiftKey && (event.deltaY < 0 && list.scrollTop > 0
++				|| event.deltaY > 0 && list.scrollTop + list.clientHeight < list.scrollHeight - 1)) {
++				event.stopPropagation();
++			}
++		}, { passive: true }));
++	}
++
++	update(calls: IChatSessionUsage['calls']): void {
++		if (calls === this.calls) {
++			return;
++		}
++		for (const [index, call] of calls.entries()) {
++			if (equals(this.calls[index], call)) {
++				continue;
++			}
++			const row = this.body.rows[index] ?? this.body.insertRow();
++			dom.clearNode(row);
++			cell(row, String(index + 1));
++			const model = call.model ?? (zh ? '未知模型' : localize('unknown', "Unknown model"));
++			const name = cell(row, model, model);
++			if (call.endedAt !== undefined) {
++				append(name, $('small.model-call-time', {}, new Date(call.endedAt).toLocaleTimeString(undefined, { hour12: false })));
++			}
++			const kind = call.kind === 'subagent' ? (zh ? '子代理' : localize('child', "Subagent"))
++				: call.kind === 'compaction' ? (zh ? '压缩' : localize('compact', "Compaction")) : (zh ? '主代理' : localize('main', "Main"));
++			cell(row, kind).className = call.kind ?? 'main';
++			cell(row, tokens(call.inputTokens), call.inputTokens?.toLocaleString());
++			cell(row, tokens(call.outputTokens), call.outputTokens?.toLocaleString());
++			cell(row, hit(call.inputTokens, call.cacheReadTokens), call.cacheReadTokens?.toLocaleString());
++			cell(row, seconds(call.timeToFirstTokenMs));
++			cell(row, seconds(call.durationMs));
++		}
++		while (this.body.rows.length > calls.length) {
++			this.body.deleteRow(-1);
++		}
++		this.calls = calls;
++	}
++}
++
++// 进行中和完成后的统计使用相同的可交互悬浮框. 只在实际打开时创建表格.
++export class ChatUsageHover extends Disposable {
++	private readonly id = generateUuid();
++	private readonly pinned = this._register(new MutableDisposable<IHoverWidget>());
++	private readonly list = this._register(new MutableDisposable<ChatUsageCalls>());
++	private usage?: IChatSessionUsage;
++	private status = '';
++	private content?: HTMLElement;
++
++	constructor(target: HTMLElement, hoverService: IHoverService, fallback?: () => string) {
++		super();
++		const options = (sticky = false): IDelayedHoverOptions => {
++			if (!this.usage) {
++				return { content: fallback?.() ?? '', style: HoverStyle.Pointer };
++			}
++			if (!this.content) {
++				this.content = $('.chat-usage-response');
++				const heading = append(this.content, $('.chat-usage-heading'));
++				append(heading, $('strong', {}, zh ? '响应详细信息' : localize('title', "Response details")), $('span.chat-usage-status'));
++				append(this.content, $('.chat-usage-overview'), $('div.chat-usage-calls-label'));
++				this.list.value = new ChatUsageCalls();
++				append(this.content, this.list.value.element);
++				this.render();
++			}
++			const content = this.content;
++			return {
++				id: sticky ? this.id + '-pin' : this.id,
++				content, style: HoverStyle.Pointer,
++				appearance: { compact: true, showPointer: true, maxHeightRatio: 0.75 },
++				persistence: { hideOnHover: false, sticky }, trapFocus: true,
++				onDidHide: () => {
++					// 点击固定时原生悬浮框会把同一节点转交给新弹层. 等转交结束再释放已关闭的表格.
++					queueMicrotask(() => {
++						if (content === this.content && !content.isConnected) {
++							this.list.clear();
++							this.content = undefined;
++						}
++					});
++				},
++			};
++		};
++		this._register(hoverService.setupDelayedHover(target, () => options()));
++		const pin = (event: Event) => {
++			if (this.usage) {
++				event.preventDefault();
++				event.stopPropagation();
++				this.pinned.value = hoverService.showInstantHover({ ...options(true), target }, true);
++			}
++		};
++		this._register(dom.addDisposableListener(target, dom.EventType.CLICK, pin));
++		this._register(dom.addDisposableListener(target, dom.EventType.KEY_DOWN, event => {
++			if (event.key === 'Enter' || event.key === ' ') {
++				pin(event);
++			}
++		}));
++	}
++
++	update(usage: IChatSessionUsage | undefined, status: string, clockOnly = false): void {
++		this.usage = usage;
++		this.status = status;
++		if (!usage) {
++			this.pinned.clear();
++			this.list.clear();
++			this.content = undefined;
++		} else if (this.content) {
++			// 每秒只更新用时和吞吐, 不重建表格或触发悬浮框重新打开.
++			if (clockOnly) {
++				this.content.querySelector('.chat-usage-status')!.textContent = status;
++				this.content.querySelector('.chat-usage-throughput')!.textContent = formatUsagePerformance(usage.performance, usage.callCount).throughput ?? '—';
++			} else {
++				this.render();
++			}
++		}
++	}
++
++	private render(): void {
++		const usage = this.usage!;
++		const content = this.content!;
++		content.querySelector('.chat-usage-status')!.textContent = this.status;
++		renderUsageSummary(content.querySelector('.chat-usage-overview')!, usage, false);
++		const loaded = usage.calls.length;
++		const label = content.querySelector<HTMLElement>('.chat-usage-calls-label')!;
++		label.hidden = this.list.value!.element.hidden = !loaded;
++		label.textContent = callsLabel + ' · ' + (loaded < usage.callCount ? loaded + '/' + usage.callCount : loaded);
++		this.list.value!.update(usage.calls);
++	}
++}
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/media/chatUsageDetails.css
+@@ -0,0 +1,119 @@
++.monaco-hover.workbench-hover .html-hover-contents:has(> .chat-usage-response, > .chat-usage-calls, > .chat-context-usage-details) {
++	--vscode-hover-maxWidth: min(660px, calc(100vw - 16px));
++}
++
++/* 沿用工作台悬浮框颜色. 只画横向分隔线, 数字使用等宽位数. */
++.chat-usage-response, .chat-usage-calls, .chat-context-usage-details {
++	--usage-rule: var(--vscode-contrastBorder, color-mix(in srgb, currentColor 12%, transparent));
++	--usage-muted: var(--vscode-descriptionForeground);
++	box-sizing: border-box;
++	font-variant-numeric: tabular-nums;
++	user-select: text;
++	font-size: 12px;
++	line-height: 1.5;
++}
++.chat-usage-response *, .chat-usage-calls *, .chat-context-usage-details * { box-sizing: border-box; }
++.chat-usage-response, .chat-usage-calls {
++	width: min(560px, calc(100vw - 48px));
++	max-width: 100%;
++	container-type: inline-size;
++}
++.chat-usage-response { padding: 8px 4px; }
++.chat-usage-heading, .chat-usage-caption {
++	display: flex;
++	align-items: baseline;
++	flex-wrap: wrap;
++	justify-content: space-between;
++	gap: 2px 10px;
++}
++.chat-usage-heading strong { font-size: 14px; }
++.chat-usage-heading span, .chat-usage-caption span, .chat-usage-notes, .chat-usage-metrics dt {
++	color: var(--usage-muted);
++}
++.chat-usage-caption { margin: 5px 0; }
++.chat-usage-caption strong { font-size: 15px; color: var(--vscode-textLink-foreground); }
++.chat-usage-summary { container-type: inline-size; }
++.chat-usage-metrics {
++	display: grid;
++	grid-template-columns: repeat(5, minmax(0, 1fr));
++	margin: 6px 0;
++	background-color: color-mix(in srgb, currentColor 5%, transparent);
++	border-radius: 4px;
++}
++.chat-usage-metrics > div { padding: 5px 7px; overflow-wrap: anywhere; }
++.chat-usage-metrics dt { font-size: 11px; }
++.chat-usage-metrics dd { margin: 0; font-weight: 600; font-size: 13px; }
++.chat-usage-notes { margin-top: 6px; font-size: 11px; text-wrap: pretty; }
++.chat-usage-calls-label { font-weight: 600; margin: 9px 0 3px; }
++.chat-usage-calls {
++	overflow: auto;
++	max-height: min(344px, 41vh);
++	scrollbar-width: thin;
++}
++.chat-usage-response .chat-usage-calls { width: 100%; }
++.chat-usage-table {
++	border-collapse: separate;
++	border-spacing: 0;
++	table-layout: fixed;
++	width: 100%;
++	font: inherit;
++	text-align: right;
++}
++.chat-usage-table :is(th, td) {
++	text-align: right;
++	padding: 4px;
++	border: none;
++	overflow-wrap: anywhere;
++	vertical-align: middle;
++}
++.chat-usage-table th {
++	font-size: 11px;
++	font-weight: 500;
++	color: var(--usage-muted);
++	border-bottom: 1px solid var(--usage-rule);
++}
++.chat-usage-table tbody tr + tr td { border-top: 1px solid var(--usage-rule); }
++.chat-usage-table tbody tr:hover { background-color: var(--vscode-list-hoverBackground); }
++.chat-usage-table :is(th, td):first-child { text-align: left; }
++.chat-usage-models th:first-child { width: 26%; }
++.chat-usage-calls tbody tr { height: 40px; }
++.chat-usage-calls table th {
++	position: sticky;
++	top: 0;
++	background: var(--vscode-editorHoverWidget-background);
++	z-index: 1;
++}
++.chat-usage-calls :is(th, td):first-child { width: 4.5em; color: var(--usage-muted); }
++.chat-usage-calls :is(th, td):nth-child(2) { text-align: left; width: 24%; }
++.chat-usage-calls :is(th, td):nth-child(3) { text-align: left; width: 13%; }
++.chat-usage-calls .model-call-time { display: block; font-size: 10px; line-height: 13px; color: var(--usage-muted); }
++.chat-usage-calls .subagent { color: var(--vscode-charts-blue); }
++.chat-usage-calls .compaction { color: var(--vscode-charts-orange); }
++.chat-live-response-stats.chat-turn-stats, .chat-footer-details:has(.chat-response-token-usage) { cursor: pointer; }
++
++/* 宽度不足时保持全部指标可读, 明细仍沿用原来的滚动容器. */
++@container (max-width: 480px) {
++	.chat-usage-metrics { grid-template-columns: repeat(3, minmax(0, 1fr)); }
++	.chat-usage-models th:first-child { width: 22%; }
++	.chat-usage-models th:is(:nth-child(3), :nth-child(5)) { width: 16.5%; }
++	.chat-usage-table :is(th, td) { font-size: 11px; padding: 4px 2px; }
++	/* 窄屏将序号、模型和类型放在首行, 五个数字仍与吸顶表头对齐. */
++	.chat-usage-calls table :is(thead, tbody) { display: block; }
++	.chat-usage-calls table thead { position: sticky; top: 0; z-index: 1; }
++	.chat-usage-calls table tr {
++		display: grid;
++		grid-template-columns: repeat(5, minmax(0, 1fr));
++		height: auto;
++	}
++	.chat-usage-calls .chat-usage-table tr :is(th, td) {
++		width: auto;
++		text-align: right;
++		border: none;
++		padding: 3px 2px;
++	}
++	.chat-usage-calls table tr th:nth-child(-n+3) { display: none; }
++	.chat-usage-calls table tr td:first-child { text-align: left; }
++	.chat-usage-calls table tr td:nth-child(2) { grid-column: span 3; text-align: left; }
++	.chat-usage-calls .model-call-time { display: inline; margin-left: 6px; }
++	.chat-usage-calls table thead, .chat-usage-calls table tbody tr:not(:last-child) { border-bottom: 1px solid var(--usage-rule); }
++}
