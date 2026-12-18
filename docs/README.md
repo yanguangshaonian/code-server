@@ -170,7 +170,7 @@ code-server 会独立启动 `codex app-server`，通过标准输入输出交换 
 
 Codex 原生编辑完成时先读取文件, 在保存 Keep / Undo 快照前用原生差异的路径和 Git blob 哈希校验前后内容. 后续自动格式化不并入智能体的修改. 如果读取前只增删了末尾换行, 也只接受哈希完全匹配的版本. 无法校验或只有终端写入而没有原生差异时, 不把磁盘上其他修改当作本轮编辑. [编辑快照补丁](../patches/my_cloud_studio/codex-edit-snapshot-1.150.0.diff)
 
-编辑已发送的问题时, 如需确认撤销, 先等用户确认. 若回答仍在生成, 工作台先中断当前请求, 等待原生轮次结束和文件快照就绪, 再恢复检查点. Codex 确认回退成功后才发送修改后的问题. 取消确认不会停止原回答, 恢复失败不会重发. 排队和引导消息不回退已发送的请求. 运行中追加的指令可能属于同一原生轮次, Codex 只能整轮回退, 遇到提示时请从该轮第一条消息修改. [轮次与跨端接力补丁](../patches/my_cloud_studio/codex-turn-lifecycle-1.150.0.diff) · [编辑重发顺序补丁](../patches/my_cloud_studio/chat-edit-stop-before-restore-1.150.0.diff)
+编辑已发送的问题时, 如需确认撤销, 先等用户确认. 若回答仍在生成, 工作台先中断当前请求, 等待原生轮次结束和文件快照就绪, 再恢复检查点. Codex 确认回退成功后才发送修改后的问题. 取消确认不会停止原回答, 恢复失败不会重发. 排队和引导消息不回退已发送的请求. 同一轮 Codex 回答中追加的指令可以逐条编辑. 输入框只显示选中的消息. 提交时, 工作台回到这一轮开始前, 把本轮中更早的用户指令和修改后的内容合成一条发送, 不带上被替换的原文和后续消息. 更早轮次保持不变. 同轮消息跨页时先补齐历史, 无法补齐则不重发. [轮次与跨端接力补丁](../patches/my_cloud_studio/codex-turn-lifecycle-1.150.0.diff) · [编辑重发顺序补丁](../patches/my_cloud_studio/chat-edit-stop-before-restore-1.150.0.diff) · [同轮编辑补丁](../patches/my_cloud_studio/codex-shared-turn-edit-1.150.0.diff)
 
 编辑排队消息时, Copilot 和 Codex 都使用底部输入框, 工具输出不会把提交按钮挤走. 按 Enter 或点击主按钮会把修改后的消息放回队列, 不中断当前回答. 按 Esc 或点击消息上的取消按钮可放弃修改, 保留原排队消息. 提交或取消后恢复原草稿和附件. 已发送消息和引导消息的编辑位置不变. [排队编辑补丁](../patches/my_cloud_studio/chat-queue-edit-input-1.150.0.diff)
 

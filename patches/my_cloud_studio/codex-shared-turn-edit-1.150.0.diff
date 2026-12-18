@@ -1,0 +1,578 @@
+--- a/lib/vscode/src/vs/platform/agentHost/browser/agentHostProtocolClient.ts
++++ b/lib/vscode/src/vs/platform/agentHost/browser/agentHostProtocolClient.ts
+@@ -3259,6 +3259,10 @@
+ 		return this._sendExtensionRequest('getNetworkDiagnosticsInfo');
+ 	}
+ 
++	getTurnEditPrefix(chat: URI, turnId: string) {
++		return this._sendExtensionRequest('vscode/getTurnEditPrefix', { chat: chat.toString(), turnId });
++	}
++
+ 	readUsageDashboard(after: number) {
+ 		return this._sendExtensionRequest('vscode/readUsageDashboard', { after });
+ 	}
+--- a/lib/vscode/src/vs/platform/agentHost/common/agent.ts
++++ b/lib/vscode/src/vs/platform/agentHost/common/agent.ts
+@@ -2548,6 +2548,9 @@
+ 	 */
+ 	withdrawSteeringMessage?(chat: URI, messageId: string): void;
+ 
++	/** 同一原生轮次中目标之前的请求 ID, 按实际接收顺序排列. */
++	getTurnEditPrefix?(chat: URI, turnId: string): readonly string[];
++
+ 	/** Optional history mutation for providers with a native truncation operation. */
+ 	truncateChat?(chat: URI, turnId: string | undefined, context?: URI | IAgentChatContext): Promise<void>;
+ 
+--- a/lib/vscode/src/vs/platform/agentHost/common/agentHostExtensionProtocol.ts
++++ b/lib/vscode/src/vs/platform/agentHost/common/agentHostExtensionProtocol.ts
+@@ -523,6 +523,7 @@
+ 	};
+ 	'shutdown': { params: undefined; result: void };
+ 	'getNetworkDiagnosticsInfo': { params: undefined; result: IAgentHostNetworkDiagnosticsInfo };
++	'vscode/getTurnEditPrefix': { params: { chat: string; turnId: string }; result: readonly string[] };
+ 	'vscode/readUsageDashboard': { params: { after: number }; result: IUsagePage };
+ 	'getManagedSettingsDiagnostics': { params: undefined; result: readonly IAgentHostManagedSettingsDiagnostics[] };
+ 	'diagnosticsFetch': { params: { url: string }; result: IAgentHostNetworkFetchResult };
+--- a/lib/vscode/src/vs/platform/agentHost/common/agentService.ts
++++ b/lib/vscode/src/vs/platform/agentHost/common/agentService.ts
+@@ -1404,6 +1404,7 @@
+ 	/** Reports background removal state, optionally retrying cleanup of an archived session. */
+ 	sessionWorktreeCleanup?(session: URI, retry: boolean, force?: boolean): Promise<IAgentHostWorktreeCleanupStatus | undefined>;
+ 	prepareSessionWorktreeCleanup?(session: URI): Promise<void>;
++	getTurnEditPrefix?(chat: URI, turnId: string): Promise<readonly string[]>;
+ 	readUsageDashboard?(after: number): Promise<IUsagePage>;
+ 	listManagedWorktrees?(repositories: readonly URI[]): Promise<IAgentHostManagedWorktree[]>;
+ 	cleanupManagedWorktree?(repository: URI, worktree: URI, branch: string, force?: boolean): Promise<void>;
+@@ -1754,6 +1755,7 @@
+ 	measureWorktreeDiskUsage?(root: URI, token: CancellationToken, session?: URI): Promise<number | undefined>;
+ 	sessionWorktreeCleanup?(session: URI, retry: boolean, force?: boolean): Promise<IAgentHostWorktreeCleanupStatus | undefined>;
+ 	prepareSessionWorktreeCleanup?(session: URI): Promise<void>;
++	getTurnEditPrefix?(chat: URI, turnId: string): Promise<readonly string[]>;
+ 	readUsageDashboard?(after: number): Promise<IUsagePage>;
+ 	listManagedWorktrees?(repositories: readonly URI[]): Promise<IAgentHostManagedWorktree[]>;
+ 	cleanupManagedWorktree?(repository: URI, worktree: URI, branch: string, force?: boolean): Promise<void>;
+--- a/lib/vscode/src/vs/platform/agentHost/node/agentService.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/agentService.ts
+@@ -3172,6 +3172,14 @@
+ 		}
+ 	}
+ 
++	async getTurnEditPrefix(chat: URI, turnId: string): Promise<readonly string[]> {
++		const owner = this._chatOwnership.getChatOwner(chat.toString());
++		if (owner === undefined) {
++			throw new Error(localize('agentHost.editChatUnavailable', "The chat is no longer open. Reopen it before editing."));
++		}
++		return this._providerService.getProviderForChat(URI.parse(owner), chat)?.getTurnEditPrefix?.(chat, turnId) ?? [];
++	}
++
+ 	async stopBackgroundWork(chat: URI, id: string): Promise<boolean> {
+ 		// A chat that lists background work is live, so there is nothing to restore first.
+ 		const owner = this._chatOwnership.getChatOwner(chat.toString());
+--- a/lib/vscode/src/vs/platform/agentHost/node/codex/codexAgent.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/codex/codexAgent.ts
+@@ -7465,6 +7465,27 @@
+ 		}
+ 	}
+ 
++	getTurnEditPrefix(chat: URI, turnId: string): readonly string[] {
++		const target = this._resolveConversationSession(chat);
++		const turns = target && this._sessions.get(AgentSession.id(target))?.codexTurnIdByHostTurnId;
++		const nativeId = turns?.get(turnId);
++		// 冷启动时 Codex 已将同轮的多条输入恢复为一个请求, 无需再次拼接.
++		if (!turns || !nativeId) {
++			return [];
++		}
++
++		const prefix: string[] = [];
++		for (const [id, native] of turns) {
++			if (id === turnId) {
++				break;
++			}
++			if (native === nativeId) {
++				prefix.push(id);
++			}
++		}
++		return prefix;
++	}
++
+ 	/**
+ 	 * Truncate the chat Agent Host addresses, not the session it belongs to.
+ 	 *
+--- a/lib/vscode/src/vs/platform/agentHost/node/protocolServerHandler.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/protocolServerHandler.ts
+@@ -4652,8 +4652,15 @@
+ 	}
+ 
+ 	private _handleExtensionRequest(client: IConnectedClient, method: string, params: unknown): Promise<unknown> | undefined {
+-		if ((method === ListManagedWorktreesExtensionMethod || method === CleanupManagedWorktreeExtensionMethod || method === 'vscode/readUsageDashboard')
++		if ((method === ListManagedWorktreesExtensionMethod || method === CleanupManagedWorktreeExtensionMethod || method === 'vscode/readUsageDashboard' || method === 'vscode/getTurnEditPrefix')
+ 			&& !this._config.relayRoots && !this._config.relayRootMeta && client.transport.relayClientId === undefined && !client.transport.relayPassive) {
++			if (method === 'vscode/getTurnEditPrefix' && !this._config.scopedRelayCredentials && this._agentService.getTurnEditPrefix) {
++				const { chat, turnId } = (params ?? {}) as { chat?: unknown; turnId?: unknown };
++				if (typeof chat !== 'string' || !isAhpChatChannel(chat) || typeof turnId !== 'string' || !turnId) {
++					return Promise.reject(new ProtocolError(JsonRpcErrorCodes.InvalidParams, 'Invalid chat or turn id'));
++				}
++				return this._agentService.getTurnEditPrefix(URI.parse(chat), turnId);
++			}
+ 			// 个人用量跨会话, 和本机工作树管理一样不对 relay 暴露.
+ 			if (method === 'vscode/readUsageDashboard' && !this._config.scopedRelayCredentials && this._agentService.readUsageDashboard) {
+ 				const after = (params as { after?: unknown } | undefined)?.after;
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexCreateChat.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexCreateChat.test.ts
+@@ -4649,6 +4649,31 @@
+ 		assert.deepStrictEqual(questions, []);
+ 	});
+ 
++	for (const [position, expected] of [
++		[1, []], [2, ['turn-1']], [3, ['turn-1', 'turn-2']], [4, ['turn-1', 'turn-2', 'turn-3']],
++	] as const) {
++		test('code-server resolves the native edit prefix at position ' + position, async () => {
++			const p = await startInterruptCase('edit-prefix-' + position);
++			p.respond(r => {
++				const result = r.method === 'turn/start' ? { turn: p.turn }
++					: r.method === 'thread/read' ? { thread: { id: p.threadId, cwd: p.folder.fsPath, historyMode: 'paginated', turns: [] } }
++						: r.method === 'thread/turns/list' ? { data: [{ id: 'prior', items: [] }, { id: p.turn.id, items: [] }], nextCursor: null } : {};
++				p.peer.push({ id: r.id, result });
++			});
++			for (const id of ['turn-2', 'turn-3', 'turn-4']) {
++				await p.send(id);
++			}
++			const id = 'turn-' + position;
++			assert.deepStrictEqual(p.agent.getTurnEditPrefix(p.chat, id), expected);
++			p.end();
++			await p.wait();
++			assert.deepStrictEqual(p.agent.getTurnEditPrefix(p.chat, id), expected);
++			assert.deepStrictEqual(p.agent.getTurnEditPrefix(p.chat, 'prior'), []);
++			await p.agent.truncateChat(p.chat, 'prior', hostChatContext(p.session, p.chat));
++			assert.deepStrictEqual(p.calls.filter(r => r.method === 'thread/revert').map(r => r.params.beforeTurnId), [p.turn.id]);
++		});
++	}
++
+ 	test('code-server rejects a partial native turn instead of retaining a discarded instruction', async () => {
+ 		const p = await startInterruptCase('shared-turn');
+ 		p.respond(r => {
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/protocolServerHandler.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/protocolServerHandler.test.ts
+@@ -268,6 +268,7 @@
+ 	declare readonly _serviceBrand: undefined;
+ 	sessionWorktreeCleanup?: IAgentService['sessionWorktreeCleanup'];
+ 	prepareSessionWorktreeCleanup?: IAgentService['prepareSessionWorktreeCleanup'];
++	getTurnEditPrefix?: IAgentService['getTurnEditPrefix'];
+ 	readUsageDashboard?: IAgentService['readUsageDashboard'];
+ 	listManagedWorktrees?: IAgentService['listManagedWorktrees'];
+ 	cleanupManagedWorktree?: IAgentService['cleanupManagedWorktree'];
+@@ -13681,6 +13682,29 @@
+ 		assert.deepStrictEqual(authenticate.firstCall.args, [{ resource: 'https://api.github.com', token: 'synthetic-credential' }, undefined, 'credential-sender']);
+ 	});
+ 
++	test('edit prefix lookup only accepts local requests with a chat and turn id', async () => {
++		const calls: string[][] = [];
++		agentService.getTurnEditPrefix = async (chat, id) => {
++			calls.push([chat.toString(), id]);
++			return ['first'];
++		};
++		const query = (transport: MockProtocolTransport, id: number, turnId: string) => {
++			const response = waitForResponse(transport, id);
++			transport.simulateMessage(request(id, 'vscode/getTurnEditPrefix', { chat: 'ahp-chat:/edit', turnId }));
++			return response;
++		};
++		const direct = connectClient('edit');
++		assert.deepStrictEqual(await query(direct, 2, 'second'), { jsonrpc: '2.0', id: 2, result: ['first'] });
++		assert.ok('error' in await query(direct, 3, ''));
++		const relay = disposables.add(new MockProtocolTransport(AgentHostTransportKind.Unknown, 'relay'));
++		server.simulateConnection(relay);
++		const ready = waitForResponse(relay, 1);
++		relay.simulateMessage(request(1, 'initialize', { protocolVersions: [PROTOCOL_VERSION], clientId: 'relay' }));
++		await ready;
++		assert.ok('error' in await query(relay, 2, 'second'));
++		assert.deepStrictEqual(calls, [['ahp-chat:/edit', 'second']]);
++	});
++
+ 	test('usage dashboard only accepts local requests with a valid cursor', async () => {
+ 		const calls: number[] = [];
+ 		agentService.readUsageDashboard = async after => {
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/actions/chatExecuteActions.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/actions/chatExecuteActions.ts
+@@ -15,7 +15,7 @@
+ import { EditorContextKeys } from '../../../../../editor/common/editorContextKeys.js';
+ import { pasteWidgetVisibleCtx } from '../../../../../editor/contrib/dropOrPasteInto/browser/copyPasteController.js';
+ import { dropWidgetVisibleCtx } from '../../../../../editor/contrib/dropOrPasteInto/browser/dropIntoEditorController.js';
+-import { localize, localize2 } from '../../../../../nls.js';
++import { getNLSLanguage, localize, localize2 } from '../../../../../nls.js';
+ import { Action2, MenuId, registerAction2 } from '../../../../../platform/actions/common/actions.js';
+ import { ICommandService } from '../../../../../platform/commands/common/commands.js';
+ import { IConfigurationService } from '../../../../../platform/configuration/common/configuration.js';
+@@ -71,6 +71,12 @@
+ 	return context;
+ }
+ 
++function editHistoryChanged(): Error {
++	return new Error(getNLSLanguage() === 'zh-cn'
++		? '无法恢复本轮的完整记录, 未发送修改. 请重新打开聊天后再试.'
++		: localize('chat.editHistoryChanged', "Could not restore the full turn. Reopen the chat and try again."));
++}
++
+ abstract class SubmitAction extends Action2 {
+ 	async run(accessor: ServicesAccessor, ...args: unknown[]) {
+ 		const context = args[0] as IChatExecuteActionContext | undefined;
+@@ -88,6 +94,7 @@
+ 			return await this.handleDelegation(accessor, widget, pendingDelegationTarget);
+ 		}
+ 
++		let acceptOptions = context?.acceptInputOptions;
+ 		if (widget?.viewModel?.editing) {
+ 			const configurationService = accessor.get(IConfigurationService);
+ 			const dialogService = accessor.get(IDialogService);
+@@ -107,9 +114,35 @@
+ 
+ 			// 排队和引导消息尚未执行, 交给输入框按原有队列类型替换, 不回退已发送的请求.
+ 			if (requestId && editing.pendingKind === undefined) {
+-				const chatRequests = chatModel.getRequests();
+-				const itemIndex = chatRequests.findIndex(request => request.id === requestId);
+-				if (itemIndex < 0) {
++				// 只向支持整轮回退的宿主查询. 列表可能只保留最近几条, 先补齐同轮历史再确认撤销范围.
++				const prefix = session.getTurnEditPrefix ? await session.getTurnEditPrefix(requestId) : [];
++				if (widget.viewModel?.editing !== editing) {
++					return;
++				}
++				const checkpoint = prefix[0] ?? requestId;
++				let chatRequests = chatModel.getRequests();
++				while (prefix.length && !chatRequests.some(request => request.id === checkpoint) && chatModel.loadOlderHistory) {
++					const first = chatRequests[0]?.id;
++					await chatModel.loadOlderHistory();
++					if (widget.viewModel?.editing !== editing) {
++						return;
++					}
++					chatRequests = chatModel.getRequests();
++					if (chatRequests[0]?.id === first) {
++						break;
++					}
++				}
++				const itemIndex = chatRequests.findIndex(request => request.id === checkpoint);
++				if (prefix.length) {
++					// 按原生轮次的 ID 取消息, 不把中间的本地失败请求当作已发送的指令.
++					const ids = new Set(prefix);
++					const end = chatRequests.findIndex(request => request.id === requestId);
++					const editPrefix = chatRequests.slice(itemIndex, end).filter(request => ids.has(request.id));
++					if (itemIndex < 0 || end < 0 || editPrefix.length !== prefix.length || editPrefix.some((request, i) => request.id !== prefix[i])) {
++						throw editHistoryChanged();
++					}
++					acceptOptions = { ...acceptOptions, editPrefix };
++				} else if (itemIndex < 0) {
+ 					return;
+ 				}
+ 				const editsToUndo = chatRequests.length - itemIndex;
+@@ -139,6 +172,9 @@
+ 						title: editsToUndo === 1
+ 							? localize('chat.removeLast.confirmation.title', "Do you want to undo your last edit?")
+ 							: localize('chat.remove.confirmation.title', "Do you want to undo {0} edits?", editsToUndo),
++						detail: prefix.length
++							? getNLSLanguage() === 'zh-cn' ? '本轮中较早的消息会和修改后的内容一起重发.' : localize('chat.editSharedTurn', "Earlier messages in this turn will be sent again with your edit.")
++							: undefined,
+ 						message: message,
+ 						primaryButton: localize('chat.remove.confirmation.primaryButton', "Yes"),
+ 						checkbox: { label: localize('chat.remove.confirmation.checkbox', "Don't ask again"), checked: false },
+@@ -190,15 +226,22 @@
+ 						return;
+ 					}
+ 				}
+-				await session.restoreSnapshot(requestId, undefined);
++				await session.restoreSnapshot(checkpoint, undefined);
+ 				if (widget.viewModel?.editing !== editing) {
+ 					return;
++				}
++				if (prefix.length) {
++					// 检查点不存在时恢复可能直接返回. 确认文件回退边界一致后再删除本地历史.
++					if (session.requestDisablement.get()[0]?.requestId !== checkpoint) {
++						throw editHistoryChanged();
++					}
++					chatModel.setCheckpoint(checkpoint);
+ 				}
+ 			}
+ 		} else if (widget?.viewModel?.model.checkpoint) {
+ 			widget.viewModel.model.setCheckpoint(undefined);
+ 		}
+-		widget?.acceptInput(context?.inputValue, context?.acceptInputOptions);
++		widget?.acceptInput(context?.inputValue, acceptOptions);
+ 	}
+ 
+ 	private async handleDelegation(accessor: ServicesAccessor, widget: IChatWidget, delegationTarget: Exclude<AgentSessionTarget, AgentSessionProviders.Local>): Promise<void> {
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSessionHandler.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSessionHandler.ts
+@@ -1781,6 +1781,9 @@
+ 						config.connection,
+ 						config.connectionAuthority,
+ 						config.provider === CODEX_AGENT_PROVIDER_ID ? {
++							getTurnEditPrefix: config.connection.getTurnEditPrefix
++								? requestId => config.connection.getTurnEditPrefix!(URI.parse(this._getChatURI(chatSessionResource)), requestId)
++								: undefined,
+ 							getChanges: requestId => this._chatResponseFileChangesService.getChangesForRequest(chatSessionResource, requestId),
+ 							resolve: requestId => this._resolveTurnFileEdits(chatSessionResource, requestId),
+ 						} : undefined,
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSnapshotController.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSnapshotController.ts
+@@ -86,6 +86,8 @@
+ 	readonly entries: IObservable<readonly IModifiedFileEntry[]> = derived(this, reader => this._review.read(reader)?.entries.read(reader) ?? NO_ENTRIES);
+ 	readonly additionalReviewFiles = derived(this, reader => this._review.read(reader)?.fileChanges.read(reader) ?? []);
+ 
++	readonly getTurnEditPrefix?: IChatEditingSession['getTurnEditPrefix'];
++
+ 	readonly requestDisablement: IObservable<IChatRequestDisablement[]> = derivedOpts(
+ 		{ equalsFn: (a, b) => a.length === b.length && a.every((v, i) => v.requestId === b[i].requestId) },
+ 		reader => {
+@@ -126,6 +128,7 @@
+ 		private readonly _connection: Pick<IAgentConnection, 'resourceUris'>,
+ 		private readonly _connectionAuthority: string,
+ 		private readonly _turnEdits: {
++			readonly getTurnEditPrefix?: IChatEditingSession['getTurnEditPrefix'];
+ 			readonly getChanges: (requestId: string) => IObservable<readonly IEditSessionEntryDiff[]> | undefined;
+ 			readonly resolve: (requestId: string) => Promise<readonly ISessionFileDiff[] | undefined>;
+ 		} | undefined,
+@@ -134,6 +137,7 @@
+ 		@IWorkingCopyService private readonly _workingCopyService: IWorkingCopyService,
+ 	) {
+ 		super();
++		this.getTurnEditPrefix = _turnEdits?.getTurnEditPrefix;
+ 		this.checkpointReview = this._register(new AgentHostCheckpointReview(_fileService, _logService));
+ 	}
+ 
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/chat.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/chat.ts
+@@ -27,7 +27,7 @@
+ import { IChatRequestVariableEntry } from '../common/attachments/chatVariableEntries.js';
+ import { IDynamicVariable } from '../common/attachments/chatVariables.js';
+ import { IChatAgentAttachmentCapabilities, IChatAgentCommand, IChatAgentData } from '../common/participants/chatAgents.js';
+-import { IChatModel, IChatResponseModel, IChatModelInputState } from '../common/model/chatModel.js';
++import { IChatModel, IChatRequestModel, IChatResponseModel, IChatModelInputState } from '../common/model/chatModel.js';
+ import { IChatMode } from '../common/chatModes.js';
+ import { IParsedChatRequest } from '../common/requestParser/chatParserTypes.js';
+ import { IHandOff } from '../common/promptSyntax/promptFileParser.js';
+@@ -484,6 +484,8 @@
+ export type IChatWidgetViewContext = IChatViewViewContext | IChatResourceViewContext | {};
+ 
+ export interface IChatAcceptInputOptions {
++	/** 仅用于本次提交, 不改写编辑器内容或草稿. */
++	editPrefix?: readonly IChatRequestModel[];
+ 	noCommandDetection?: boolean;
+ 	isVoiceInput?: boolean;
+ 	isVoiceModeInput?: boolean;
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/chatWidget.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/chatWidget.ts
+@@ -107,7 +107,7 @@
+ import { ChatSuggestNextWidget } from './chatContentParts/chatSuggestNextWidget.js';
+ import { ChatEditorOverflowWidgetsHost } from './chatEditorOverflowWidgetsHost.js';
+ import { ChatWindowBlurListener } from './chatWindowBlurListener.js';
+-import { resolveEditedRequestSelection } from './input/chatInputModelUtils.js';
++import { prependEditRequests, resolveEditedRequestSelection } from './input/chatInputModelUtils.js';
+ import { ChatInputPart, IChatInputPartOptions, IChatInputStyles } from './input/chatInputPart.js';
+ import { getSandboxPlaceholder } from './input/editor/chatInputSandboxContribution.js';
+ import { setChatInputStackInputWorking } from './input/chatInputStack.js';
+@@ -4494,7 +4494,7 @@
+ 		// Inline attachment pills keep their references in the input, which the request is parsed with. They are taken
+ 		// before the input goes: the inline editor of an edited request is torn down, and the request that starts a new
+ 		// session is parsed once the session exists, after the input was cleared.
+-		const editedReferences = isUserQuery && this.input.inlineAttachments?.isEnabled ? getDynamicVariablesForWidget(this, { forModel: true }) : undefined;
++		let editedReferences = isUserQuery && this.input.inlineAttachments?.isEnabled ? getDynamicVariablesForWidget(this, { forModel: true }) : undefined;
+ 		let cancelledCurrentRequest = false;
+ 		if (isEditing) {
+ 			// Clear the carousel since the existing request is being replaced
+@@ -4565,6 +4565,14 @@
+ 			if (!promptApplied) {
+ 				return;
+ 			}
++		}
++
++		// 等粘贴、听写和提示文件处理完成后再合并. 不调用 setInput, 不在编辑框中展开历史.
++		if (options.editPrefix) {
++			const combined = prependEditRequests(options.editPrefix, requestInputs.input, requestInputs.attachedContext, editedReferences);
++			requestInputs.input = combined.input;
++			requestInputs.attachedContext = combined.attachedContext;
++			editedReferences = combined.references;
+ 		}
+ 
+ 		if (this.viewOptions.enableWorkingSet !== undefined && resolveEditedRequestSelection(editedModeKind, this.input.currentModeKind) === ChatModeKind.Edit) {
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/input/chatInputModelUtils.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/input/chatInputModelUtils.ts
+@@ -11,6 +11,37 @@
+ import { isAgentHostTarget, localChatSessionType, SessionType } from '../../../common/chatSessionsService.js';
+ import { isByokModel } from '../../../common/chatSelectedModel.js';
+ import { getChatSessionType, isUntitledChatSession } from '../../../common/model/chatUri.js';
++import type { IChatRequestModel } from '../../../common/model/chatModel.js';
++import { ChatRequestVariableSet, type IChatRequestVariableEntry, isPromptFileVariableEntry, isPromptTextVariableEntry, isWorkspaceVariableEntry } from '../../../common/attachments/chatVariableEntries.js';
++import type { IDynamicVariable } from '../../../common/attachments/chatVariables.js';
++import { Range } from '../../../../../../editor/common/core/range.js';
++
++/** 只拼接用户指令, 输入框、历史消息和原始附件的位置保持不变. */
++export function prependEditRequests(previous: readonly IChatRequestModel[], input: string, context: ChatRequestVariableSet, references?: readonly IDynamicVariable[]) {
++	let prefix = '';
++	const attachedContext = new ChatRequestVariableSet();
++	const add = (entry: IChatRequestVariableEntry) => {
++		const range = entry.range;
++		attachedContext.add(range ? { ...entry, range: { start: range.start + prefix.length, endExclusive: range.endExclusive + prefix.length } } : entry);
++	};
++	for (const request of previous) {
++		if (request.isSystemInitiated || request.isRequestHiddenFromTranscript || request.origin || request.isTerminalCommand) {
++			continue;
++		}
++		// 自动附加的工作区和指令由本次请求重新计算.
++		for (const entry of request.variableData.variables) {
++			if (!isWorkspaceVariableEntry(entry) && !((isPromptFileVariableEntry(entry) || isPromptTextVariableEntry(entry)) && entry.automaticallyAdded)) {
++				add(entry);
++			}
++		}
++		prefix += request.message.text + '\n\n';
++	}
++
++	// 前缀以换行结尾, 当前消息的行内引用只需平移行号.
++	context.asArray().forEach(add);
++	const lines = prefix.split('\n').length - 1;
++	return { input: prefix + input, attachedContext, references: references?.map(ref => ({ ...ref, range: Range.lift(ref.range).delta(lines) })) };
++}
+ 
+ /**
+  * Whether the surface can run this model at all, given the mode it is in and where it is shown.
+--- a/lib/vscode/src/vs/workbench/contrib/chat/common/editing/chatEditingService.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/common/editing/chatEditingService.ts
+@@ -150,6 +150,8 @@
+ 	readonly requestDisablement: IObservable<IChatRequestDisablement[]>;
+ 
+ 	show(previousChanges?: boolean): Promise<void>;
++	/** 只能整轮回退时, 返回需要随本次编辑一并重发的前序请求 ID. */
++	getTurnEditPrefix?(requestId: string): Promise<readonly string[]>;
+ 	restoreSnapshot(requestId: string, stopId: string | undefined): Promise<void>;
+ 
+ 	/**
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/actions/chatExecuteActions.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/actions/chatExecuteActions.test.ts
+@@ -42,6 +42,8 @@
+ import { Target } from '../../../common/promptSyntax/promptTypes.js';
+ import { MockChatWidgetService, createCircularChatWidget } from '../widget/mockChatWidget.js';
+ import { MockChatModeService } from '../../common/mockChatModeService.js';
++import { prependEditRequests } from '../../../browser/widget/input/chatInputModelUtils.js';
++import { ChatRequestVariableSet, toFileVariableEntry, toPromptTextVariableEntry } from '../../../common/attachments/chatVariableEntries.js';
+ import type { IChatViewModel, IChatRequestViewModel } from '../../../common/model/chatViewModel.js';
+ import type { IChatModel, IChatRequestModel } from '../../../common/model/chatModel.js';
+ import type { IChatEditingSession, IModifiedFileEntry } from '../../../common/editing/chatEditingService.js';
+@@ -702,7 +704,91 @@
+ 		instantiationService = store.add(new TestInstantiationService());
+ 	});
+ 
+-	for (const outcome of ['send', 'decline', 'restore failure', 'edit closed', 'closed during confirmation', 'queued', 'removed'] as const) {
++	test('shared turn edit skips internal messages and offsets old and new attachments without changing the draft', () => {
++		const oldFile = toFileVariableEntry(URI.file('/original.txt'));
++		const file = { ...toFileVariableEntry(URI.file('/edit.txt')), range: { start: 0, endExclusive: 1 } };
++		const previous = [
++			upcastPartial<IChatRequestModel>({ message: { text: 'A', parts: [] }, variableData: { variables: [oldFile, toPromptTextVariableEntry('auto', true)] } }),
++			upcastPartial<IChatRequestModel>({ isSystemInitiated: true }),
++			upcastPartial<IChatRequestModel>({ isRequestHiddenFromTranscript: true }),
++			upcastPartial<IChatRequestModel>({ message: { text: 'B', parts: [] }, variableData: { variables: [] } }),
++		];
++		const draft = new ChatRequestVariableSet([file]);
++		const reference = { id: file.id, data: file.value, range: { startLineNumber: 1, startColumn: 1, endLineNumber: 1, endColumn: 2 } };
++		const combined = prependEditRequests(previous, 'X', draft, [reference]);
++		assert.strictEqual(combined.input, 'A\n\nB\n\nX');
++		assert.deepStrictEqual(combined.attachedContext.asArray(), [oldFile, { ...file, range: { start: 6, endExclusive: 7 } }]);
++		assert.strictEqual(combined.references?.[0].range.startLineNumber, 5);
++		assert.strictEqual(reference.range.startLineNumber, 1);
++		assert.deepStrictEqual(draft.asArray().map(v => v.range), [{ start: 0, endExclusive: 1 }]);
++	});
++
++	for (const [id, expected] of [
++		['A', 'X'], ['B', 'A\n\nX'], ['C', 'A\n\nB\n\nX'], ['D', 'A\n\nB\n\nC\n\nX'],
++		['missing', undefined], ['unrestored', undefined],
++	] as const) {
++		test('shared turn edit: ' + id, async () => {
++			const resource = URI.parse('agent-host-codex:/shared');
++			const calls: string[] = [];
++			const group = ['A', 'B', 'C', 'D'];
++			const target = expected === undefined ? 'D' : id;
++			const active = observableValue('active', id === 'C');
++			const all = ['prior', ...group, 'later'].map(key => upcastPartial<IChatRequestModel>({
++				id: key, message: { text: key, parts: [] }, variableData: { variables: [] },
++			}));
++			// 最后一条在单独一页, 第一条的文件修改仍必须纳入确认和恢复.
++			let requests = target === 'D' ? all.slice(4) : all;
++			const model = upcastPartial<IChatModel>({
++				sessionResource: resource, hasActiveRequest: active,
++				getRequests: () => requests,
++				loadOlderHistory: async () => {
++					if (id !== 'missing') {
++						requests = all;
++					}
++				},
++				setCheckpoint: key => calls.push('checkpoint:' + key),
++				editingSession: upcastPartial<IChatEditingSession>({
++					getTurnEditPrefix: async key => group.slice(0, group.indexOf(key)),
++					requestDisablement: constObservable(id === 'unrestored' ? [] : [{ requestId: 'A' }]),
++					entries: constObservable([upcastPartial<IModifiedFileEntry>({ lastModifyingRequestId: 'A', modifiedURI: URI.file('/qa.txt') })]),
++					restoreSnapshot: async key => { calls.push('restore:' + key); },
++				}),
++			});
++			const widget = upcastPartial<IChatWidget>({
++				input: upcastPartial({}),
++				viewModel: upcastPartial<IChatViewModel>({ editing: upcastPartial<IChatRequestViewModel>({ id: target }), model, sessionResource: resource }),
++				getInput: () => 'X',
++				acceptInput: async (query, options) => {
++					assert.strictEqual(query, undefined);
++					const input = widget.getInput();
++					const sent = options?.editPrefix ? prependEditRequests(options.editPrefix, input, new ChatRequestVariableSet()).input : input;
++					calls.push('send:' + sent);
++					return undefined;
++				},
++			});
++			instantiationService.set(ITelemetryService, NullTelemetryService);
++			instantiationService.set(IChatWidgetService, new MockChatWidgetService());
++			instantiationService.stub(IConfigurationService, { getValue: () => true });
++			instantiationService.stub(IDialogService, { confirm: async () => { calls.push('confirm'); return { confirmed: true }; } });
++			instantiationService.stub(IChatService, {
++				getSession: () => model,
++				cancelCurrentRequestForSession: async () => {
++					calls.push('stop');
++					active.set(false, undefined);
++				},
++			});
++			const submit = instantiationService.invokeFunction(accessor => new ChatEditingSessionSubmitAction().run(accessor, { widget }));
++			if (expected === undefined) {
++				await assert.rejects(submit, /Reopen the chat/);
++				assert.deepStrictEqual(calls, id === 'missing' ? [] : ['confirm', 'restore:A']);
++			} else {
++				await submit;
++				assert.deepStrictEqual(calls, ['confirm', ...(id === 'C' ? ['stop'] : []), 'restore:A', ...(id === 'A' ? [] : ['checkpoint:A']), 'send:' + expected]);
++			}
++		});
++	}
++
++	for (const outcome of ['send', 'decline', 'restore failure', 'edit closed', 'closed during confirmation', 'queued', 'steering', 'removed'] as const) {
+ 		test('orders edit confirmation, stop, restore and send: ' + outcome, async () => {
+ 			const calls: string[] = [];
+ 			const resource = URI.parse('agent-host-codex:/test');
+@@ -725,7 +811,7 @@
+ 				input: upcastPartial({}),
+ 				viewModel: upcastPartial<IChatViewModel>({ editing: upcastPartial<IChatRequestViewModel>({
+ 					id: outcome === 'removed' || outcome === 'queued' ? 'other' : request.id,
+-					pendingKind: outcome === 'queued' ? ChatRequestQueueKind.Queued : undefined,
++					pendingKind: outcome === 'queued' ? ChatRequestQueueKind.Queued : outcome === 'steering' ? ChatRequestQueueKind.Steering : undefined,
+ 				}), model, sessionResource: resource }),
+ 				acceptInput: async () => { calls.push('submit'); return undefined; },
+ 			});
+@@ -763,6 +849,7 @@
+ 				'edit closed': ['confirm', 'stop'],
+ 				'closed during confirmation': ['confirm'],
+ 				queued: ['submit'],
++				steering: ['submit'],
+ 				removed: [],
+ 			}[outcome]);
+ 		});
+--- a/lib/vscode/src/vs/workbench/services/agentHost/browser/editorRemoteAgentHostServiceClient.ts
++++ b/lib/vscode/src/vs/workbench/services/agentHost/browser/editorRemoteAgentHostServiceClient.ts
+@@ -374,6 +374,10 @@
+ 		return this._requireClient().getNetworkDiagnosticsInfo();
+ 	}
+ 
++	getTurnEditPrefix(chat: URI, turnId: string) {
++		return this._requireClient().getTurnEditPrefix(chat, turnId);
++	}
++
+ 	readUsageDashboard(after: number) {
+ 		return this._requireClient().readUsageDashboard(after);
+ 	}
