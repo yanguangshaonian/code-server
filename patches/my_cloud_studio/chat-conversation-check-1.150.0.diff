@@ -1,0 +1,237 @@
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostChatInputState.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostChatInputState.ts
+@@ -4,6 +4,7 @@
+  *--------------------------------------------------------------------------------------------*/
+ 
+ import { status } from '../../../../../../base/browser/ui/aria/aria.js';
++import { TimeoutTimer } from '../../../../../../base/common/async.js';
+ import { toErrorMessage } from '../../../../../../base/common/errorMessage.js';
+ import { CancellationToken } from '../../../../../../base/common/cancellation.js';
+ import { Codicon } from '../../../../../../base/common/codicons.js';
+@@ -38,6 +39,7 @@
+ 	readonly isInputBlocked: IObservable<boolean>;
+ 	private readonly _blockingState: IObservable<AgentChatInputState | undefined>;
+ 	private readonly _notificationId = `agentHost.chatInput.${AgentHostChatInputState._nextId++}`;
++	private readonly _checkingTimer = this._register(new TimeoutTimer());
+ 	private readonly _retrying = observableValue(this, false);
+ 	private readonly _retryError = observableValue<{ readonly state: AgentChatInputState; readonly error: ErrorInfo } | undefined>(this, undefined);
+ 	private _pending: Promise<void> | undefined;
+@@ -90,12 +92,16 @@
+ 	}
+ 
+ 	private _updateNotification(state: InputState | undefined, retrying: boolean, retryError: ErrorInfo | undefined): void {
++		const checking = retrying || state?.kind === 'checking';
++		// 只延迟检查提示, 不延迟发送保护. 检查结束时取消尚未显示的提示.
++		if (!checking) {
++			this._checkingTimer.cancel();
++		}
+ 		if (!state && !retrying && !retryError) {
+ 			this._notification = undefined;
+ 			this._notifications.deleteNotification(this._notificationId);
+ 			return;
+ 		}
+-		const checking = retrying || state?.kind === 'checking';
+ 		// Keep the explanation and Retry button in place until the check finishes.
+ 		// Replacing them with a shorter progress message makes the input jump.
+ 		if (checking && this._notification?.severity === ChatInputNotificationSeverity.Error) {
+@@ -116,8 +122,8 @@
+ 		} : {
+ 			id: this._notificationId,
+ 			telemetryId: 'agentHost.chatInput',
+-			severity: ChatInputNotificationSeverity.Error,
+-			icon: locked || checking ? Codicon.lock : undefined,
++			severity: checking ? ChatInputNotificationSeverity.Info : ChatInputNotificationSeverity.Error,
++			icon: locked ? Codicon.lock : undefined,
+ 			message: checking ? localize('agentHost.checkingConversationTitle', "Checking Conversation") : locked ? localize('agentHost.conversationInUse', "This chat is open in another app") : localize('agentHost.conversationUnavailable', "Conversation Unavailable"),
+ 			description: checking
+ 				? localize('agentHost.checkingConversation', "Checking whether this conversation is available…")
+@@ -139,8 +145,16 @@
+ 		};
+ 		// An unchanged result must not rebuild the banner and move keyboard focus.
+ 		if (!equals(this._notification, notification)) {
++			// 等待检查期间不保留上一条 BYOK 同步提示. 相同状态复用已安排的通知.
++			if (checking && this._notification) {
++				this._notifications.deleteNotification(this._notificationId);
++			}
+ 			this._notification = notification;
+-			this._notifications.setNotification(notification);
++			if (checking) {
++				this._checkingTimer.setIfNotSet(() => this._notifications.setNotification(notification), 300);
++			} else {
++				this._notifications.setNotification(notification);
++			}
+ 		}
+ 	}
+ 
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentHostChatInputState.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentHostChatInputState.test.ts
+@@ -7,11 +7,12 @@
+ import { $, append } from '../../../../../../base/browser/dom.js';
+ import { setARIAContainer } from '../../../../../../base/browser/ui/aria/aria.js';
+ import { mainWindow } from '../../../../../../base/browser/window.js';
+-import { DeferredPromise } from '../../../../../../base/common/async.js';
++import { DeferredPromise, timeout } from '../../../../../../base/common/async.js';
+ import { toDisposable } from '../../../../../../base/common/lifecycle.js';
+ import { URI } from '../../../../../../base/common/uri.js';
+ import { mock } from '../../../../../../base/test/common/mock.js';
+ import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../../base/test/common/utils.js';
++import { runWithFakedTimers } from '../../../../../../base/test/common/virtualScheduling/index.js';
+ import { observableValue } from '../../../../../../base/common/observable.js';
+ import type { AgentChatInputState } from '../../../../../../platform/agentHost/common/meta/agentHostChatInputState.js';
+ import { AgentHostChatInputState } from '../../../browser/agentSessions/agentHost/agentHostChatInputState.js';
+@@ -116,22 +117,73 @@
+ 		});
+ 	});
+ 
+-	test('keeps error severity for the initial check and a lock', () => {
++	test('blocks immediately but shows only one informational banner after 300 ms of checking', () => runWithFakedTimers({ useFakeTimers: true }, async () => {
+ 		const notices = new Notifications();
+ 		const input = observableValue<AgentChatInputState | undefined>('input', { kind: 'checking' });
+ 		const state = store.add(new AgentHostChatInputState(resource, input, async () => { assert.fail('No request expected'); }, notices));
+-		const snapshot = () => {
+-			const notice = [...notices.notices.values()][0];
+-			return { message: notice.message, severity: notice.severity, actions: notice.actions.map(action => action.label), blocked: state.isInputBlocked.get() };
+-		};
+-		const checking = snapshot();
++		assert.strictEqual(state.isInputBlocked.get(), true);
++		await timeout(299);
++		assert.strictEqual(notices.updates, 0);
++
++		// 同一检查的重复状态不能重置等待时间, 也不能重建已显示的提示.
++		input.set({ kind: 'checking' }, undefined);
++		await timeout(1);
++		const checking = [...notices.notices.values()][0];
++		assert.deepStrictEqual({ message: checking.message, severity: checking.severity, icon: checking.icon, actions: checking.actions, blocked: state.isInputBlocked.get() }, {
++			message: 'Checking Conversation', severity: ChatInputNotificationSeverity.Info, icon: undefined, actions: [], blocked: true,
++		});
++		input.set({ kind: 'checking' }, undefined);
++		await timeout(300);
++		assert.strictEqual(notices.updates, 1);
+ 		input.set(locked, undefined);
+-		assert.deepStrictEqual({ checking, locked: snapshot() }, {
+-			checking: { message: 'Checking Conversation', severity: ChatInputNotificationSeverity.Error, actions: [], blocked: true },
+-			locked: { message: 'This chat is open in another app', severity: ChatInputNotificationSeverity.Error, actions: ['Retry'], blocked: true },
++		const notice = [...notices.notices.values()][0];
++		assert.deepStrictEqual({ message: notice.message, severity: notice.severity, icon: notice.icon?.id, actions: notice.actions.map(action => action.label), blocked: state.isInputBlocked.get() }, {
++			message: 'This chat is open in another app', severity: ChatInputNotificationSeverity.Error, icon: 'lock', actions: ['Retry'], blocked: true,
+ 		});
+-	});
++	}));
+ 
++	test('fast checks and disposed conversations never publish a late banner', () => runWithFakedTimers({ useFakeTimers: true }, async () => {
++		const notices = new Notifications();
++		const input = observableValue<AgentChatInputState | undefined>('input', { kind: 'checking' });
++		const state = store.add(new AgentHostChatInputState(resource, input, async () => { }, notices));
++		await timeout(299);
++		input.set(undefined, undefined);
++		assert.strictEqual(state.isInputBlocked.get(), false);
++		await timeout(300);
++		assert.strictEqual(notices.updates, 0);
++		input.set({ kind: 'checking' }, undefined);
++		state.dispose();
++		await timeout(300);
++		assert.strictEqual(notices.updates, 0);
++	}));
++
++	test('a preparation failure immediately replaces a pending check', () => runWithFakedTimers({ useFakeTimers: true }, async () => {
++		const notices = new Notifications();
++		const input = observableValue<AgentChatInputState | undefined>('input', { kind: 'checking' });
++		const state = store.add(new AgentHostChatInputState(resource, input, async () => { }, notices));
++		input.set({ kind: 'blocked', error: { errorType: 'ChatRefreshFailed', message: 'Offline' } }, undefined);
++		const notice = [...notices.notices.values()][0];
++		assert.strictEqual(notice.message, 'Conversation Unavailable');
++		assert.strictEqual(notice.severity, ChatInputNotificationSeverity.Error);
++		assert.strictEqual(state.isInputBlocked.get(), true);
++		await timeout(300);
++		assert.strictEqual(notices.updates, 1);
++	}));
++
++	test('BYOK sync and checking never leave stale notices for each other', () => runWithFakedTimers({ useFakeTimers: true }, async () => {
++		const notices = new Notifications();
++		const syncing = { kind: 'syncingByokModel', modelName: 'Test' } as const;
++		const input = observableValue<AgentChatInputState | typeof syncing | undefined>('input', syncing);
++		const state = store.add(new AgentHostChatInputState(resource, input, async () => { }, notices));
++		assert.strictEqual(notices.notices.size, 1);
++		input.set({ kind: 'checking' }, undefined);
++		assert.strictEqual(notices.notices.size, 0);
++		input.set(syncing, undefined);
++		assert.strictEqual(state.isInputBlocked.get(), false);
++		await timeout(300);
++		assert.strictEqual([...notices.notices.values()][0].message, 'Waiting for BYOK model Test to sync');
++	}));
++
+ 	test('failed refresh keeps input blocked and remains retryable without claiming a writer conflict', async () => {
+ 		const notices = new Notifications();
+ 		const input = observableValue<AgentChatInputState | undefined>('input', locked);
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widget/input/chatInputNotificationWidget.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widget/input/chatInputNotificationWidget.test.ts
+@@ -5,6 +5,7 @@
+ 
+ import assert from 'assert';
+ import * as dom from '../../../../../../../base/browser/dom.js';
++import { timeout } from '../../../../../../../base/common/async.js';
+ import { Emitter, Event } from '../../../../../../../base/common/event.js';
+ import { Codicon } from '../../../../../../../base/common/codicons.js';
+ import { IStringDictionary } from '../../../../../../../base/common/collections.js';
+@@ -14,6 +15,7 @@
+ import { Schemas } from '../../../../../../../base/common/network.js';
+ import type { AgentChatInputState } from '../../../../../../../platform/agentHost/common/meta/agentHostChatInputState.js';
+ import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../../../base/test/common/utils.js';
++import { runWithFakedTimers } from '../../../../../../../base/test/common/virtualScheduling/index.js';
+ import { MarkdownString } from '../../../../../../../base/common/htmlContent.js';
+ import { IAccessibilityService } from '../../../../../../../platform/accessibility/common/accessibility.js';
+ import { TestAccessibilityService } from '../../../../../../../platform/accessibility/test/common/testAccessibilityService.js';
+@@ -120,7 +122,7 @@
+ 		return notificationService;
+ 	}
+ 
+-	test('keeps the blocking conversation notice above a session warning until input is available', () => {
++	test('only a confirmed lock takes precedence over a session warning during checks', () => runWithFakedTimers({ useFakeTimers: true }, async () => {
+ 		const notificationService = createNotificationService();
+ 		const sessionResource = URI.parse('agent-host-codex:/locked');
+ 		const input = observableValue<AgentChatInputState | undefined>('input', { kind: 'checking' });
+@@ -139,6 +141,7 @@
+ 			const notice = notificationService.getActiveNotification();
+ 			return { message: notice?.message, actions: notice?.actions.map(action => action.label) };
+ 		};
++		await timeout(300);
+ 		const checking = snapshot();
+ 		input.set({ kind: 'blocked', error: { errorType: 'CodexThreadInUse', message: 'Thread is in use' } }, undefined);
+ 		const locked = snapshot();
+@@ -146,12 +149,12 @@
+ 		const rechecking = snapshot();
+ 		input.set(undefined, undefined);
+ 		assert.deepStrictEqual({ checking, locked, rechecking, available: snapshot() }, {
+-			checking: { message: 'Checking Conversation', actions: [] },
++			checking: { message: 'Sandboxing is unavailable in this environment', actions: [] },
+ 			locked: { message: 'This chat is open in another app', actions: ['Retry'] },
+ 			rechecking: { message: 'This chat is open in another app', actions: ['Retry'] },
+ 			available: { message: 'Sandboxing is unavailable in this environment', actions: [] },
+ 		});
+-	});
++	}));
+ 
+ 	test('reactively applies session type filter when pending delegation target changes', () => {
+ 		const currentSessionType = observableValue<string | undefined>('currentSessionType', localChatSessionType);
+--- a/lib/vscode/src/vs/sessions/contrib/chat/test/browser/chatInput.fixture.ts
++++ b/lib/vscode/src/vs/sessions/contrib/chat/test/browser/chatInput.fixture.ts
+@@ -72,6 +72,10 @@
+ 	};
+ 	// Retrying leaves this fixture locked, so it is safe to explore repeatedly.
+ 	const inputState = context.disposableStore.add(new AgentHostChatInputState(resource, constObservable(state), async () => { }, notifications));
++	// 等待实际提示就绪, 不在截图用例里重复写死检查延迟.
++	if (!notification) {
++		await Event.toPromise(changed.event);
++	}
+ 	await renderChatInput(sessionsWindowContext(context), {
+ 		isSessionsWindow: true,
+ 		sessionResource: resource,
+@@ -208,7 +212,7 @@
+ 	}),
+ 	CodexWriterLockChecking: defineComponentFixture({
+ 		labels: { kind: 'screenshot' },
+-		expectedVisualDescriptions: ['A Checking Conversation banner with a lock icon above the input explains that availability is being checked. Retry and dismiss actions are absent, the draft is retained, and Send is disabled.'],
++		expectedVisualDescriptions: ['A Checking Conversation banner with an information icon above the input explains that availability is being checked. Retry and dismiss actions are absent, the draft is retained, and Send is disabled.'],
+ 		render: context => renderCodexWriterLock(context, 680, true),
+ 	}),
+ 	SessionsWindow: defineComponentFixture({
