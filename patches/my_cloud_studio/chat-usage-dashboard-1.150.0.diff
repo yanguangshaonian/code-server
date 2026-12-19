@@ -1,6 +1,6 @@
 --- a/lib/vscode/src/vs/base/node/automationsZhCn.ts
 +++ b/lib/vscode/src/vs/base/node/automationsZhCn.ts
-@@ -609,6 +609,60 @@
+@@ -609,6 +609,62 @@
  	"vs/workbench/contrib/sessions/browser/automations/sessionAutomationIndicator": {
  		"sessionAutomations": "管理本会话的自动化（已启用 {0}/{1}）"
  	},
@@ -8,6 +8,8 @@
 +		"unknown": "未归属",
 +		"undated": "未归日期用量",
 +		"allModels": "全部模型",
++		"modelProvider": "提供商：{0}",
++		"modelAgent": "智能体：{0}",
 +		"daySummary": "{0} · {1} t · {2} 次调用 · 缓存 {3}",
 +		"title": "用量统计",
 +		"loading": "正在读取用量…",
@@ -1778,7 +1780,7 @@
 +});
 --- /dev/null
 +++ b/lib/vscode/src/vs/sessions/contrib/automations/browser/usageDashboard.ts
-@@ -0,0 +1,526 @@
+@@ -0,0 +1,557 @@
 +/*---------------------------------------------------------------------------------------------
 + *  Copyright (c) Microsoft Corporation. All rights reserved.
 + *  Licensed under the MIT License. See License.txt in the project root for license information.
@@ -1790,6 +1792,7 @@
 +import { basename } from '../../../../base/common/resources.js';
 +import { URI } from '../../../../base/common/uri.js';
 +import { localize } from '../../../../nls.js';
++import { parseProviderQualifiedModelId } from '../../../../platform/agentHost/common/providerQualifiedModelId.js';
 +import { type IUsagePage, type IUsageRange, recentUsageRange, summarizeUsage, usageDay, usageRange, UsageTotals } from '../../../../platform/agentHost/common/usageDashboard.js';
 +import './media/usageDashboard.css';
 +
@@ -1847,6 +1850,7 @@
 +	private readonly scheduler = this._register(new RunOnceScheduler(() => this.refresh(), 4000));
 +	private readonly rows = new Map<string, IUsagePage['rows'][number]>();
 +	private readonly colors = new Map<string, string>();
++	private readonly modelAgents = new Map<string, Set<string>>();
 +	private today = new Date();
 +	private year = this.today.getFullYear();
 +	private cursor = 0;
@@ -2051,31 +2055,49 @@
 +		}
 +	}
 +
++	// 只在展示时拆出提供商. 裸 ID 不猜网关, 同一 ID 可以来自多个智能体.
++	private modelLabel(id: string) {
++		const parsed = parseProviderQualifiedModelId(id);
++		const agents = this.modelAgents.get(id);
++		const hint = [
++			parsed && localize('modelProvider', "Provider: {0}", parsed.provider),
++			agents && localize('modelAgent', "Agent: {0}", [...agents].join(' / ')),
++		].filter(Boolean).join(' · ');
++		const label = parsed?.modelId ?? (id || unknown);
++		return { label, hint, description: hint ? label + ' · ' + hint : label };
++	}
++
 +	private render(live = false): void {
 +		// 日期拖选期间不替换日历. 松手或取消时会用最新快照重绘.
 +		if (this.drag) {
 +			return;
 +		}
-+		const names = new Set<string>();
++		this.modelAgents.clear();
 +		for (const row of this.rows.values()) {
-+			for (const sample of row.samples) {
-+				if (sample.model && (!this.provider || row.provider === this.provider)) {
-+					names.add(sample.model);
++			if (this.provider && row.provider !== this.provider) {
++				continue;
++			}
++			const agent = row.provider === 'codex' ? 'Codex' : row.provider === 'copilotcli' ? 'Copilot' : row.provider;
++			for (const { model } of row.samples) {
++				if (model) {
++					const agents = this.modelAgents.get(model) ?? new Set<string>();
++					agents.add(agent);
++					this.modelAgents.set(model, agents);
 +				}
 +			}
 +		}
-+		if (!names.has(this.model)) {
++		if (!this.modelAgents.has(this.model)) {
 +			this.model = '';
 +		}
 +		// 模型选项未变化时保留原生单选框和键盘焦点.
-+		const values = [...names].sort();
++		const values = [...this.modelAgents.keys()].sort();
 +		const inputs = this.options.querySelectorAll('input');
 +		if (values.length + 1 !== inputs.length || values.some((value, index) => inputs[index + 1].value !== value)) {
 +			for (const input of Array.from(inputs).slice(1)) {
 +				input.parentElement!.remove();
 +			}
 +			for (const value of values) {
-+				radio(this.options, 'usage-model', value, value);
++				radio(this.options, 'usage-model', value, this.modelLabel(value).label);
 +				if (!this.colors.has(value)) {
 +					this.colors.set(value, 'var(--vscode-charts-' + palette[this.colors.size % palette.length] + ')');
 +				}
@@ -2083,6 +2105,12 @@
 +		}
 +		for (const input of this.options.querySelectorAll('input')) {
 +			input.checked = input.value === this.model;
++			// 切换智能体或收到新快照时, ID 不变也可能需要刷新来源.
++			if (input.value) {
++				const { hint } = this.modelLabel(input.value);
++				input.parentElement!.title = hint;
++				input.ariaDescription = hint;
++			}
 +		}
 +		const range = this.range ?? recentUsageRange(this.today);
 +		const active = this.root.ownerDocument.activeElement as HTMLElement | null;
@@ -2095,13 +2123,6 @@
 +		const restore = active && this.content.contains(active);
 +		this.content.replaceChildren(body);
 +		body.querySelectorAll('.usage-list').forEach((list, index) => list.scrollTop = positions[index] ?? 0);
-+		if (restore) {
-+			const controls = body.querySelectorAll<HTMLElement>('button:enabled');
-+			const match = Array.from(controls).find(el => el.className === active.className
-+				&& el.dataset.day === active.dataset.day && el.dataset.model === active.dataset.model
-+				&& el.dataset.year === active.dataset.year && el.dataset.reset === active.dataset.reset);
-+			(match ?? this.root.querySelector<HTMLInputElement>('input:checked'))?.focus({ preventScroll: true });
-+		}
 +		// 短选区可能只剩一行甚至没有数据. 只补足当前视口, 避免滚动上限骤减让日历从鼠标下跳走.
 +		if (scroll > 0) {
 +			const gap = scroll + this.root.clientHeight - this.root.scrollHeight;
@@ -2110,6 +2131,17 @@
 +			}
 +		}
 +		this.root.scrollTop = scroll;
++		if (restore) {
++			const controls = body.querySelectorAll<HTMLElement>('button:enabled');
++			const match = Array.from(controls).find(el => el.className === active.className
++				&& el.dataset.day === active.dataset.day && el.dataset.model === active.dataset.model
++				&& el.dataset.year === active.dataset.year && el.dataset.reset === active.dataset.reset);
++			(match ?? this.root.querySelector<HTMLInputElement>('input:checked'))?.focus({ preventScroll: true });
++			// 只有主动切换模型时才跟随焦点, 后台刷新不抢走用户的滚动位置.
++			if (!live && match?.dataset.model) {
++				match.scrollIntoView({ block: 'nearest', inline: 'nearest' });
++			}
++		}
 +	}
 +
 +	private renderData(body: HTMLElement, data: ReturnType<typeof summarizeUsage>, range: IUsageRange): void {
@@ -2169,8 +2201,9 @@
 +		const list = append(section, $('.usage-list.usage-models'));
 +		for (const [model, value] of sorted(models)) {
 +			const row = append(list, $('.usage-model'));
-+			const label = model || unknown;
-+			const name = button(row, label, 'model', model);
++			const { label, hint, description } = this.modelLabel(model);
++			const name = button(row, description, 'model', model);
++			name.title = hint || label;
 +			name.disabled = !model;
 +			name.setAttribute('aria-pressed', String(!!model && this.model === model));
 +			const share = value.total / (total.total || 1);
@@ -2286,7 +2319,7 @@
 +		const models = sorted(data.models);
 +		for (const day of dates) {
 +			const stack = data.trend.get(day);
-+			const detail = [...stack ?? []].map(([name, value]) => (name || unknown) + '  ' + number.format(value));
++			const detail = [...stack ?? []].map(([name, value]) => this.modelLabel(name).description + '  ' + number.format(value));
 +			const title = [describe(day, data.days.get(day) ?? new UsageTotals()), ...detail].join('\n');
 +			const bar = append(plot, $('div', { title, role: 'img', 'aria-label': title }));
 +			for (const [name] of models) {
@@ -2307,7 +2340,7 @@
 +}
 --- /dev/null
 +++ b/lib/vscode/src/vs/sessions/contrib/automations/test/browser/usageDashboard.test.ts
-@@ -0,0 +1,43 @@
+@@ -0,0 +1,78 @@
 +/*---------------------------------------------------------------------------------------------
 + *  Copyright (c) Microsoft Corporation. All rights reserved.
 + *  Licensed under the MIT License. See License.txt in the project root for license information.
@@ -2322,6 +2355,41 @@
 +
 +suite('Usage dashboard calendar', () => {
 +	const store = ensureNoDisposablesAreLeakedInTestSuite();
++
++	test('model labels distinguish agent sources without changing filter keys or losing the focused row', async () => {
++		const parent = dom.append(dom.getActiveDocument().body, dom.$('div.usage-editor'));
++		store.add(toDisposable(() => parent.remove()));
++		const id = '@provider=papi:gpt-test';
++		const rows = [id, 'b', 'c', 'd', 'e', 'f', 'gpt-test'].map((model, index) => ({
++			key: model, session: 's', provider: index === 0 ? 'codex' : 'copilotcli',
++			samples: [{ model, calls: 1, inputTokens: 10 - index, cacheReadTokens: 0, outputTokens: 1, endedAt: Date.now() }],
++		}));
++		store.add(new UsageDashboard(parent, async () => ({ cursor: 1, more: false, incomplete: false, rows }), Disposable.None));
++		await Promise.resolve();
++
++		const option = (value: string) => parent.querySelector<HTMLInputElement>(`input[value="${value}"]`)!;
++		const button = (value: string) => parent.querySelector<HTMLButtonElement>(`button[data-model="${value}"]`)!;
++		assert.strictEqual(option(id).parentElement!.textContent, 'gpt-test');
++		assert.strictEqual(option(id).parentElement!.title, 'Provider: papi · Agent: Codex');
++		assert.strictEqual(option('gpt-test').parentElement!.title, 'Agent: Copilot');
++		assert.strictEqual(button(id).title, option(id).parentElement!.title);
++		assert.strictEqual(button(id).querySelector('span')?.textContent, 'gpt-test');
++		const bar = parent.querySelector<HTMLElement>('.usage-plot [role="img"]:last-child')!;
++		assert.ok(!bar.title.includes('@provider=') && bar.title.includes('papi') && bar.title.includes('Copilot'));
++		assert.strictEqual(bar.ariaLabel, bar.title);
++		option(id).click();
++		assert.strictEqual(parent.querySelector('.usage-stats strong')?.textContent, '11');
++		option('gpt-test').click();
++		assert.strictEqual(parent.querySelector('.usage-stats strong')?.textContent, '5');
++
++		// 清除筛选后, 原先位于第五行以下的模型仍须能看到并用键盘操作.
++		button('gpt-test').focus();
++		button('gpt-test').click();
++		const list = parent.querySelector<HTMLElement>('.usage-models')!;
++		const active = button('gpt-test');
++		assert.strictEqual(parent.ownerDocument.activeElement, active);
++		assert.ok(active.getBoundingClientRect().bottom <= list.getBoundingClientRect().bottom + 1);
++	});
 +
 +	test('native scrolling survives workbench wheel cancellation; undated totals remain separately accessible', async () => {
 +		const parent = dom.append(dom.getActiveDocument().body, dom.$('div'));

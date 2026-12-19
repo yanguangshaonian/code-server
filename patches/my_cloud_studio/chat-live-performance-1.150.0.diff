@@ -1260,7 +1260,7 @@
  	}
  }
  
-@@ -4027,6 +4028,24 @@
+@@ -4027,6 +4028,26 @@
  	font-size: var(--vscode-chat-font-size-body-s);
  }
  
@@ -1272,15 +1272,17 @@
 +	overflow-wrap: anywhere;
 +}
 +
-+/* 整轮统计在窄栏内换行, 保留活动标签和固定宽度的时间数字. */
++/* 进度栏只预留一行. 窄栏保留可悬停的入口, 完整统计仍在明细中. */
 +.chat-working-progress > .chat-live-response-stats.chat-turn-stats {
 +	box-sizing: border-box;
 +	flex-shrink: 1;
-+	min-width: 0;
-+	white-space: normal;
-+	overflow-wrap: anywhere;
-+	text-wrap: pretty;
++	min-width: min(4em, 40%);
++	white-space: nowrap;
++	overflow: hidden;
++	text-overflow: ellipsis;
 +}
++
++.chat-working-progress .chat-turn-metric { display: inline; }
 +
  /* Leading stats take the place of a generic working phrase, and lead a label or activities that name a state. */
  .chat-working-progress-generic-label > .chat-working-progress-leading-stats:not([hidden]) ~ .rendered-markdown.progress-step {
@@ -1577,10 +1579,12 @@
  		this.contextUsageUnavailable = this.domNode.appendChild($('div.description'));
  		this.contextUsageUnavailable.textContent = localize('contextUsageUnavailable', "Context window usage unavailable.");
  
-@@ -140,19 +140,6 @@
+@@ -140,19 +140,8 @@
  		this.cacheRateValue = cacheRateRow.appendChild($('span.session-cost-value'));
  		this.modelCallsButton = this._register(new Button(this.sessionUsageSection, { ...defaultButtonStyles, secondary: true, small: true }));
  		this.modelCallsButton.element.setAttribute('aria-expanded', 'false');
++		// 子窗关闭后焦点回到按钮. 原生按钮会拦截 Escape, 在失焦前关闭顶层悬浮框.
++		this._register(this.modelCallsButton.onDidEscape(() => hoverService.hideHover(true)));
 -		this.modelCallsList = $('ol.chat-context-usage-model-calls', { tabindex: '0' });
 -		// 悬停框的滚动容器会接管滚轮, 列表自己能滚动时先让列表滚, 滚到边界才交给悬停框.
 -		this._register(dom.addDisposableListener(this.modelCallsList, dom.EventType.MOUSE_WHEEL, e => {
@@ -1597,7 +1601,7 @@
  		this._register(this.modelCallsButton.onDidClick(() => {
  			if (this.modelCallsHover.value) {
  				this.modelCallsHover.clear();
-@@ -160,7 +147,7 @@
+@@ -160,7 +149,7 @@
  			}
  
  			this.modelCallsHover.value = hoverService.showInstantHover({
@@ -1606,7 +1610,7 @@
  				target: this.domNode,
  				position: { hoverPosition: HoverPosition.RIGHT },
  				appearance: { compact: true, showPointer: true },
-@@ -168,7 +155,7 @@
+@@ -168,7 +157,7 @@
  				trapFocus: true,
  				onDidHide: () => {
  					this.modelCallsHover.clearAndLeak();
@@ -1615,7 +1619,7 @@
  					this.modelCallsButton.element.setAttribute('aria-expanded', 'false');
  				},
  			}, true);
-@@ -284,7 +271,8 @@
+@@ -284,7 +273,8 @@
  		}
  
  		// Render token details breakdown if available
@@ -1625,7 +1629,7 @@
  
  		// Show/hide warning message
  		this.warningMessage.style.display = percentage >= 75 ? '' : 'none';
-@@ -295,28 +283,14 @@
+@@ -295,28 +285,14 @@
  		const calls = usage?.calls;
  		const totals = usage?.totals;
  		const isSimplifiedChinese = getNLSLanguage() === 'zh-cn';
@@ -1660,7 +1664,7 @@
  		this.cacheRateLabel.textContent = isSimplifiedChinese ? '会话缓存命中率' : localize('sessionCacheRate', "Session Cache Hit Rate");
  		const cache = usage?.incomplete ? undefined : totals ?? (calls && getTurnPromptCacheUsage(calls));
  		this.cacheRateValue.textContent = cache && cache.inputTokens > 0 && cache.cachedTokens !== undefined && cache.cachedTokens <= cache.inputTokens
-@@ -327,7 +301,7 @@
+@@ -327,7 +303,7 @@
  		if (!calls?.length) {
  			this.modelCallsHover.clear();
  			this.renderedModelCalls = undefined;
@@ -1669,7 +1673,7 @@
  			return;
  		}
  		if (calls === this.renderedModelCalls) {
-@@ -335,29 +309,7 @@
+@@ -335,29 +311,7 @@
  		}
  		this.renderedModelCalls = calls;
  		this.modelCallsButton.label = isSimplifiedChinese ? `已加载的调用明细（${calls.length}）` : localize('loadedModelCalls', "Loaded model calls ({0})", calls.length);
@@ -1700,7 +1704,7 @@
  	}
  
  	private formatTokenCount(count: number, decimals: number): string {
-@@ -372,7 +324,7 @@
+@@ -372,7 +326,7 @@
  		return count.toString();
  	}
  
@@ -1709,7 +1713,7 @@
  		// Clear previous content
  		dom.clearNode(this.tokenDetailsContainer);
  
-@@ -402,39 +354,30 @@
+@@ -402,39 +356,30 @@
  			]);
  		}
  
@@ -2078,7 +2082,7 @@
  		await configure('unknown');
  		const unknownValue = { title: shown(), progress: shownIn(progressStats) };
  		await configure(ChatResponseStats.Title);
-@@ -127,6 +139,59 @@
+@@ -127,6 +139,67 @@
  		});
  	}));
  
@@ -2102,10 +2106,18 @@
 +			isPendingConfirmation: constObservable({ startedWaitingAt: 5000 }), usageObs: usage,
 +		});
 +		const stats = store.add(new ChatLiveResponseStats(ChatResponseStats.Progress, constObservable(response), config, service));
++		// 固定进度栏不能随统计文字增高, 被截断时仍可打开完整明细.
++		const row = append(mainWindow.document.body, $('div.chat-working-progress', { style: 'display: flex; width: 64px; line-height: 20px;' }));
++		store.add(toDisposable(() => row.remove()));
++		row.appendChild(stats.element);
++		assert.strictEqual(stats.element.offsetHeight, 20);
++		assert.ok(stats.element.scrollWidth > stats.element.clientWidth);
 +		const hover = typeof options === 'function' ? options() : options;
 +		assert.strictEqual(hover?.persistence?.hideOnHover, false);
++		assert.strictEqual(hover.position?.forcePosition, true);
 +		assert.ok(hover.content instanceof HTMLElement);
 +		const list = hover.content.querySelector<HTMLElement>('.chat-usage-calls')!;
++		assert.strictEqual(list.tabIndex, 0);
 +		assert.strictEqual(list.querySelectorAll('tbody tr').length, 1);
 +		assert.match(hover.content.textContent!, /3 t\/s/);
 +		const first = list.querySelector('tbody tr');
@@ -2138,7 +2150,7 @@
  	test('its hover shows the stats in full while its host truncates them', async () => {
  		const instantiationService = store.add(new TestInstantiationService());
  		const configurationService = new TestConfigurationService();
-@@ -147,6 +212,7 @@
+@@ -147,6 +220,7 @@
  			confirmationAdjustedTimestamp: constObservable(1000),
  			isPendingConfirmation: constObservable({ startedWaitingAt: 164_000 }),
  			completionTokenCountObs: constObservable(12_840),
@@ -2210,7 +2222,17 @@
  	test('renders the initial data on construction', () => {
  		const { details } = createDetails(data({ percentage: 42 }));
  		assert.strictEqual(tokenText(details), '42%');
-@@ -84,7 +95,7 @@
+@@ -84,7 +95,17 @@
++	test('Escape on the restored model calls button dismisses the locked session hover', () => {
++		let closed = false;
++		const { details } = createDetails(data({
++			sessionUsage: { performance: createUsagePerformance(), calls: [{ model: 'sample' }], callCount: 1, incomplete: false },
++		}), { ...NullHoverService, hideHover: force => { closed = force === true; } });
++		const button = details.domNode.querySelector<HTMLElement>('[aria-expanded]')!;
++		button.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', keyCode: 27, bubbles: true }));
++		assert.ok(closed);
++	});
++
  	test('opens reported calls in a separate hover anchored to the session info', () => {
  		const hovers: IHoverOptions[] = [];
  		const { details, observable } = createDetails(data({
@@ -2219,7 +2241,7 @@
  		}), {
  			...NullHoverService,
  			showInstantHover: options => {
-@@ -108,16 +119,16 @@
+@@ -108,16 +129,16 @@
  			{ model: 'test-model', inputTokens: 200, cacheReadTokens: 120 },
  			{ model: 'second-model', inputTokens: 100, cacheReadTokens: 30 },
  		];
@@ -2241,7 +2263,7 @@
  		observable.set(data(), undefined);
 --- /dev/null
 +++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/chatUsageDetails.ts
-@@ -0,0 +1,245 @@
+@@ -0,0 +1,250 @@
 +/*---------------------------------------------------------------------------------------------
 + *  Copyright (c) Microsoft Corporation. All rights reserved.
 + *  Licensed under the MIT License. See License.txt in the project root for license information.
@@ -2250,6 +2272,7 @@
 +import './media/chatUsageDetails.css';
 +import * as dom from '../../../../../base/browser/dom.js';
 +import { HoverStyle, type IDelayedHoverOptions, type IHoverWidget } from '../../../../../base/browser/ui/hover/hover.js';
++import { HoverPosition } from '../../../../../base/browser/ui/hover/hoverWidget.js';
 +import { Disposable, MutableDisposable } from '../../../../../base/common/lifecycle.js';
 +import { equals } from '../../../../../base/common/objects.js';
 +import { generateUuid } from '../../../../../base/common/uuid.js';
@@ -2425,9 +2448,13 @@
 +				this.render();
 +			}
 +			const content = this.content;
++			// 上下都放不下整张表时, 由原生悬浮框按较大一侧的可用高度滚动, 留出点击入口.
++			const { top, bottom } = target.getBoundingClientRect();
++			const hoverPosition = top >= dom.getWindow(target).innerHeight - bottom ? HoverPosition.ABOVE : HoverPosition.BELOW;
 +			return {
 +				id: sticky ? this.id + '-pin' : this.id,
 +				content, style: HoverStyle.Pointer,
++				position: { hoverPosition, forcePosition: true },
 +				appearance: { compact: true, showPointer: true, maxHeightRatio: 0.75 },
 +				persistence: { hideOnHover: false, sticky }, trapFocus: true,
 +				onDidHide: () => {
@@ -2489,7 +2516,7 @@
 +}
 --- /dev/null
 +++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/media/chatUsageDetails.css
-@@ -0,0 +1,119 @@
+@@ -0,0 +1,121 @@
 +.monaco-hover.workbench-hover .html-hover-contents:has(> .chat-usage-response, > .chat-usage-calls, > .chat-context-usage-details) {
 +	--vscode-hover-maxWidth: min(660px, calc(100vw - 16px));
 +}
@@ -2542,6 +2569,8 @@
 +	max-height: min(344px, 41vh);
 +	scrollbar-width: thin;
 +}
++/* 点击表格时只保留外框, Tab 进入滚动区时保留原生键盘焦点. */
++.monaco-workbench .chat-usage-calls:focus:not(:focus-visible) { outline: none; }
 +.chat-usage-response .chat-usage-calls { width: 100%; }
 +.chat-usage-table {
 +	border-collapse: separate;
