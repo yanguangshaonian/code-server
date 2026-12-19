@@ -1,0 +1,581 @@
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/usageDashboard.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/usageDashboard.test.ts
+@@ -4,6 +4,7 @@
+  *--------------------------------------------------------------------------------------------*/
+ 
+ import assert from 'assert';
++import { URI } from '../../../../base/common/uri.js';
+ import { NullLogService } from '../../../log/common/log.js';
+ import { buildChatUri, buildDefaultChatUri, ChatOriginKind, mergeLogicalTurnUsage, SessionStatus, type UsageInfo } from '../../common/state/sessionState.js';
+ import { recentUsageRange, summarizeUsage, usageRange, usageSamples } from '../../common/usageDashboard.js';
+@@ -143,6 +144,85 @@
+ 		}
+ 	});
+ 
++	test('Codex counts a compaction once across live delivery, repeated pages and restarts without charging a turn', async () => {
++		const log = new NullLogService();
++		const state = new AgentHostStateManager(log);
++		const db = new AgentHostDatabase(':memory:');
++		const session = 'codex:/owner';
++		const chat = buildDefaultChatUri(session);
++		const now = new Date().toISOString();
++		try {
++			state.createSession({ resource: session, defaultChat: chat, provider: 'codex', title: 'Synthetic', createdAt: now, modifiedAt: now, status: SessionStatus.Idle });
++			const ledger = new UsageLedger(db, createSessionDataService(), state, log);
++			await ledger.record(chat, 'one', usage);
++			const before = await ledger.read(0);
++			const event = { kind: 'chat_compaction' as const, chat: URI.parse(chat), id: 'item-1', endedAt: calls[1].endedAt, model: 'b' };
++			await ledger.recordCompaction(event);
++			const first = await ledger.read(before.cursor);
++			await ledger.recordCompaction(event);
++			assert.deepStrictEqual((await ledger.read(first.cursor)).rows, []);
++			await ledger.record(chat, 'one', usage);
++			const page = await ledger.read(before.cursor);
++			const rows = [...before.rows, ...page.rows, ...page.rows];
++			const { total, credits } = summarizeUsage(rows, range);
++			assert.deepStrictEqual([total.performance.compactions, total.total, total.calls, total.turns.size, total.performance.subagentCalls, credits], [1, 117, 2, 1, 1, undefined]);
++			assert.strictEqual(summarizeUsage(rows, { ...range, model: 'b' }).total.performance.compactions, 1);
++			assert.strictEqual(summarizeUsage(rows, { ...range, model: 'a' }).total.performance.compactions, 0);
++			assert.strictEqual(summarizeUsage(rows, { ...range, to: range.from }).total.performance.compactions, 0);
++			assert.strictEqual(summarizeUsage(rows, { ...range, provider: 'copilotcli' }).total.performance.compactions, 0);
++			const reopened = await new UsageLedger(db, createSessionDataService(), state, log).read(0);
++			assert.strictEqual(summarizeUsage(reopened.rows, range).total.performance.compactions, 1);
++		} finally {
++			state.dispose();
++			await db.close();
++		}
++	});
++
++	test('Codex history counts completed items, not initialization or copied rollouts', async () => {
++		const history = new CodexUsageHistory(new Set(['t']));
++		const timestamp = new Date(calls[0].endedAt).toISOString();
++		const item = (turn_id: string, id: string) => JSON.stringify({ type: 'event_msg', timestamp, payload: { type: 'item_completed', turn_id, item: { type: 'ContextCompaction', id } } });
++		const lines = [
++			JSON.stringify({ type: 'compacted', timestamp, payload: { window_number: 0 } }),
++			JSON.stringify({ type: 'event_msg', payload: { type: 'task_started', turn_id: 't' } }),
++			JSON.stringify({ type: 'compacted', timestamp, payload: { compaction_response_id: 'other-id' } }),
++			item('t', 'one'), item('t', 'two'), item('other', 'ignored'), '{"type":"event_msg",',
++		];
++		await history.read(lines);
++		await history.read(lines);
++		assert.deepStrictEqual([...history.compactions.get('t')!], [['one', calls[0].endedAt], ['two', calls[0].endedAt]]);
++	});
++
++	test('Copilot history uses successful attempts only, even when two belong to one request', async () => {
++		const event = (id: string, success: boolean, attempt: string) => JSON.stringify({
++			type: 'session.compaction_complete', id, timestamp: new Date(calls[1].endedAt).toISOString(), occurredAt: new Date(calls[0].endedAt).toISOString(),
++			data: { success, compactionAttemptId: attempt, compactionTokensUsed: { model: 'a' }, summaryContent: 'private' },
++		});
++		const dates = await readCopilotDates([
++			event('first', true, '1'), event('copy', true, '1'), event('failed', false, '2'), event('second', true, '3'),
++		]);
++		assert.deepStrictEqual([...dates.compactions], [['1', { model: 'a', endedAt: calls[0].endedAt }], ['3', { model: 'a', endedAt: calls[0].endedAt }]]);
++	});
++
++	test('a live Copilot usage arriving after history keeps the billed call but counts its compaction once', () => {
++		const session = 'copilotcli:/s';
++		const provider = 'copilotcli';
++		const event = { session, provider, key: 'event', samples: [], compaction: { model: 'a', endedAt: calls[0].endedAt } };
++		const report = { session, provider, key: 'usage', samples: usageSamples({ _meta: {
++			turnModelCalls: [{ ...calls[0], kind: 'compaction' }], turnTokenTotals: [totals[0]],
++		} }) };
++		for (const rows of [[event, report], [report, event]]) {
++			const { total } = summarizeUsage(rows, range);
++			assert.deepStrictEqual([total.performance.compactions, total.calls, total.total, total.turns.size], [1, 1, 15, 1]);
++		}
++	});
++
++	test('a failed compaction may have billed tokens without a successful compression', () => {
++		const samples = usageSamples({ _meta: { turnModelCalls: [{ ...calls[0], kind: 'compaction', compactionFailed: true }], turnTokenTotals: [totals[0]] } });
++		const { total } = summarizeUsage([{ provider: 'copilotcli', session: 's', key: 't', samples }], range);
++		assert.deepStrictEqual([total.performance.compactions, total.calls, total.total], [0, 1, 15]);
++	});
++
+ 	test('calendar starts with 30 local dates and normalizes drag direction', () => {
+ 		assert.deepStrictEqual(recentUsageRange(new Date(2026, 0, 8, 0, 1)), { from: '2025-12-10', to: '2026-01-08' });
+ 		assert.deepStrictEqual(recentUsageRange(new Date(2024, 2, 1)), { from: '2024-02-01', to: '2024-03-01' });
+--- a/lib/vscode/src/vs/platform/agentHost/common/usageDashboard.ts
++++ b/lib/vscode/src/vs/platform/agentHost/common/usageDashboard.ts
+@@ -22,6 +22,8 @@
+ 	readonly provider: string;
+ 	readonly project?: string;
+ 	readonly samples: readonly IUsageSample[];
++	// 只记录原生压缩事件, 不伪造模型调用或轮次.
++	readonly compaction?: { readonly model: string; readonly endedAt: number };
+ 	readonly nanoAiu?: number;
+ }
+ 
+@@ -45,6 +47,7 @@
+ 		list.push({
+ 			model, inputTokens: call.inputTokens ?? 0, outputTokens: call.outputTokens ?? 0, cacheReadTokens: call.cacheReadTokens ?? 0,
+ 			calls: 1, kind: call.kind, endedAt: call.endedAt, reasoningTokens: call.reasoningTokens,
++			...(call.compactionFailed ? { compactionFailed: true as const } : {}),
+ 			durationMs: call.durationMs, timeToFirstTokenMs: call.timeToFirstTokenMs, observed: call.observed,
+ 			incomplete: meta.turnModelCallsIncomplete || call.inputTokens === undefined || call.outputTokens === undefined || undefined,
+ 		});
+@@ -182,6 +185,12 @@
+ 	const projects = new Map<string, UsageTotals>();
+ 	const titles = new Map<string, string>();
+ 	const total = new UsageTotals();
++	// 原生事件与 Copilot 计费调用可能在不同增量页到达. 同会话同一完成时刻只补未上报的次数.
++	const unmatchedCompactions = new Map<string, number>();
++	const matchCompaction = (row: IUsageSnapshot, endedAt: number, delta: number) => {
++		const key = JSON.stringify([row.provider, row.session, endedAt]);
++		unmatchedCompactions.set(key, (unmatchedCompactions.get(key) ?? 0) + delta);
++	};
+ 	let nanoAiu: number | undefined;
+ 	const add = (group: Map<string, UsageTotals>, id: string, key: string, sample: IUsageSample) => {
+ 		const bucket = group.get(id) ?? new UsageTotals();
+@@ -201,6 +210,14 @@
+ 		if (filter.provider && filter.provider !== row.provider) {
+ 			continue;
+ 		}
++		// 压缩按完成日和所属模型筛选. 单独的事件不进入用量、轮次、排行和费用.
++		if (row.compaction) {
++			const day = usageDay(new Date(row.compaction.endedAt));
++			if ((!filter.model || filter.model === row.compaction.model) && day >= filter.from && day <= filter.to) {
++				matchCompaction(row, row.compaction.endedAt, 1);
++			}
++			continue;
++		}
+ 		let selected = 0;
+ 		for (const sample of row.samples) {
+ 			if (filter.model && filter.model !== sample.model) {
+@@ -220,6 +237,9 @@
+ 			}
+ 			selected += 1;
+ 			total.add(row.key, sample);
++			if (sample.kind === 'compaction' && !sample.compactionFailed && sample.endedAt) {
++				matchCompaction(row, sample.endedAt, -1);
++			}
+ 			add(models, sample.model, row.key, sample);
+ 			add(sessions, row.session, row.key, sample);
+ 			add(projects, row.project ?? '', row.key, sample);
+@@ -232,5 +252,8 @@
+ 			nanoAiu = (nanoAiu ?? 0) + row.nanoAiu;
+ 		}
+ 	}
++	for (const count of unmatchedCompactions.values()) {
++		total.performance.compactions += Math.max(0, count);
++	}
+ 	return { total, days, trend, models, sessions, projects, titles, credits: nanoAiu === undefined ? undefined : nanoAiu / 1_000_000_000 };
+ }
+--- a/lib/vscode/src/vs/platform/agentHost/node/codex/codexAgent.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/codex/codexAgent.ts
+@@ -4196,6 +4196,10 @@
+ 		this._maybeRegisterSubagents(session, params, agentPath);
+ 		this._bindReusedChildren(session, params);
+ 		this._recordTurnFileChanges(session, params);
++		// 压缩前后的 tokenUsage 可以完全相同, 恢复聊天后也可能没有对应的工具起始事件.
++		if (params.item.type === 'contextCompaction' && session.chatChannel) {
++			this._emitChatProgress(session, { kind: 'chat_compaction', chat: session.chatChannel, id: params.item.id, model: session.model?.id, endedAt: params.completedAtMs });
++		}
+ 		const retainedOutputResource = this._retainCommandOutput(session, params.item);
+ 		const actions = mapItemCompleted(session.mapState, this._withHostTurnId(session, params), retainedOutputResource);
+ 		for (const action of actions) {
+--- a/lib/vscode/src/vs/platform/agentHost/node/agentService.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/agentService.ts
+@@ -2363,7 +2363,13 @@
+ 			// Registering this listener ahead of the side-effects listener makes the
+ 			// ordering independent of when the agent registers its own subagent->spawn
+ 			// bridge; addChat/removeChat are idempotent, so the overlap is safe.
+-			subscriptions.add(provider.onDidChatProgress(signal => this._sequenceSpawnedChat(signal)));
++			subscriptions.add(provider.onDidChatProgress(signal => {
++				if (signal.kind === 'chat_compaction') {
++					this._usageLedger.recordCompaction(signal).catch(error => this._logService.warn('[UsageLedger] 无法记录上下文压缩', error));
++					return;
++				}
++				this._sequenceSpawnedChat(signal);
++			}));
+ 			subscriptions.add(this._sideEffects.registerProgressListener(provider));
+ 			subscriptions.add(provider.onDidMaterializeChat(e => this._onDidMaterializeChat(e)));
+ 			subscriptions.add(provider.onDidDiscoverChats(chats => {
+--- a/lib/vscode/src/vs/platform/agentHost/node/usageLedger.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/usageLedger.ts
+@@ -3,10 +3,11 @@
+  *  Licensed under the MIT License. See License.txt in the project root for license information.
+  *--------------------------------------------------------------------------------------------*/
+ 
++import { groupByMap } from '../../../base/common/collections.js';
+ import { basename } from '../../../base/common/resources.js';
+ import { URI } from '../../../base/common/uri.js';
+ import type { ILogService } from '../../log/common/log.js';
+-import { CODEX_AGENT_PROVIDER_ID, COPILOT_CLI_AGENT_PROVIDER_ID } from '../common/agent.js';
++import { CODEX_AGENT_PROVIDER_ID, COPILOT_CLI_AGENT_PROVIDER_ID, type IAgentChatCompactionSignal } from '../common/agent.js';
+ import { type IAgentModelCallDiagnostics, readAgentModelCallDiagnostics } from '../common/meta/agentModelCallMeta.js';
+ import type { ISessionDataService } from '../common/sessionDataService.js';
+ import { readUsageInfoMeta, type UsageInfo } from '../common/state/sessionState.js';
+@@ -39,13 +40,21 @@
+ 	) { }
+ 
+ 	// 和 turn_usage 使用同一个聊天存储身份. 子线程用量已折入父轮, 不另记一笔.
+-	async record(chat: string, turn: string, usage: UsageInfo): Promise<void> {
++	private _resolveChat(chat: string) {
+ 		const session = this._state.getChatOwner(chat);
+ 		const provider = this._state.getChatProvider(chat);
+-		if (!session || (provider !== CODEX_AGENT_PROVIDER_ID && provider !== COPILOT_CLI_AGENT_PROVIDER_ID) || !turn || this._state.getChatParent(chat) !== undefined) {
++		if (!session || (provider !== CODEX_AGENT_PROVIDER_ID && provider !== COPILOT_CLI_AGENT_PROVIDER_ID) || this._state.getChatParent(chat) !== undefined) {
+ 			return;
+ 		}
+-		const storage = URI.parse(this._state.resolveChatStorageResource(session, chat));
++		return { session, provider, storage: URI.parse(this._state.resolveChatStorageResource(session, chat)) };
++	}
++
++	async record(chat: string, turn: string, usage: UsageInfo): Promise<void> {
++		const source = this._resolveChat(chat);
++		if (!source || !turn) {
++			return;
++		}
++		const { session, provider, storage } = source;
+ 		const state = this._state.getSessionState(session);
+ 		const project = state?.project?.uri ?? state?.workingDirectories?.[0];
+ 		let eventId: string | undefined;
+@@ -74,6 +83,19 @@
+ 		}
+ 	}
+ 
++	// 首次写入生效. 同一原生事件重发、分段或重启后回填, 都不推进第二次游标.
++	private _saveCompaction(key: string, owner: Pick<IUsageSnapshot, 'provider' | 'session'>, id: string, model: string, endedAt: number): Promise<void> {
++		const snapshot: IUsageSnapshot = { session: owner.session, provider: owner.provider, samples: [], compaction: { model, endedAt } };
++		return this._db.setUsageSnapshot(key, 'compaction:' + id, JSON.stringify(snapshot), true);
++	}
++
++	async recordCompaction(event: IAgentChatCompactionSignal): Promise<void> {
++		const source = this._resolveChat(event.chat.toString());
++		if (source) {
++			await this._saveCompaction(basename(this._data.getSessionDataDir(source.storage)), source, event.id, event.model ?? '', event.endedAt);
++		}
++	}
++
+ 	// 首次查询才读历史, 多个窗口共用一次回填. 不恢复对话或请求模型.
+ 	private async _importHistory(): Promise<boolean> {
+ 		const providers = await this._db.readChatAgentProviders?.();
+@@ -144,7 +166,7 @@
+ 		return incomplete;
+ 	}
+ 
+-	// 已补日期的旧快照也可能缺少 Copilot 的恢复关系. 只补元数据, 不删改原始用量.
++	// 已有日期的快照也要关联原生压缩记录. 每次宿主首次查询只读一遍日志.
+ 	private async _reconcileHistory(sources: ReadonlyMap<string, IUsageSource>): Promise<void> {
+ 		type Pending = { turn: string; revision: number; snapshot: IUsageSnapshot; needsDate: boolean; eventId?: string; sdk?: string; apiCallId?: string };
+ 		const pending = new Map<string, Pending[]>();
+@@ -155,7 +177,7 @@
+ 				if (sources.has(storage)) {
+ 					const value = JSON.parse(snapshot) as IUsageSnapshot;
+ 					const needsDate = !!this._userHome && value.samples.some(sample => !sample.endedAt);
+-					if (needsDate || (value.provider === COPILOT_CLI_AGENT_PROVIDER_ID && !value.restoredKey)) {
++					if (!value.compaction && (this._userHome || (value.provider === COPILOT_CLI_AGENT_PROVIDER_ID && !value.restoredKey))) {
+ 						const list = pending.get(storage) ?? [];
+ 						list.push({ turn, revision, snapshot: value, needsDate });
+ 						pending.set(storage, list);
+@@ -178,7 +200,7 @@
+ 					continue;
+ 				}
+ 				let sdk: string | undefined;
+-				if (rows[0].snapshot.provider === COPILOT_CLI_AGENT_PROVIDER_ID && rows.some(row => row.needsDate)) {
++				if (this._userHome && rows[0].snapshot.provider === COPILOT_CLI_AGENT_PROVIDER_ID) {
+ 					const raw = chat.providerData ?? (await this._db.getChatV2ProviderDetail(chat.chat))?.providerData
+ 						?? await ref.object.getMetadata('defaultChatProviderData');
+ 					sdk = raw && JSON.parse(raw)?.sdkSessionId;
+@@ -187,20 +209,18 @@
+ 					row.eventId = await ref.object.getTurnEventId(row.turn);
+ 					if (row.eventId && row.snapshot.provider === CODEX_AGENT_PROVIDER_ID) {
+ 						codexIds.add(row.eventId);
+-					} else if (sdk && row.needsDate) {
++					} else if (sdk) {
+ 						// 只有请求事件缺失时才按同一 SDK 会话内的调用 ID 回查.
+ 						const call = calls.get(row.turn);
+-						if (!row.eventId && call?.sdkSessionId === sdk) {
++						if (row.needsDate && !row.eventId && call?.sdkSessionId === sdk) {
+ 							row.apiCallId = call.apiCallId;
+ 						}
+-						if (row.eventId || row.apiCallId) {
+-							row.sdk = sdk;
+-							const wanted = copilotIds.get(sdk) ?? new Set<string>();
+-							if (row.apiCallId) {
+-								wanted.add(row.apiCallId);
+-							}
+-							copilotIds.set(sdk, wanted);
++						row.sdk = sdk;
++						const wanted = copilotIds.get(sdk) ?? new Set<string>();
++						if (row.apiCallId) {
++							wanted.add(row.apiCallId);
+ 						}
++						copilotIds.set(sdk, wanted);
+ 					}
+ 				}
+ 			} catch {
+@@ -212,12 +232,30 @@
+ 
+ 		const history = this._userHome ? await loadUsageHistory(this._userHome, codexIds, copilotIds, this._log) : undefined;
+ 		for (const [key, rows] of pending) {
+-			for (const { eventId, sdk, apiCallId, turn, revision, snapshot } of rows) {
++			const { sdk, snapshot: owner } = rows[0];
++			const dates = sdk ? history?.copilot.get(sdk) : undefined;
++			for (const [id, event] of dates?.compactions ?? []) {
++				await this._saveCompaction(key, owner, id, event.model, event.endedAt);
++			}
++			if (owner.provider === CODEX_AGENT_PROVIDER_ID && history) {
++				// 同一原生轮次可拆成多个工作台轮次. 无法唯一确定主模型时只计入全部模型.
++				for (const [eventId, segments] of groupByMap(rows, row => row.eventId)) {
++					const items = eventId && history.codex.compactions.get(eventId);
++					if (!items) {
++						continue;
++					}
++					const models = new Set(segments.flatMap(({ snapshot }) => snapshot.samples.filter(s => !s.kind && s.model).map(s => s.model)));
++					const model = models.size === 1 ? [...models][0] : '';
++					for (const [id, endedAt] of items) {
++						await this._saveCompaction(key, owner, id, model, endedAt);
++					}
++				}
++			}
++			for (const { eventId, apiCallId, turn, revision, snapshot, needsDate } of rows) {
+ 				// Copilot 旧记录只到整轮, 仅用最后一次关联的调用结束时间补差额, 保留已有逐次时间.
+-				const dates = sdk ? history?.copilot.get(sdk) : undefined;
+ 				const endedAt = eventId ? dates?.requests.get(eventId) : apiCallId && dates?.calls.get(apiCallId);
+-				const samples = snapshot.provider === CODEX_AGENT_PROVIDER_ID && eventId ? history?.codex.restore(eventId, snapshot.samples)
+-					: endedAt ? snapshot.samples.map(sample => sample.endedAt ? sample : { ...sample, endedAt }) : undefined;
++				const samples = snapshot.provider === CODEX_AGENT_PROVIDER_ID && eventId && needsDate ? history?.codex.restore(eventId, snapshot.samples)
++					: needsDate && endedAt ? snapshot.samples.map(sample => sample.endedAt ? sample : { ...sample, endedAt }) : undefined;
+ 				const alias = snapshot.provider === COPILOT_CLI_AGENT_PROVIDER_ID ? restoredKey(key, turn, eventId) : undefined;
+ 				if (samples || (alias && !snapshot.restoredKey)) {
+ 					const updated = { ...snapshot, samples: samples ?? snapshot.samples, restoredKey: snapshot.restoredKey ?? alias };
+--- a/lib/vscode/src/vs/platform/agentHost/node/usageHistory.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/usageHistory.ts
+@@ -27,8 +27,9 @@
+ 	readonly type?: string;
+ 	readonly id?: string;
+ 	readonly timestamp?: string;
+-	readonly payload?: { type?: string; turn_id?: string; info?: unknown };
+-	readonly data?: { turnId?: string; interactionId?: string; apiCallId?: string };
++	readonly occurredAt?: string;
++	readonly payload?: { type?: string; turn_id?: string; info?: unknown; item?: { type?: string; id?: string } };
++	readonly data?: { turnId?: string; interactionId?: string; apiCallId?: string; success?: boolean; compactionAttemptId?: string; compactionTokensUsed?: { model?: string } };
+ }
+ 
+ // 只解析定位轮次和用量需要的事件. 不保存原始行, 跳过写到一半的尾行.
+@@ -41,6 +42,7 @@
+ }
+ 
+ export class CodexUsageHistory {
++	readonly compactions = new Map<string, Map<string, number>>();
+ 	private readonly calls = new Map<string, Map<string, ICall>>();
+ 
+ 	constructor(private readonly wanted: ReadonlySet<string>) { }
+@@ -49,7 +51,7 @@
+ 		let active: string | undefined;
+ 		let previous: string | undefined;
+ 		for await (const line of lines) {
+-			if (!line.includes('"event_msg"') || !/"(?:task_started|task_complete|turn_aborted|token_count)"/.test(line)) {
++			if (!line.includes('"event_msg"') || !/"(?:task_started|task_complete|turn_aborted|token_count|ContextCompaction)"/.test(line)) {
+ 				continue;
+ 			}
+ 			const record = parseEvent(line);
+@@ -61,6 +63,16 @@
+ 				active = event.turn_id;
+ 			} else if (event.type === 'task_complete' || event.type === 'turn_aborted') {
+ 				active = undefined;
++			} else if (event.type === 'item_completed' && event.item?.type === 'ContextCompaction') {
++				// 只认已完成的原生 item. 初始化也会写 compacted, 不能凭这个标记多算一次.
++				const id = event.item.id;
++				const turn = event.turn_id ?? active;
++				const endedAt = record.timestamp && Date.parse(record.timestamp);
++				if (turn && this.wanted.has(turn) && id && endedAt) {
++					const items = this.compactions.get(turn) ?? new Map<string, number>();
++					items.set(id, endedAt);
++					this.compactions.set(turn, items);
++				}
+ 			} else if (event.type === 'token_count') {
+ 				const usage = readCodexTokenCount(event.info);
+ 				if (!usage) {
+@@ -118,13 +130,23 @@
+ 	const turns = new Map<string, { message?: string; ids: Set<string> }>();
+ 	const requests = new Map<string, number>();
+ 	const calls = new Map<string, number | undefined>();
++	const compactions = new Map<string, { model: string; endedAt: number }>();
+ 	for await (const line of lines) {
+-		if (!/"(?:user\.message|assistant\.turn_start|assistant\.turn_end)"/.test(line) && !(wanted.size && line.includes('"assistant.message"'))) {
++		if (!/"(?:user\.message|assistant\.turn_start|assistant\.turn_end|session\.compaction_complete)"/.test(line) && !(wanted.size && line.includes('"assistant.message"'))) {
+ 			continue;
+ 		}
+ 		const record = parseEvent(line);
+ 		const { turnId, interactionId, apiCallId } = record?.data ?? {};
+-		if (record?.type === 'user.message' && interactionId && record.id) {
++		if (record?.type === 'session.compaction_complete' && record.data?.success === true) {
++			// 同一请求可能压缩多次. 只取成功事件标识、完成时间和模型, 不保留摘要正文.
++			const id = record.data.compactionAttemptId ?? record.id;
++			// 与实时计费使用相同的发生时间, 日志写入时间可能更晚.
++			const time = record.occurredAt ?? record.timestamp;
++			const endedAt = time && Date.parse(time);
++			if (id && endedAt) {
++				compactions.set(id, { model: record.data.compactionTokensUsed?.model ?? '', endedAt });
++			}
++		} else if (record?.type === 'user.message' && interactionId && record.id) {
+ 			messages.set(interactionId, record.id);
+ 		} else if (record?.type === 'assistant.turn_start' && turnId) {
+ 			// 会话恢复后 turnId 可复用, 匹配范围仅限本次 start 到 end.
+@@ -147,7 +169,7 @@
+ 			}
+ 		}
+ 	}
+-	return { requests, calls };
++	return { requests, calls, compactions };
+ }
+ 
+ export async function loadUsageHistory(home: string, codexIds: ReadonlySet<string>, copilotIds: ReadonlyMap<string, ReadonlySet<string>>, log: ILogService) {
+@@ -172,7 +194,7 @@
+ 			copilot.set(id, await readCopilotDates(lines(file), wanted));
+ 		}
+ 	}
+-	// Codex 会话恢复后可能切换线程, 不能只按当前 threadId 查找. 没有缺日期的轮次就不扫描文件.
++	// Codex 会话恢复后可能切换线程, 不能只按当前 threadId 查找. 只为已关联轮次补日期和压缩次数.
+ 	if (codexIds.size) {
+ 		const root = process.env[AgentHostCodexAgentCodexHomeEnvVar] || join(home, '.codex');
+ 		for (const directory of ['sessions', 'archived_sessions']) {
+--- a/lib/vscode/src/vs/platform/agentHost/common/meta/vscode/agentUsageMeta.ts
++++ b/lib/vscode/src/vs/platform/agentHost/common/meta/vscode/agentUsageMeta.ts
+@@ -116,6 +116,7 @@
+ 	/** 调用完成的墙上时间, 毫秒时间戳. 旧记录没有时间戳时不带这个字段. */
+ 	readonly endedAt?: number;
+ 	readonly kind?: 'subagent' | 'compaction';
++	readonly compactionFailed?: true;
+ }
+ 
+ export interface ITurnActivity {
+@@ -161,7 +162,7 @@
+ 	if (call.kind === 'subagent') {
+ 		summary.subagentCalls += 1;
+ 		summary.subagentOutput += call.outputTokens ?? 0;
+-	} else if (call.kind === 'compaction') {
++	} else if (call.kind === 'compaction' && !call.compactionFailed) {
+ 		summary.compactions += 1;
+ 	}
+ 	summary.reasoningTokens += call.reasoningTokens ?? 0;
+@@ -383,6 +384,7 @@
+ 			durationMs: typeof call.durationMs === 'number' && Number.isFinite(call.durationMs) && call.durationMs >= 0 ? call.durationMs : undefined,
+ 			endedAt: typeof call.endedAt === 'number' && Number.isFinite(call.endedAt) && call.endedAt > 0 ? call.endedAt : undefined,
+ 			kind: call.kind === 'subagent' || call.kind === 'compaction' ? call.kind : undefined,
++			...(call.compactionFailed === true ? { compactionFailed: true as const } : {}),
+ 		}));
+ 	}
+ 	if (meta.turnModelCallsIncomplete === true) {
+--- a/lib/vscode/src/vs/platform/agentHost/node/copilot/copilotAgentSession.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/copilot/copilotAgentSession.ts
+@@ -13918,6 +13918,7 @@
+ 		// response footer by what is often the session's single most expensive call.
+ 		store.add(wrapper.onSessionCompactionComplete(async e => {
+ 			this._recordCompactionTurn(e);
++			const endedAt = readEventWallClock(e);
+ 			const observeUsage = () => {
+ 				const observedParentToolCallId = this._parentToolCallIdForSubagentEvent(e);
+ 				if ((!e.agentId || observedParentToolCallId) && !this._dropLateRootTurnEvents) {
+@@ -13929,8 +13930,9 @@
+ 							inputTokens: tokens?.inputTokens,
+ 							cacheReadTokens: tokens?.cacheReadTokens,
+ 							...(tokens?.outputTokens !== undefined ? { outputTokens: tokens.outputTokens } : {}),
+-							endedAt: readEventWallClock(e),
++							endedAt,
+ 							kind: 'compaction',
++							...(e.data.success === false ? { compactionFailed: true as const } : {}),
+ 						});
+ 						// 失败的压缩不会进入下方计费流程, 仅更新已上报的明细.
+ 						if (e.data.success === false) {
+@@ -13959,6 +13961,10 @@
+ 			const turn = this._owningRootTurn(parentToolCallId);
+ 			const compactionTokens = e.data.compactionTokensUsed;
+ 			const model = compactionTokens?.model ?? this._lastSeenModelId;
++			// 两轮之间的压缩也要实时计数, 不把费用挂到下一轮.
++			if (e.data.success && endedAt) {
++				this._onDidSessionProgress.fire({ kind: 'chat_compaction', chat: this._chatChannelUri, id: e.data.compactionAttemptId ?? e.id, model, endedAt });
++			}
+ 			const usageContext: UsageContext = {
+ 				inputTokens: compactionTokens?.inputTokens,
+ 				outputTokens: compactionTokens?.outputTokens,
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/copilotAgentSession.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/copilotAgentSession.test.ts
+@@ -10128,8 +10128,9 @@
+ 
+ 		const reports = getActions(signals).filter(action => action.type === ActionType.ChatUsage);
+ 		assert.deepStrictEqual(reports.map(action => withoutModelCallDiagnostics(action.usage)), [
+-			{ _meta: { turnModelCalls: [{ model: undefined, inputTokens: undefined, cacheReadTokens: undefined, kind: 'compaction' }] } },
++			{ _meta: { turnModelCalls: [{ model: undefined, inputTokens: undefined, cacheReadTokens: undefined, kind: 'compaction', compactionFailed: true }] } },
+ 		]);
++		assert.ok(!signals.some(s => s.kind === 'chat_compaction'));
+ 	});
+ 
+ 	test('compaction billed outside a turn shows in the session total, not on the next turn', async () => {
+@@ -10141,10 +10142,12 @@
+ 		// turn would dominate that turn's footer.
+ 		mockSession.fire('session.compaction_complete', {
+ 			success: true,
++			compactionAttemptId: 'between-turns',
+ 			compactionTokensUsed: { model: 'claude-opus-4.6', copilotUsage: { totalNanoAiu: 133_468_375_000 } },
+ 		} as unknown as SessionEventPayload<'session.compaction_complete'>['data']);
+ 		await timeout(0);
+ 		assert.deepStrictEqual(getActions(signals).filter(a => a.type === ActionType.ChatUsage), []);
++		assert.deepStrictEqual(signals.filter(s => s.kind === 'chat_compaction').map(s => [s.id, s.model]), [['between-turns', 'claude-opus-4.6']]);
+ 
+ 		session.resetTurnState('turn-after-compact');
+ 		mockSession.fire('assistant.usage', {
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexCreateChat.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexCreateChat.test.ts
+@@ -2196,6 +2196,20 @@
+ 		});
+ 	});
+ 
++	test('Codex forwards a completed compaction without requiring a visible tool or a token update', async () => {
++		const agent = await createAgent(disposables);
++		const session = AgentSession.uri('codex', 'compact');
++		const chat = URI.parse(buildDefaultChatUri(session));
++		await createSessionBackedChat(agent, chat, hostChatContext(session, chat), { model: { id: COPILOT_TEST_MODEL } });
++		const parent = agent['_sessions'].get(AgentSession.id(session))!;
++		parent.threadId = 'compact-thread';
++		agent['_sessionIdByThreadId'].set(parent.threadId, parent.sessionId);
++		const signals: AgentSignal[] = [];
++		disposables.add(agent.onDidChatProgress(signal => signals.push(signal)));
++		agent['_dispatchItemCompleted']({ item: { type: 'contextCompaction', id: 'compact-1' }, threadId: parent.threadId, turnId: 'turn', completedAtMs: 123 });
++		assert.deepStrictEqual(signals, [{ kind: 'chat_compaction', chat, id: 'compact-1', model: COPILOT_TEST_MODEL, endedAt: 123 }]);
++	});
++
+ 	suite('subagent usage model attribution', () => {
+ 		const CHILD_MODEL = 'gpt-child/with spaces?';
+ 
+--- a/lib/vscode/src/vs/platform/agentHost/common/agent.ts
++++ b/lib/vscode/src/vs/platform/agentHost/common/agent.ts
+@@ -1837,6 +1837,7 @@
+ 	| IAgentActionSignal
+ 	| IAgentCanvasSignal
+ 	| IAgentChatUsageSignal
++	| IAgentChatCompactionSignal
+ 	| IAgentModelCallCompletedSignal
+ 	| IAgentModelCallFinishedSignal
+ 	| IAgentToolPendingConfirmationSignal
+@@ -1871,6 +1872,15 @@
+ 	readonly state: CanvasState;
+ }
+ 
++/** 原生压缩可在轮次之间完成, 不依赖工具界面或模型用量上报. */
++export interface IAgentChatCompactionSignal {
++	readonly kind: 'chat_compaction';
++	readonly chat: URI;
++	readonly id: string;
++	readonly model?: string;
++	readonly endedAt: number;
++}
++
+ /** Publishes a chat's aggregate billing without changing any turn's usage or content. */
+ export interface IAgentChatUsageSignal {
+ 	readonly kind: 'chat_usage';
+--- a/lib/vscode/src/vs/platform/agentHost/node/agentSideEffects.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/agentSideEffects.ts
+@@ -784,6 +784,10 @@
+ 	 * once the `subagent_started` arrives.
+ 	 */
+ 	private _handleAgentSignal(agent: IAgent, signal: AgentSignal): void {
++		// 压缩完成由 AgentService 直接记入用量看板, 不向当前轮次分派.
++		if (signal.kind === 'chat_compaction') {
++			return;
++		}
+ 		if (signal.kind === 'chat_usage') {
+ 			this._chatContributions.chatUsage(signal);
+ 			return;

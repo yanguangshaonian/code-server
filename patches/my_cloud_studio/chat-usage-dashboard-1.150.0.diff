@@ -1,6 +1,6 @@
 --- a/lib/vscode/src/vs/base/node/automationsZhCn.ts
 +++ b/lib/vscode/src/vs/base/node/automationsZhCn.ts
-@@ -609,6 +609,62 @@
+@@ -609,6 +609,61 @@
  	"vs/workbench/contrib/sessions/browser/automations/sessionAutomationIndicator": {
  		"sessionAutomations": "管理本会话的自动化（已启用 {0}/{1}）"
  	},
@@ -10,7 +10,7 @@
 +		"allModels": "全部模型",
 +		"modelProvider": "提供商：{0}",
 +		"modelAgent": "智能体：{0}",
-+		"daySummary": "{0} · {1} t · {2} 次调用 · 缓存 {3}",
++		"daySummary": "{0} · {1} t · {2} · 缓存 {3}",
 +		"title": "用量统计",
 +		"loading": "正在读取用量…",
 +		"provider": "提供商",
@@ -19,7 +19,6 @@
 +		"live": "更新于 {0} · {1}",
 +		"failed": "用量读取失败, 正在重试…",
 +		"total": "总用量 t",
-+		"calls": "{0} 次调用 · {1} 轮",
 +		"input": "输入",
 +		"uncached": "未缓存 {0}",
 +		"output": "输出",
@@ -28,10 +27,10 @@
 +		"hit": "命中率 {0}",
 +		"first": "平均首字 {0}",
 +		"speed": "生成速率 {0}",
-+		"subagent": "子代理调用 {0} 次",
-+		"compaction": "压缩 {0} 次",
-+		"credits": "Copilot 积分: {0}",
-+		"timingSamples": "首字 {0} 个样本, 其中 {2} 个为观测计时. 速率 {1} 个样本.",
++		"subagent": "子代理调用 {0}",
++		"compaction": "压缩 {0}",
++		"credits": "Copilot credits: {0}",
++		"timingSamples": "首字样本 {0}, 其中观测计时 {2}. 速率样本 {1}.",
 +		"empty": "暂无上报的用量.",
 +		"noDate": "{0} t 缺少可靠日期, 不计入日期区间. 点击单独查看.",
 +		"incomplete": "部分历史记录或调用明细不可用.",
@@ -1780,7 +1779,7 @@
 +});
 --- /dev/null
 +++ b/lib/vscode/src/vs/sessions/contrib/automations/browser/usageDashboard.ts
-@@ -0,0 +1,557 @@
+@@ -0,0 +1,558 @@
 +/*---------------------------------------------------------------------------------------------
 + *  Copyright (c) Microsoft Corporation. All rights reserved.
 + *  Licensed under the MIT License. See License.txt in the project root for license information.
@@ -1794,6 +1793,7 @@
 +import { localize } from '../../../../nls.js';
 +import { parseProviderQualifiedModelId } from '../../../../platform/agentHost/common/providerQualifiedModelId.js';
 +import { type IUsagePage, type IUsageRange, recentUsageRange, summarizeUsage, usageDay, usageRange, UsageTotals } from '../../../../platform/agentHost/common/usageDashboard.js';
++import { formatUsageCount } from '../../../../workbench/contrib/chat/common/chatProgressFormatting.js';
 +import './media/usageDashboard.css';
 +
 +const { $, append } = dom;
@@ -1814,7 +1814,7 @@
 +}
 +
 +function describe(day: string, value: UsageTotals): string {
-+	return localize('daySummary', "{0} · {1} t · {2} calls · {3} cache", day, number.format(value.total), value.calls, rate(value.hitRate));
++	return localize('daySummary', "{0} · {1} t · {2} · {3} cache", day, number.format(value.total), formatUsageCount(value.calls, 'call'), rate(value.hitRate));
 +}
 +
 +function radio(parent: HTMLElement, name: string, value: string, text: string): HTMLInputElement {
@@ -2159,7 +2159,7 @@
 +			const block = append(stats, $('div', { title: number.format(value) + ' t' }));
 +			append(block, $('span', {}, name), $('strong', {}, count(value)), $('small', {}, detail));
 +		};
-+		metric(localize('total', "Total tokens"), total.total, localize('calls', "{0} calls · {1} turns", total.calls, total.turns.size));
++		metric(localize('total', "Total tokens"), total.total, formatUsageCount(total.calls, 'call') + ' · ' + formatUsageCount(total.turns.size, 'turn'));
 +		metric(localize('input', "Input"), total.input, localize('uncached', "{0} uncached", count(total.input - total.cached)));
 +		metric(localize('output', "Output"), total.output, localize('reasoning', "{0} reasoning", total.performance.reasoningTokens ? count(total.performance.reasoningTokens) : '—'));
 +		metric(localize('cached', "Cache reads"), total.cached, localize('hit', "Hit rate {0}", rate(total.hitRate)));
@@ -2340,7 +2340,7 @@
 +}
 --- /dev/null
 +++ b/lib/vscode/src/vs/sessions/contrib/automations/test/browser/usageDashboard.test.ts
-@@ -0,0 +1,78 @@
+@@ -0,0 +1,80 @@
 +/*---------------------------------------------------------------------------------------------
 + *  Copyright (c) Microsoft Corporation. All rights reserved.
 + *  Licensed under the MIT License. See License.txt in the project root for license information.
@@ -2409,6 +2409,8 @@
 +		assert.ok(!wheel(cell, { deltaX: 80 }));
 +		assert.ok(!wheel(cell, { deltaY: 80, ctrlKey: true }));
 +		assert.strictEqual(calendar.querySelector('[data-day=""]'), null);
++		assert.strictEqual(parent.querySelector('.usage-stats small')?.textContent, '1 call · 1 turn');
++		assert.ok(cell.title.includes('1 call ·'));
 +		const timings = parent.querySelectorAll('.usage-timing span');
 +		assert.deepStrictEqual([timings[0].textContent, timings[1].textContent], ['Avg. first token 250 ms', 'Generation 4.0 t/s']);
 +		const total = () => parent.querySelector('.usage-stats strong')?.textContent;

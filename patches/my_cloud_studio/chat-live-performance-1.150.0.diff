@@ -933,7 +933,15 @@
  			new AgentHostTelemetryReporter(telemetry),
 --- a/lib/vscode/src/vs/workbench/contrib/chat/common/chatService/chatService.ts
 +++ b/lib/vscode/src/vs/workbench/contrib/chat/common/chatService/chatService.ts
-@@ -207,6 +207,8 @@
+@@ -3,7 +3,6 @@
+  *  Licensed under the MIT License. See License.txt in the project root for license information.
+  *--------------------------------------------------------------------------------------------*/
+ 
+-import { localize } from '../../../../../nls.js';
+ import { IAction } from '../../../../../base/common/actions.js';
+ import { DeferredPromise } from '../../../../../base/common/async.js';
+ import { CancellationToken } from '../../../../../base/common/cancellation.js';
+@@ -207,6 +206,8 @@
  	turnModelCalls?: readonly IAgentTurnModelCallUsage[];
  	turnModelCallsIncomplete?: true;
  	turnModelCallCount?: number;
@@ -942,6 +950,17 @@
  	olderUsage?: UsageInfoMeta['olderUsage'];
  	/**
  	 * The whole session's Copilot credit cost as reported by the backend, rather
+@@ -243,9 +244,7 @@
+  */
+ export function formatCopilotCreditsLabel(credits: number): string {
+ 	const formatted = formatCopilotCredits(credits);
+-	return parseFloat(credits.toFixed(1)) === 1
+-		? localize('chat.credit', "{0} credit", formatted)
+-		: localize('chat.credits', "{0} credits", formatted);
++	return formatted + (parseFloat(credits.toFixed(1)) === 1 ? ' credit' : ' credits');
+ }
+ 
+ export interface IChatContentInlineReference {
 --- a/lib/vscode/src/vs/workbench/contrib/chat/common/model/chatModel.ts
 +++ b/lib/vscode/src/vs/workbench/contrib/chat/common/model/chatModel.ts
 @@ -1973,6 +1973,8 @@
@@ -999,7 +1018,7 @@
  
 +import { getNLSLanguage, localize } from '../../../../nls.js';
 +import { addTurnPerformance, createUsagePerformance, type IUsagePerformance, type TurnReport } from '../../../../platform/agentHost/common/meta/agentUsageMeta.js';
-+import { formatOutputTokenCount } from './chatProgressFormatting.js';
++import { formatOutputTokenCount, formatUsageCount } from './chatProgressFormatting.js';
  import { IChatUsage } from './chatService/chatService.js';
  
  export interface IChatUsageModelSummary {
@@ -1048,8 +1067,8 @@
 +	const measurements = [throughput, first && (zh ? '首字 ' : 'TTFT ') + first].filter(Boolean).join(' · ');
 +	const summary = [
 +		measurements,
-+		count && (zh ? `${count} 次调用` : `${count} ${count === 1 ? 'call' : 'calls'}`),
-+		p.agents ? (zh ? `子代理 ${p.agents}${session ? ' 人次' : ''}` : `${p.agents} subagent${session ? '-turn' : ''}${p.agents === 1 ? '' : 's'}`)
++		count && formatUsageCount(count, 'call'),
++		p.agents ? formatUsageCount(p.agents, session ? 'subagent-turn' : 'subagent')
 +			: p.subagentCalls && (zh ? `子调用 ${p.subagentCalls}` : `${p.subagentCalls} child calls`),
 +	].filter(Boolean).join(' · ');
 +	// 文本增量出现前可能已经生成了推理 token. 只用提供方计时展示纯生成速率.
@@ -1058,10 +1077,10 @@
 +		p.firstTextSamples && (zh ? (session ? '平均首次响应 ' : '首次响应 ') : (session ? 'Avg first text ' : 'First text ')) + seconds(p.firstTextMs / p.firstTextSamples),
 +		p.latencySamples && (zh ? `首字样本 ${p.latencySamples}/${count}` : `TTFT samples ${p.latencySamples}/${count}`),
 +		generation && (zh ? '生成速率 ' : 'Generation ') + speed(p.timedTokens, p.generationMs) + ` (${p.speedSamples}/${count})`,
-+		[p.subagentCalls && (zh ? `子调用 ${p.subagentCalls}` : `Child calls ${p.subagentCalls}`) + (p.subagentOutput ? ` ↓ ${formatOutputTokenCount(p.subagentOutput).toUpperCase()}` : ''),
-+			p.reasoningTokens && (zh ? '推理 ' : 'Reasoning ') + formatOutputTokenCount(p.reasoningTokens).toUpperCase(),
++		[p.subagentCalls && (zh ? `子调用 ${p.subagentCalls}` : `Child calls ${p.subagentCalls}`) + (p.subagentOutput ? ` ↓ ${formatOutputTokenCount(p.subagentOutput)}` : ''),
++			p.reasoningTokens && (zh ? '推理 ' : 'Reasoning ') + formatOutputTokenCount(p.reasoningTokens),
 +			p.compactions && (zh ? '压缩 ' : 'Compactions ') + p.compactions].filter(Boolean).join(' · '),
-+		[p.tools && (zh ? `工具 ${p.tools} 次` : `${p.tools} tools`) + ' ' + seconds(p.toolMs),
++		[p.tools && (zh ? '工具 ' + formatUsageCount(p.tools, 'call') : `${p.tools} tools`) + ' ' + seconds(p.toolMs),
 +			p.failedTools && (zh ? '失败 ' : 'Failed ') + p.failedTools,
 +			p.waitMs && (zh ? '等待确认 ' : 'User wait ') + seconds(p.waitMs)].filter(Boolean).join(' · '),
 +	].filter((line): line is string => !!line);
@@ -1086,7 +1105,7 @@
 +	addTurnPerformance(performance, report, elapsedMs, modelTotals);
 +	const callCount = report?.turnModelCallCount ?? calls?.length ?? 0;
 +	const { summary, details } = formatUsagePerformance(performance, callCount);
-+	const footerText = [`↑ ${formatOutputTokenCount(inputTokens).toUpperCase()} ↓ ${formatOutputTokenCount(outputTokens).toUpperCase()} · ${cacheLabel} ${rate}`, summary].filter(Boolean).join(' · ');
++	const footerText = [`↑ ${formatOutputTokenCount(inputTokens)} ↓ ${formatOutputTokenCount(outputTokens)} · ${cacheLabel} ${rate}`, summary].filter(Boolean).join(' · ');
 +	const usage: IChatSessionUsage = {
 +		totals: { inputTokens, outputTokens, cachedTokens, models: modelTotals, isComplete: hasRate },
 +		calls: calls ?? [], callCount, performance, incomplete: !hasRate,
@@ -1099,8 +1118,52 @@
  	const durationMs = usage?.latestModelCall?.duration;
 --- a/lib/vscode/src/vs/workbench/contrib/chat/common/chatProgressFormatting.ts
 +++ b/lib/vscode/src/vs/workbench/contrib/chat/common/chatProgressFormatting.ts
-@@ -72,7 +72,7 @@
-  * thousand (`1.1k`), then with four digits of a million or a billion (`1.234m`, `12.34m`), so that
+@@ -36,23 +36,9 @@
+ 	readonly isRelative: boolean;
+ }
+ 
+-/**
+- * Format a millisecond duration as a human-readable elapsed time string.
+- * Examples: "0s", "45s", "1m 23s", "12m 5s", "1h 0m 5s", "205h 49m 8s"
+- */
++// 聊天用时统一显示总秒数, 不让语言包在分钟和小时处切换单位.
+ export function formatElapsedTime(ms: number): string {
+-	const totalSeconds = Math.floor(ms / 1000);
+-	if (totalSeconds < 60) {
+-		return localize('seconds', "{0}s", totalSeconds);
+-	}
+-	const totalMinutes = Math.floor(totalSeconds / 60);
+-	const seconds = totalSeconds % 60;
+-	if (totalMinutes < 60) {
+-		return localize('minutesSeconds', "{0}m {1}s", totalMinutes, seconds);
+-	}
+-	const hours = Math.floor(totalMinutes / 60);
+-	const minutes = totalMinutes % 60;
+-	return localize('hoursMinutesSeconds', "{0}h {1}m {2}s", hours, minutes, seconds);
++	return Math.floor(ms / 1000) + 's';
+ }
+ 
+ export function formatChatResponseElapsedTime(elapsedMs: number | undefined): string | undefined {
+@@ -61,18 +47,23 @@
+ 		: undefined;
+ }
+ 
++// 回答、会话和用量看板共用计数单位, 只对单个项目使用单数.
++export function formatUsageCount(count: number, unit: 'call' | 'turn' | 'subagent' | 'subagent-turn'): string {
++	return count + ' ' + unit + (count === 1 ? '' : 's');
++}
++
+ export interface IFormattedChatResponseStats {
+-	/** Short forms in display order, such as `2m 43s` and `62 tk/s`. */
++	/** Short forms in display order, such as `163s` and `62 t/s`. */
+ 	readonly parts: readonly string[];
+ 	readonly ariaLabel: string;
+ }
+ 
+ /**
+  * A count of output tokens that stays short as it grows: exact up to 999, then in tenths of a
+- * thousand (`1.1k`), then with four digits of a million or a billion (`1.234m`, `12.34m`), so that
++ * thousand (`1.1K`), then with four digits of a million or a billion (`1.234M`, `12.34M`), so that
   * a large count still moves with each model call. Never rounded up: a count shows what was reached.
   */
 -function formatOutputTokenCount(tokens: number): string {
@@ -1108,6 +1171,36 @@
  	if (tokens < 1_000) {
  		return tokenCountFormatter.value.format(tokens);
  	}
+@@ -82,11 +73,7 @@
+ 	// The smallest step shown divides the unit evenly, so the count is cut off without rounding errors.
+ 	const scale = 10 ** decimals;
+ 	const value = abbreviatedTokenCountFormatters[decimals - 1].value.format(Math.floor(tokens / (unit / scale)) / scale);
+-	switch (unit) {
+-		case 1_000: return localize({ key: 'chatResponseStats.thousands', comment: ['{0} is a number of thousands, such as 1.1'] }, "{0}k", value);
+-		case 1_000_000: return localize({ key: 'chatResponseStats.millions', comment: ['{0} is a number of millions, such as 1.234'] }, "{0}m", value);
+-		default: return localize({ key: 'chatResponseStats.billions', comment: ['{0} is a number of billions, such as 1.234'] }, "{0}b", value);
+-	}
++	return value + (unit === 1_000 ? 'K' : unit === 1_000_000 ? 'M' : 'B');
+ }
+ 
+ /**
+@@ -103,14 +90,12 @@
+ 	if (tokensPerSecond !== undefined && Number.isFinite(tokensPerSecond) && tokensPerSecond > 0) {
+ 		// Whole numbers read steadily; a slow model keeps one decimal so it does not round to zero.
+ 		const speed = tokensPerSecondFormatter.value.format(tokensPerSecond >= 10 ? Math.round(tokensPerSecond) : Math.max(0.1, tokensPerSecond));
+-		parts.push(localize('chatResponseStats.tokensPerSecond', "{0} tk/s", speed));
++		parts.push(speed + ' t/s');
+ 		ariaParts.push(localize('chatResponseStats.tokensPerSecondAria', "{0} tokens per second", speed));
+ 	}
+ 	if (outputTokens !== undefined && Number.isFinite(outputTokens) && outputTokens >= 1) {
+ 		const tokens = Math.floor(outputTokens);
+-		parts.push(tokens === 1
+-			? localize('chatResponseStats.outputToken', "1 token")
+-			: localize({ key: 'chatResponseStats.outputTokens', comment: ['{0} is a count of tokens, which can be abbreviated, such as 1.1k'] }, "{0} tokens", formatOutputTokenCount(tokens)));
++		parts.push(formatOutputTokenCount(tokens) + ' t');
+ 		// The label keeps the exact count.
+ 		ariaParts.push(tokens === 1
+ 			? localize('chatResponseStats.outputTokenAria', "1 output token")
 --- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/stateToProgressAdapter.ts
 +++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/stateToProgressAdapter.ts
 @@ -1234,6 +1234,8 @@
@@ -1619,7 +1712,21 @@
  					this.modelCallsButton.element.setAttribute('aria-expanded', 'false');
  				},
  			}, true);
-@@ -284,7 +273,8 @@
+@@ -252,12 +241,7 @@
+ 		}
+ 
+ 		// Update token count and percentage — reflects actual usage only
+-		this.tokenCountLabel.textContent = localize(
+-			'tokenCount',
+-			"{0} / {1} tokens",
+-			this.formatTokenCount(usedTokens, 1),
+-			this.formatTokenCount(totalContextWindow, 0)
+-		);
++		this.tokenCountLabel.textContent = `${this.formatTokenCount(usedTokens, 1)} / ${this.formatTokenCount(totalContextWindow, 0)} t`;
+ 		this.percentageLabel.textContent = localize('quotaDisplay', "{0}%", Math.min(100, percentage).toFixed(0));
+ 
+ 		// Progress bar: actual usage fill + remaining reserved output fill
+@@ -284,7 +268,8 @@
  		}
  
  		// Render token details breakdown if available
@@ -1629,7 +1736,7 @@
  
  		// Show/hide warning message
  		this.warningMessage.style.display = percentage >= 75 ? '' : 'none';
-@@ -295,28 +285,14 @@
+@@ -295,28 +280,14 @@
  		const calls = usage?.calls;
  		const totals = usage?.totals;
  		const isSimplifiedChinese = getNLSLanguage() === 'zh-cn';
@@ -1664,7 +1771,7 @@
  		this.cacheRateLabel.textContent = isSimplifiedChinese ? '会话缓存命中率' : localize('sessionCacheRate', "Session Cache Hit Rate");
  		const cache = usage?.incomplete ? undefined : totals ?? (calls && getTurnPromptCacheUsage(calls));
  		this.cacheRateValue.textContent = cache && cache.inputTokens > 0 && cache.cachedTokens !== undefined && cache.cachedTokens <= cache.inputTokens
-@@ -327,7 +303,7 @@
+@@ -327,7 +298,7 @@
  		if (!calls?.length) {
  			this.modelCallsHover.clear();
  			this.renderedModelCalls = undefined;
@@ -1673,7 +1780,7 @@
  			return;
  		}
  		if (calls === this.renderedModelCalls) {
-@@ -335,29 +311,7 @@
+@@ -335,29 +306,7 @@
  		}
  		this.renderedModelCalls = calls;
  		this.modelCallsButton.label = isSimplifiedChinese ? `已加载的调用明细（${calls.length}）` : localize('loadedModelCalls', "Loaded model calls ({0})", calls.length);
@@ -1704,7 +1811,7 @@
  	}
  
  	private formatTokenCount(count: number, decimals: number): string {
-@@ -372,7 +326,7 @@
+@@ -372,7 +321,7 @@
  		return count.toString();
  	}
  
@@ -1713,7 +1820,7 @@
  		// Clear previous content
  		dom.clearNode(this.tokenDetailsContainer);
  
-@@ -402,39 +356,30 @@
+@@ -402,39 +351,30 @@
  			]);
  		}
  
@@ -1897,7 +2004,7 @@
 +			...Array.from({ length: 8 }, () => ({ model: 'm', inputTokens: 400, cacheReadTokens: 300, outputTokens: 170 })),
 +		];
 +		const result = formatTurnUsage(totals, { turnModelCalls: calls }, 100000);
-+		assert.match(result.footerText, / · 16 t\/s · TTFT 13\.60s/);
++		assert.match(result.footerText, / · 16 t\/s · TTFT 13\.60s · 9 calls$/);
 +		assert.doesNotMatch(result.details.join(' '), /597\.5 t\/s/);
 +		assert.deepStrictEqual(result.details, ['TTFT samples 1/9']);
 +		assert.doesNotMatch(formatTurnUsage(totals, { turnModelCalls: calls }).footerText, /t\/s/);
@@ -1908,7 +2015,7 @@
 +		const result = formatTurnUsage([{ model: 'm', inputTokens: 100, cachedTokens: 50, outputTokens: 21 }], {
 +			turnModelCalls: [{ model: 'm', inputTokens: 100, cacheReadTokens: 50, outputTokens: 21, timeToFirstTokenMs: 200, durationMs: 2200 }],
 +		}, 7000);
-+		assert.match(result.footerText, / · 3 t\/s · TTFT 0\.20s/);
++		assert.match(result.footerText, / · 3 t\/s · TTFT 0\.20s · 1 call$/);
 +		assert.match(result.details.join(' '), /10 t\/s/);
 +	});
 +
@@ -1973,6 +2080,36 @@
  	/** Turns the tool confirmation carousel on, telling the renderers that observe the setting, as the configuration service does. */
  	function enableToolConfirmationCarousel(configurationService: TestConfigurationService): void {
  		configurationService.setUserConfiguration(ChatConfiguration.ToolConfirmationCarousel, true);
+@@ -354,8 +373,8 @@
+ 					formatCompletedResponseDisclosureLabel(6, 83_000),
+ 					formatCompletedResponseDisclosureLabel(6, undefined),
+ 				], [
+-					'Completed 1 step in 1m 23s',
+-					'Completed 6 steps in 1m 23s',
++					'Completed 1 step in 83s',
++					'Completed 6 steps in 83s',
+ 					'Completed 6 steps',
+ 				]);
+ 			});
+@@ -881,14 +900,14 @@
+ 				'4:56 PM \u2022 GPT-5.6 Sol \u2022 1.5 credits',
+ 				'GPT-5.6 Sol',
+ 				'4:56 PM',
+-				'1m 23s',
++				'83s',
+ 			]);
+ 		});
+ 
+-		test('formats elapsed time of an hour or more with hours', () => {
++		test('shows total whole seconds at minute and hour boundaries', () => {
+ 			assert.deepStrictEqual(
+-				[59_999, 3_599_999, 3_600_000, 3_605_000, (12_349 * 60 + 8) * 1000].map(formatElapsedTime),
+-				['59s', '59m 59s', '1h 0m 0s', '1h 0m 5s', '205h 49m 8s'],
++				[0, 999, 59_999, 60_000, 119_999, 3_599_999, 3_600_000, 3_605_000, (12_349 * 60 + 8) * 1000].map(formatElapsedTime),
++				['0s', '0s', '59s', '60s', '119s', '3599s', '3600s', '3605s', '740948s'],
+ 			);
+ 		});
+ 
 @@ -955,6 +974,32 @@
  			});
  		});
@@ -2036,6 +2173,64 @@
  				footerAriaLabel: 'Response details. Model: Claude Opus 4.8. Input tokens: 12400. Cached input tokens: 9000. Output tokens: 830. Model: gpt-5.5. Input tokens: 40. Output tokens: 12',
  			});
  		});
+@@ -1027,42 +1072,42 @@
+ 		test('ends the footer with the working time, which also shows without model details', () => {
+ 			const container = document.createElement('div');
+ 
+-			renderChatResponseDetails(container, 'Claude Opus 4.8', undefined, undefined, false, undefined, '2m 43s');
++			renderChatResponseDetails(container, 'Claude Opus 4.8', undefined, undefined, false, undefined, '163s');
+ 			const withDetails = { text: container.textContent, ariaLabel: container.ariaLabel };
+ 
+-			renderChatResponseDetails(container, undefined, undefined, undefined, false, undefined, '2m 43s');
++			renderChatResponseDetails(container, undefined, undefined, undefined, false, undefined, '163s');
+ 			assert.deepStrictEqual({
+ 				withDetails,
+ 				alone: { text: container.textContent, hidden: container.classList.contains('hidden'), tabIndex: container.tabIndex },
+ 			}, {
+-				withDetails: { text: 'Claude Opus 4.8\u20222m 43s', ariaLabel: 'Elapsed time 2m 43s, Claude Opus 4.8' },
+-				alone: { text: '2m 43s', hidden: false, tabIndex: 0 },
++				withDetails: { text: 'Claude Opus 4.8\u2022163s', ariaLabel: 'Elapsed time 163s, Claude Opus 4.8' },
++				alone: { text: '163s', hidden: false, tabIndex: 0 },
+ 			});
+ 		});
+ 
+ 		test('formats the working time and output speed of a running response, omitting whichever is unknown', () => {
+ 			assert.deepStrictEqual({
+-				both: formatChatResponseStats('2m 43s', 61.6),
++				both: formatChatResponseStats('163s', 61.6),
+ 				slowModelWithoutElapsedTime: formatChatResponseStats(undefined, 7.46),
+ 				unknown: formatChatResponseStats(undefined, undefined),
+-				outputTokens: formatChatResponseStats('2m 43s', undefined, 12_345),
+-				noOutputTokens: formatChatResponseStats('2m 43s', undefined, 0),
++				outputTokens: formatChatResponseStats('163s', undefined, 12_345),
++				noOutputTokens: formatChatResponseStats('163s', undefined, 0),
+ 			}, {
+-				both: { parts: ['2m 43s', '62 tk/s'], ariaLabel: 'Elapsed time 2m 43s, 62 tokens per second' },
+-				slowModelWithoutElapsedTime: { parts: ['7.5 tk/s'], ariaLabel: '7.5 tokens per second' },
++				both: { parts: ['163s', '62 t/s'], ariaLabel: 'Elapsed time 163s, 62 tokens per second' },
++				slowModelWithoutElapsedTime: { parts: ['7.5 t/s'], ariaLabel: '7.5 tokens per second' },
+ 				unknown: undefined,
+-				outputTokens: { parts: ['2m 43s', '12.3k tokens'], ariaLabel: 'Elapsed time 2m 43s, 12,345 output tokens' },
+-				noOutputTokens: { parts: ['2m 43s'], ariaLabel: 'Elapsed time 2m 43s' },
++				outputTokens: { parts: ['163s', '12.3K t'], ariaLabel: 'Elapsed time 163s, 12,345 output tokens' },
++				noOutputTokens: { parts: ['163s'], ariaLabel: 'Elapsed time 163s' },
+ 			});
+ 		});
+ 
+ 		test('counts output tokens exactly up to 999, then abbreviated with enough digits to keep moving, never rounded up', () => {
+ 			const counts = [1, 2, 999, 1_000, 1_100, 9_999, 10_199, 99_999, 999_999, 1_000_000, 1_234_567, 12_345_678, 123_456_789, 999_999_999, 1_000_000_000, 12_345_678_901];
+ 			assert.deepStrictEqual(counts.map(count => formatChatResponseStats(undefined, undefined, count)?.parts[0]), [
+-				'1 token', '2 tokens', '999 tokens',
+-				'1.0k tokens', '1.1k tokens', '9.9k tokens', '10.1k tokens', '99.9k tokens', '999.9k tokens',
+-				'1.000m tokens', '1.234m tokens', '12.34m tokens', '123.4m tokens', '999.9m tokens',
+-				'1.000b tokens', '12.34b tokens',
++				'1 t', '2 t', '999 t',
++				'1.0K t', '1.1K t', '9.9K t', '10.1K t', '99.9K t', '999.9K t',
++				'1.000M t', '1.234M t', '12.34M t', '123.4M t', '999.9M t',
++				'1.000B t', '12.34B t',
+ 			]);
+ 		});
+ 	});
 @@ -1092,13 +1137,11 @@
  					dateTime: response?.getAttribute('datetime'),
  					label: responseContainer.ariaLabel,
@@ -2045,13 +2240,23 @@
 +				hover: openDetails(stats!).querySelector('.chat-usage-status')?.textContent,
  			}, {
  				request: { text, dateTime, label: `Sent ${fullText}`, hover: fullText },
- 				response: { text, dateTime, label: `Completed ${fullText}, Elapsed time 1m 23s, Test model` },
+-				response: { text, dateTime, label: `Completed ${fullText}, Elapsed time 1m 23s, Test model` },
 -				hover: `**Response details**\n\nCompleted: ${fullText}\n\nModel: Test model\n\n- Input tokens: 40\n- Output tokens: 12\n\n`,
 -				hoverFallback: `Response details. Completed: ${fullText}. Model: Test model. Input tokens: 40. Output tokens: 12`,
++				response: { text, dateTime, label: `Completed ${fullText}, Elapsed time 83s, Test model` },
 +				hover: `Completed: ${fullText}`,
  			});
  		});
  
+@@ -9459,7 +9502,7 @@
+ 			footers[value] = template.footerDetailsContainer.textContent;
+ 		}
+ 
+-		assert.deepStrictEqual(footers, { off: '', title: '2m 43s', progress: '2m 43s', progressWithMessage: '2m 43s', unknown: '' });
++		assert.deepStrictEqual(footers, { off: '', title: '163s', progress: '163s', progressWithMessage: '163s', unknown: '' });
+ 	});
+ 
+ 	test('persistent progress keeps rotating generic phrases until it reports prolonged inactivity', () => runWithFakedTimers({ useFakeTimers: true }, async () => {
 --- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widget/chatLiveResponseStats.test.ts
 +++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widget/chatLiveResponseStats.test.ts
 @@ -25,7 +25,7 @@
@@ -2082,6 +2287,23 @@
  		await configure('unknown');
  		const unknownValue = { title: shown(), progress: shownIn(progressStats) };
  		await configure(ChatResponseStats.Title);
+@@ -112,11 +124,11 @@
+ 			off: undefined,
+ 			title: { text: '2s', label: 'Elapsed time 2s' },
+ 			nextSecond: { text: '3s', label: 'Elapsed time 3s' },
+-			timedModelCall: { text: '3s \u00b7 60 tk/s', label: 'Elapsed time 3s, 60 tokens per second' },
+-			outputTokens: { text: '3s \u00b7 40 tokens', label: 'Elapsed time 3s, 40 output tokens' },
+-			moreOutputTokens: { text: '3s \u00b7 11.0k tokens', label: 'Elapsed time 3s, 11,040 output tokens' },
+-			waitingForConfirmation: { text: '3s \u00b7 60 tk/s', label: 'Elapsed time 3s, 60 tokens per second' },
+-			resumed: { text: '4s \u00b7 60 tk/s', label: 'Elapsed time 4s, 60 tokens per second' },
++			timedModelCall: { text: '3s \u00b7 60 t/s', label: 'Elapsed time 3s, 60 tokens per second' },
++			outputTokens: { text: '3s \u00b7 40 t', label: 'Elapsed time 3s, 40 output tokens' },
++			moreOutputTokens: { text: '3s \u00b7 11.0K t', label: 'Elapsed time 3s, 11,040 output tokens' },
++			waitingForConfirmation: { text: '3s \u00b7 60 t/s', label: 'Elapsed time 3s, 60 tokens per second' },
++			resumed: { text: '4s \u00b7 60 t/s', label: 'Elapsed time 4s, 60 tokens per second' },
+ 			untimedModelCall: { text: '4s', label: 'Elapsed time 4s' },
+ 			completed: undefined,
+ 			nextResponseStarted: { text: '0s', label: 'Elapsed time 0s' },
 @@ -127,6 +139,67 @@
  		});
  	}));
@@ -2150,7 +2372,14 @@
  	test('its hover shows the stats in full while its host truncates them', async () => {
  		const instantiationService = store.add(new TestInstantiationService());
  		const configurationService = new TestConfigurationService();
-@@ -147,6 +220,7 @@
+@@ -141,12 +214,13 @@
+ 				return Disposable.None;
+ 			},
+ 		});
+-		// The response has worked for 2m 43s and waits for a confirmation, which keeps that time still.
++		// The response has worked for 163s and waits for a confirmation, which keeps that time still.
+ 		const response = upcastPartial<IChatResponseModel>({
+ 			isIncomplete: constObservable(true),
  			confirmationAdjustedTimestamp: constObservable(1000),
  			isPendingConfirmation: constObservable({ startedWaitingAt: 164_000 }),
  			completionTokenCountObs: constObservable(12_840),
@@ -2158,6 +2387,15 @@
  		});
  		const stats = store.add(instantiationService.createInstance(ChatLiveResponseStats, ChatResponseStats.ProgressWithMessage, constObservable(response)));
  		const row = append(mainWindow.document.body, $('div', { style: 'display: flex; width: 400px;' }));
+@@ -161,7 +235,7 @@
+ 
+ 		assert.deepStrictEqual({ whole, truncated }, {
+ 			whole: 'Time spent working and the output tokens of the response so far',
+-			truncated: '2m 43s \u00b7 12.8k tokens\nTime spent working and the output tokens of the response so far',
++			truncated: '163s \u00b7 12.8K t\nTime spent working and the output tokens of the response so far',
+ 		});
+ 	});
+ });
 --- a/lib/vscode/src/vs/workbench/contrib/chat/test/common/model/chatModel.test.ts
 +++ b/lib/vscode/src/vs/workbench/contrib/chat/test/common/model/chatModel.test.ts
 @@ -310,15 +310,19 @@
@@ -2192,17 +2430,18 @@
  import { IHoverService } from '../../../../../../../platform/hover/browser/hover.js';
  import { NullHoverService } from '../../../../../../../platform/hover/test/browser/nullHoverService.js';
  import { workbenchInstantiationService } from '../../../../../../test/browser/workbenchTestServices.js';
-@@ -39,17 +40,27 @@
+@@ -39,20 +40,32 @@
  
  	test('shows session-wide model totals and clears them on session change', () => {
  		const { details, observable } = createDetails(data({
 -			sessionUsage: { totals: { inputTokens: 230, cachedTokens: 180, outputTokens: 70, isComplete: true,
-+			sessionUsage: { performance: { ...createUsagePerformance(), turns: 2, latencyMs: 1200, latencySamples: 3, generationMs: 5000, timedTokens: 50, speedSamples: 2 }, totals: { inputTokens: 230, cachedTokens: 180, outputTokens: 70, isComplete: true,
++			sessionUsage: { performance: { ...createUsagePerformance(), turns: 2, agents: 1, latencyMs: 1200, latencySamples: 3, generationMs: 5000, timedTokens: 50, speedSamples: 2 }, totals: { inputTokens: 230, cachedTokens: 180, outputTokens: 70, isComplete: true,
  				models: [{ model: 'gpt-test', inputTokens: 230, cachedTokens: 180, outputTokens: 70 }] }, calls: [], callCount: 3, incomplete: false },
  		}));
  		const summary = details.domNode.querySelector('.session-token-totals')!;
 -		for (const value of ['gpt-test', '230', '180', '70']) {
 +		assert.ok(summary.querySelector('table.chat-usage-models'));
++		assert.strictEqual(summary.querySelector('.chat-usage-caption span')?.textContent, '2 turns · 3 calls · 1 subagent-turn');
 +		for (const value of ['gpt-test', '230', '180', '70', '10 t/s', '0.40s', '2/3']) {
  			assert.ok(summary.textContent?.includes(value), value);
  		}
@@ -2222,7 +2461,11 @@
  	test('renders the initial data on construction', () => {
  		const { details } = createDetails(data({ percentage: 42 }));
  		assert.strictEqual(tokenText(details), '42%');
-@@ -84,7 +95,17 @@
++		assert.strictEqual(details.domNode.querySelector('.quota-label > span')?.textContent, '50.0K / 100K t');
+ 	});
+ 
+ 	test('groups session cost digits and refreshes the value in place', () => {
+@@ -84,7 +97,17 @@
 +	test('Escape on the restored model calls button dismisses the locked session hover', () => {
 +		let closed = false;
 +		const { details } = createDetails(data({
@@ -2241,7 +2484,7 @@
  		}), {
  			...NullHoverService,
  			showInstantHover: options => {
-@@ -108,16 +129,16 @@
+@@ -108,16 +131,16 @@
  			{ model: 'test-model', inputTokens: 200, cacheReadTokens: 120 },
  			{ model: 'second-model', inputTokens: 100, cacheReadTokens: 30 },
  		];
@@ -2278,7 +2521,7 @@
 +import { generateUuid } from '../../../../../base/common/uuid.js';
 +import { getNLSLanguage, localize } from '../../../../../nls.js';
 +import type { IHoverService } from '../../../../../platform/hover/browser/hover.js';
-+import { formatOutputTokenCount } from '../../common/chatProgressFormatting.js';
++import { formatOutputTokenCount, formatUsageCount } from '../../common/chatProgressFormatting.js';
 +import { formatUsagePerformance, type IChatSessionUsage } from '../../common/chatUsage.js';
 +
 +const { $, append } = dom;
@@ -2289,7 +2532,7 @@
 +const cacheLabel = zh ? '缓存命中' : localize('hit', "Cache hit");
 +const firstLabel = zh ? '首字' : localize('ttft', "TTFT");
 +const callsLabel = zh ? '调用明细' : localize('calls', "Model calls");
-+const tokens = (n: number | undefined) => n === undefined ? '—' : formatOutputTokenCount(n).toUpperCase();
++const tokens = (n: number | undefined) => n === undefined ? '—' : formatOutputTokenCount(n);
 +const hit = (input?: number, cached?: number) => input && cached !== undefined && cached <= input ? (100 * cached / input).toFixed(1) + '%' : '—';
 +const seconds = (ms?: number) => ms === undefined ? '—' : (ms / 1000).toFixed(2) + 's';
 +
@@ -2326,9 +2569,9 @@
 +	const caption = append(summary, $('.chat-usage-caption'));
 +	append(caption, $('strong', {}, total.toLocaleString() + ' t'));
 +	const parts = [
-+		session && (zh ? `${p.turns} 轮` : localize('turns', "{0} turns", p.turns)),
-+		callCount && (zh ? `${callCount} 次调用` : localize('count', "{0} calls", callCount)),
-+		p.agents && (zh ? `子代理 ${p.agents}${session ? ' 人次' : ''}` : localize('agents', "{0} subagents", p.agents)),
++		session && formatUsageCount(p.turns, 'turn'),
++		callCount && formatUsageCount(callCount, 'call'),
++		p.agents && formatUsageCount(p.agents, session ? 'subagent-turn' : 'subagent'),
 +	].filter(Boolean);
 +	append(caption, $('span', {}, parts.join(' · ')));
 +
@@ -2638,3 +2881,97 @@
 +	.chat-usage-calls .model-call-time { display: inline; margin-left: 6px; }
 +	.chat-usage-calls table thead, .chat-usage-calls table tbody tr:not(:last-child) { border-bottom: 1px solid var(--usage-rule); }
 +}
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widget/chatContentParts/chatThinkingContentPart.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widget/chatContentParts/chatThinkingContentPart.test.ts
+@@ -2334,7 +2334,7 @@
+ 				reasoningWithoutStart: 'Thought for 3s',
+ 				textlessReasoning: 'Finished thinking',
+ 				textlessReasoningAndTools: 'Finished with 1 step - 2s',
+-				toolsOnly: 'Finished with 2 steps - 1m 4s',
++				toolsOnly: 'Finished with 2 steps - 64s',
+ 				reasoningAndTools: 'Finished with 1 step - 3s',
+ 				unattributedReasoningAndTools: 'Finished with 1 step',
+ 				reasoningWithoutStartAndTools: 'Finished with 2 steps',
+@@ -2840,7 +2840,7 @@
+ 				return part.domNode.querySelector('.monaco-button')?.textContent;
+ 			});
+ 
+-			assert.deepStrictEqual(titles, ['Finished thinking', 'Thought for 1s', 'Thought for 1s', 'Thought for 1s', 'Thought for 1s', 'Thought for 2s', 'Thought for 1m 23s', 'Thought for 1m 24s', 'Finished thinking', 'Finished thinking', 'Finished thinking']);
++			assert.deepStrictEqual(titles, ['Finished thinking', 'Thought for 1s', 'Thought for 1s', 'Thought for 1s', 'Thought for 1s', 'Thought for 2s', 'Thought for 83s', 'Thought for 84s', 'Finished thinking', 'Finished thinking', 'Finished thinking']);
+ 		});
+ 	});
+ 
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widget/chatContentParts/chatSubagentContentPart.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widget/chatContentParts/chatSubagentContentPart.test.ts
+@@ -1065,8 +1065,8 @@
+ 				running: formatCompactSubagentDuration(1_000, undefined, 66_000),
+ 				completed: formatCompactSubagentDuration(1_000, 65_000),
+ 			}, {
+-				running: '1m 5s',
+-				completed: '1m 5s',
++				running: '65s',
++				completed: '65s',
+ 			});
+ 		});
+ 
+@@ -1138,25 +1138,25 @@
+ 					text: '2.5 credits',
+ 					hidden: false,
+ 					tooltip: 'Open Subagent\n2.5 credits',
+-					ariaLabel: 'Open Subagent. Worked for 1m 5s. 2.5 credits',
++					ariaLabel: 'Open Subagent. Worked for 65s. 2.5 credits',
+ 				},
+ 				hidden: {
+ 					text: '',
+ 					hidden: true,
+ 					tooltip: 'Open Subagent',
+-					ariaLabel: 'Open Subagent. Worked for 1m 5s',
++					ariaLabel: 'Open Subagent. Worked for 65s',
+ 				},
+ 				restored: {
+ 					text: '2.5 credits',
+ 					hidden: false,
+ 					tooltip: 'Open Subagent\n2.5 credits',
+-					ariaLabel: 'Open Subagent. Worked for 1m 5s. 2.5 credits',
++					ariaLabel: 'Open Subagent. Worked for 65s. 2.5 credits',
+ 				},
+ 				recreated: {
+ 					text: '2.5 credits',
+ 					hidden: false,
+ 					tooltip: 'Open Subagent\n2.5 credits',
+-					ariaLabel: 'Open Subagent. Worked for 1m 5s. 2.5 credits',
++					ariaLabel: 'Open Subagent. Worked for 65s. 2.5 credits',
+ 				},
+ 			});
+ 		});
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widgetHosts/viewPane/chatViewTitleControl.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widgetHosts/viewPane/chatViewTitleControl.test.ts
+@@ -203,7 +203,7 @@
+ 			aheadOfActions: stats.nextElementSibling?.classList.contains('chat-view-title-actions-toolbar'),
+ 		}, {
+ 			noChat: undefined,
+-			runningChat: '1m 23s \u00b7 62 tk/s',
++			runningChat: '83s \u00b7 62 t/s',
+ 			idleChat: undefined,
+ 			aheadOfActions: true,
+ 		});
+@@ -224,7 +224,7 @@
+ 		append(label, $('span.chat-view-title-separator', undefined, '\u00b7'));
+ 		const title = append(label, $('span.chat-view-title-label'));
+ 		title.style.fontSize = '12px';
+-		const stats = append(inner, $('span.chat-live-response-stats', undefined, '1m 23s'));
++		const stats = append(inner, $('span.chat-live-response-stats', undefined, '83s'));
+ 		const actionsToolbar = append(inner, $('.chat-view-title-actions-toolbar', undefined, 'Actions'));
+ 		mainWindow.document.body.appendChild(root);
+ 		disposables.add(toDisposable(() => root.remove()));
+--- a/lib/vscode/src/vs/workbench/contrib/sessions/test/browser/parts/sessionHeader.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/sessions/test/browser/parts/sessionHeader.test.ts
+@@ -709,7 +709,7 @@
+ 		}, {
+ 			chatNotLoaded: undefined,
+ 			otherChatRunning: undefined,
+-			chatRunning: '1m 23s \u00b7 62 tk/s',
++			chatRunning: '83s \u00b7 62 t/s',
+ 			betweenTitleAndActions: true,
+ 			sharedBaseline: true,
+ 			separator: '"\u00b7"',
