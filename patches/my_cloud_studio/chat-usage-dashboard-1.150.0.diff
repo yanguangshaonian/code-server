@@ -540,7 +540,7 @@
  			}
 --- /dev/null
 +++ b/lib/vscode/src/vs/platform/agentHost/node/usageHistory.ts
-@@ -0,0 +1,193 @@
+@@ -0,0 +1,198 @@
 +/*---------------------------------------------------------------------------------------------
 + *  Copyright (c) Microsoft Corporation. All rights reserved.
 + *  Licensed under the MIT License. See License.txt in the project root for license information.
@@ -628,9 +628,11 @@
 +	restore(eventId: string, samples: readonly IUsageSample[]): IUsageSample[] | undefined {
 +		const calls = [...this.calls.get(eventId)?.values() ?? []];
 +		const parts = samples.filter(sample => sample.calls === 1);
-+		// 旧版有逐次输入和缓存, 输出只报整段差额. 不拆分多模型、溢出或已部分计时的记录.
-+		if (!parts.length || samples.some(sample => sample.model !== parts[0].model || sample.endedAt || sample.overflow
-+			|| sample.calls > 1 || (!sample.calls && (sample.inputTokens || sample.cacheReadTokens)))) {
++		// 旧版整段输出差额只能在全段都没有日期时拆分, 避免挪动已归日的用量.
++		const hasBalance = parts.length !== samples.length;
++		if (!parts.some(part => !part.endedAt) || (hasBalance && samples.some(sample => sample.endedAt))
++			|| samples.some(sample => sample.model !== parts[0].model || sample.overflow || sample.calls > 1
++				|| (!sample.calls && (sample.inputTokens || sample.cacheReadTokens)))) {
 +			return undefined;
 +		}
 +		// 同一个原生轮次可能被追加指令拆成多段. 要求连续序列及整段输出都唯一匹配.
@@ -639,7 +641,7 @@
 +		for (let start = 0; start + parts.length <= calls.length; start += 1) {
 +			if (!parts.every((part, i) => part.inputTokens === calls[start + i].inputTokens
 +				&& part.cacheReadTokens === calls[start + i].cachedInputTokens
-+				&& (!part.outputTokens || part.outputTokens === calls[start + i].outputTokens))) {
++				&& (part.outputTokens === calls[start + i].outputTokens || (hasBalance && !part.outputTokens)))) {
 +				continue;
 +			}
 +			const segment = calls.slice(start, start + parts.length);
@@ -649,7 +651,10 @@
 +			if (match) {
 +				return undefined;
 +			}
-+			match = parts.map((part, i) => ({ ...part, outputTokens: segment[i].outputTokens, endedAt: segment[i].endedAt }));
++			// 实时观测与原生日志的时间可能不同. 对齐整段后仅补缺失的时间.
++			match = parts.map((part, i) => part.endedAt ? part : {
++				...part, outputTokens: segment[i].outputTokens, endedAt: segment[i].endedAt,
++			});
 +		}
 +		return match;
 +	}
@@ -1054,7 +1059,7 @@
  			provider: 'copilot',
 --- /dev/null
 +++ b/lib/vscode/src/vs/platform/agentHost/test/node/usageDashboard.test.ts
-@@ -0,0 +1,315 @@
+@@ -0,0 +1,341 @@
 +/*---------------------------------------------------------------------------------------------
 + *  Copyright (c) Microsoft Corporation. All rights reserved.
 + *  Licensed under the MIT License. See License.txt in the project root for license information.
@@ -1300,6 +1305,32 @@
 +		assert.strictEqual(history.restore('t', [part(30), gap(5)]), undefined);
 +		await history.read([start('t'), count(second, 10, 2, 90)]);
 +		assert.strictEqual(history.restore('t', [part(10), gap(2)]), undefined);
++	});
++
++	test('Codex fills only missing dates when the full per-call sequence matches uniquely', async () => {
++		const history = new CodexUsageHistory(new Set(['t']));
++		const start = JSON.stringify({ type: 'event_msg', payload: { type: 'task_started', turn_id: 't' } });
++		const [first, second] = calls.map(c => c.endedAt);
++		const event = (at: number, input: number, total: number) => {
++			const last = { input_tokens: input, cached_input_tokens: 3, output_tokens: 2, total_tokens: input + 2 };
++			const info = { last_token_usage: last, total_token_usage: { ...last, input_tokens: total } };
++			return JSON.stringify({ type: 'event_msg', timestamp: new Date(at).toISOString(), payload: { type: 'token_count', info } });
++		};
++		await history.read([start, event(first, 10, 10), event(second, 20, 30)]);
++		const missing = { model: 'a', calls: 1, inputTokens: 10, cacheReadTokens: 3, outputTokens: 2, incomplete: true };
++		// 实时观测时间与日志时间可能不同. 保留已记录的时间和性能字段, 只补空值.
++		const dated = { ...missing, inputTokens: 20, endedAt: second + 3, durationMs: 120 };
++		const restored = history.restore('t', [missing, dated])!;
++		assert.deepStrictEqual(restored, [{ ...missing, endedAt: first }, dated]);
++		assert.strictEqual(history.restore('t', restored), undefined);
++		const stats = summarizeUsage([{ provider: 'codex', session: 's', key: 'k', samples: restored }], range);
++		assert.deepStrictEqual([stats.days.has(''), stats.days.get(range.from)?.total, stats.days.get(range.to)?.total, stats.total.calls], [false, 12, 22, 2]);
++
++		// 已归日的调用也必须参与对账. 不能重分配输出差额, 也不能任选一个重复片段.
++		assert.strictEqual(history.restore('t', [missing, { ...dated, cacheReadTokens: 0 }]), undefined);
++		assert.strictEqual(history.restore('t', [{ ...missing, outputTokens: 0 }, dated, { ...missing, calls: 0, inputTokens: 0, cacheReadTokens: 0 }]), undefined);
++		await history.read([start, event(first + 1, 10, 40), event(second + 1, 20, 60)]);
++		assert.strictEqual(history.restore('t', [missing, dated]), undefined);
 +	});
 +
 +	test('Copilot uses the final matched turn end, not message time or another interaction', async () => {
