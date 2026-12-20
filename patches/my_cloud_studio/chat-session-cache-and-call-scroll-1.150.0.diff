@@ -1,0 +1,137 @@
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widgetHosts/viewPane/chatContextUsageDetails.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widgetHosts/viewPane/chatContextUsageDetails.test.ts
+@@ -4,6 +4,7 @@
+  *--------------------------------------------------------------------------------------------*/
+ 
+ import assert from 'assert';
++import * as dom from '../../../../../../../base/browser/dom.js';
+ import type { IHoverOptions } from '../../../../../../../base/browser/ui/hover/hover.js';
+ import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../../../base/test/common/utils.js';
+ import { observableValue } from '../../../../../../../base/common/observable.js';
+@@ -11,6 +12,8 @@
+ import { IHoverService } from '../../../../../../../platform/hover/browser/hover.js';
+ import { NullHoverService } from '../../../../../../../platform/hover/test/browser/nullHoverService.js';
+ import { workbenchInstantiationService } from '../../../../../../test/browser/workbenchTestServices.js';
++import { ChatUsageCalls, renderUsageSummary } from '../../../../browser/widget/chatUsageDetails.js';
++import { formatTurnUsage, getChatSessionUsage } from '../../../../common/chatUsage.js';
+ import { ChatContextUsageDetails, IChatContextUsageData } from '../../../../browser/widgetHosts/viewPane/chatContextUsageDetails.js';
+ 
+ suite('ChatContextUsageDetails', () => {
+@@ -53,6 +56,68 @@
+ 		assert.strictEqual(summary.textContent, '');
+ 	});
+ 
++	test('session cache rates use reported totals even when the history or call details are incomplete', () => {
++		const models = [
++			{ model: 'a', inputTokens: 300, cachedTokens: 240, outputTokens: 10 },
++			{ model: 'b', inputTokens: 100, cachedTokens: 0, outputTokens: 5 },
++			{ model: 'c', inputTokens: 0, cachedTokens: 0, outputTokens: 2 },
++		];
++		const sessionUsage = getChatSessionUsage([{
++			kind: 'usage', promptTokens: 0, completionTokens: 0,
++			olderUsage: { models: [models[0]], calls: 8, incomplete: true },
++			modelTotals: models.slice(1), turnModelCallsIncomplete: true,
++		}, undefined], true)!;
++		const { details } = createDetails(data({ sessionUsage }));
++		const summary = details.domNode.querySelector('.session-token-totals')!;
++		assert.strictEqual(summary.querySelectorAll('.chat-usage-metrics dd')[2].textContent, '60.0%');
++		assert.deepStrictEqual(Array.from(summary.querySelectorAll('.chat-usage-models tbody td:nth-child(5)'), td => td.textContent), ['80.0%', '0.0%', '—']);
++
++		// 单轮回答仍沿用明细完整性检查, 不套用会话口径.
++		const response = dom.$('div');
++		renderUsageSummary(response, formatTurnUsage(models, { turnModelCallsIncomplete: true }).usage, false);
++		assert.strictEqual(response.querySelectorAll('.chat-usage-metrics dd')[2].textContent, '—');
++		assert.strictEqual(response.querySelector('.chat-usage-models tbody td:nth-child(5)')?.textContent, '—');
++	});
++
++	test('call tables open at the latest row and follow new calls only while at the bottom', async () => {
++		const calls = disposables.add(new ChatUsageCalls());
++		const list = calls.element;
++		const host = dom.getActiveDocument().body;
++		const win = dom.getWindow(host);
++		const layout = () => new Promise<void>(resolve => win.requestAnimationFrame(() => win.requestAnimationFrame(() => resolve())));
++		const rows = Array.from({ length: 24 }, (_, index) => ({ model: 'model-' + index }));
++		const distance = () => list.scrollHeight - list.clientHeight - list.scrollTop;
++		list.style.height = '120px';
++		calls.update(rows.slice(0, 20));
++		try {
++			// 会话面板先填数据, 打开明细后才挂载表格.
++			host.appendChild(list);
++			await layout();
++			assert.ok(list.scrollTop > 0 && Math.abs(distance()) <= 1);
++			list.scrollTop = 40;
++			await layout();
++			calls.update(rows.slice(0, 22));
++			await layout();
++			assert.strictEqual(list.scrollTop, 40);
++
++			// 回到底部后恢复跟随. 再次打开同一张表仍从最新调用开始.
++			list.scrollTop = list.scrollHeight;
++			await layout();
++			calls.update(rows);
++			await layout();
++			assert.ok(Math.abs(distance()) <= 1);
++			list.scrollTop = 0;
++			await layout();
++			list.remove();
++			await layout();
++			host.appendChild(list);
++			await layout();
++			assert.ok(Math.abs(distance()) <= 1);
++		} finally {
++			list.remove();
++		}
++	});
++
+ 	test('context rows use the prompt share, excluding generated output, and clear on update', () => {
+ 		const { details, observable } = createDetails(data({ promptTokenDetails: [{ category: 'User', label: 'Messages', percentageOfPrompt: 50 }] }));
+ 		const rows = details.domNode.querySelectorAll('.token-details-container tbody tr');
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/chatUsageDetails.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/chatUsageDetails.ts
+@@ -78,7 +78,9 @@
+ 	};
+ 	metric(inputLabel, tokens(inputTokens), inputTokens.toLocaleString());
+ 	metric(outputLabel, tokens(outputTokens), outputTokens.toLocaleString());
+-	const cache = !incomplete && cachedTokens !== undefined && cachedTokens <= inputTokens;
++	// 会话只汇总已上报的模型用量. 历史缺页或逐次调用不全时, 这些汇总仍可计算命中率.
++	const showRate = session || !incomplete;
++	const cache = showRate && inputTokens > 0 && cachedTokens !== undefined && cachedTokens <= inputTokens;
+ 	metric(cacheLabel, cache ? hit(inputTokens, cachedTokens) : '—', cache
+ 		? (zh ? '未命中 ' : localize('miss', "Uncached ")) + (inputTokens - cachedTokens).toLocaleString()
+ 		: zh ? '数据不完整' : localize('partial', "Incomplete data"));
+@@ -94,7 +96,7 @@
+ 		cell(row, tokens(model.inputTokens), model.inputTokens.toLocaleString());
+ 		cell(row, tokens(model.cachedTokens), model.cachedTokens.toLocaleString());
+ 		cell(row, tokens(model.outputTokens), model.outputTokens.toLocaleString());
+-		cell(row, incomplete ? '—' : hit(model.inputTokens, model.cachedTokens));
++		cell(row, showRate ? hit(model.inputTokens, model.cachedTokens) : '—');
+ 		cell(row, tokens(model.inputTokens + model.outputTokens), (model.inputTokens + model.outputTokens).toLocaleString());
+ 	}
+ 	append(summary, table);
+@@ -115,8 +117,24 @@
+ 		const table = usageTable(callsLabel, ['#', modelLabel, zh ? '类型' : localize('type', "Type"), inputLabel, outputLabel, cacheLabel, firstLabel, zh ? '用时' : localize('duration', "Time")]);
+ 		this.body = table.tBodies[0];
+ 		append(this.element, table);
+-		this._register(dom.addDisposableListener(this.element, dom.EventType.WHEEL, (event: WheelEvent) => {
+-			const list = this.element;
++
++		// 数据可能先于弹窗挂载. 等表格有了实际尺寸再滚底, 关闭后重置跟随状态.
++		const list = this.element;
++		let followLatest = true;
++		const resize = this._register(new dom.DisposableResizeObserver('ChatUsageCalls', () => {
++			if (!list.clientHeight) {
++				followLatest = true;
++			} else if (followLatest) {
++				list.scrollTop = list.scrollHeight;
++			}
++		}));
++		this._register(resize.observe(table));
++		this._register(resize.observe(list));
++		// 鼠标和键盘上翻时保留阅读位置, 回到底部才恢复跟随.
++		this._register(dom.addDisposableListener(list, dom.EventType.SCROLL, () => {
++			followLatest = list.scrollTop + list.clientHeight >= list.scrollHeight - 1;
++		}));
++		this._register(dom.addDisposableListener(list, dom.EventType.WHEEL, (event: WheelEvent) => {
+ 			// 列表内部使用原生滚动, 到边界后让工作台悬浮框继续滚动.
+ 			if (!event.ctrlKey && !event.shiftKey && (event.deltaY < 0 && list.scrollTop > 0
+ 				|| event.deltaY > 0 && list.scrollTop + list.clientHeight < list.scrollHeight - 1)) {

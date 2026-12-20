@@ -1,0 +1,451 @@
+--- a/lib/vscode/src/vs/platform/agentHost/common/usageDashboard.ts
++++ b/lib/vscode/src/vs/platform/agentHost/common/usageDashboard.ts
+@@ -12,6 +12,8 @@
+ 	readonly outputTokens: number;
+ 	readonly cacheReadTokens: number;
+ 	readonly calls: number;
++	// 历史分次输出只用于性能统计, 费用与 token 仍按原快照归属.
++	readonly timedOutputTokens?: number;
+ 	readonly incomplete?: boolean;
+ 	readonly overflow?: ReturnType<typeof createCallPerformance>;
+ }
+@@ -94,6 +96,7 @@
+ 	output = 0;
+ 	calls = 0;
+ 	incomplete = false;
++	callsIncomplete = false;
+ 	readonly turns = new Set<string>();
+ 	readonly performance = createCallPerformance();
+ 
+@@ -106,11 +109,13 @@
+ 		this.cached += sample.cacheReadTokens;
+ 		this.output += sample.outputTokens;
+ 		this.calls += sample.calls;
++		// 旧快照只给出整轮输入时调用数未知. 已计数调用的纯输出差额不另算一次.
++		this.callsIncomplete ||= !sample.calls && sample.inputTokens > 0;
+ 		this.incomplete ||= !!sample.incomplete;
+ 		if (sample.overflow) {
+ 			addPerformance(this.performance, sample.overflow);
+ 		} else {
+-			addCallPerformance(this.performance, sample);
++			addCallPerformance(this.performance, sample.timedOutputTokens === undefined ? sample : { ...sample, outputTokens: sample.timedOutputTokens });
+ 		}
+ 	}
+ }
+--- a/lib/vscode/src/vs/platform/agentHost/node/usageHistory.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/usageHistory.ts
+@@ -6,11 +6,13 @@
+ import { createReadStream } from 'fs';
+ import { readdir } from 'fs/promises';
+ import { createInterface } from 'readline';
++import { equals } from '../../../base/common/objects.js';
+ import { join } from '../../../base/common/path.js';
+ import { isUUID } from '../../../base/common/uuid.js';
+ import { getCopilotHomePath } from '../../environment/common/copilotHome.js';
+ import type { ILogService } from '../../log/common/log.js';
+ import { AgentHostCodexAgentCodexHomeEnvVar } from '../common/agentService.js';
++import { addCallPerformance, createCallPerformance } from '../common/meta/agentUsageMeta.js';
+ import type { IUsageSample } from '../common/usageDashboard.js';
+ import { readCodexTokenCount } from './codex/codexUsage.js';
+ 
+@@ -23,13 +25,48 @@
+ 	readonly endedAt: number;
+ }
+ 
++interface ICopilotUsage {
++	readonly model: string;
++	readonly inputTokens: number;
++	readonly cacheReadTokens: number;
++	readonly outputTokens: number;
++	readonly reasoningTokens?: number;
++	readonly duration?: number;
++	readonly timeToFirstTokenMs?: number;
++	readonly outputTtftMs?: number;
++	readonly initiator?: string;
++	readonly interactionType?: string;
++	readonly apiCallId?: string;
++	readonly accounting?: { usageId?: string };
++	readonly requestCount?: number;
++}
++
++// 只索引对账和计时需要的字段. 缺少可靠 token 数时留下断点, 不跨过去拼接两段调用.
++function copilotSample(usage: ICopilotUsage): IUsageSample | undefined {
++	const { model, inputTokens, cacheReadTokens, outputTokens, reasoningTokens } = usage;
++	if (!model || ![inputTokens, cacheReadTokens, outputTokens].every(n => Number.isSafeInteger(n) && n >= 0)
++		|| cacheReadTokens > inputTokens || (!inputTokens && !outputTokens)) {
++		return undefined;
++	}
++	const measurement = (n?: number) => n !== undefined && Number.isFinite(n) && n >= 0 ? n : undefined;
++	return {
++		model, inputTokens, cacheReadTokens, outputTokens, calls: 1,
++		reasoningTokens: Number.isSafeInteger(reasoningTokens) ? measurement(reasoningTokens) : undefined,
++		durationMs: measurement(usage.duration), timeToFirstTokenMs: measurement(usage.timeToFirstTokenMs ?? usage.outputTtftMs),
++		kind: usage.initiator === 'sub-agent' || usage.interactionType === 'conversation-subagent' ? 'subagent' : undefined,
++	};
++}
++
+ interface IUsageEvent {
+ 	readonly type?: string;
+ 	readonly id?: string;
+ 	readonly timestamp?: string;
+ 	readonly occurredAt?: string;
+ 	readonly payload?: { type?: string; turn_id?: string; info?: unknown; item?: { type?: string; id?: string } };
+-	readonly data?: { turnId?: string; interactionId?: string; apiCallId?: string; success?: boolean; compactionAttemptId?: string; compactionTokensUsed?: { model?: string } };
++	readonly data?: {
++		turnId?: string; interactionId?: string; apiCallId?: string; usage?: ICopilotUsage;
++		success?: boolean; compactionAttemptId?: string; compactionTokensUsed?: ICopilotUsage;
++	};
+ }
+ 
+ // 只解析定位轮次和用量需要的事件. 不保存原始行, 跳过写到一半的尾行.
+@@ -131,28 +168,65 @@
+ 	const requests = new Map<string, number>();
+ 	const calls = new Map<string, number | undefined>();
+ 	const compactions = new Map<string, { model: string; endedAt: number }>();
++	// 仅在读取当前 SDK 日志时按原生调用 ID 建索引. 同一次调用可产生多条 assistant.message.
++	const records: { id?: string; usage?: IUsageSample }[] = [];
++	const positions = new Map<string, number>();
++	const owners = new Map<string, string>();
+ 	for await (const line of lines) {
+-		if (!/"(?:user\.message|assistant\.turn_start|assistant\.turn_end|session\.compaction_complete)"/.test(line) && !(wanted.size && line.includes('"assistant.message"'))) {
++		if (!/"(?:user\.message|assistant\.turn_start|assistant\.message|assistant\.turn_end|session\.usage_record|session\.compaction_complete)"/.test(line)) {
+ 			continue;
+ 		}
+ 		const record = parseEvent(line);
+ 		const { turnId, interactionId, apiCallId } = record?.data ?? {};
+-		if (record?.type === 'session.compaction_complete' && record.data?.success === true) {
+-			// 同一请求可能压缩多次. 只取成功事件标识、完成时间和模型, 不保留摘要正文.
++		if (record?.type === 'session.usage_record' && record.data?.usage) {
++			const usage = record.data.usage;
++			// 旧 SDK 把相同的调用标识写在 accounting.usageId 中. 压缩只读原生完成事件.
++			const id = usage.apiCallId ?? usage.accounting?.usageId;
++			if (usage.interactionType === 'conversation-compaction') {
++				continue;
++			}
++			if (!id) {
++				records.push({});
++				continue;
++			}
++			const sample = copilotSample(usage);
++			const index = positions.get(id);
++			if (index === undefined) {
++				positions.set(id, records.length);
++				records.push({ id, usage: sample });
++			} else if (!equals(records[index].usage, sample)) {
++				// 相同记录重发只算一次. 同一 ID 的用量相互矛盾时不能任选一条.
++				records[index].usage = undefined;
++			}
++		} else if (record?.type === 'session.compaction_complete' && record.data?.success === true) {
++			// 同一请求可能压缩多次. 只取成功事件和已结算的用量, 不保留摘要正文.
+ 			const id = record.data.compactionAttemptId ?? record.id;
+ 			// 与实时计费使用相同的发生时间, 日志写入时间可能更晚.
+ 			const time = record.occurredAt ?? record.timestamp;
+ 			const endedAt = time && Date.parse(time);
+-			if (id && endedAt) {
+-				compactions.set(id, { model: record.data.compactionTokensUsed?.model ?? '', endedAt });
++			if (id && endedAt && !compactions.has(id)) {
++				const usage = record.data.compactionTokensUsed;
++				if (usage?.requestCount === 1) {
++					records.push({ usage: copilotSample(usage) });
++				}
++				compactions.set(id, { model: usage?.model ?? '', endedAt });
+ 			}
+ 		} else if (record?.type === 'user.message' && interactionId && record.id) {
+ 			messages.set(interactionId, record.id);
+ 		} else if (record?.type === 'assistant.turn_start' && turnId) {
+ 			// 会话恢复后 turnId 可复用, 匹配范围仅限本次 start 到 end.
+ 			turns.set(turnId, { message: interactionId ? messages.get(interactionId) : undefined, ids: new Set() });
+-		} else if (record?.type === 'assistant.message' && turnId && apiCallId && wanted.has(apiCallId)) {
+-			turns.get(turnId)?.ids.add(apiCallId);
++		} else if (record?.type === 'assistant.message' && apiCallId) {
++			const turn = turnId ? turns.get(turnId) : undefined;
++			const owner = (interactionId && messages.get(interactionId)) || turn?.message;
++			if (owner) {
++				// 跨请求复用的 ID 不可用于补录.
++				const previous = owners.get(apiCallId);
++				owners.set(apiCallId, previous === undefined || previous === owner ? owner : '');
++			}
++			if (wanted.has(apiCallId)) {
++				turn?.ids.add(apiCallId);
++			}
+ 		} else if (record?.type === 'assistant.turn_end' && turnId) {
+ 			const turn = turns.get(turnId);
+ 			turns.delete(turnId);
+@@ -169,7 +243,85 @@
+ 			}
+ 		}
+ 	}
+-	return { requests, calls, compactions };
++
++	// 从本段最后一次调用回溯. 只有同模型的输入、缓存和输出全部吻合, 才把性能样本附在原汇总上.
++	function restore(sample: IUsageSample, request: string, apiCallId?: string): IUsageSample | undefined {
++		if (!request || sample.calls || sample.overflow || !sample.inputTokens) {
++			return undefined;
++		}
++		const last = apiCallId ? positions.get(apiCallId) : records.findLastIndex(({ id, usage }) =>
++			id && owners.get(id) === request && usage?.model === sample.model);
++		if (last === undefined || last < 0 || records[last].usage?.model !== sample.model) {
++			return undefined;
++		}
++		// 压缩可能在最后一次正常调用后完成. 不凭压缩事件本身额外累计 token 或压缩次数.
++		const next = records[last + 1];
++		const trailing = !next?.id && next?.usage?.model === sample.model ? next.usage : undefined;
++		let input = sample.inputTokens;
++		let cached = sample.cacheReadTokens;
++		let output = sample.outputTokens;
++		let count = 0;
++		const performance = createCallPerformance();
++		for (let i = last; i >= 0; i -= 1) {
++			const { id, usage } = records[i];
++			const owner = id && owners.get(id);
++			if (!usage || (owner !== undefined && owner !== request)) {
++				break;
++			}
++			if (usage.model !== sample.model) {
++				continue;
++			}
++			input -= usage.inputTokens;
++			cached -= usage.cacheReadTokens;
++			output -= usage.outputTokens;
++			if (input < cached || cached < 0 || output < 0) {
++				break;
++			}
++			count += 1;
++			addCallPerformance(performance, usage);
++			if (!input && !cached && !output) {
++				return { ...sample, calls: count, overflow: performance, incomplete: undefined };
++			}
++			if (trailing && input === trailing.inputTokens && cached === trailing.cacheReadTokens && output === trailing.outputTokens) {
++				addCallPerformance(performance, trailing);
++				return { ...sample, calls: count + 1, overflow: performance, incomplete: undefined };
++			}
++		}
++		return undefined;
++	}
++
++	// 另一版只保存了逐次输入、缓存和耗时, 输出在末尾统一结算. 逐项对齐后只补计时, 不移动用量.
++	function restoreTiming(samples: readonly IUsageSample[], apiCallId: string): IUsageSample[] | undefined {
++		const gap = samples.at(-1);
++		const end = positions.get(apiCallId);
++		if (!gap || gap.calls || gap.inputTokens || gap.cacheReadTokens || !gap.outputTokens || samples.length < 2
++			|| end === undefined) {
++			return undefined;
++		}
++		const restored: IUsageSample[] = [];
++		let output = 0;
++		const parts = samples.slice(0, -1);
++		const start = end + 1 - parts.length;
++		if (start < 0) {
++			return undefined;
++		}
++		for (const [i, sample] of parts.entries()) {
++			const { id, usage } = records[start + i];
++			if (!id || !usage || sample.calls !== 1 || sample.overflow || sample.outputTokens
++				|| sample.timeToFirstTokenMs !== undefined || sample.timedOutputTokens !== undefined
++				|| sample.model !== gap.model || usage.model !== sample.model || sample.durationMs === undefined
++				|| usage.durationMs !== sample.durationMs || usage.inputTokens !== sample.inputTokens || usage.cacheReadTokens !== sample.cacheReadTokens) {
++				return undefined;
++			}
++			output += usage.outputTokens;
++			restored.push({
++				...sample, timeToFirstTokenMs: usage.timeToFirstTokenMs, timedOutputTokens: usage.outputTokens,
++				reasoningTokens: sample.reasoningTokens ?? usage.reasoningTokens,
++			});
++		}
++		return output === gap.outputTokens ? [...restored, gap] : undefined;
++	}
++	return { requests, calls, compactions, owners, restore, restoreTiming };
+ }
+ 
+ export async function loadUsageHistory(home: string, codexIds: ReadonlySet<string>, copilotIds: ReadonlyMap<string, ReadonlySet<string>>, log: ILogService) {
+--- a/lib/vscode/src/vs/platform/agentHost/node/usageLedger.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/usageLedger.ts
+@@ -210,14 +210,14 @@
+ 					if (row.eventId && row.snapshot.provider === CODEX_AGENT_PROVIDER_ID) {
+ 						codexIds.add(row.eventId);
+ 					} else if (sdk) {
+-						// 只有请求事件缺失时才按同一 SDK 会话内的调用 ID 回查.
++						// 只使用同一 SDK 会话的末次调用. 已有日期的旧轮次也可能缺少调用数.
+ 						const call = calls.get(row.turn);
+-						if (row.needsDate && !row.eventId && call?.sdkSessionId === sdk) {
++						if (call?.sdkSessionId === sdk) {
+ 							row.apiCallId = call.apiCallId;
+ 						}
+ 						row.sdk = sdk;
+ 						const wanted = copilotIds.get(sdk) ?? new Set<string>();
+-						if (row.apiCallId) {
++						if (row.needsDate && !row.eventId && row.apiCallId) {
+ 							wanted.add(row.apiCallId);
+ 						}
+ 						copilotIds.set(sdk, wanted);
+@@ -254,8 +254,19 @@
+ 			for (const { eventId, apiCallId, turn, revision, snapshot, needsDate } of rows) {
+ 				// Copilot 旧记录只到整轮, 仅用最后一次关联的调用结束时间补差额, 保留已有逐次时间.
+ 				const endedAt = eventId ? dates?.requests.get(eventId) : apiCallId && dates?.calls.get(apiCallId);
+-				const samples = snapshot.provider === CODEX_AGENT_PROVIDER_ID && eventId && needsDate ? history?.codex.restore(eventId, snapshot.samples)
++				let samples = snapshot.provider === CODEX_AGENT_PROVIDER_ID && eventId && needsDate ? history?.codex.restore(eventId, snapshot.samples)
+ 					: needsDate && endedAt ? snapshot.samples.map(sample => sample.endedAt ? sample : { ...sample, endedAt }) : undefined;
++				// 旧版仅保存模型总量. 已有逐次明细时, 零次的差额行不能再补成另一批调用.
++				if (dates && snapshot.samples.every(sample => sample.calls === 0)) {
++					const request = eventId ?? (apiCallId && dates.owners.get(apiCallId)) ?? turn;
++					const original = samples ?? snapshot.samples;
++					const restored = original.map(sample => dates.restore(sample, request, apiCallId) ?? sample);
++					if (restored.some((sample, index) => sample !== original[index])) {
++						samples = restored;
++					}
++				} else if (dates && apiCallId) {
++					samples = dates.restoreTiming(samples ?? snapshot.samples, apiCallId) ?? samples;
++				}
+ 				const alias = snapshot.provider === COPILOT_CLI_AGENT_PROVIDER_ID ? restoredKey(key, turn, eventId) : undefined;
+ 				if (samples || (alias && !snapshot.restoredKey)) {
+ 					const updated = { ...snapshot, samples: samples ?? snapshot.samples, restoredKey: snapshot.restoredKey ?? alias };
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/usageDashboard.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/usageDashboard.test.ts
+@@ -355,6 +355,82 @@
+ 		assert.ok(!dates.calls.get('unrelated'));
+ 	});
+ 
++	test('Copilot restores model calls and timing only for a verified whole-turn total', async () => {
++		const event = (type: string, data: object, id?: string) => JSON.stringify({ type, id, data });
++		const usage = { model: 'a', inputTokens: 10, cacheReadTokens: 4, outputTokens: 5, timeToFirstTokenMs: 20, duration: 120, reasoningTokens: 2 };
++		const legacy = event('session.usage_record', { usage: { ...usage, accounting: { usageId: 'first' } } });
++		const reply = event('assistant.message', { interactionId: 'i', apiCallId: 'first' });
++		const history = await readCopilotDates([
++			event('user.message', { interactionId: 'i' }, 'request'),
++			legacy, legacy, reply, reply,
++			event('session.usage_record', { usage: { ...usage, apiCallId: 'last', initiator: 'sub-agent' } }),
++			event('assistant.message', { interactionId: 'i', apiCallId: 'last' }),
++		]);
++		const sample = { model: 'a', inputTokens: 20, cacheReadTokens: 8, outputTokens: 10, calls: 0, incomplete: true, endedAt: calls[0].endedAt };
++		const restored = history.restore(sample, 'request', 'last')!;
++		assert.deepStrictEqual(history.restore(sample, 'request'), restored);
++		const row = { key: 'k', provider: 'copilotcli', session: 's', nanoAiu: 1250000000, samples: [restored] };
++		const { total, credits } = summarizeUsage([row, row], range);
++		assert.deepStrictEqual([total.calls, total.total, total.cached, total.turns.size, credits, restored.endedAt], [2, 30, 8, 1, 1.25, sample.endedAt]);
++		const p = total.performance;
++		assert.deepStrictEqual([p.subagentCalls, p.latencySamples, p.latencyMs, p.generationMs, p.timedTokens, p.reasoningTokens], [1, 2, 40, 200, 8, 4]);
++		assert.strictEqual(history.restore(restored, 'request', 'last'), undefined);
++		assert.strictEqual(history.restore(sample, 'wrong', 'last'), undefined);
++		assert.strictEqual(history.restore({ ...sample, model: 'b' }, 'request', 'last'), undefined);
++		assert.strictEqual(history.restore({ ...sample, cacheReadTokens: 7 }, 'request', 'last'), undefined);
++		assert.strictEqual(history.restore({ ...sample, outputTokens: 11 }, 'request', 'last'), undefined);
++		assert.ok(!JSON.stringify(restored).includes('last'));
++	});
++
++	test('Copilot uses the final call as a boundary when a request spans resumed turns', async () => {
++		const usage = { model: 'a', inputTokens: 10, cacheReadTokens: 3, outputTokens: 2 };
++		const record = (apiCallId: string) => JSON.stringify({ type: 'session.usage_record', data: { usage: { ...usage, apiCallId } } });
++		const compact = JSON.stringify({ type: 'session.compaction_complete', id: 'c', timestamp: new Date(calls[0].endedAt).toISOString(),
++			data: { success: true, compactionTokensUsed: { ...usage, inputTokens: 15, requestCount: 1 } } });
++		const history = await readCopilotDates([record('one'), record('two'), compact, record('three')]);
++		const prior = { ...usage, calls: 0, incomplete: true, endedAt: calls[0].endedAt };
++		const old = history.restore(prior, 'sdk', 'one')!;
++		const combined = history.restore({ ...prior, inputTokens: 35, cacheReadTokens: 9, outputTokens: 6 }, 'sdk', 'two')!;
++		const owner = { provider: 'copilotcli', session: 's' };
++		const { total } = summarizeUsage([
++			{ ...owner, key: 'live', restoredKey: 'sdk', samples: [old] },
++			{ ...owner, key: 'sdk', samples: [combined] },
++			{ ...owner, key: 'compaction:c', samples: [], compaction: history.compactions.get('c') },
++		], range);
++		assert.deepStrictEqual([old.calls, total.calls, total.total, total.turns.size, total.performance.compactions], [1, 3, 41, 1, 1]);
++		assert.strictEqual(history.restore({ ...prior, calls: 1 }, 'sdk', 'one'), undefined);
++	});
++
++	test('Copilot recovers missing timing for counted calls without moving the output balance or counting a child twice', async () => {
++		const part = { model: 'a', inputTokens: 10, cacheReadTokens: 3, outputTokens: 0, calls: 1, durationMs: 100, incomplete: true, endedAt: calls[0].endedAt };
++		const gap = { model: 'a', inputTokens: 0, cacheReadTokens: 0, outputTokens: 9, calls: 0, incomplete: true, endedAt: calls[1].endedAt };
++		const record = (apiCallId: string, outputTokens: number) => JSON.stringify({ type: 'session.usage_record', data: { usage: {
++			apiCallId, model: 'a', inputTokens: 10, cacheReadTokens: 3, outputTokens, duration: 100, timeToFirstTokenMs: 25, reasoningTokens: 1,
++		} } });
++		const history = await readCopilotDates([record('start', 5), record('end', 4)]);
++		const parts = [part, { ...part, kind: 'subagent' as const }, gap];
++		const samples = history.restoreTiming(parts, 'end')!;
++		const rows = [{ provider: 'copilotcli', session: 's', key: 'k', samples }];
++		const { total, days } = summarizeUsage(rows, range);
++		const p = total.performance;
++		assert.deepStrictEqual([total.calls, total.total, p.subagentCalls, p.latencySamples, p.generationMs, p.timedTokens, p.reasoningTokens], [2, 29, 1, 2, 150, 7, 2]);
++		assert.deepStrictEqual([days.get(range.from)?.total, days.get(range.to)?.total, days.get(range.from)?.performance.latencySamples], [20, 9, 2]);
++		assert.strictEqual(history.restoreTiming(samples, 'end'), undefined);
++		assert.strictEqual(history.restoreTiming([{ ...part, durationMs: 50 }, part, gap], 'end'), undefined);
++		assert.strictEqual(history.restoreTiming([part, part, { ...gap, outputTokens: 8 }], 'end'), undefined);
++	});
++
++	test('Copilot skips conflicting usage IDs and invalid performance fields', async () => {
++		const usage = { model: 'a', inputTokens: 10, cacheReadTokens: 4, outputTokens: 5 };
++		const record = (apiCallId: string, fields: object) => JSON.stringify({ type: 'session.usage_record', data: { usage: { ...usage, apiCallId, ...fields } } });
++		const history = await readCopilotDates([record('a', {}), record('a', { outputTokens: 8 }),
++			record('b', { timeToFirstTokenMs: 'unknown', reasoningTokens: -1 })]);
++		const sample = { ...usage, calls: 0 };
++		assert.strictEqual(history.restore(sample, 'request', 'a'), undefined);
++		const restored = history.restore(sample, 'request', 'b')!;
++		assert.deepStrictEqual([restored.calls, restored.overflow?.latencySamples, restored.overflow?.reasoningTokens], [1, 0, 0]);
++	});
++
+ 	test('dating an existing snapshot advances the cursor once and cannot overwrite newer live usage', async () => {
+ 		const db = new AgentHostDatabase(':memory:');
+ 		try {
+--- a/lib/vscode/src/vs/sessions/contrib/automations/browser/usageDashboard.ts
++++ b/lib/vscode/src/vs/sessions/contrib/automations/browser/usageDashboard.ts
+@@ -31,8 +31,16 @@
+ 	return value === undefined ? '—' : (value * 100).toFixed(1) + '%';
+ }
+ 
++// 概览、日历和模型表共用一个口径. 无用量的日期确实是 0, 不用缺失符号.
++function callCount(value: UsageTotals, withUnit = true): string {
++	if (!value.calls && value.total) {
++		return withUnit ? '— calls' : '—';
++	}
++	return (value.callsIncomplete ? '≥' : '') + (withUnit ? formatUsageCount(value.calls, 'call') : String(value.calls));
++}
++
+ function describe(day: string, value: UsageTotals): string {
+-	return localize('daySummary', "{0} · {1} t · {2} · {3} cache", day, number.format(value.total), formatUsageCount(value.calls, 'call'), rate(value.hitRate));
++	return localize('daySummary', "{0} · {1} t · {2} · {3} cache", day, number.format(value.total), callCount(value), rate(value.hitRate));
+ }
+ 
+ function radio(parent: HTMLElement, name: string, value: string, text: string): HTMLInputElement {
+@@ -377,7 +385,7 @@
+ 			const block = append(stats, $('div', { title: number.format(value) + ' t' }));
+ 			append(block, $('span', {}, name), $('strong', {}, count(value)), $('small', {}, detail));
+ 		};
+-		metric(localize('total', "Total tokens"), total.total, formatUsageCount(total.calls, 'call') + ' · ' + formatUsageCount(total.turns.size, 'turn'));
++		metric(localize('total', "Total tokens"), total.total, callCount(total) + ' · ' + formatUsageCount(total.turns.size, 'turn'));
+ 		metric(localize('input', "Input"), total.input, localize('uncached', "{0} uncached", count(total.input - total.cached)));
+ 		metric(localize('output', "Output"), total.output, localize('reasoning', "{0} reasoning", total.performance.reasoningTokens ? count(total.performance.reasoningTokens) : '—'));
+ 		metric(localize('cached', "Cache reads"), total.cached, localize('hit', "Hit rate {0}", rate(total.hitRate)));
+@@ -431,7 +439,7 @@
+ 			for (const n of [value.total, value.input, value.output]) {
+ 				append(row, $('span', { title: number.format(n) + ' t' }, count(n)));
+ 			}
+-			append(row, $('span', { title: number.format(value.cached) + ' t' }, rate(value.hitRate)), $('span', {}, String(value.calls)));
++			append(row, $('span', { title: number.format(value.cached) + ' t' }, rate(value.hitRate)), $('span', {}, callCount(value, false)));
+ 		}
+ 		const rank = (id: string, title: string, items: Map<string, UsageTotals>, label: (key: string) => string) => {
+ 			const { section } = this.card(body, id, title);
+--- a/lib/vscode/src/vs/sessions/contrib/automations/test/browser/usageDashboard.test.ts
++++ b/lib/vscode/src/vs/sessions/contrib/automations/test/browser/usageDashboard.test.ts
+@@ -48,6 +48,24 @@
+ 		assert.ok(active.getBoundingClientRect().bottom <= list.getBoundingClientRect().bottom + 1);
+ 	});
+ 
++	test('unknown calls, verified lower bounds and reported counts stay distinct across filters', async () => {
++		const parent = dom.append(dom.getActiveDocument().body, dom.$('div.usage-editor'));
++		store.add(toDisposable(() => parent.remove()));
++		const sample = { inputTokens: 10, outputTokens: 5, cacheReadTokens: 0, endedAt: Date.now(), calls: 0, incomplete: true };
++		const rows = [{ key: 't', provider: 'copilotcli', session: 's', samples: [
++			{ ...sample, model: 'a' }, { ...sample, model: 'b', calls: 2 }, { ...sample, model: 'b' }, { ...sample, model: 'c', calls: 1 },
++		] }];
++		store.add(new UsageDashboard(parent, async () => ({ cursor: 1, more: false, incomplete: false, rows }), Disposable.None));
++		await Promise.resolve();
++		const calls = (model: string) => parent.querySelector('button[data-model="' + model + '"]')?.parentElement?.lastElementChild?.textContent;
++		assert.deepStrictEqual([calls('a'), calls('b'), calls('c')], ['—', '≥2', '1']);
++		assert.strictEqual(parent.querySelector('.usage-stats small')?.textContent, '≥3 calls · 1 turn');
++		assert.ok(parent.querySelector<HTMLElement>('.usage-cell[title*="≥3 calls"]'));
++		parent.querySelector<HTMLInputElement>('input[value="a"]')!.click();
++		assert.strictEqual(parent.querySelector('.usage-stats small')?.textContent, '— calls · 1 turn');
++		assert.strictEqual(parent.querySelector('.usage-models .usage-model > span:nth-child(5)')?.textContent, '0.0%');
++	});
++
+ 	test('native scrolling survives workbench wheel cancellation; undated totals remain separately accessible', async () => {
+ 		const parent = dom.append(dom.getActiveDocument().body, dom.$('div'));
+ 		store.add(toDisposable(() => parent.remove()));
