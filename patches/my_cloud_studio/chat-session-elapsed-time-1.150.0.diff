@@ -1,0 +1,159 @@
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentSessionsDataSource.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentSessionsDataSource.test.ts
+@@ -4,6 +4,7 @@
+  *--------------------------------------------------------------------------------------------*/
+ 
+ import assert from 'assert';
++import { useFakeTimers } from 'sinon';
+ import { URI } from '../../../../../../base/common/uri.js';
+ import { Schemas } from '../../../../../../base/common/network.js';
+ import { upcastPartial } from '../../../../../../base/test/common/mock.js';
+@@ -27,61 +28,36 @@
+ 
+ 	ensureNoDisposablesAreLeakedInTestSuite();
+ 
+-	const ONE_DAY = 24 * 60 * 60 * 1000;
++	const minute = 60_000;
++	const hour = 60 * minute;
++	const day = 24 * hour;
+ 
+-	test('returns "1 day" for yesterday', () => {
+-		const now = Date.now();
+-		const startOfToday = new Date(now).setHours(0, 0, 0, 0);
+-		// Time in the middle of yesterday
+-		const yesterday = startOfToday - ONE_DAY / 2;
+-		assert.strictEqual(sessionDateFromNow(yesterday), '1 day');
+-	});
+-
+-	test('returns "2 days" for two days ago', () => {
+-		const now = Date.now();
+-		const startOfToday = new Date(now).setHours(0, 0, 0, 0);
+-		const startOfYesterday = startOfToday - ONE_DAY;
+-		// Time in the middle of two days ago
+-		const twoDaysAgo = startOfYesterday - ONE_DAY / 2;
+-		assert.strictEqual(sessionDateFromNow(twoDaysAgo), '2 days');
+-	});
+-
+-	test('returns fromNow result for today', () => {
+-		const now = Date.now();
+-		const startOfToday = new Date(now).setHours(0, 0, 0, 0);
+-		// A time from today - guaranteed to be after startOfToday
+-		const fiveMinutesAfterMidnight = startOfToday + 5 * 60 * 1000;
+-		const result = sessionDateFromNow(fiveMinutesAfterMidnight);
+-		// Should return a time ago string, not "1 day ago" or "2 days ago"
+-		assert.ok(result.includes('min') || result.includes('sec') || result.includes('hr') || result === 'now', `Expected minutes/seconds/hours ago or now, got: ${result}`);
+-	});
+-
+-	test('returns fromNow result for three or more days ago', () => {
+-		const now = Date.now();
+-		const startOfToday = new Date(now).setHours(0, 0, 0, 0);
+-		// Time 5 days ago
+-		const fiveDaysAgo = startOfToday - 5 * ONE_DAY;
+-		const result = sessionDateFromNow(fiveDaysAgo);
+-		// Should return "5 days ago" from fromNow, not our special handling
+-		assert.ok(result.includes('day'), `Expected days ago, got: ${result}`);
+-		assert.ok(!result.includes('1 day') && !result.includes('2 days'), `Should not be 1 or 2 days ago, got: ${result}`);
+-	});
+-
+-	test('appends "ago" when appendAgoLabel is true', () => {
+-		const now = Date.now();
+-		const startOfToday = new Date(now).setHours(0, 0, 0, 0);
+-
+-		const yesterday = startOfToday - ONE_DAY / 2;
+-		assert.strictEqual(sessionDateFromNow(yesterday, true), '1 day ago');
+-
+-		const startOfYesterday = startOfToday - ONE_DAY;
+-		const twoDaysAgo = startOfYesterday - ONE_DAY / 2;
+-		assert.strictEqual(sessionDateFromNow(twoDaysAgo, true), '2 days ago');
+-
+-		const fiveDaysAgo = startOfToday - 5 * ONE_DAY;
+-		const result = sessionDateFromNow(fiveDaysAgo, true);
+-		assert.ok(result.includes('ago'), `Expected "ago" in result, got: ${result}`);
+-	});
++	// 固定在本地零点刚过, 跨日也应按实际经过的完整单位显示.
++	const now = new Date(2026, 0, 15, 0, 1).getTime();
++	for (const [elapsed, label] of [
++		[minute - 1, 'now'],
++		[minute, '1 min'],
++		[2 * minute, '2 mins'],
++		[hour - 1, '59 mins'],
++		[hour, '1 hr'],
++		[12 * hour + 30 * minute, '12 hrs'],
++		[day - 1, '23 hrs'],
++		[day, '1 day'],
++		[2 * day - 1, '1 day'],
++		[2 * day, '2 days'],
++		[5 * day, '5 days'],
++		[7 * day, '1 wk'],
++	] as const) {
++		test(`shows ${label} after ${elapsed} ms in the list and picker`, () => {
++			const clock = useFakeTimers({ now, toFake: ['Date'] });
++			try {
++				assert.strictEqual(sessionDateFromNow(now - elapsed), label);
++				assert.strictEqual(sessionDateFromNow(now - elapsed, true), label === 'now' ? label : `${label} ago`);
++			} finally {
++				clock.restore();
++			}
++		});
++	}
+ });
+ 
+ suite('AgentSessionsDataSource', () => {
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsViewer.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsViewer.ts
+@@ -663,12 +663,7 @@
+ 				const date = this.options.isSortedByUpdated?.()
+ 					? session.timing.lastRequestEnded ?? session.timing.created
+ 					: session.timing.created;
+-				const seconds = Math.round((new Date().getTime() - date) / 1000);
+-				if (seconds < 60) {
+-					timeLabel = localize('secondsDuration', "now");
+-				} else {
+-					timeLabel = sessionDateFromNow(date, true);
+-				}
++				timeLabel = sessionDateFromNow(date, true);
+ 			}
+ 
+ 			return repoPrefix ? `${repoPrefix} \u00B7 ${timeLabel}` : timeLabel;
+@@ -2036,31 +2031,19 @@
+ 	]);
+ }
+ 
++// 与 fromNow 的单位分界保持一致, 日期分组仍按日历划分.
++const SESSION_TIME_UNITS = [365 * DAY_THRESHOLD, 30 * DAY_THRESHOLD, WEEK_THRESHOLD, DAY_THRESHOLD, 60 * 60 * 1000, 60 * 1000];
++
+ export function sessionDateFromNow(sessionTime: number, appendAgoLabel?: boolean): string {
+ 	const now = Date.now();
+-	const startOfToday = new Date(now).setHours(0, 0, 0, 0);
+-	const startOfYesterday = startOfToday - DAY_THRESHOLD;
+-	const startOfTwoDaysAgo = startOfYesterday - DAY_THRESHOLD;
+-
+-	// our grouping by date uses absolute start times for "Today"
+-	// and "Yesterday" while `fromNow` only works with full 24h
+-	// and 48h ranges for these. To prevent a label like "1 day ago"
+-	// to show under the "Last 7 Days" section, we do a bit of
+-	// normalization logic.
+-
+-	if (sessionTime < startOfToday && sessionTime >= startOfYesterday) {
+-		return appendAgoLabel
+-			? localize('date.fromNow.days.singular.ago', '1 day ago')
+-			: localize('date.fromNow.days.singular', '1 day');
++	const elapsed = now - sessionTime;
++	// 先去掉不足一个单位的零头, 再复用原生翻译, 避免跨午夜或四舍五入时提前进位.
++	for (const unit of SESSION_TIME_UNITS) {
++		if (elapsed >= unit) {
++			return fromNow(now - Math.floor(elapsed / unit) * unit, appendAgoLabel);
++		}
+ 	}
+-
+-	if (sessionTime < startOfYesterday && sessionTime >= startOfTwoDaysAgo) {
+-		return appendAgoLabel
+-			? localize('date.fromNow.days.multiple.ago', '2 days ago')
+-			: localize('date.fromNow.days.multiple', '2 days');
+-	}
+-
+-	return fromNow(sessionTime, appendAgoLabel);
++	return localize('secondsDuration', "now");
+ }
+ 
+ export class AgentSessionsIdentityProvider implements IIdentityProvider<IAgentSessionsModel | AgentSessionListItem> {
