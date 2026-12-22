@@ -1,0 +1,514 @@
+--- a/lib/vscode/src/vs/platform/agentHost/common/meta/vscode/agentUsageMeta.ts
++++ b/lib/vscode/src/vs/platform/agentHost/common/meta/vscode/agentUsageMeta.ts
+@@ -150,6 +150,10 @@ export type IUsagePerformance = ReturnTy
+ export function addPerformance<T extends Record<string, number>>(target: T, source: Record<string, unknown>): T {
+ 	const counts: Record<string, number> = target;
+ 	for (const key of Object.keys(target)) {
++		// 旧快照可能已将本地观测时间折入生成速率, 聚合后无法逐条剔除. 仍保留首字和用量.
++		if (source.observedSamples && (key === 'timedTokens' || key === 'generationMs' || key === 'speedSamples')) {
++			continue;
++		}
+ 		const value = source[key];
+ 		if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
+ 			counts[key] += value;
+@@ -167,14 +171,19 @@ export function addCallPerformance(summa
+ 	}
+ 	summary.reasoningTokens += call.reasoningTokens ?? 0;
+ 	const { durationMs, timeToFirstTokenMs: first, outputTokens } = call;
+-	if (first === undefined || first < 0 || (durationMs !== undefined && first > durationMs)) {
++	if (first === undefined || !Number.isFinite(first) || first < 0
++		|| (durationMs !== undefined && (!Number.isFinite(durationMs) || first > durationMs))) {
+ 		return;
+ 	}
+ 	summary.latencySamples += 1;
+ 	summary.latencyMs += first;
+-	summary.observedSamples += call.observed ? 1 : 0;
++	// Codex 的首段可见增量可能晚于推理输出. 只记首字, 不能用余下的短区间推算生成速率.
++	if (call.observed) {
++		summary.observedSamples += 1;
++		return;
++	}
+ 	// 首个 token 已包含在首字延迟中, 仅合计其后的生成时间和产出.
+-	if (durationMs !== undefined && durationMs > first && outputTokens !== undefined && outputTokens > 1) {
++	if (durationMs !== undefined && durationMs > first && outputTokens !== undefined && Number.isFinite(outputTokens) && outputTokens > 1) {
+ 		summary.timedTokens += outputTokens - 1;
+ 		summary.generationMs += durationMs - first;
+ 		summary.speedSamples += 1;
+@@ -190,7 +199,7 @@ export function addTurnPerformance(summa
+ 		return;
+ 	}
+ 	summary.turns += 1;
+-	if (elapsedMs && elapsedMs > 0 && totals?.length) {
++	if (elapsedMs && Number.isFinite(elapsedMs) && elapsedMs > 0 && totals?.length) {
+ 		summary.elapsedMs += elapsedMs;
+ 		summary.elapsedOutput += totals.reduce((sum, row) => sum + row.outputTokens, 0);
+ 	}
+--- a/lib/vscode/src/vs/platform/agentHost/node/codex/codexAgent.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/codex/codexAgent.ts
+@@ -4195,18 +4195,18 @@ export class CodexAgent extends Disposab
+ 			this._logService.trace(`[Codex] Ignoring token usage for inactive threadId=${params.threadId}`);
+ 			return;
+ 		}
+-		const mapped = this._withHostTurnId(session, params);
+-		const modelCall = mapTokenUsageModelCallCompleted(mapped, session.chatChannel);
+-		const isNewModelCall = session.lastModelCallUsageId !== modelCall.modelCallId;
+-		session.lastModelCallUsageId = modelCall.modelCallId;
++		// thread/resume 可能先于 turn/start 重发快照. 它只建立基线, 不产生新调用.
+ 		if (!session.currentTurnId) {
++			session.mapState.tokenUsage.restoreBaseline(params.tokenUsage.total);
+ 			return;
+ 		}
++		const mapped = this._withHostTurnId(session, params);
++		const isNewModelCall = !session.mapState.tokenUsage.hasReported(params.tokenUsage.total);
+ 		for (const action of mapTokenUsageUpdated(session.mapState, mapped, session.model?.id)) {
+ 			this._fire(session.sessionUri, action);
+ 		}
+ 		if (isNewModelCall) {
+-			this._emitChatProgress(session, modelCall);
++			this._emitChatProgress(session, mapTokenUsageModelCallCompleted(mapped, session.chatChannel));
+ 		}
+ 	}
+ 
+@@ -8275,6 +8275,7 @@ export class CodexAgent extends Disposab
+ 			const restored = this._createResumedSessionEntry(sessionId, threadId, workingDirectory, restoredModel, undefined, metadata.workingDirectories, overlay.agent, materializedModelProvider);
+ 			// Not bound to the chat yet (a metadata read never binds), but owned by the session that asked.
+ 			restored.owner = resolvedContext.owner;
++			restored.mapState.tokenUsage.restoreBaseline(read.rolloutMetadata?.lastTokenTotal);
+ 			restored.hasNativeHistory ||= read.rolloutMetadata?.originModelProvider === CODEX_OPENAI_MODEL_PROVIDER;
+ 			// Adopt the backing thread's own timestamps so a later live lookup
+ 			// reports when the conversation actually started, not when this
+@@ -8395,6 +8396,10 @@ export class CodexAgent extends Disposab
+ 			const rolloutMetadata = previousHistory ? undefined : await this._readCodexRolloutMetadata(thread);
+ 			this._assertCurrentConnection(conn);
+ 			if (existing?.threadId === candidateThreadId) {
++				// 复用历史读取, 不额外扫描日志. 活跃轮次由实时事件独占, 避免把尚未投递的调用当成旧快照.
++				if (!existing.currentTurnId) {
++					existing.mapState.tokenUsage.restoreBaseline(rolloutMetadata?.lastTokenTotal);
++				}
+ 				const modelProvider = rolloutMetadata?.selectedModel?.modelProvider ?? rolloutMetadata?.originModelProvider ?? thread.modelProvider;
+ 				existing.materializedModelProvider ??= modelProvider;
+ 				existing.hasNativeHistory ||= rolloutMetadata?.originModelProvider === CODEX_OPENAI_MODEL_PROVIDER || modelProvider === CODEX_OPENAI_MODEL_PROVIDER;
+--- a/lib/vscode/src/vs/platform/agentHost/node/codex/codexRolloutMetadata.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/codex/codexRolloutMetadata.ts
+@@ -9,6 +9,7 @@ import { URI } from '../../../../base/co
+ import { IFileService } from '../../../files/common/files.js';
+ import { toCodexModelSelectionId } from '../../common/codexModelSelection.js';
+ import type { UsageInfo } from '../../common/state/protocol/state.js';
++import type { TokenUsageBreakdown } from './protocol/generated/v2/TokenUsageBreakdown.js';
+ import { CodexTurnUsage, readCodexTokenCount } from './codexUsage.js';
+ import { getCodexRolloutThreadCoordinationCall, type ICodexThreadCoordinationCall } from './codexThreadCoordination.js';
+ 
+@@ -18,6 +19,7 @@ export interface ICodexRolloutModel {
+ }
+ 
+ export interface ICodexRolloutMetadata {
++	readonly lastTokenTotal?: TokenUsageBreakdown;
+ 	readonly usageByTurnId?: ReadonlyMap<string, UsageInfo>;
+ 	readonly isDesktop: boolean;
+ 	readonly originModelProvider?: string;
+@@ -62,6 +64,7 @@ export async function readCodexRolloutMe
+ 		const pendingThreadCoordination = new Map<string, { readonly turnId: string; readonly input: string }>();
+ 		const usageByTurnId = new Map<string, UsageInfo>();
+ 		const usage = new CodexTurnUsage();
++		let lastTokenTotal: TokenUsageBreakdown | undefined;
+ 		let activeTurn: string | undefined;
+ 		let remainder = '';
+ 		let isDesktop = false;
+@@ -94,6 +97,7 @@ export async function readCodexRolloutMe
+ 					const sample = readCodexTokenCount(payload.info);
+ 					const model = modelsByTurnId.get(activeTurn);
+ 					if (sample) {
++						lastTokenTotal = sample.total;
+ 						const id = model && toCodexModelSelectionId(model.modelProvider, model.modelId);
+ 						usageByTurnId.set(activeTurn, usage.update(activeTurn, sample, id));
+ 					}
+@@ -178,6 +182,7 @@ export async function readCodexRolloutMe
+ 					selectedModel: currentModel,
+ 					modelsByTurnId,
+ 					threadCoordinationByTurnId,
++					...(lastTokenTotal ? { lastTokenTotal } : {}),
+ 					...(usageByTurnId.size ? { usageByTurnId } : {}),
+ 				});
+ 			},
+--- a/lib/vscode/src/vs/platform/agentHost/node/codex/codexUsage.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/codex/codexUsage.ts
+@@ -12,7 +12,7 @@ import type { TokenUsageBreakdown } from
+ // 主线程和每个子线程各自上报累计快照. 只合并增量, 上下文窗口始终取主线程.
+ export class CodexTurnUsage {
+ 	private _turnId?: string;
+-	private readonly _previous = new Map<string | undefined, { turnId: string; total: TokenUsageBreakdown }>();
++	private readonly _previous = new Map<string | undefined, { turnId?: string; total: TokenUsageBreakdown }>();
+ 	private _calls: IAgentTurnModelCallUsage[] = [];
+ 	private _callCount = 0;
+ 	private _overflow?: UsageInfoMeta['turnCallOverflow'];
+@@ -52,6 +52,21 @@ export class CodexTurnUsage {
+ 		return { observed: true, endedAt: end, durationMs: end - this._started, timeToFirstTokenMs: this._first - this._started };
+ 	}
+ 
++	// 恢复时只接续主线程累计值, 不把上轮的用量、计时或调用明细带到新轮.
++	restoreBaseline(total: TokenUsageBreakdown | undefined): void {
++		// 历史读取和空闲通知可能交错, 不用较旧的累计量覆盖已见快照.
++		const before = this._previous.get(undefined)?.total;
++		if (total && (!before || total.totalTokens > before.totalTokens)) {
++			this._previous.set(undefined, { total });
++		}
++	}
++
++	hasReported(total: TokenUsageBreakdown, childThreadId?: string): boolean {
++		const before = this._previous.get(childThreadId)?.total;
++		return !!before && total.inputTokens === before.inputTokens
++			&& total.cachedInputTokens === before.cachedInputTokens && total.outputTokens === before.outputTokens;
++	}
++
+ 	startTurn(): void {
+ 		this._pending = undefined;
+ 		this.startCall();
+@@ -76,9 +91,7 @@ export class CodexTurnUsage {
+ 		}
+ 		const previous = this._previous.get(childThreadId);
+ 		const before = previous?.total;
+-		const changed = !before || total.inputTokens !== before.inputTokens
+-			|| total.cachedInputTokens !== before.cachedInputTokens || total.outputTokens !== before.outputTokens;
+-		if (changed && last.totalTokens > 0) {
++		if (!this.hasReported(total, childThreadId) && last.totalTokens > 0) {
+ 			// 跨轮只能取本次调用. 同一轮中若跳过了快照, 保留差额但标明缺失明细.
+ 			const prior = previous?.turnId === turnId ? before : undefined;
+ 			const delta = {
+--- a/lib/vscode/src/vs/platform/agentHost/node/usageHistory.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/usageHistory.ts
+@@ -81,12 +81,15 @@ function parseEvent(line: string): IUsag
+ export class CodexUsageHistory {
+ 	readonly compactions = new Map<string, Map<string, number>>();
+ 	private readonly calls = new Map<string, Map<string, ICall>>();
++	private readonly replayed = new Map<string, ICall>();
+ 
+ 	constructor(private readonly wanted: ReadonlySet<string>) { }
+ 
+ 	async read(lines: Lines): Promise<void> {
+ 		let active: string | undefined;
+ 		let previous: string | undefined;
++		let first = false;
++		let replay: ICall | undefined;
+ 		for await (const line of lines) {
+ 			if (!line.includes('"event_msg"') || !/"(?:task_started|task_complete|turn_aborted|token_count|ContextCompaction)"/.test(line)) {
+ 				continue;
+@@ -98,7 +101,13 @@ export class CodexUsageHistory {
+ 			}
+ 			if (event.type === 'task_started') {
+ 				active = event.turn_id;
++				first = true;
++				replay = undefined;
+ 			} else if (event.type === 'task_complete' || event.type === 'turn_aborted') {
++				// 不在日志还没写完时纠偏, 避免把下一次等量调用误判为重放.
++				if (active && replay && (!event.turn_id || event.turn_id === active)) {
++					this.replayed.set(active, replay);
++				}
+ 				active = undefined;
+ 			} else if (event.type === 'item_completed' && event.item?.type === 'ContextCompaction') {
+ 				// 只认已完成的原生 item. 初始化也会写 compacted, 不能凭这个标记多算一次.
+@@ -121,7 +130,15 @@ export class CodexUsageHistory {
+ 				const repeated = previous === key;
+ 				previous = key;
+ 				const endedAt = typeof record.timestamp === 'string' && Date.parse(record.timestamp);
+-				if (repeated || !active || !this.wanted.has(active) || (event.turn_id && event.turn_id !== active) || !endedAt || !last.totalTokens) {
++				if (!active || !this.wanted.has(active) || (event.turn_id && event.turn_id !== active) || !endedAt || !last.totalTokens) {
++					continue;
++				}
++				// 只在轮首累计值和前一快照完全相同时留下证据. 轮内重发不构成跨轮重复.
++				if (first && repeated) {
++					replay = { ...last, endedAt };
++				}
++				first = false;
++				if (repeated) {
+ 					continue;
+ 				}
+ 				const calls = this.calls.get(active) ?? new Map<string, ICall>();
+@@ -131,6 +148,19 @@ export class CodexUsageHistory {
+ 		}
+ 	}
+ 
++	// 原生记录必须能解释整轮: 除轮首重放外每笔真实调用逐项一致. 不猜测子线程或截断明细.
++	hasReplayedPrefix(eventId: string, samples: readonly IUsageSample[]): boolean {
++		const replay = this.replayed.get(eventId);
++		const calls = this.calls.get(eventId);
++		if (!replay || !calls?.size || samples.length !== calls.size + 1) {
++			return false;
++		}
++		const expected = [replay, ...calls.values()];
++		return samples.every((s, i) => s.calls === 1 && !s.kind && !s.incomplete && !s.overflow
++			&& s.inputTokens === expected[i].inputTokens && s.cacheReadTokens === expected[i].cachedInputTokens
++			&& s.outputTokens === expected[i].outputTokens);
++	}
++
+ 	restore(eventId: string, samples: readonly IUsageSample[]): IUsageSample[] | undefined {
+ 		const calls = [...this.calls.get(eventId)?.values() ?? []];
+ 		const parts = samples.filter(sample => sample.calls === 1);
+--- a/lib/vscode/src/vs/platform/agentHost/node/usageLedger.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/usageLedger.ts
+@@ -30,6 +30,8 @@ function restoredKey(storage: string, tu
+ 
+ export class UsageLedger {
+ 	private _backfill?: Promise<boolean>;
++	// 修正只对已核实的快照版本生效. 实时更新会获得新的 revision, 不覆写原始用量.
++	private readonly _replayedPrefixes = new Set<number>();
+ 
+ 	constructor(
+ 		private readonly _db: IAgentHostDatabase,
+@@ -240,6 +242,10 @@ export class UsageLedger {
+ 			if (owner.provider === CODEX_AGENT_PROVIDER_ID && history) {
+ 				// 同一原生轮次可拆成多个工作台轮次. 无法唯一确定主模型时只计入全部模型.
+ 				for (const [eventId, segments] of groupByMap(rows, row => row.eventId)) {
++					const first = segments[0];
++					if (eventId && segments.length === 1 && !first.needsDate && history.codex.hasReplayedPrefix(eventId, first.snapshot.samples)) {
++						this._replayedPrefixes.add(first.revision);
++					}
+ 					const items = eventId && history.codex.compactions.get(eventId);
+ 					if (!items) {
+ 						continue;
+@@ -283,7 +289,10 @@ export class UsageLedger {
+ 		});
+ 		const incomplete = await this._backfill;
+ 		const page = await this._db.readUsageSnapshots(after);
+-		const snapshots = page.map(row => JSON.parse(row.snapshot) as IUsageSnapshot);
++		const snapshots = page.map(row => {
++			const snapshot = JSON.parse(row.snapshot) as IUsageSnapshot;
++			return this._replayedPrefixes.has(row.revision) ? { ...snapshot, samples: snapshot.samples.slice(1) } : snapshot;
++		});
+ 		// 标题只在显示时从当前目录读取, 不写进用量表. 删除的会话仍保留数字.
+ 		const labels = new Map<string, { title?: string; project?: string }>();
+ 		const sessions = new Set(snapshots.map(snapshot => snapshot.session));
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexCreateChat.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexCreateChat.test.ts
+@@ -2199,6 +2199,51 @@ suite('CodexAgent createChat', () => {
+ 		});
+ 	});
+ 
++	for (const source of ['rollout', 'idle notification']) {
++		test(`Codex does not bill a replayed snapshot after restoring from ${source}`, async () => {
++			const agent = await createAgent(disposables);
++			const peer = disposables.add(createTestPeer());
++			connectPeer(agent, peer);
++			const session = AgentSession.uri('codex', 'restored-usage');
++			const chat = URI.parse(buildDefaultChatUri(session));
++			await createSessionBackedChat(agent, chat, hostChatContext(session, chat), { model: { id: COPILOT_TEST_MODEL } });
++			const entry = agent['_sessions'].get(AgentSession.id(session))!;
++			const threadId = 'restored-thread';
++			entry.threadId = threadId;
++			agent['_sessionIdByThreadId'].set(threadId, entry.sessionId);
++			const signals: AgentSignal[] = [];
++			disposables.add(agent.onDidChatProgress(signal => signals.push(signal)));
++			const count = (n: number) => ({ inputTokens: 10 * n, cachedInputTokens: 3 * n, outputTokens: 2 * n, totalTokens: 12 * n, cacheWriteInputTokens: 0, reasoningOutputTokens: 0 });
++			const notify = (n: number) => agent['_dispatchTokenUsageUpdated']({ threadId, turnId: entry.currentTurnId ?? 'previous',
++				tokenUsage: { last: count(1), total: count(n), modelContextWindow: 1000 } });
++			if (source === 'rollout') {
++				const file = URI.file('/usage.jsonl');
++				const last = { input_tokens: 10, cached_input_tokens: 3, output_tokens: 2, total_tokens: 12 };
++				const info = { last_token_usage: last, total_token_usage: { input_tokens: 50, cached_input_tokens: 15, output_tokens: 10, total_tokens: 60 } };
++				const events = [{ type: 'task_started', turn_id: 'previous' }, { type: 'token_count', info }, { type: 'task_complete' }];
++				await agent['_fileService'].writeFile(file, VSBuffer.fromString(events.map(payload => JSON.stringify({ type: 'event_msg', payload })).join('\n')));
++				const read = agent['_readSession'](session, false);
++				const request = await readNextRequest(peer.outbound);
++				peer.push({ id: request.id, result: { thread: { id: threadId, source: 'vscode', path: file.fsPath, turns: [] } } });
++				await read;
++			} else {
++				// 多次空闲通知以后以最新累计量为准. 晚到的旧值不能回退基线.
++				notify(4);
++				notify(5);
++				notify(4);
++			}
++			entry.currentTurnId = 'next';
++			// 同一累计快照跨轮重放. 下一次真实调用即使逐项用量相同也必须计入.
++			notify(5);
++			notify(6);
++			notify(6);
++			const usages = signals.flatMap(s => s.kind === 'action' && s.action.type === ActionType.ChatUsage ? [readUsageInfoMeta(s.action.usage)] : []);
++			assert.deepStrictEqual(usages.at(-1)?.turnTokenTotals, [{ model: COPILOT_TEST_MODEL, inputTokens: 10, cachedTokens: 3, outputTokens: 2 }]);
++			assert.strictEqual(usages.at(-1)?.turnModelCalls?.length, 1);
++			assert.strictEqual(signals.filter(s => s.kind === 'model_call_completed').length, 1);
++		});
++	}
++
+ 	test('Codex forwards a completed compaction without requiring a visible tool or a token update', async () => {
+ 		const agent = await createAgent(disposables);
+ 		const session = AgentSession.uri('codex', 'compact');
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexMapAppServerEvents.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexMapAppServerEvents.test.ts
+@@ -285,7 +285,9 @@ suite('codexMapAppServerEvents', () => {
+ 		assert.strictEqual(meta?.calls, 258);
+ 		assert.strictEqual(meta?.performance?.agents, 1);
+ 		assert.strictEqual(meta?.performance?.latencySamples, 258);
+-		assert.strictEqual(meta?.performance?.timedTokens, 1290);
++		assert.strictEqual(meta?.performance?.observedSamples, 258);
++		assert.strictEqual(meta?.performance?.timedTokens, 0);
++		assert.strictEqual(meta?.performance?.speedSamples, 0);
+ 		assert.strictEqual(meta?.performance?.subagentOutput, 1548);
+ 	});
+ 
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/usageDashboard.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/usageDashboard.test.ts
+@@ -7,6 +7,7 @@ import assert from 'assert';
+ import { URI } from '../../../../base/common/uri.js';
+ import { NullLogService } from '../../../log/common/log.js';
+ import { buildChatUri, buildDefaultChatUri, ChatOriginKind, mergeLogicalTurnUsage, SessionStatus, type UsageInfo } from '../../common/state/sessionState.js';
++import { createCallPerformance } from '../../common/meta/agentUsageMeta.js';
+ import { recentUsageRange, summarizeUsage, usageRange, usageSamples } from '../../common/usageDashboard.js';
+ import { AgentHostStateManager } from '../../node/agentHostStateManager.js';
+ import { CodexUsageHistory, readCopilotDates } from '../../node/usageHistory.js';
+@@ -298,6 +299,40 @@ suite('Usage dashboard', () => {
+ 		}
+ 	});
+ 
++	test('Codex corrects only a proven repeated prefix, never equal costs or partial histories', async () => {
++		const history = new CodexUsageHistory(new Set(['t', 'valid']));
++		const start = (turn_id: string) => ({ type: 'task_started', turn_id });
++		const tokens = (n: number) => ({ input_tokens: 10 * n, cached_input_tokens: 3 * n, output_tokens: 2 * n, total_tokens: 12 * n });
++		const count = (n: number) => ({ type: 'token_count', info: { last_token_usage: tokens(1), total_token_usage: tokens(n) } });
++		const records = [start('prior'), count(5), start('t'), count(5), count(6), count(6), { type: 'task_complete' }, start('valid'), count(7), count(8)]
++			.map(payload => JSON.stringify({ type: 'event_msg', payload, timestamp: new Date(1000).toISOString() }));
++		const call = { model: 'm', inputTokens: 10, cacheReadTokens: 3, outputTokens: 2, calls: 1, endedAt: 1000 };
++		await history.read(records.slice(0, 6));
++		assert.ok(!history.hasReplayedPrefix('t', [call, call]));
++		await history.read(records);
++		await history.read(records);
++		assert.ok(history.hasReplayedPrefix('t', [call, call]));
++		assert.ok(!history.hasReplayedPrefix('valid', [call, call]));
++		assert.ok(!history.hasReplayedPrefix('t', [call]));
++		assert.ok(!history.hasReplayedPrefix('t', [call, { ...call, outputTokens: 3 }]));
++		assert.ok(!history.hasReplayedPrefix('t', [{ ...call, cacheReadTokens: 2 }, call]));
++		assert.ok(!history.hasReplayedPrefix('t', [call, { ...call, incomplete: true }]));
++		assert.ok(!history.hasReplayedPrefix('t', [call, { ...call, kind: 'subagent' }]));
++		assert.ok(!history.hasReplayedPrefix('t', [call, { ...call, calls: 2 }]));
++	});
++
++	test('speed only uses SDK samples, including when mixed with observed and old overflow data', () => {
++		const sample = { ...calls[0], kind: undefined, calls: 1 };
++		const observed = { ...sample, durationMs: 1001, timeToFirstTokenMs: 1000, observed: true as const };
++		const legacy = { ...observed, calls: 2, overflow: { ...createCallPerformance(),
++			observedSamples: 2, latencySamples: 2, timedTokens: 8, generationMs: 2, speedSamples: 2 } };
++		const rows = [{ key: 'a', session: 's', provider: 'codex', samples: [observed, legacy] },
++			{ key: 'b', session: 's', provider: 'copilotcli', samples: [sample] }];
++		const { performance: p, total, calls: count } = summarizeUsage(rows, range).total;
++		assert.deepStrictEqual([total, count, p.observedSamples, p.latencySamples], [45, 4, 3, 4]);
++		assert.deepStrictEqual([p.timedTokens, p.generationMs, p.speedSamples], [4, 100, 1]);
++	});
++
+ 	test('Codex dates match the unique call sequence including split host turns and copied rollouts', async () => {
+ 		const history = new CodexUsageHistory(new Set(['t']));
+ 		const start = (turn_id: string) => JSON.stringify({ type: 'event_msg', payload: { type: 'task_started', turn_id } });
+--- a/lib/vscode/src/vs/sessions/contrib/automations/browser/usageDashboard.ts
++++ b/lib/vscode/src/vs/sessions/contrib/automations/browser/usageDashboard.ts
+@@ -11,6 +11,7 @@ import { URI } from '../../../../base/co
+ import { localize } from '../../../../nls.js';
+ import { parseProviderQualifiedModelId } from '../../../../platform/agentHost/common/providerQualifiedModelId.js';
+ import { type IUsagePage, type IUsageRange, recentUsageRange, summarizeUsage, usageDay, usageRange, UsageTotals } from '../../../../platform/agentHost/common/usageDashboard.js';
++import { formatGenerationSpeed } from '../../../../workbench/contrib/chat/common/chatUsage.js';
+ import { formatUsageCount } from '../../../../workbench/contrib/chat/common/chatProgressFormatting.js';
+ import './media/usageDashboard.css';
+ 
+@@ -391,7 +392,7 @@ export class UsageDashboard extends Disp
+ 		metric(localize('cached', "Cache reads"), total.cached, localize('hit', "Hit rate {0}", rate(total.hitRate)));
+ 		const perf = total.performance;
+ 		const latency = perf.latencySamples ? Math.round(perf.latencyMs / perf.latencySamples) + ' ms' : '—';
+-		const speed = perf.generationMs ? (perf.timedTokens * 1000 / perf.generationMs).toFixed(1) + ' t/s' : '—';
++		const speed = formatGenerationSpeed(perf) ?? '—';
+ 		const timing = append(summary, $('.usage-timing'));
+ 		append(timing, $('span', {}, localize('first', "Avg. first token {0}", latency)), $('span', {}, localize('speed', "Generation {0}", speed)),
+ 			$('span', {}, localize('subagent', "{0} subagent calls", perf.subagentCalls)), $('span', {}, localize('compaction', "{0} compactions", perf.compactions)));
+--- a/lib/vscode/src/vs/sessions/contrib/automations/test/browser/usageDashboard.test.ts
++++ b/lib/vscode/src/vs/sessions/contrib/automations/test/browser/usageDashboard.test.ts
+@@ -66,6 +66,24 @@ suite('Usage dashboard calendar', () =>
+ 		assert.strictEqual(parent.querySelector('.usage-models .usage-model > span:nth-child(5)')?.textContent, '0.0%');
+ 	});
+ 
++	test('generation follows timed calls across provider filters, leaving observed-only rates blank', async () => {
++		const parent = dom.append(dom.getActiveDocument().body, dom.$('div.usage-editor'));
++		store.add(toDisposable(() => parent.remove()));
++		const sample = { model: 'a', calls: 1, inputTokens: 20, cacheReadTokens: 3, outputTokens: 11, endedAt: Date.now(), timeToFirstTokenMs: 200 };
++		const rows = [
++			{ key: 'a', provider: 'codex', session: 's', samples: [{ ...sample, durationMs: 201, observed: true as const }] },
++			{ key: 'b', provider: 'copilotcli', session: 't', samples: [{ ...sample, durationMs: 1200 }] },
++		];
++		store.add(new UsageDashboard(parent, async () => ({ cursor: 1, more: false, incomplete: false, rows }), Disposable.None));
++		await Promise.resolve();
++		const speed = () => parent.querySelectorAll('.usage-timing span')[1].textContent;
++		assert.strictEqual(speed(), 'Generation 10 t/s');
++		parent.querySelector<HTMLInputElement>('input[value="codex"]')!.click();
++		assert.strictEqual(speed(), 'Generation —');
++		parent.querySelector<HTMLInputElement>('input[value="copilotcli"]')!.click();
++		assert.strictEqual(speed(), 'Generation 10 t/s');
++	});
++
+ 	test('native scrolling survives workbench wheel cancellation; undated totals remain separately accessible', async () => {
+ 		const parent = dom.append(dom.getActiveDocument().body, dom.$('div'));
+ 		store.add(toDisposable(() => parent.remove()));
+@@ -87,7 +105,7 @@ suite('Usage dashboard calendar', () =>
+ 		assert.strictEqual(parent.querySelector('.usage-stats small')?.textContent, '1 call · 1 turn');
+ 		assert.ok(cell.title.includes('1 call ·'));
+ 		const timings = parent.querySelectorAll('.usage-timing span');
+-		assert.deepStrictEqual([timings[0].textContent, timings[1].textContent], ['Avg. first token 250 ms', 'Generation 4.0 t/s']);
++		assert.deepStrictEqual([timings[0].textContent, timings[1].textContent], ['Avg. first token 250 ms', 'Generation —']);
+ 		const total = () => parent.querySelector('.usage-stats strong')?.textContent;
+ 		assert.strictEqual(total(), '15');
+ 		parent.querySelector<HTMLButtonElement>('button[data-day=""]')!.click();
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/chatUsageDetails.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/chatUsageDetails.ts
+@@ -84,7 +84,8 @@ export function renderUsageSummary(paren
+ 	metric(cacheLabel, cache ? hit(inputTokens, cachedTokens) : '—', cache
+ 		? (zh ? '未命中 ' : localize('miss', "Uncached ")) + (inputTokens - cachedTokens).toLocaleString()
+ 		: zh ? '数据不完整' : localize('partial', "Incomplete data"));
+-	metric(zh ? (session ? '平均吞吐' : '整轮吞吐') : localize('throughput', "Throughput"), throughput ?? '—').className = 'chat-usage-throughput';
++	metric(zh ? (session ? '平均吞吐' : '整轮吞吐') : localize('throughput', "Throughput"), throughput ?? '—',
++		zh ? '已计时轮次的输出量 ÷ 工作时间, 含工具执行与模型等待' : localize('throughputHint', "Output per working second of timed turns, including tools and model waits")).className = 'chat-usage-throughput';
+ 	metric(firstLabel, first ?? '—', zh ? '已计时调用的平均首字延迟' : localize('avg', "Mean time to first token for timed calls"));
+ 
+ 	const table = usageTable(zh ? '模型用量' : localize('models', "Model usage"),
+--- a/lib/vscode/src/vs/workbench/contrib/chat/common/chatUsage.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/common/chatUsage.ts
+@@ -122,6 +122,11 @@ function speed(tokens: number, ms: numbe
+ 	return Number((tokens * 1000 / ms).toFixed(1)) + ' t/s';
+ }
+ 
++// 按有效调用的合计生成时长加权. 看板和回答明细共用同一口径, 缺少样本时不估算.
++export function formatGenerationSpeed(p: Pick<IUsagePerformance, 'speedSamples' | 'timedTokens' | 'generationMs'>): string | undefined {
++	return p.speedSamples > 0 && isPositive(p.timedTokens) && isPositive(p.generationMs) ? speed(p.timedTokens, p.generationMs) : undefined;
++}
++
+ // 整轮吞吐包含工具和模型等待, 使用与工作时间相同的计时区间. 不拿局部采样速率代替整轮.
+ export function formatUsagePerformance(p: IUsagePerformance, count: number, session = false) {
+ 	const zh = getNLSLanguage() === 'zh-cn';
+@@ -134,12 +139,11 @@ export function formatUsagePerformance(p
+ 		p.agents ? formatUsageCount(p.agents, session ? 'subagent-turn' : 'subagent')
+ 			: p.subagentCalls && (zh ? `子调用 ${p.subagentCalls}` : `${p.subagentCalls} child calls`),
+ 	].filter(Boolean).join(' · ');
+-	// 文本增量出现前可能已经生成了推理 token. 只用提供方计时展示纯生成速率.
+-	const generation = !p.observedSamples && p.speedSamples && p.generationMs > 0;
++	const generation = formatGenerationSpeed(p);
+ 	const details = [
+ 		p.firstTextSamples && (zh ? (session ? '平均首次响应 ' : '首次响应 ') : (session ? 'Avg first text ' : 'First text ')) + seconds(p.firstTextMs / p.firstTextSamples),
+ 		p.latencySamples && (zh ? `首字样本 ${p.latencySamples}/${count}` : `TTFT samples ${p.latencySamples}/${count}`),
+-		generation && (zh ? '生成速率 ' : 'Generation ') + speed(p.timedTokens, p.generationMs) + ` (${p.speedSamples}/${count})`,
++		generation && (zh ? '生成速率 ' : 'Generation ') + generation + ` (${p.speedSamples}/${count})`,
+ 		[p.subagentCalls && (zh ? `子调用 ${p.subagentCalls}` : `Child calls ${p.subagentCalls}`) + (p.subagentOutput ? ` ↓ ${formatOutputTokenCount(p.subagentOutput)}` : ''),
+ 			p.reasoningTokens && (zh ? '推理 ' : 'Reasoning ') + formatOutputTokenCount(p.reasoningTokens),
+ 			p.compactions && (zh ? '压缩 ' : 'Compactions ') + p.compactions].filter(Boolean).join(' · '),
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/common/chatUsage.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/common/chatUsage.test.ts
+@@ -33,6 +33,18 @@ suite('Chat usage aggregation', () => {
+ 		assert.match(result.details.join(' '), /10 t\/s/);
+ 	});
+ 
++	test('only valid provider timings contribute to generation, not observed latency or tool time', () => {
++		const row = { model: 'm', inputTokens: 40, cachedTokens: 20, outputTokens: 100 };
++		const timed = { outputTokens: 11, timeToFirstTokenMs: 100, durationMs: 600 };
++		const report = { turnModelCalls: [timed, { ...timed, durationMs: 1600 }, { ...timed, observed: true as const, durationMs: 101 },
++			{ ...timed, outputTokens: 1 }, { ...timed, durationMs: 100 }, { ...timed, durationMs: 99 }, { ...timed, timeToFirstTokenMs: undefined },
++			{ ...timed, durationMs: Infinity }, { ...timed, timeToFirstTokenMs: NaN }] };
++		const result = formatTurnUsage([row], report, 20000);
++		assert.match(result.footerText, /5 t\/s/);
++		assert.match(result.details.join(' '), /Generation 10 t\/s \(2\/9\)/);
++		assert.doesNotMatch(result.footerText, /NaN|Infinity/);
++	});
++
+ 	test('pools timed tokens and individual latency samples across pages, without counting nested calls twice', () => {
+ 		const totals = [{ model: 'm', inputTokens: 100, cachedTokens: 50, outputTokens: 1002 }];
+ 		const first = { ...usage(totals), turnModelCalls: [
