@@ -1,0 +1,74 @@
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/agentService.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/agentService.test.ts
+@@ -1293,6 +1293,55 @@
+ 		assert.strictEqual(attempts, 2);
+ 	});
+ 
++	test('subscribe waits for creation of its own session before restoring', async () => {
++		registerTestAgentProvider(service, copilotAgent);
++		const session = URI.parse('ahp-session:/733cdcee-b586-4c6c-a44d-9b4af3ae342f');
++		const started = new DeferredPromise<void>();
++		const release = new DeferredPromise<void>();
++		const create = copilotAgent.chats.createChat;
++		copilotAgent.chats.createChat = async (...args) => {
++			const result = await create.apply(copilotAgent.chats, args);
++			started.complete();
++			await release.p;
++			return result;
++		};
++		const creation = service.createSession({ legacyChatUris: false, provider: 'copilot', session });
++		await started.p;
++		// 另一个连接先订阅. 让无关的缺失会话走完整条恢复路径, 不用定时器猜测创建耗时.
++		const first = service.subscribe(session, 'other-window');
++		let active = true;
++		const cancelled = service.subscribe(session, 'closing-window', () => active);
++		const subscriptions = Promise.allSettled([first, cancelled]);
++		try {
++			await assert.rejects(service.subscribe(URI.parse('ahp-session:/c5d8b001-1e84-4ab1-a78e-03fcd3217ab4'), 'observer'), /No agent for session/);
++		} finally {
++			active = false;
++			release.complete();
++		}
++		assert.strictEqual((await creation).toString(), session.toString());
++		await subscriptions;
++		assert.strictEqual((await first).resource, session.toString());
++		await assert.rejects(cancelled, /Subscription cancelled/);
++	});
++
++	test('failed creation does not leak the creator error or poison a retry', async () => {
++		registerTestAgentProvider(service, copilotAgent);
++		const session = URI.parse('ahp-session:/78fb1eb1-cbb3-40b2-8191-b5e25751d772');
++		const config = { legacyChatUris: false, provider: 'copilot', session };
++		const create = copilotAgent.chats.createChat;
++		copilotAgent.chats.createChat = async () => { throw new Error('private creation failure'); };
++		try {
++			await Promise.all([
++				assert.rejects(service.createSession(config), /private creation failure/),
++				assert.rejects(service.subscribe(session, 'observer'), /No agent for session/),
++			]);
++		} finally {
++			copilotAgent.chats.createChat = create;
++		}
++		await service.createSession(config);
++		assert.strictEqual((await service.subscribe(session, 'observer')).resource, session.toString());
++	});
++
+ 	test('the default chat format follows the creating client capability', async () => {
+ 		registerTestAgentProvider(service, copilotAgent);
+ 		const opaque = await service.createSession({ legacyChatUris: false, provider: 'copilot' });
+--- a/lib/vscode/src/vs/platform/agentHost/node/agentService.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/agentService.ts
+@@ -12556,6 +12556,13 @@
+ 					this._logService.warn(`[AgentService] subscribe: failed to resolve chat ${chat} for changeset owner ${owner}: ${toErrorMessage(err)}`);
+ 				}
+ 			};
++			// 创建请求可能来自另一个连接. 在读取快照或恢复凭据之前等所属会话完成注册.
++			const owner = this._resolveResourceSession(resource);
++			const creation = owner && this._sessionCreationSequencer.peek(AgentSession.id(owner));
++			if (creation) {
++				// 创建错误只交给发起者. 订阅方仍按正常路径判断资源是否存在.
++				await creation.catch(() => undefined);
++			}
+ 			await this._sessionResidency.waitForRelease(resource);
+ 			if (this._store.isDisposed || (isActive && !isActive())) {
+ 				throw new Error(`Subscription cancelled: ${resourceStr}`);

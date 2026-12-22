@@ -1,0 +1,281 @@
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/copilotAgentSession.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/copilotAgentSession.test.ts
+@@ -45,7 +45,7 @@ import { CapturingTelemetryService as Pl
+ import { getTelemetryChatSessionId } from '../../common/agentTelemetryCorrelation.js';
+ import { AgentSession, AgentExtensionConsentOption, type AgentCanvasOpenResult, type IAgentCanvasOpenRequest, COPILOT_CLI_AGENT_PROVIDER_ID, fixedChatOwnerRef, type IAgentChatOwnerRef, SubagentChatSignal, type AgentSignal, type IAgentActionSignal, type IAgentPermissionResponseContext, type IAgentTelemetryContext, type IAgentToolPendingConfirmationSignal } from '../../common/agent.js';
+ import { AgentHostClientType } from '../../common/agentHostClientInfo.js';
+-import { AgentHostClientConnectionKind, AgentHostLaunchKind, AgentHostTransportKind, createUnknownAgentHostClientTelemetryContext, type IAgentProviderSendStageRecorder } from '../../common/agentHostTelemetry.js';
++import { AgentHostClientConnectionKind, AgentHostLaunchKind, AgentHostLaunchKindEnvVar, AgentHostTransportKind, createUnknownAgentHostClientTelemetryContext, type IAgentProviderSendStageRecorder } from '../../common/agentHostTelemetry.js';
+ import { AgentHostProviderTiming } from '../../common/agentHostProviderTiming.js';
+ import type { ChatInputRequestWithPlanReview } from '../../common/agentHostPlanReview.js';
+ import { readCanvasIcon, toCanvasIconDataUri } from '../../common/meta/agentCanvasIconMeta.js';
+@@ -32538,7 +32538,21 @@ Use the attached image as context.
+ 
+ 	// ---- client tool calls ----
+ 
++	// 普通工具用例模拟编辑器启动. 不能从运行测试的服务器继承后台搜索策略.
++	function useEditorToolSearch() {
++		const original = process.env[AgentHostLaunchKindEnvVar];
++		process.env[AgentHostLaunchKindEnvVar] = AgentHostLaunchKind.VSCodeMainProcess;
++		disposables.add(toDisposable(() => {
++			if (original === undefined) {
++				delete process.env[AgentHostLaunchKindEnvVar];
++			} else {
++				process.env[AgentHostLaunchKindEnvVar] = original;
++			}
++		}));
++	}
++
+ 	suite('client tool calls', () => {
++		setup(useEditorToolSearch);
+ 
+ 		const snapshot: IActiveClientSnapshot = {
+ 			discoveredAgents: [],
+@@ -36555,6 +36569,7 @@ Use the attached image as context.
+ 	// ---- Server tools -------------------------------------------------------
+ 
+ 	suite('server tools', () => {
++		setup(useEditorToolSearch);
+ 
+ 		const fakeToolDefinitions: readonly IAgentServerToolDefinition[] = [
+ 			{ name: 'serverToolA', description: 'A', inputSchema: { type: 'object', properties: {} } },
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widget/chatListRenderer.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widget/chatListRenderer.test.ts
+@@ -1494,7 +1494,7 @@ suite('ChatListRenderer', () => {
+ 				width, visible: bounds.width > 0,
+ 				interactive: buttons.every(button => mainWindow.getComputedStyle(button).pointerEvents === 'auto'),
+ 				sameRow: controls.every(control => control.top === controls[0].top),
+-				fits: controls.every(control => control.left >= bounds.left && control.right <= bounds.right),
++				fits: controls.every(control => control.left >= bounds.left - 0.001 && control.right <= bounds.right + 0.001),
+ 			}, { width, visible: true, interactive: true, sameRow: true, fits: true });
+ 		}
+ 		disposables.dispose();
+@@ -3917,7 +3917,8 @@ suite('ChatListRenderer', () => {
+ 						}),
+ 						countsHaveTrailingInset: !lastCount || mainWindow.getComputedStyle(lastCount).paddingRight === '2px',
+ 						originalReadFontSize: Math.abs(parseFloat(style.fontSize) - fontSize * 0.923 * 0.923) < 0.001,
+-						originalReadHeight: Math.abs(bounds.height - labelBounds.height - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom) - parseFloat(style.borderTopWidth) - parseFloat(style.borderBottomWidth)) < 0.001,
++						// DOMRect 已含页面 CSS 缩放, 计算样式中的边框和内边距仍是未缩放的 CSS px.
++						originalReadHeight: Math.abs((bounds.height - labelBounds.height) / pill.currentCSSZoom - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom) - parseFloat(style.borderTopWidth) - parseFloat(style.borderBottomWidth)) < 0.001,
+ 					};
+ 				});
+ 				assert.strictEqual(geometry.length, 2, `Expected tool and ${markdown ? 'markdown' : 'external'} edit file pills: ${template.value.textContent}`);
+@@ -3970,18 +3971,16 @@ suite('ChatListRenderer', () => {
+ 			renderer.renderElement(node, 0, template);
+ 			await timeout(0);
+ 			const nativeLineHeight = getNativeReadLineHeight(container, fontSize);
+-			assert.deepStrictEqual({
+-				streamingRows: streaming.length,
+-				completed: rows(),
+-				filePills: template.value.querySelectorAll('.chat-inline-anchor-widget').length,
+-			}, {
+-				streamingRows: 3,
+-				completed: streaming.map((row, index) => ({
+-					height: nativeLineHeight,
+-					top: row.top + index * (nativeLineHeight - row.height),
+-				})),
+-				filePills: 3,
+-			});
++			const completed = rows();
++			assert.strictEqual(streaming.length, 3);
++			assert.strictEqual(completed.length, 3);
++			assert.strictEqual(template.value.querySelectorAll('.chat-inline-anchor-widget').length, 3);
++			// 只容忍缩放后 DOMRect 的浮点舍入误差, 仍逐行检查位置与原生行高.
++			for (const [index, row] of streaming.entries()) {
++				const expectedTop = row.top + index * (nativeLineHeight - row.height);
++				assert.ok(Math.abs(completed[index].height - nativeLineHeight) < 0.001, `row ${index} height`);
++				assert.ok(Math.abs(completed[index].top - expectedTop) < 0.001, `row ${index} top`);
++			}
+ 			request.response?.complete();
+ 		});
+ 	}
+@@ -4899,6 +4898,7 @@ suite('ChatListRenderer', () => {
+ 
+ 	for (const { toolId, imageCount } of ['image_generation', 'image_gen.imagegen'].flatMap(toolId => [1, 3].map(imageCount => ({ toolId, imageCount })))) {
+ 		for (const width of [760, 320.5]) {
++			// 虚拟桌面读取连续帧的像素可能超过 5 s. 仍逐帧验证内容、位置和尺寸.
+ 			test(`${toolId} keeps every handoff frame painted and stationary until expansion (${imageCount} calls, width=${width})`, async () => {
+ 				const { disposables, instantiationService, model, request, container, renderer, template, node } = createPersistentProgressRenderer();
+ 				configurePersistentProgressTypography(container, 13);
+@@ -4996,7 +4996,7 @@ suite('ChatListRenderer', () => {
+ 					anchored: true,
+ 					footerFollowsExpansion: true,
+ 				});
+-			});
++			}).timeout(20_000);
+ 		}
+ 	}
+ 
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widget/chatListWidget.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widget/chatListWidget.test.ts
+@@ -1829,7 +1829,7 @@ suite('ChatListWidget', () => {
+ 		};
+ 
+ 		// Wires the widget the way ChatWidget does: one refresh per batch of view model changes.
+-		async function createTranscript(priorTurns: number) {
++		async function createTranscript(priorTurns: number, clock?: sinon.SinonFakeTimers) {
+ 			const created = createWidget();
+ 			const { disposables, model, viewModel, widget } = created;
+ 			disposables.add(Event.runAndSubscribe(Event.accumulate(viewModel.onDidChange), events => widget.refresh(events)));
+@@ -1841,18 +1841,31 @@ suite('ChatListWidget', () => {
+ 			const request = model.addRequest(message('Stream a reply'), { variables: [] }, 0);
+ 			model.acceptResponseProgress(request, { kind: 'markdownContent', content: new MarkdownString('Streamed reply.') });
+ 			widget.layout(300, 500);
+-			await timeout(0);
++			await (clock ? clock.tickAsync(0) : timeout(0));
+ 			widget.scrollToEnd();
+ 			await waitForStableLayout(widget);
+ 			return { ...created, request, setChildren: sinon.spy(ObjectTree.prototype, 'setChildren') };
+ 		}
+ 
+ 		async function streamParagraphs(priorTurns: number) {
+-			const { disposables, model, container, widget, request, setChildren } = await createTranscript(priorTurns);
+-			for (let index = 0; index < 5; index++) {
+-				model.acceptResponseProgress(request, { kind: 'markdownContent', content: new MarkdownString(`\n\nStreamed paragraph ${index}.`) });
+-				await timeout(0);
++			// 从首段开始控制 300 ms 合并窗口. 真实布局可能耗时更长, 不能把它算作输入间隔.
++			const clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
++			let transcript: Awaited<ReturnType<typeof createTranscript>>;
++			try {
++				transcript = await createTranscript(priorTurns, clock);
++				const { model, request, setChildren } = transcript;
++				for (let index = 0; index < 5; index += 1) {
++					model.acceptResponseProgress(request, { kind: 'markdownContent', content: new MarkdownString(`\n\nStreamed paragraph ${index}.`) });
++					await clock.tickAsync(50);
++				}
++				// 299 ms 尚未刷新. 到 300 ms 后再让事件队列处理本批次的刷新.
++				await clock.tickAsync(49);
++				assert.strictEqual(setChildren.callCount, 0);
++				await clock.tickAsync(2);
++			} finally {
++				clock.restore();
+ 			}
++			const { disposables, container, widget, setChildren } = transcript;
+ 			// Streamed words render progressively, so wait for the last paragraph before checking the scroll position.
+ 			const lastParagraphVisible = await retry(async () => assert.ok(container.textContent?.includes('Streamed paragraph 4.')), 100, 30).then(() => true, () => false);
+ 			await waitForStableLayout(widget);
+@@ -1867,14 +1880,13 @@ suite('ChatListWidget', () => {
+ 			return result;
+ 		}
+ 
+-		test('diffs only the streaming response, however many turns precede it', async () => {
+-			const short = await streamParagraphs(5);
+-			const long = await streamParagraphs(100);
+-			assert.deepStrictEqual({ short, long }, {
+-				short: { fullRefreshes: 0, diffedElements: 1, lastParagraphVisible: true, atBottom: true },
+-				long: { fullRefreshes: 0, diffedElements: 1, lastParagraphVisible: true, atBottom: true },
++		for (const priorTurns of [5, 100]) {
++			test(`diffs only the streaming response after ${priorTurns} turns`, async () => {
++				assert.deepStrictEqual(await streamParagraphs(priorTurns), {
++					fullRefreshes: 0, diffedElements: 1, lastParagraphVisible: true, atBottom: true,
++				});
+ 			});
+-		});
++		}
+ 
+ 		test('falls back to a full refresh when the request or the transcript changes', async () => {
+ 			const { model, viewModel, container, widget, request, setChildren } = await createTranscript(3);
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widget/input/chatInputNotificationWidget.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widget/input/chatInputNotificationWidget.test.ts
+@@ -655,6 +655,11 @@ suite('ChatInputNotificationWidget', ()
+ 		widget.domNode.style.setProperty('--vscode-strokeThickness', '1px');
+ 		widget.domNode.style.setProperty('--vscode-editorWarning-foreground', 'rgb(200, 150, 0)');
+ 		widget.domNode.style.setProperty('--vscode-editorError-foreground', 'rgb(200, 0, 0)');
++		// 由同一浏览器将 1 CSS px 对齐到设备像素, 避免假定缩放比例是整数.
++		const reference = document.body.appendChild(document.createElement('div'));
++		reference.style.borderBottom = '1px solid';
++		const width = dom.getWindow(reference).getComputedStyle(reference).borderBottomWidth;
++		reference.remove();
+ 		const borders = [ChatInputNotificationSeverity.Warning, ChatInputNotificationSeverity.Error, ChatInputNotificationSeverity.Info].map(severity => {
+ 			notificationService.set({
+ 				id: 'frame', severity, message: 'Message', description: undefined, actions: [],
+@@ -663,7 +668,7 @@ suite('ChatInputNotificationWidget', ()
+ 			const style = dom.getWindow(widget.domNode).getComputedStyle(widget.domNode);
+ 			return { width: style.borderBottomWidth, closed: style.borderBottomWidth === style.borderTopWidth && style.borderBottomColor === style.borderTopColor };
+ 		});
+-		assert.deepStrictEqual(borders, [{ width: '1px', closed: true }, { width: '1px', closed: true }, { width: '0px', closed: false }]);
++		assert.deepStrictEqual(borders, [{ width, closed: true }, { width, closed: true }, { width: '0px', closed: false }]);
+ 	});
+ 
+ 	test('shows a non-dismissible required-model warning and clears it when a model becomes available', () => {
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/common/chatService/__snapshots__/ChatService_can_deserialize.0.snap
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/common/chatService/__snapshots__/ChatService_can_deserialize.0.snap
+@@ -91,6 +91,9 @@
+       vote: undefined,
+       lastCallCompletionTokens: undefined,
+       modelTotals: undefined,
++      turnModelCallCount: undefined,
++      turnActivity: undefined,
++      turnCallOverflow: undefined,
+       sessionCopilotCredits: undefined,
+       sessionCopilotCreditsStatus: undefined,
+       voteDownReason: undefined,
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/common/chatService/__snapshots__/ChatService_can_deserialize_with_response.0.snap
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/common/chatService/__snapshots__/ChatService_can_deserialize_with_response.0.snap
+@@ -91,6 +91,9 @@
+       vote: undefined,
+       lastCallCompletionTokens: undefined,
+       modelTotals: undefined,
++      turnModelCallCount: undefined,
++      turnActivity: undefined,
++      turnCallOverflow: undefined,
+       sessionCopilotCredits: undefined,
+       sessionCopilotCreditsStatus: undefined,
+       voteDownReason: undefined,
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/common/chatService/__snapshots__/ChatService_can_serialize.1.snap
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/common/chatService/__snapshots__/ChatService_can_serialize.1.snap
+@@ -100,6 +100,9 @@
+       vote: undefined,
+       lastCallCompletionTokens: undefined,
+       modelTotals: undefined,
++      turnModelCallCount: undefined,
++      turnActivity: undefined,
++      turnCallOverflow: undefined,
+       sessionCopilotCredits: undefined,
+       sessionCopilotCreditsStatus: undefined,
+       voteDownReason: undefined,
+@@ -187,6 +190,9 @@
+       vote: undefined,
+       lastCallCompletionTokens: undefined,
+       modelTotals: undefined,
++      turnModelCallCount: undefined,
++      turnActivity: undefined,
++      turnCallOverflow: undefined,
+       sessionCopilotCredits: undefined,
+       sessionCopilotCreditsStatus: undefined,
+       voteDownReason: undefined,
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/common/chatService/__snapshots__/ChatService_sendRequest_fails.0.snap
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/common/chatService/__snapshots__/ChatService_sendRequest_fails.0.snap
+@@ -93,6 +93,9 @@
+       vote: undefined,
+       lastCallCompletionTokens: undefined,
+       modelTotals: undefined,
++      turnModelCallCount: undefined,
++      turnActivity: undefined,
++      turnCallOverflow: undefined,
+       sessionCopilotCredits: undefined,
+       sessionCopilotCreditsStatus: undefined,
+       voteDownReason: undefined,
+--- a/lib/vscode/src/vs/workbench/contrib/sessions/test/browser/parts/sessionHeader.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/sessions/test/browser/parts/sessionHeader.test.ts
+@@ -142,6 +142,11 @@ suite('Sessions - Headers', () => {
+ 		editableTitle.classList.add('hovered');
+ 		editingTitle.classList.add('hovered');
+ 		readOnlyTitle.classList.add('hovered');
++		// 同一缩放下比较原生 1px 轮廓和内缩, 同时保留颜色和线型检查.
++		const reference = root.appendChild(mainWindow.document.createElement('div'));
++		reference.style.outline = '1px dashed';
++		reference.style.outlineOffset = '-1px';
++		const { outlineWidth, outlineOffset } = mainWindow.getComputedStyle(reference);
+ 		const describe = (element: HTMLElement) => {
+ 			const style = mainWindow.getComputedStyle(element);
+ 			return {
+@@ -159,7 +164,7 @@ suite('Sessions - Headers', () => {
+ 			editing: describe(editingTitle),
+ 			readOnly: describe(readOnlyTitle),
+ 		}, {
+-			editable: { editable: true, editing: false, color: 'rgb(243, 133, 24)', offset: '-1px', style: 'dashed', width: '1px' },
++			editable: { editable: true, editing: false, color: 'rgb(243, 133, 24)', offset: outlineOffset, style: 'dashed', width: outlineWidth },
+ 			editing: { editable: true, editing: true, color: 'none', offset: '0px', style: 'none', width: '0px' },
+ 			readOnly: { editable: false, editing: false, color: 'none', offset: '0px', style: 'none', width: '0px' },
+ 		});

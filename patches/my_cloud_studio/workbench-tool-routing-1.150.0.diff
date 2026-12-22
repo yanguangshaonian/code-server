@@ -1,0 +1,961 @@
+--- a/lib/vscode/src/vs/platform/agentHost/common/agent.ts
++++ b/lib/vscode/src/vs/platform/agentHost/common/agent.ts
+@@ -1104,6 +1104,8 @@
+  * addressed chat operation).
+  */
+ export interface IAgentChatContext {
++	/** 工具开始时检查当前连接能否接收该对话的事件. */
++	readonly isClientConnectedToChat?: (clientId: string) => boolean;
+ 	readonly credentials?: IAgentHostCredentialSource;
+ 	readonly resource: URI;
+ 	/** The session that owns the chat, read at each use and never stored. */
+--- a/lib/vscode/src/vs/platform/agentHost/node/activeClientState.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/activeClientState.ts
+@@ -135,14 +135,21 @@
+ 	/**
+ 	 * The `clientId` that owns the tool named `toolName`, or `undefined` when
+ 	 * no active client provides it. When `preferredClientId` currently provides
+-	 * the tool it wins; otherwise the first-inserted contributor wins.
++	 * the tool and passes the filter it wins; otherwise the first eligible contributor wins.
+ 	 */
+-	ownerOf(toolName: string, preferredClientId?: string): string | undefined {
+-		if (preferredClientId && this.get(preferredClientId).some(tool => tool.name === toolName)) {
++	ownerOf(toolName: string, preferredClientId?: string, includesClient: (clientId: string) => boolean = () => true, applied?: readonly ToolDefinition[]): string | undefined {
++		// 重连宽限期内仍保留工具清单, 只在分派新调用时检查窗口是否可达.
++		const expected = applied?.find(tool => tool.name === toolName);
++		const provides = (clientId: string) => {
++			// 工具名相同不保证参数和来源相同. 只用 SDK 已接收的定义匹配执行窗口.
++			const tool = this.get(clientId).find(candidate => candidate.name === toolName);
++			return !!tool && (!expected || structuralToolsEqual([expected], [tool])) && includesClient(clientId);
++		};
++		if (preferredClientId && provides(preferredClientId)) {
+ 			return preferredClientId;
+ 		}
+-		for (const [clientId, tools] of this._byClient) {
+-			if (tools.some(tool => tool.name === toolName)) {
++		for (const clientId of this._byClient.keys()) {
++			if (clientId !== preferredClientId && provides(clientId)) {
+ 				return clientId;
+ 			}
+ 		}
+--- a/lib/vscode/src/vs/platform/agentHost/node/agentHostClientConnectionService.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/agentHostClientConnectionService.ts
+@@ -37,7 +37,7 @@
+ 	/** The live transports of connected clients, one entry per transport. */
+ 	getConnectedClients?(): readonly IAgentHostConnectedClient[];
+ 	hasSeenClient(clientId: string): boolean;
+-	isClientConnected(clientId: string): boolean;
++	isClientConnected(clientId: string, chat?: string): boolean;
+ 	/** Whether an active connection is local and uses the server's MessagePort transport. */
+ 	isLocalClient(clientId: string): boolean;
+ 	/** Compatibility addressing for a positively identified legacy VS Code connection. */
+@@ -58,7 +58,7 @@
+ 	readonly _serviceBrand: undefined;
+ 	registerSource(source: IAgentHostClientConnectionSource): IDisposable;
+ 	hasSeenClient(clientId: string): boolean;
+-	isClientConnected(clientId: string): boolean;
++	isClientConnected(clientId: string, chat?: string): boolean;
+ 	/** Whether any source has an active local MessagePort connection for this client. */
+ 	isLocalClient(clientId: string): boolean;
+ 	usesLegacySessionUris(clientId: string): boolean;
+@@ -147,9 +147,9 @@
+ 		return false;
+ 	}
+ 
+-	isClientConnected(clientId: string): boolean {
++	isClientConnected(clientId: string, chat?: string): boolean {
+ 		for (const source of this._sources) {
+-			if (source.isClientConnected(clientId)) {
++			if (source.isClientConnected(clientId, chat)) {
+ 				return true;
+ 			}
+ 		}
+--- a/lib/vscode/src/vs/platform/agentHost/node/agentSideEffects.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/agentSideEffects.ts
+@@ -111,6 +111,7 @@
+ import { targetForMcpServer, targetForMcpSkill, targetForPlugin } from './shared/customizationEnablementGate.js';
+ import { IAgentHostWorktreeIsolation } from './shared/worktreeIsolation.js';
+ import { IAgentHostWorktreeCleanupService } from './agentHostWorktreeCleanupService.js';
++import { IAgentHostClientConnectionService } from './agentHostClientConnectionService.js';
+ import { IAgentHostChatOwnershipService, mintSubagentChatUri } from './agentHostChatOwnershipService.js';
+ 
+ /**
+@@ -354,6 +355,7 @@
+ 		@IAgentHostWorktreeCleanupService private readonly _worktreeCleanup: IAgentHostWorktreeCleanupService,
+ 		@IAgentHostTurnService private readonly _turnService: IAgentHostTurnService,
+ 		@IAgentHostPeerChatPersistenceService private readonly _chatPersistence: IAgentHostPeerChatPersistenceService,
++		@IAgentHostClientConnectionService private readonly _clientConnections: IAgentHostClientConnectionService,
+ 		@IAgentHostChatOwnershipService private readonly _chatOwnership: IAgentHostChatOwnershipService,
+ 		@IAgentHostAuthenticationService private readonly _authenticationService: IAgentHostAuthenticationService,
+ 		@IAgentHostSessionStateStore private readonly _sessionStateStore: IAgentHostSessionStateStore,
+@@ -2445,6 +2447,7 @@
+ 			const contribution = await this._chatContributions.outgoingTurn({ session: sessionChannel, chat, message, turnId, workingDirectories: resolvedWorkingDirectories, ...(routed?.decisions ? { modelDecisions: routed.decisions } : {}) });
+ 			const sendContext = {
+ 				...clientOperationContext,
++				isClientConnectedToChat: (clientId: string) => this._clientConnections.isClientConnected(clientId, chat),
+ 				originalMessageText: message.text,
+ 				messageProvenance: resolveAgentMessageProvenance(message, this._stateManager.getSessionState(sessionChannel)?.origin),
+ 				turnTelemetryCorrelation: { agentSessionId: AgentSession.id(sessionChannel), chatSessionId: getTelemetryChatSessionId(turnChannel), turnId },
+--- a/lib/vscode/src/vs/platform/agentHost/node/claude/claudeAgent.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/claude/claudeAgent.ts
+@@ -2386,7 +2386,7 @@
+ 		})();
+ 	}
+ 
+-	private async _sendMessage(chat: URI, prompt: string, workingDirectories: readonly URI[] | undefined, attachments?: readonly MessageAttachment[], turnId?: string, _senderClientId?: string, operationContext?: URI | IAgentChatContext): Promise<void> {
++	private async _sendMessage(chat: URI, prompt: string, workingDirectories: readonly URI[] | undefined, attachments?: readonly MessageAttachment[], turnId?: string, senderClientId?: string, operationContext?: URI | IAgentChatContext): Promise<void> {
+ 		// `IAgent.sendMessage` declares `turnId?` but every production caller in
+ 		// `AgentSideEffects` supplies one. Generate a fallback so the
+ 		// session-side `QueuedRequest.turnId: string` invariant holds even if a
+@@ -2407,7 +2407,34 @@
+ 				session.setHostCustomizations(current.customizations);
+ 			}
+ 			const switchTransport = session.hasPendingTransportSwitch ? this._ensureAuthenticated(session.provisionalModel) : undefined;
+-			await session.send(this._buildSdkPrompt(session.sessionId, prompt, attachments, effectiveTurnId), effectiveTurnId, current.owner.get(), workingDirectories, switchTransport, resolveAgentHostInstructions(operationContext), clientTelemetryContext, !!operationContext && !URI.isUri(operationContext) && operationContext.agentMergeTurn === true);
++			// 同一对话的发送已串行化. 只在本轮生效, 结束或异常时一起释放.
++			const awaitingHandler = new Set<string>();
++			session.toolDiff.model.turn = {
++				senderClientId,
++				isClientConnectedToChat: URI.isUri(sendContext) ? undefined : sendContext.isClientConnectedToChat,
++				awaitingHandler,
++				onStart: (id, available) => {
++					// 处理器先到时直接唤醒它, 否则只允许已发起的调用暂存一条回执.
++					if (!session.pendingClientToolCalls.has(id)) {
++						awaitingHandler.add(id);
++					}
++					if (available) {
++						return;
++					}
++					session.pendingClientToolCalls.respondOrBuffer(id, {
++						isError: true, content: [{ type: 'text', text: '没有已连接并订阅当前对话的工作台可以执行此工具.' }],
++					});
++				},
++			};
++			try {
++				await session.send(this._buildSdkPrompt(session.sessionId, prompt, attachments, effectiveTurnId), effectiveTurnId, current.owner.get(), workingDirectories, switchTransport, resolveAgentHostInstructions(operationContext), clientTelemetryContext, !!operationContext && !URI.isUri(operationContext) && operationContext.agentMergeTurn === true);
++			} finally {
++				session.toolDiff.model.turn = undefined;
++				// 取消或拒绝时 SDK 可能不再请求该结果.
++				for (const id of awaitingHandler) {
++					session.pendingClientToolCalls.discardBufferedResultIf(id, () => true);
++				}
++			}
+ 			if (workingDirectories) {
+ 				await this._metadataStore.write(current.resource, { workingDirectories });
+ 			}
+--- a/lib/vscode/src/vs/platform/agentHost/node/claude/claudeAgentSession.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/claude/claudeAgentSession.ts
+@@ -1487,6 +1487,11 @@
+ 	 */
+ 	completeClientToolCall(toolCallId: string, result: ToolCallResult): boolean {
+ 		const converted = convertToolCallResult(result, toolCallId);
++		// 开始事件可能先于 MCP 处理器. 已结束、重复和非工作台回执不进入缓存.
++		if (this.toolDiff.model.turn?.awaitingHandler.has(toolCallId) && !this._pendingClientToolCalls.hasBufferedResult(toolCallId)) {
++			this._pendingClientToolCalls.respondOrBuffer(toolCallId, converted);
++			return true;
++		}
+ 		return this._pendingClientToolCalls.respond(toolCallId, converted);
+ 	}
+ 
+--- a/lib/vscode/src/vs/platform/agentHost/node/claude/claudeMapSessionEvents.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/claude/claudeMapSessionEvents.ts
+@@ -660,7 +660,7 @@
+ 				// produced by `buildClaudeToolMeta` because
+ 				// `getClaudeToolKind('Task') === 'subagent'`.
+ 				const meta = isClientTool ? undefined : buildClaudeToolMeta(toolName);
+-				const toolClientId = isClientTool ? clientTools?.ownerOf(toolName) : undefined;
++				const toolClientId = isClientTool ? clientTools?.resolveCall(toolName, block.id) : undefined;
+ 				return [{
+ 					kind: 'action',
+ 					resource: chat,
+--- a/lib/vscode/src/vs/platform/agentHost/node/claude/claudeSdkOptions.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/claude/claudeSdkOptions.ts
+@@ -228,7 +228,10 @@
+ 	if (tools.length === 0) {
+ 		return undefined;
+ 	}
+-	const server = await buildClientToolMcpServer(tools, id => registry.register(id), sdkService);
++	const server = await buildClientToolMcpServer(tools, id => {
++		toolDiff.model.turn?.awaitingHandler.delete(id);
++		return registry.register(id);
++	}, sdkService);
+ 	return { client: server };
+ }
+ 
+--- a/lib/vscode/src/vs/platform/agentHost/node/claude/claudeSubagentSignals.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/claude/claudeSubagentSignals.ts
+@@ -263,7 +263,7 @@
+ 			// mapper). SDK-owned tools and Task/Agent passes through unchanged.
+ 			const toolName = stripClientToolNamePrefix(block.name);
+ 			const isClientTool = hasClientToolNamePrefix(block.name);
+-			const clientId = isClientTool ? clientTools?.ownerOf(toolName) : undefined;
++			const clientId = isClientTool ? clientTools?.resolveCall(toolName, block.id) : undefined;
+ 			state.startToolBlock(index, block.id, toolName, turnId, isClientTool);
+ 			// Inner tool input arrives pre-parsed on the synthesized
+ 			// `assistant` message (not via `input_json_delta` chunks), so
+--- a/lib/vscode/src/vs/platform/agentHost/node/claude/clientTools/claudeSessionClientToolsModel.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/claude/clientTools/claudeSessionClientToolsModel.ts
+@@ -27,6 +27,17 @@
+  */
+ export class SessionClientToolsModel {
+ 
++	/** 与 SDK 构建和变更检测共用同一份快照, 不受后续注册影响. */
++	appliedTools: readonly ToolDefinition[] = [];
++
++	/** 主代理和子代理共用当前轮次的分派信息, 不参与 SDK 工具清单比较. */
++	turn?: {
++		readonly senderClientId?: string;
++		readonly isClientConnectedToChat?: (clientId: string) => boolean;
++		readonly awaitingHandler: Set<string>;
++		readonly onStart: (toolUseId: string, available: boolean) => void;
++	};
++
+ 	private readonly _toolSet = new ActiveClientToolSet();
+ 	private readonly _merged: ISettableObservable<readonly ToolDefinition[]> = observableValueOpts(
+ 		{ owner: this, equalsFn: (a, b) => structuralToolsEqual(a, b) },
+@@ -53,9 +64,15 @@
+ 	}
+ 
+ 	/** The `clientId` that owns the tool named `toolName`, or `undefined`. */
+-	ownerOf(toolName: string, preferredClientId?: string): string | undefined {
+-		return this._toolSet.ownerOf(toolName, preferredClientId);
++	ownerOf(toolName: string, preferredClientId = this.turn?.senderClientId): string | undefined {
++		return this._toolSet.ownerOf(toolName, preferredClientId, this.turn?.isClientConnectedToChat, this.appliedTools);
+ 	}
++
++	resolveCall(toolName: string, toolUseId: string): string | undefined {
++		const owner = this.ownerOf(toolName);
++		this.turn?.onStart(toolUseId, !!owner);
++		return owner;
++	}
+ }
+ 
+ /**
+@@ -79,8 +96,6 @@
+ 	// tracking. Skip that initial run so a brand-new diff doesn't report
+ 	// dirty before any `setTools` has happened.
+ 	private _ignoreNextFire = true;
+-	// Structural tool snapshot last marked applied (via {@link consume}).
+-	private _lastAppliedTools: readonly ToolDefinition[] = [];
+ 
+ 	constructor() {
+ 		super();
+@@ -88,10 +103,10 @@
+ 			const merged = this.model.merged.read(reader);
+ 			if (this._ignoreNextFire) {
+ 				this._ignoreNextFire = false;
+-				this._lastAppliedTools = merged;
++				this.model.appliedTools = merged;
+ 				return;
+ 			}
+-			if (!structuralToolsEqual(merged, this._lastAppliedTools)) {
++			if (!structuralToolsEqual(merged, this.model.appliedTools)) {
+ 				this._dirty = true;
+ 			}
+ 		}));
+@@ -112,7 +127,7 @@
+ 	consume(): readonly ToolDefinition[] {
+ 		const merged = this.model.merged.get();
+ 		this._dirty = false;
+-		this._lastAppliedTools = merged;
++		this.model.appliedTools = merged;
+ 		return merged;
+ 	}
+ 
+--- a/lib/vscode/src/vs/platform/agentHost/node/codex/codexAgent.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/codex/codexAgent.ts
+@@ -40,7 +40,7 @@
+ import { AgentSdkSetupChannel } from '../agentSdkSetupChannel.js';
+ import { CODEX_ACCOUNT_META_KEY, CODEX_ACCOUNT_REFRESH_REQUEST_KEY, CODEX_ACCOUNT_SIGN_IN_REQUEST_KEY, CODEX_ACCOUNT_SIGN_OUT_REQUEST_KEY, type ICodexAccountInfo } from '../../common/codexAccount.js';
+ import { getReasoningEffortDescription, getReasoningEffortLabel, resolveDefaultReasoningEffort } from '../../common/reasoningEffort.js';
+-import { AgentChatMigrationDeferred, type AgentChatMigrationResult, AgentSession, fixedChatOwnerRef, resolveSessionBackedStorage, type IAgentChatOwnerRef, AgentSignal, AgentWorkingDirectoryChangedError, CODEX_AGENT_PROVIDER_ID, IActiveClient, IAgent, IAgentChatConfigCompletionsParams, IAgentChatContext, IAgentChatDataChange, IAgentChatHistoryChange, IAgentChatMetadata, type IAgentChatMetadataOptions, type IAgentChatWorkingDirectoryOptions, IAgentChats, IAgentCreateChatForkSource, IAgentCreateChatResult, IAgentCreateChatOptions, IAgentDescriptor, IAgentDiscoveredChat, IAgentListedChat, IAgentMaterializeChatEvent, IAgentModelInfo, type IAgentPrepareChatResult, IAgentResolveChatConfigParams, IAgentSpawnChatEvent, IMcpNotification, resolveAgentChatContext, resolveAgentHostInstructions, type AgentProvider, type AuthenticateParams } from '../../common/agent.js';
++import { AgentChatMigrationDeferred, type AgentChatMigrationResult, AgentSession, fixedChatOwnerRef, resolveSessionBackedStorage, type IAgentChatOwnerRef, AgentSignal, AgentWorkingDirectoryChangedError, CODEX_AGENT_PROVIDER_ID, IActiveClient, IAgent, IAgentChatConfigCompletionsParams, IAgentChatContext, IAgentChatDataChange, IAgentChatHistoryChange, IAgentChatMetadata, type IAgentChatMetadataOptions, type IAgentChatWorkingDirectoryOptions, IAgentChats, IAgentCreateChatForkSource, IAgentCreateChatResult, IAgentCreateChatOptions, IAgentDescriptor, IAgentDiscoveredChat, IAgentListedChat, IAgentMaterializeChatEvent, IAgentModelInfo, type IAgentPendingMessageSender, type IAgentPrepareChatResult, IAgentResolveChatConfigParams, IAgentSpawnChatEvent, IMcpNotification, resolveAgentChatContext, resolveAgentHostInstructions, type AgentProvider, type AuthenticateParams } from '../../common/agent.js';
+ import { AgentHostCodexAgentBinaryArgsEnvVar, AgentHostCodexAgentCodexHomeEnvVar, AgentHostCodexTurnEditsWaitMsEnvVar } from '../../common/agentService.js';
+ import { SessionConfigKey } from '../../common/sessionConfigKeys.js';
+ import { AHP_AUTH_REQUIRED, isMcpServerAuthenticateTarget, ProtocolError } from '../../common/state/sessionProtocol.js';
+@@ -99,7 +99,7 @@
+ import { isAgentHostTelemetryService } from '../agentHostTelemetryService.js';
+ import { captureCopilotTelemetryContext } from '../shared/copilotSkuTelemetry.js';
+ import { AGENT_MERGE_GITHUB_TOOL_RESTRICTION, getAgentMergeGitHubToolRestriction, isAgentMergeRestrictedMcpServer, isGitHubMcpToolName } from '../shared/agentMergeToolRestrictions.js';
+-import { createCodexSessionMapState, extractUserInputText, finalizeCodexTurnMapState, mapAgentMessageDelta, mapCommandExecutionOutputDelta, mapFileChangeOutputDelta, mapFileChangePatchUpdated, mapItemCompleted, mapItemStarted, mapMcpToolCallProgress, mapReasoningSummaryPartAdded, mapReasoningSummaryTextDelta, mapReasoningTextDelta, mapTokenUsageModelCallCompleted, mapTokenUsageUpdated, mapTurnCompleted, mapTurnStarted, shouldRecoverCommandCompletion, type ICodexSessionMapState } from './codexMapAppServerEvents.js';
++import { createCodexSessionMapState, extractUserInputText, finalizeCodexTurnMapState, mapAgentMessageDelta, mapCommandExecutionOutputDelta, mapFileChangeOutputDelta, mapFileChangePatchUpdated, mapItemCompleted, mapItemStarted, mapMcpToolCallProgress, mapReasoningSummaryPartAdded, mapReasoningSummaryTextDelta, mapReasoningTextDelta, mapTokenUsageModelCallCompleted, mapTokenUsageUpdated, mapTurnCompleted, mapTurnStarted, resetCodexTurnMapState, shouldRecoverCommandCompletion, type ICodexSessionMapState } from './codexMapAppServerEvents.js';
+ import type { ThreadTokenUsageUpdatedNotification } from './protocol/generated/v2/ThreadTokenUsageUpdatedNotification.js';
+ import { unwrapShellInvocation } from './codexShellCommand.js';
+ import { planForkedTurnIdMap, resolveForkBoundary } from './codexForkPlan.js';
+@@ -639,6 +639,7 @@
+ }
+ 
+ interface ICodexPendingSteering {
++	readonly senderClientId?: string;
+ 	readonly pendingMessage: PendingMessage;
+ 	readonly inputText: string;
+ 	/** Set once codex accepts `turn/steer`. Until then, the turn it targets can still end and reject it. */
+@@ -3164,6 +3165,7 @@
+ 		const serverTools = (this._serverToolHost?.getDefinitionsForSession(this._launchOwner(session).toString(), session.chatChannel?.toString()) ?? [])
+ 			.filter(tool => !tool.topLevelChatOnly || !!session.chatChannel);
+ 		const clientTools = session.clientToolSet.merged();
++		session.mapState.appliedClientTools = clientTools;
+ 		// Server tools first; a server tool name shadows a colliding client tool
+ 		// (the agent host owns those names) and matches the routing order below.
+ 		const seen = new Set<string>();
+@@ -3258,18 +3260,18 @@
+ 		// before this request and seeds the host toolCallId + ChatToolCallReady
+ 		// the owning client reacts to. Look it up so the client's completion
+ 		// (keyed by that toolCallId) resolves this request.
+-		const toolCallId = session.mapState.itemToToolCall.get(params.callId)?.toolCallId;
+-		if (toolCallId === undefined) {
++		const entry = session.mapState.itemToToolCall.get(params.callId);
++		if (!entry) {
+ 			return { result: this._toolFailure(`No pending client tool call for ${params.tool} (callId ${params.callId})`) };
+ 		}
+-		if (!session.clientToolSet.ownerOf(params.tool)) {
++		// 工作台已按开始事件执行. RPC 只接收原调用的回执, 不能重新挑选窗口.
++		const { toolCallId, clientDispatch } = entry;
++		entry.clientDispatch = undefined;
++		if (!clientDispatch || (!clientDispatch.earlyResult && !session.clientToolSet.has(clientDispatch.ownerClientId))) {
+ 			return { result: this._toolFailure(`No client available to run ${params.tool}. The workbench tool is disabled or disconnected. Do not retry it. Ask the user to reconnect if the operation requires an editor.`) };
+ 		}
+ 		try {
+-			// `register` consumes any result the client already delivered (the
+-			// display path emits ChatToolCallReady before this request, so the
+-			// completion can race ahead — PendingRequestRegistry buffers it).
+-			const result = await session.pendingClientToolCalls.register(toolCallId);
++			const result = clientDispatch.earlyResult ?? await session.pendingClientToolCalls.register(toolCallId);
+ 			return { result: dynamicToolResponseFromResult(result) };
+ 		} catch (err) {
+ 			if (err instanceof CancellationError) {
+@@ -3592,6 +3594,7 @@
+ 				this._cancelTurnRequests(session);
+ 			}
+ 			session.currentTurnId = undefined;
++			session.mapState.clientToolRoute = undefined;
+ 			session.agentMergeTurn = false;
+ 			session.launchOwner = undefined;
+ 		}
+@@ -3671,16 +3674,16 @@
+ 	/**
+ 	 * Correlates echoes by submission ID, falling back to resolved input text for older servers.
+ 	 */
+-	private _takeMatchingPendingSteering(session: ICodexSession, text: string, clientId?: string | null): PendingMessage | undefined {
++	private _takeMatchingPendingSteering(session: ICodexSession, text: string, clientId?: string | null): ICodexPendingSteering | undefined {
+ 		if (clientId !== undefined && clientId !== null) {
+ 			const steering = session.pendingSteeringFlips.get(clientId);
+ 			session.pendingSteeringFlips.delete(clientId);
+-			return steering?.pendingMessage;
++			return steering;
+ 		}
+ 		for (const [id, steering] of session.pendingSteeringFlips) {
+ 			if (steering.inputText === text) {
+ 				session.pendingSteeringFlips.delete(id);
+-				return steering.pendingMessage;
++				return steering;
+ 			}
+ 		}
+ 		return undefined;
+@@ -3702,7 +3705,7 @@
+ 	 * Subsequent codex items for the same app-server turn are re-mapped to
+ 	 * the new host turn id so the steering response lands there.
+ 	 */
+-	private _beginSteeringTurn(session: ICodexSession, steering: PendingMessage): (SessionAction | ChatAction)[] {
++	private _beginSteeringTurn(session: ICodexSession, { pendingMessage: steering, senderClientId }: ICodexPendingSteering): (SessionAction | ChatAction)[] {
+ 		const actions: (SessionAction | ChatAction)[] = [];
+ 		const appTurnId = session.currentAppTurnId;
+ 		const previousHostTurnId = session.currentTurnId ?? (appTurnId ? this._hostTurnId(session, appTurnId) : undefined);
+@@ -3715,6 +3718,8 @@
+ 			this._splitHostTurn(session, appTurnId, newHostTurnId);
+ 		}
+ 		session.currentTurnId = newHostTurnId;
++		// 只在原生端回显引导消息后切换, 已发出的工具仍归原窗口.
++		session.mapState.clientToolRoute = { ...session.mapState.clientToolRoute, turnId: newHostTurnId, senderClientId };
+ 		actions.push({
+ 			type: ActionType.ChatTurnStarted,
+ 			turnId: newHostTurnId,
+@@ -4885,6 +4890,8 @@
+ 			session.pendingCommandApprovals.denyAll('decline');
+ 			// Reject in-flight client tool calls so their handlers unwind.
+ 			session.pendingClientToolCalls.rejectAll(new CancellationError());
++			// 进程已退出, 不会再有 RPC 或完成事件来释放尚未领取的回执.
++			resetCodexTurnMapState(session.mapState);
+ 			session.pendingUserInputs.rejectAll(new CancellationError());
+ 			// Clear any buffered steering so its pending bubble doesn't leak.
+ 			this._drainPendingSteering(session);
+@@ -4894,6 +4901,7 @@
+ 				this._stageTurnDiff(session, appTurnId);
+ 			}
+ 			session.currentTurnId = undefined;
++			session.mapState.clientToolRoute = undefined;
+ 			session.currentAppTurnId = undefined;
+ 			session.agentMergeTurn = false;
+ 			session.launchOwner = undefined;
+@@ -5321,10 +5329,10 @@
+ 		disposeChat: (chat: URI, context: URI | IAgentChatContext): Promise<void> => this._chatLifecycleSequencer.queue(chat.toString(), () => this._disposeChat(chat, context)),
+ 		canReleaseChat: async (chat: URI, context: URI | IAgentChatContext): Promise<boolean> => this._canReleaseChat(chat, context),
+ 		releaseChat: (chat: URI, context: URI | IAgentChatContext): Promise<void> => this._chatLifecycleSequencer.queue(chat.toString(), () => this._releaseChat(chat, context)),
+-		sendMessage: (chat: URI, prompt: string, workingDirectoriesOrDirectory: readonly URI[] | URI | undefined, attachments?: readonly MessageAttachment[], turnId?: string, _senderClientId?: string, clientTypeOrContext?: AgentHostClientType | URI | IAgentChatContext, context?: URI | IAgentChatContext): Promise<void> => {
++		sendMessage: (chat: URI, prompt: string, workingDirectoriesOrDirectory: readonly URI[] | URI | undefined, attachments?: readonly MessageAttachment[], turnId?: string, senderClientId?: string, clientTypeOrContext?: AgentHostClientType | URI | IAgentChatContext, context?: URI | IAgentChatContext): Promise<void> => {
+ 			const workingDirectories = Array.isArray(workingDirectoriesOrDirectory) ? workingDirectoriesOrDirectory : workingDirectoriesOrDirectory ? [workingDirectoriesOrDirectory] : undefined;
+ 			const operationContext = context ?? (typeof clientTypeOrContext === 'string' ? undefined : clientTypeOrContext);
+-			return this._sendMessage(chat, prompt, attachments, turnId, workingDirectories, operationContext);
++			return this._sendMessage(chat, prompt, attachments, turnId, workingDirectories, operationContext, senderClientId);
+ 		},
+ 		abort: (chat: URI, context: URI | IAgentChatContext): Promise<void> => {
+ 			return this._abort(chat, context);
+@@ -6449,7 +6457,7 @@
+ 		session.needsResume = !startedOnCurrentConnection;
+ 		session.materializedMcpSig = mcpServersSignature(mcpServers);
+ 		session.materializedCustomizationsSig = customizationLaunch.signature;
+-		session.materializedToolsSig = toolsSignature(session.clientToolSet.merged());
++		session.materializedToolsSig = toolsSignature(session.mapState.appliedClientTools);
+ 		session.materializedHookTrustSig = hookTrustSignature(sessionHookTrust);
+ 		if (session.pendingHookTrustState === pendingHookTrustState) {
+ 			session.pendingHookTrustState = undefined;
+@@ -6685,7 +6693,7 @@
+ 		return typeof elapsed === 'number' && Number.isFinite(elapsed) ? Math.max(0, elapsed) : 0;
+ 	}
+ 
+-	private async _sendMessage(chat: URI, prompt: string, attachments?: readonly MessageAttachment[], turnId?: string, workingDirectories?: readonly URI[], context?: URI | IAgentChatContext): Promise<void> {
++	private async _sendMessage(chat: URI, prompt: string, attachments?: readonly MessageAttachment[], turnId?: string, workingDirectories?: readonly URI[], context?: URI | IAgentChatContext, senderClientId?: string): Promise<void> {
+ 		const operationContext = context ? resolveAgentChatContext(context, chat) : undefined;
+ 		const sessionUri = this._resolveConversationSession(chat, context);
+ 		if (!sessionUri) {
+@@ -6712,7 +6720,7 @@
+ 				await this._waitForStop(session);
+ 			}
+ 			if (!start.cancelled && !session.disposed) {
+-				await this._launchTurn(session, start, prompt, attachments, turnId, workingDirectories, operationContext);
++				await this._launchTurn(session, start, prompt, attachments, turnId, workingDirectories, operationContext, senderClientId);
+ 			}
+ 		} finally {
+ 			start.finished.complete();
+@@ -6725,7 +6733,7 @@
+ 		}
+ 	}
+ 
+-	private async _launchTurn(session: ICodexSession, start: { cancelled: boolean }, prompt: string, attachments: readonly MessageAttachment[] | undefined, turnId: string | undefined, workingDirectories: readonly URI[] | undefined, operationContext: IAgentChatContext | undefined): Promise<void> {
++	private async _launchTurn(session: ICodexSession, start: { cancelled: boolean }, prompt: string, attachments: readonly MessageAttachment[] | undefined, turnId: string | undefined, workingDirectories: readonly URI[] | undefined, operationContext: IAgentChatContext | undefined, senderClientId?: string): Promise<void> {
+ 		const { sessionId, sessionUri } = session;
+ 		const accountTelemetryContext = operationContext?.turnTelemetryContext?.codex ?? this.captureTurnTelemetryContext().codex;
+ 		if (operationContext) {
+@@ -6878,6 +6886,7 @@
+ 
+ 		let cleanupPaths: readonly string[] = [];
+ 		let turnRequestStarted = false;
++		const clientToolRoute = { turnId: effectiveTurnId, senderClientId, isClientConnectedToChat: operationContext?.isClientConnectedToChat };
+ 		const isCompactCommand = parseLeadingSlashCommand(prompt)?.command === CODEX_COMPACT_SLASH_COMMAND;
+ 		try {
+ 			if (isCompactCommand) {
+@@ -6892,6 +6901,7 @@
+ 				session.lastPromptText = prompt;
+ 				session.pendingStart = undefined;
+ 				session.currentTurnId = effectiveTurnId;
++				session.mapState.clientToolRoute = clientToolRoute;
+ 				session.modifiedTime = Date.now();
+ 				this._startTurnStopWatch(session);
+ 				turnRequestStarted = true;
+@@ -6929,6 +6939,7 @@
+ 			session.lastPromptText = prompt;
+ 			session.pendingStart = undefined;
+ 			session.currentTurnId = effectiveTurnId;
++			session.mapState.clientToolRoute = clientToolRoute;
+ 			session.pendingTurnPermissions = turnOptions;
+ 			session.modifiedTime = Date.now();
+ 			this._startTurnStopWatch(session);
+@@ -6972,6 +6983,7 @@
+ 			if (turnRequestStarted) {
+ 				this._finishStop(session);
+ 				session.currentTurnId = undefined;
++				session.mapState.clientToolRoute = undefined;
+ 				session.currentAppTurnId = undefined;
+ 				session.pendingTurnPermissions = undefined;
+ 			}
+@@ -7052,8 +7064,8 @@
+ 		}
+ 	}
+ 
+-	sendSteeringMessage(chat: URI, message: PendingMessage): boolean | Promise<boolean> {
+-		return this._sendSteering(chat, message, true);
++	sendSteeringMessage(chat: URI, message: PendingMessage, sender?: IAgentPendingMessageSender): boolean | Promise<boolean> {
++		return this._sendSteering(chat, message, true, sender?.clientId);
+ 	}
+ 
+ 	setPendingMessages(chat: URI, steeringMessage: PendingMessage | undefined, _queuedMessages: readonly PendingMessage[]): boolean {
+@@ -7073,7 +7085,7 @@
+ 	 * With `handBack`, the promise resolves false without consuming the message when codex rejects it,
+ 	 * commonly because the turn it targeted ended first; the host then runs it as the next turn.
+ 	 */
+-	private _sendSteering(chat: URI, steeringMessage: PendingMessage, handBack: boolean): boolean | Promise<boolean> {
++	private _sendSteering(chat: URI, steeringMessage: PendingMessage, handBack: boolean, senderClientId?: string): boolean | Promise<boolean> {
+ 		// Steering is always addressed by a concrete chat channel URI, which
+ 		// resolves through the binding recorded when that chat was provisioned
+ 		// or restored — never through URI shape.
+@@ -7107,6 +7119,7 @@
+ 		// Buffer so the codex `userMessage` echo can promote this into a
+ 		// visible turn (see {@link _handleSteeredUserMessage}).
+ 		const steering: ICodexPendingSteering = {
++			senderClientId,
+ 			pendingMessage: steeringMessage,
+ 			// Match the text actually sent, including attachment context. Keep the
+ 			// original message for presentation and resolve attachments only once.
+@@ -8751,9 +8764,16 @@
+ 	onClientToolCallComplete(chat: URI, toolCallId: string, result: ToolCallResult, context?: IAgentChatContext): void {
+ 		const runtime = this._resolveConversationSession(chat, context);
+ 		const sess = runtime ? this._sessions.get(AgentSession.id(runtime)) : undefined;
+-		// `AgentSideEffects` forwards every `ChatToolCallComplete` envelope
+-		// (including codex-owned tools like shell); a miss is the expected path.
+-		sess?.pendingClientToolCalls.respondOrBuffer(toolCallId, result);
++		if (!sess || sess.pendingClientToolCalls.respond(toolCallId, result) || sess.stopping) {
++			return;
++		}
++		// 原生工具和 SDK 的最终通知也经过这里. 只有尚未被 RPC 消费的分派才接收一次提前结果.
++		for (const call of sess.mapState.itemToToolCall.values()) {
++			if (call.toolCallId === toolCallId && call.clientDispatch) {
++				call.clientDispatch.earlyResult ??= result;
++				return;
++			}
++		}
+ 	}
+ 
+ 	// ---- Client-pushed plugin customizations -------------------------------
+--- a/lib/vscode/src/vs/platform/agentHost/node/codex/codexMapAppServerEvents.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/codex/codexMapAppServerEvents.ts
+@@ -13,6 +13,7 @@
+ import { createErrorResponsePart, MessageKind, ResponsePartKind, ToolCallConfirmationReason, ToolCallContributorKind, ToolResultContentType, TurnState, type ErrorInfo } from '../../common/state/sessionState.js';
+ import { extractForwardedErrorInfo } from '../shared/proxyChatError.js';
+ import { getServerToolDisplay } from '../shared/serverToolGroups.js';
++import type { ToolDefinition, ToolCallResult } from '../../common/state/protocol/state.js';
+ import { ActiveClientToolSet } from '../activeClientState.js';
+ import { toAgentMessageDelegationMeta } from '../../common/meta/agentMessageDelegationMeta.js';
+ import { CodexTurnUsage } from './codexUsage.js';
+@@ -71,6 +72,10 @@
+ 	 * execution back to it) resolved via {@link ActiveClientToolSet.ownerOf}.
+ 	 */
+ 	clientToolSet: ActiveClientToolSet;
++	/** thread/start 实际发布的工具快照, 后续窗口重新注册不改变它. */
++	appliedClientTools?: readonly ToolDefinition[];
++	/** 轮次只记录发送者. 窗口可能中途重连, 每次新调用都重新检查订阅. */
++	clientToolRoute?: { readonly turnId: string; readonly senderClientId?: string; readonly isClientConnectedToChat?: (clientId: string) => boolean };
+ 	/**
+ 	 * Names of the agent host's server tools (executed in-process). A
+ 	 * `dynamicToolCall` for one of these omits the `Client` contributor so the
+@@ -138,6 +143,8 @@
+ }
+ 
+ export interface ICodexToolCallEntry {
++	/** 只有已分派且尚未收到 RPC 的工作台调用允许提前回执. */
++	clientDispatch?: { readonly ownerClientId: string; earlyResult?: ToolCallResult };
+ 	readonly toolCallId: string;
+ 	readonly turnId: string;
+ 	readonly toolName: string;
+@@ -797,10 +804,13 @@
+ 		// they carry no `Client` contributor; only client-provided tools route
+ 		// execution back to the owning workbench client.
+ 		const isServerTool = params.item.namespace === null && state.serverToolNames.has(params.item.tool);
+-		const ownerClientId = isServerTool ? undefined : state.clientToolSet.ownerOf(params.item.tool);
++		const route = state.clientToolRoute;
++		const preferred = route?.turnId === params.turnId ? route.senderClientId : undefined;
++		const ownerClientId = isServerTool ? undefined : state.clientToolSet.ownerOf(params.item.tool, preferred, route?.isClientConnectedToChat, state.appliedClientTools);
+ 		const serverDisplay = getServerToolDisplay(params.item.tool, params.item.arguments);
+ 		state.itemToToolCall.set(params.item.id, {
+ 			toolCallId,
++			clientDispatch: ownerClientId ? { ownerClientId } : undefined,
+ 			turnId: params.turnId,
+ 			toolName,
+ 			output,
+--- a/lib/vscode/src/vs/platform/agentHost/node/protocolServerHandler.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/protocolServerHandler.ts
+@@ -2319,12 +2319,23 @@
+ 			&& record.lastSeenAt >= Date.now() - AGENT_HOST_CLIENT_CONNECTION_HISTORY_RETENTION;
+ 	}
+ 
+-	isClientConnected(clientId: string): boolean {
++	isClientConnected(clientId: string, chat?: string): boolean {
+ 		const record = this._clients.get(clientId);
+-		return record?.state === 'active'
+-			&& record.connections.some(connection => connection.telemetryConnectionActive);
++		if (!chat) {
++			return record?.state === 'active' && record.connections.some(connection => connection.telemetryConnectionActive);
++		}
++		// 工具事件只广播到当前连接的具体聊天, 不能借用旧连接或同会话其他聊天的订阅.
++		const client = this._getActiveClientFromRecord(record);
++		return !!client?.telemetryConnectionActive && !client.transport.relayPassive
++			&& client.transport.relayAuthentication?.authenticated !== false
++			&& this._isChannelVisible(client, chat) && this._hasActiveSubscription(client, chat);
+ 	}
+ 
++	private _hasActiveSubscription(client: IConnectedClient, channel: string): boolean {
++		const sub = client.subscriptions.get(channel);
++		return (sub?.kind === ChannelKind.State || sub?.kind === ChannelKind.ResourceWatch) && sub.active;
++	}
++
+ 	isLocalClient(clientId: string): boolean {
+ 		const record = this._clients.get(clientId);
+ 		return record?.state === 'active'
+@@ -5700,8 +5711,7 @@
+ 			&& envelope.rejectionReason && envelope.origin?.clientId !== client.clientId) {
+ 			return false;
+ 		}
+-		const sub = client.subscriptions.get(envelope.channel);
+-		if ((sub?.kind === ChannelKind.State || sub?.kind === ChannelKind.ResourceWatch) && sub.active) {
++		if (this._hasActiveSubscription(client, envelope.channel)) {
+ 			return true;
+ 		}
+ 		return isActionEnvelopeRelevantToSubscriptionUris(envelope, this._stateAndResourceWatchUris(client));
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/agentSideEffects.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/agentSideEffects.test.ts
+@@ -1946,6 +1946,8 @@
+ 
+ 			assert.deepStrictEqual(agent.sendMessageCalls, [{ session: URI.parse(sessionUri.toString()), prompt: 'hello world', attachments: undefined, chat: URI.parse(defaultChatUri) }]);
+ 			const sendContext = agent.chatContexts.find(call => call.boundary === 'sendMessage')?.context;
++			assert.ok(sendContext && !URI.isUri(sendContext));
++			assert.strictEqual(sendContext.isClientConnectedToChat?.('disconnected'), false);
+ 			assert.deepStrictEqual({
+ 				hostInstructions: !URI.isUri(sendContext) ? sendContext?.hostInstructions : undefined,
+ 				originalMessageText: !URI.isUri(sendContext) ? sendContext?.originalMessageText : undefined,
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/claudeAgent.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/claudeAgent.test.ts
+@@ -6252,6 +6252,125 @@
+ 
+ 	// #region Phase 10 — client (MCP) tools
+ 
++	test('workbench routing follows the Claude sender for main and nested calls', async () => {
++		const { agent, sdk } = createTestContext(disposables);
++		await agent.authenticate(GITHUB_COPILOT_PROTECTED_RESOURCE.resource, 'tok');
++		const { session, sdkSessionId: id } = await createSession(agent, { workingDirectories: [URI.file('/work')] });
++		const chat = defaultChatUri(session);
++		for (const client of ['old', 'new']) {
++			getOrCreateActiveClient(agent, chat, client).tools = [{ name: 'problems', inputSchema: { type: 'object' } }];
++		}
++		const tool = 'mcp__client__problems';
++		const inner = makeAssistantMessage(id, [{ type: 'tool_use', id: 'nested', name: tool, input: {} }]);
++		inner.parent_tool_use_id = 'parent';
++		sdk.nextQueryMessages = [
++			makeSystemInitMessage(id), makeStreamEvent(id, makeMessageStart()),
++			makeStreamEvent(id, makeContentBlockStartToolUse(0, 'main', tool)),
++			makeStreamEvent(id, makeContentBlockStop(0)),
++			makeStreamEvent(id, makeContentBlockStartToolUse(1, 'parent', 'Task')),
++			makeStreamEvent(id, makeContentBlockStop(1)), makeStreamEvent(id, makeMessageStop()),
++			makeAssistantMessage(id, [{ type: 'tool_use', id: 'parent', name: 'Task', input: { subagent_type: 'Explore', prompt: 'go' } }]),
++			inner, makeUserToolResultMessage(id, 'parent', 'done'), makeResultSuccess(id),
++		];
++		const calls: unknown[] = [];
++		disposables.add(agent.onDidChatProgress(signal => {
++			if (signal.kind === 'action' && signal.action.type === ActionType.ChatToolCallStart && signal.action.toolName === 'problems') {
++				calls.push([signal.action.toolCallId, signal.action.contributor]);
++			}
++		}));
++		await agent.chats.sendMessage(chat, 'go', undefined, undefined, 'turn-1', 'new', undefined, chatContext(chat));
++		assert.deepStrictEqual(calls, [
++			['main', { kind: 'client', clientId: 'new' }],
++			['nested', { kind: 'client', clientId: 'new' }],
++		]);
++	});
++
++	for (const early of [true, false]) {
++		test(`workbench routing pins Claude schemas and accepts a single reply (early: ${early})`, async () => {
++			const { agent, sdk } = createTestContext(disposables);
++			await agent.authenticate(GITHUB_COPILOT_PROTECTED_RESOURCE.resource, 'tok');
++			const { session, sdkSessionId: id } = await createSession(agent, { workingDirectories: [URI.file('/work')] });
++			const chat = defaultChatUri(session);
++			const tool = { name: 'lookup', inputSchema: { type: 'object' as const, required: ['file'] } };
++			getOrCreateActiveClient(agent, chat, 'first').tools = [tool];
++			getOrCreateActiveClient(agent, chat, 'sender').tools = [{ ...tool, inputSchema: { type: 'object', required: ['project'] } }];
++			sdk.nextQueryMessages = [
++				makeSystemInitMessage(id), makeStreamEvent(id, makeMessageStart()),
++				makeStreamEvent(id, makeContentBlockStartToolUse(0, 'probe', 'mcp__client__lookup')),
++				makeStreamEvent(id, makeContentBlockStop(0)), makeStreamEvent(id, makeMessageStop()), makeResultSuccess(id),
++			];
++			let recipient: unknown;
++			let response: Promise<CallToolResult> | undefined;
++			disposables.add(agent.onDidChatProgress(signal => {
++				if (signal.kind === 'action' && signal.action.type === ActionType.ChatToolCallStart) {
++					recipient = signal.action.contributor;
++				}
++				if (signal.kind === 'action' && signal.action.type === ActionType.ChatToolCallReady) {
++					const reply = (success: boolean) => agent.onClientToolCallComplete(chat, 'probe', { success, pastTenseMessage: 'done' }, chatContext(chat));
++					if (early) {
++						reply(true);
++						reply(false);
++					}
++					response = sdk.toolHandlers.get('lookup')!({}, { _meta: { 'claudecode/toolUseId': 'probe' } });
++					reply(!early);
++				}
++			}));
++			await agent.chats.sendMessage(chat, 'go', undefined, undefined, 'turn', 'sender', undefined, chatContext(chat, { isClientConnectedToChat: () => true }));
++			assert.ok(response);
++			assert.ok(!(await response).isError);
++			assert.deepStrictEqual(recipient, { kind: 'client', clientId: 'first' });
++			const pending = agent.getSessionForTesting(session)!.pendingClientToolCalls;
++			assert.ok(!pending.has('probe') && !pending.hasBufferedResult('probe'));
++		});
++	}
++
++	test('workbench routing drops early Claude replies if the handler never starts', async () => {
++		const { agent, sdk } = createTestContext(disposables);
++		await agent.authenticate(GITHUB_COPILOT_PROTECTED_RESOURCE.resource, 'tok');
++		const { session, sdkSessionId: id } = await createSession(agent, { workingDirectories: [URI.file('/work')] });
++		const chat = defaultChatUri(session);
++		getOrCreateActiveClient(agent, chat, 'web').tools = [{ name: 'lookup', inputSchema: { type: 'object' } }];
++		sdk.nextQueryMessages = [
++			makeSystemInitMessage(id), makeStreamEvent(id, makeMessageStart()),
++			makeStreamEvent(id, makeContentBlockStartToolUse(0, 'skipped', 'mcp__client__lookup')),
++			makeStreamEvent(id, makeContentBlockStop(0)), makeStreamEvent(id, makeMessageStop()), makeResultSuccess(id),
++		];
++		let buffered = false;
++		disposables.add(agent.onDidChatProgress(signal => {
++			if (signal.kind === 'action' && signal.action.type === ActionType.ChatToolCallReady) {
++				agent.onClientToolCallComplete(chat, 'skipped', { success: true, pastTenseMessage: 'done' }, chatContext(chat));
++				buffered = agent.getSessionForTesting(session)!.pendingClientToolCalls.hasBufferedResult('skipped');
++			}
++		}));
++		await agent.chats.sendMessage(chat, 'go', undefined, undefined, 'turn', 'web', undefined, chatContext(chat));
++		assert.ok(buffered);
++		assert.strictEqual(agent.getSessionForTesting(session)!.pendingClientToolCalls.hasBufferedResult('skipped'), false);
++	});
++
++	test('workbench routing fails a Claude tool with no reachable owner instead of parking it', async () => {
++		const { agent, sdk } = createTestContext(disposables);
++		await agent.authenticate(GITHUB_COPILOT_PROTECTED_RESOURCE.resource, 'tok');
++		const { session, sdkSessionId: id } = await createSession(agent, { workingDirectories: [URI.file('/work')] });
++		const chat = defaultChatUri(session);
++		getOrCreateActiveClient(agent, chat, 'old').tools = [{ name: 'problems', inputSchema: { type: 'object' } }];
++		sdk.nextQueryMessages = [
++			makeSystemInitMessage(id), makeStreamEvent(id, makeMessageStart()),
++			makeStreamEvent(id, makeContentBlockStartToolUse(0, 'offline', 'mcp__client__problems')),
++			makeStreamEvent(id, makeContentBlockStop(0)), makeStreamEvent(id, makeMessageStop()), makeResultSuccess(id),
++		];
++		let result: Promise<CallToolResult> | undefined;
++		disposables.add(agent.onDidChatProgress(signal => {
++			if (signal.kind === 'action' && signal.action.type === ActionType.ChatToolCallStart) {
++				result = sdk.toolHandlers.get('problems')!({}, { _meta: { 'claudecode/toolUseId': 'offline' } });
++			}
++		}));
++		await agent.chats.sendMessage(chat, 'go', undefined, undefined, 'turn-1', 'old', undefined, chatContext(chat, { isClientConnectedToChat: () => false }));
++		assert.ok(result);
++		assert.strictEqual((await result).isError, true);
++		const live = agent.getSessionForTesting(session)!;
++		assert.strictEqual(live.pendingClientToolCalls.has('offline'), false);
++	});
++
+ 	test('setClientTools registers tools that flow into Options.mcpServers on first materialize', async () => {
+ 		const { agent, sdk } = createTestContext(disposables);
+ 		await agent.authenticate(GITHUB_COPILOT_PROTECTED_RESOURCE.resource, 'tok');
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexAgent.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexAgent.test.ts
+@@ -210,7 +210,7 @@
+ 			const methods = CodexAgent.prototype as unknown as {
+ 				setPendingMessages(this: object, chat: URI, steering: PendingMessage, queued: readonly PendingMessage[]): boolean;
+ 				_sendSteering(this: object, chat: URI, steering: PendingMessage, handBack: boolean): boolean | Promise<boolean>;
+-				_takeMatchingPendingSteering(steeringSession: typeof session, text: string, clientId?: string | null): PendingMessage | undefined;
++				_takeMatchingPendingSteering(steeringSession: typeof session, text: string, clientId?: string | null): { readonly pendingMessage: PendingMessage } | undefined;
+ 			};
+ 			const harness = {
+ 				_sessions: new Map([[AgentSession.id(sessionUri), session]]),
+@@ -229,7 +229,7 @@
+ 			};
+ 			return {
+ 				send: (pending: PendingMessage) => methods.setPendingMessages.call(harness, URI.parse(buildDefaultChatUri(sessionUri.toString())), pending, []),
+-				take: (text: string, clientId?: string | null) => methods._takeMatchingPendingSteering(session, text, clientId),
++				take: (text: string, clientId?: string | null) => methods._takeMatchingPendingSteering(session, text, clientId)?.pendingMessage,
+ 				inputs,
+ 				clientIds,
+ 				ready: () => { session.currentAppTurnId = 'turn'; },
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexCreateChat.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexCreateChat.test.ts
+@@ -31,6 +31,8 @@
+ import { ITelemetryService } from '../../../../telemetry/common/telemetry.js';
+ import { NullTelemetryService } from '../../../../telemetry/common/telemetryUtils.js';
+ import { AgentSession, AgentWorkingDirectoryChangedError, type AgentSignal, type IAgentChatContext, type IAgentCreateChatOptions, type IAgentCreateChatResult, type IAgentMaterializeChatEvent, fixedChatOwnerRef } from '../../../common/agent.js';
++import { AgentHostClientType } from '../../../common/agentHostClientInfo.js';
++import { createUnknownAgentHostClientTelemetryContext } from '../../../common/agentHostTelemetry.js';
+ import { buildChatUri, buildDefaultChatUri, MessageAttachmentKind, MessageKind, ResponsePartKind, SessionStatus } from '../../../common/state/sessionState.js';
+ import { ActionType } from '../../../common/state/sessionActions.js';
+ import { readUsageInfoMeta } from '../../../common/meta/agentUsageMeta.js';
+@@ -4611,6 +4613,146 @@
+ 		assert.strictEqual(p.entry.currentTurnId, 'turn-3');
+ 	});
+ 
++	function startWorkbenchTool(p: Pick<Awaited<ReturnType<typeof startInterruptCase>>, 'agent' | 'entry' | 'threadId'>, id: string, tool: string) {
++		const item = { type: 'dynamicToolCall', id, namespace: null, tool, arguments: {}, status: 'inProgress', contentItems: null, success: null, durationMs: null } as const;
++		const [action] = p.agent['_handleItemStarted'](p.entry, { threadId: p.threadId, turnId: p.entry.currentAppTurnId!, item, startedAtMs: 0 });
++		assert.ok(action.type === ActionType.ChatToolCallStart);
++		return action;
++	}
++
++	test('workbench routing keeps the schema actually offered at Codex thread start', async () => {
++		const agent = await createAgent(disposables, { sdkResolvableWithoutDownload: true, sessionStore: createTestSessionStore() });
++		const peer = disposables.add(createTestPeer());
++		connect(agent, peer);
++		const session = AgentSession.uri('codex', 'route-schema');
++		const chat = URI.parse(buildDefaultChatUri(session));
++		const folder = URI.file('/repo');
++		const context = { ...hostChatContext(session, chat), isClientConnectedToChat: () => true };
++		const tool = { name: 'lookup', inputSchema: { type: 'object' as const, required: ['file'] } };
++		await createSessionBackedChat(agent, chat, context, {
++			workingDirectories: [folder], model: { id: COPILOT_TEST_MODEL }, activeClient: { clientId: 'first', tools: [tool] },
++		});
++		const start = await readNextRequest(peer.outbound);
++		assert.strictEqual(start.method, 'thread/start');
++		assert.ok(start.params.dynamicTools?.some(t => t.name === tool.name));
++		const threadId = 'thread-schema';
++		peer.push({ id: start.id, result: { thread: { id: threadId, cwd: folder.fsPath } } });
++		const entry = agent['_sessions'].get(AgentSession.id(session))!;
++		await entry.materializePromise;
++		agent.getOrCreateActiveClient(chat, context, { clientId: 'sender' }).tools = [{ ...tool, inputSchema: { type: 'object', required: ['project'] } }];
++		const sending = agent.chats.sendMessage(chat, 'go', [folder], undefined, 'turn', 'sender', undefined, context);
++		const request = await readNextRequest(peer.outbound);
++		assert.strictEqual(request.method, 'turn/start');
++		peer.push({ id: request.id, result: {} });
++		await sending;
++		agent['_handleTurnStartedNotification'](entry, { threadId, turn: { id: 'native', rootTurnId: null, items: [], itemsView: 'notLoaded', status: 'inProgress', error: null, startedAt: 1, completedAt: null, durationMs: null } });
++		const p = { agent, entry, threadId };
++		assert.deepStrictEqual(startWorkbenchTool(p, 'first-call', tool.name).contributor, { kind: 'client', clientId: 'first' });
++		entry.clientToolSet.delete('first');
++		assert.strictEqual(startWorkbenchTool(p, 'no-match', tool.name).contributor, undefined);
++	});
++
++	test('workbench routing consumes early Codex results once and ignores repeated terminal events', async () => {
++		const p = await startInterruptCase('route-receipts');
++		p.entry.clientToolSet.set('web', [{ name: 'lookup', inputSchema: { type: 'object' } }]);
++		const context = hostChatContext(p.session, p.chat);
++		const native = { threadId: p.threadId, turnId: p.turn.id };
++		const rpc = (callId: string) => p.agent['_handleDynamicToolCallRpc']({ ...native, callId, namespace: null, tool: 'lookup', arguments: {} });
++		const complete = (id: string, success: boolean) => p.agent.onClientToolCallComplete(p.chat, id, { success, pastTenseMessage: 'done' }, context);
++		const early = startWorkbenchTool(p, 'early', 'lookup').toolCallId;
++		const late = startWorkbenchTool(p, 'late', 'lookup').toolCallId;
++		const waiting = rpc('late');
++		complete(early, true);
++		complete(early, false);
++		complete(late, true);
++		assert.strictEqual((await waiting).result?.success, true);
++		assert.strictEqual((await rpc('early')).result?.success, true);
++
++		// SDK 的完成事件也会经宿主转发. 它不是下一次调用的提前回执.
++		for (const id of [early, late, 'server-tool']) {
++			complete(id, true);
++			assert.strictEqual(p.entry.pendingClientToolCalls.hasBufferedResult(id), false);
++		}
++		assert.deepStrictEqual([...p.entry.pendingClientToolCalls.entries()], []);
++	});
++
++	test('workbench routing drops an unclaimed Codex reply when the app-server disconnects', async () => {
++		const p = await startInterruptCase('route-lost');
++		p.entry.clientToolSet.set('web', [{ name: 'lookup', inputSchema: { type: 'object' } }]);
++		const context = hostChatContext(p.session, p.chat);
++		const { toolCallId } = startWorkbenchTool(p, 'unclaimed', 'lookup');
++		const result = { success: true, pastTenseMessage: 'done' };
++		p.agent.onClientToolCallComplete(p.chat, toolCallId, result, context);
++		const connection = p.agent['_connection'];
++		assert.ok(connection.kind === 'ready');
++		p.agent['_handleConnectionLost'](connection, p.agent['_connectionGeneration']);
++
++		// 断线后旧进程无法再领取结果, 迟到的完成通知也不能重新挂起调用.
++		p.agent.onClientToolCallComplete(p.chat, toolCallId, result, context);
++		const stale = await p.agent['_handleDynamicToolCallRpc']({ threadId: p.threadId, turnId: p.turn.id, callId: 'unclaimed', namespace: null, tool: 'lookup', arguments: {} });
++		assert.strictEqual(stale.result?.success, false);
++		assert.deepStrictEqual([...p.entry.pendingClientToolCalls.entries()], []);
++	});
++
++	test('workbench routing follows the Codex sender and only falls back before dispatch', async () => {
++		const p = await startInterruptCase('workbench-routing');
++		p.respond(r => p.peer.push({ id: r.id, result: {} }));
++		p.end();
++		await p.wait();
++		const shared = { name: 'listAutomations', inputSchema: { type: 'object' } } as const;
++		p.entry.clientToolSet.set('old', [shared, { ...shared, name: 'problems' }]);
++		p.entry.clientToolSet.set('new', [shared]);
++		const connected = new Set(['old', 'new']);
++		const context = { ...hostChatContext(p.session, p.chat), isClientConnectedToChat: (id: string) => connected.has(id) };
++		await p.agent.chats.sendMessage(p.chat, 'go', [p.folder], undefined, 'turn-2', 'new', undefined, context);
++		p.begin('native-2');
++		await p.tick();
++
++		const native = { threadId: p.threadId, turnId: 'native-2' };
++		const start = (id: string, tool: string = shared.name) => startWorkbenchTool(p, id, tool);
++		const rpc = (callId: string) => p.agent['_handleDynamicToolCallRpc']({ ...native, callId, namespace: null, tool: shared.name, arguments: {} });
++		const first = start('first');
++		assert.deepStrictEqual(first.contributor, { kind: 'client', clientId: 'new' });
++		assert.deepStrictEqual(start('other', 'problems').contributor, { kind: 'client', clientId: 'old' });
++		// 已发出的调用只消费原结果, 后续调用才切换窗口.
++		connected.delete('new');
++		p.entry.clientToolSet.delete('new');
++		p.agent.onClientToolCallComplete(p.chat, first.toolCallId, { success: true, pastTenseMessage: 'ok' }, context);
++		assert.strictEqual((await rpc('first')).result?.success, true);
++		assert.deepStrictEqual(start('fallback').contributor, { kind: 'client', clientId: 'old' });
++
++		connected.clear();
++		assert.strictEqual(start('unavailable').contributor, undefined);
++		p.entry.clientToolSet.set('new', [shared]);
++		connected.add('new');
++		assert.deepStrictEqual(start('reconnected').contributor, { kind: 'client', clientId: 'new' });
++		const unavailable = rpc('unavailable');
++		assert.strictEqual([...p.entry.pendingClientToolCalls.entries()].length, 0);
++		assert.strictEqual((await unavailable).result?.success, false);
++	});
++
++	test('workbench routing switches on echoed Codex steering, then clears the preference for a host turn', async () => {
++		const p = await startInterruptCase('workbench-steer');
++		p.respond(r => p.peer.push({ id: r.id, result: {} }));
++		const tool = { name: 'problems', inputSchema: { type: 'object' } } as const;
++		for (const id of ['old', 'new']) {
++			p.entry.clientToolSet.set(id, [tool]);
++		}
++		const start = (id: string) => startWorkbenchTool(p, id, tool.name).contributor;
++		const steering = { id: 'followup', message: { text: 'more', origin: { kind: MessageKind.User } } };
++		await p.agent.sendSteeringMessage(p.chat, steering, { clientId: 'new', clientContext: createUnknownAgentHostClientTelemetryContext(AgentHostClientType.EditorWindow) });
++		assert.deepStrictEqual(start('before'), { kind: 'client', clientId: 'old' });
++		p.agent['_handleSteeredUserMessage'](p.entry, [{ type: 'text', text: 'more', text_elements: [] }], steering.id);
++		assert.deepStrictEqual(start('after'), { kind: 'client', clientId: 'new' });
++
++		p.end();
++		await p.tick();
++		await p.send('host-turn');
++		p.begin('native-2');
++		await p.tick();
++		assert.deepStrictEqual(start('host'), { kind: 'client', clientId: 'old' });
++	});
++
+ 	test('code-server settles pending tools, approvals and questions and ignores stale requests', async () => {
+ 		const p = await startInterruptCase('stop-tool');
+ 		p.respond(r => p.peer.push({ id: r.id, result: {} }));
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/protocolServerHandler.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/protocolServerHandler.test.ts
+@@ -12671,6 +12671,39 @@
+ 		assert.match(failed.toolCall.error!.message, /stopped responding/);
+ 	}));
+ 
++	test('workbench routing agrees with actual delivery to the active connection', async () => {
++		stateManager.createSession(makeSessionSummary());
++		stateManager.dispatchServerAction(sessionUri, { type: ActionType.SessionReady });
++		const peer = buildChatUri(sessionUri, 'peer-route');
++		stateManager.addChat(sessionUri, peer, creationTimeChatStorageResource(sessionUri, peer, defaultChatUri));
++		const connect = async (id: string, subscriptions: string[]) => {
++			const client = connectClient(id, subscriptions);
++			if (!findResponse(client.sent, 1)) {
++				await waitForResponse(client, 1);
++			}
++			return client;
++		};
++		const other = await connect('other', [sessionUri, peer]);
++		const older = await connect('web', [defaultChatUri]);
++		const newer = await connect('web', [sessionUri]);
++		const direct = await connect('direct', [defaultChatUri]);
++
++		// 只认广播实际使用的连接. 同会话的其他聊天和旧连接都收不到这次调用.
++		startPendingClientToolCall(defaultChatUri, 'direct');
++		const arrived = (client: MockProtocolTransport) => findNotifications(client.sent, 'action')
++			.some(event => (event.params as ActionEnvelope).action.type === ActionType.ChatToolCallReady);
++		assert.deepStrictEqual([other, older, newer, direct].map(arrived), [false, false, false, true]);
++		assert.ok(clientConnections.isClientConnected('web'));
++		const eligible = () => ['other', 'web', 'direct'].map(id => clientConnections.isClientConnected(id, defaultChatUri));
++		assert.deepStrictEqual(eligible(), [false, false, true]);
++
++		// 最新连接退出后原连接恢复为广播目标, 最后断开时不再分派.
++		newer.simulateClose();
++		assert.deepStrictEqual(eligible(), [false, true, true]);
++		older.simulateClose();
++		assert.deepStrictEqual(eligible(), [false, false, true]);
++	});
++
+ 	test('a frozen remote workbench settles a running tool without closing the management connection', () => runWithFakedTimers({ useFakeTimers: true }, async () => {
+ 		stateManager.createSession(makeSessionSummary());
+ 		stateManager.dispatchServerAction(sessionUri, { type: ActionType.SessionReady });

@@ -1,0 +1,243 @@
+--- a/lib/vscode/src/vs/platform/agentHost/node/codex/codexAgent.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/codex/codexAgent.ts
+@@ -51,6 +51,7 @@
+ import { createErrorResponsePart, withSessionWorkspaceless, CustomizationType, type ClientPluginCustomization, type DirectoryCustomization, type ISessionFolderPickerDecision, type McpServerCustomization, type MessageAttachment, type PendingMessage, type ChatInputAnswer, ChatInputResponseKind, type PluginCustomization, type PolicyState, type ToolCallResult, type ToolResultContent, ToolResultContentType, type Turn, ResponsePartKind } from '../../common/state/sessionState.js';
+ import { deriveLegacyDefaultChat } from '../../common/agentHostLegacyDefaultChat.js';
+ import type { IAgentServerToolHost } from '../../common/agentServerTools.js';
++import { readAgentToolOrigin } from '../../common/meta/agentToolDefinitionMeta.js';
+ import { ActiveClientToolSet } from '../activeClientState.js';
+ import { CodexChatDiscovery } from './codexChatDiscovery.js';
+ import { CodexChatHistory } from './codexChatHistory.js';
+@@ -806,6 +807,9 @@
+ 	 * them up. `undefined` until materialized.
+ 	 */
+ 	materializedToolsSig: string | undefined;
++	/** 原生线程在创建时注册的定义. 窗口重连、升级只改变本轮发送的补充信息. */
++	threadTools?: readonly ToolDefinition[];
++	hasToolUpdates?: boolean;
+ 	/**
+ 	 * Signature of the `mcp_servers` (root config + client plugins) the codex
+ 	 * thread was started with. Codex only accepts `config.mcp_servers` at
+@@ -3165,6 +3169,7 @@
+ 		const serverTools = (this._serverToolHost?.getDefinitionsForSession(this._launchOwner(session).toString(), session.chatChannel?.toString()) ?? [])
+ 			.filter(tool => !tool.topLevelChatOnly || !!session.chatChannel);
+ 		const clientTools = session.clientToolSet.merged();
++		session.threadTools = clientTools;
+ 		session.mapState.appliedClientTools = clientTools;
+ 		// Server tools first; a server tool name shadows a colliding client tool
+ 		// (the agent host owns those names) and matches the routing order below.
+@@ -3190,6 +3195,54 @@
+ 		}));
+ 	}
+ 
++	// thread/resume 不接收 dynamicTools. 冷恢复只读取首条 session_meta, 不扫描历史或改写原生记录.
++	private async _readThreadTools(thread: Thread): Promise<readonly ToolDefinition[] | undefined> {
++		if (thread.source !== 'vscode' || !thread.path) {
++			return undefined;
++		}
++		try {
++			const prefix = await this._fileService.readFile(URI.file(thread.path), { length: 256 * 1024 });
++			const meta = JSON.parse(prefix.value.toString().split('\n', 1)[0]);
++			if (meta.type !== 'session_meta' || meta.payload?.id !== thread.id || !Array.isArray(meta.payload.dynamic_tools)) {
++				return undefined;
++			}
++			return meta.payload.dynamic_tools.filter((tool: { type?: string; name?: string }) => tool?.type === 'function' && typeof tool.name === 'string');
++		} catch (error) {
++			// 旧记录缺失或首行超出上限时不猜测工具, 仍按原生方式继续对话.
++			this._logService.warn(`[Codex] Failed to read thread tools for ${thread.id}: result=${toFileOperationResult(error)}`);
++			return undefined;
++		}
++	}
++
++	// 同名工具能接收新增参数, 但不能给已有历史的线程注册新名字. 定义和分派必须使用同一份轮次快照.
++	private _workbenchToolUpdates(session: ICodexSession): ToolDefinition[] | undefined {
++		const registered = session.threadTools;
++		if (!session.firstTurnSent || !registered?.length) {
++			return undefined;
++		}
++		const state = session.mapState;
++		const route = state.clientToolRoute;
++		const tools = session.clientToolSet.merged(route?.senderClientId, route?.isClientConnectedToChat);
++		const live = new Map(tools.map(tool => [tool.name, tool]));
++		const updates: ToolDefinition[] = [];
++		const applied = registered.map(original => {
++			const tool = live.get(original.name);
++			if (!tool || state.serverToolNames.has(tool.name) || readAgentToolOrigin(original) !== readAgentToolOrigin(tool)) {
++				return original;
++			}
++			// 用 thread/start 的默认值比较. 不把窗口内部元数据、未变化的工具或服务端工具传给模型.
++			const description = tool.description ?? '';
++			const inputSchema = tool.inputSchema ?? { type: 'object' as const };
++			if (description !== (original.description ?? '') || !equals(inputSchema, original.inputSchema ?? { type: 'object' })) {
++				updates.push({ name: tool.name, description, inputSchema });
++			}
++			return tool;
++		});
++		state.appliedClientTools = applied;
++		// 省略字段不会撤销上次补充的定义. 回到原版本时发送一次空列表.
++		return updates.length || session.hasToolUpdates ? updates : undefined;
++	}
++
+ 	private async _handleDynamicToolCallRpc(params: DynamicToolCallParams): Promise<ServerRequestHandlerResult<DynamicToolCallResponse>> {
+ 		const sessionId = this._sessionIdByThreadId.get(params.threadId);
+ 		const session = sessionId ? this._sessions.get(sessionId) : undefined;
+@@ -6940,6 +6993,7 @@
+ 			session.pendingStart = undefined;
+ 			session.currentTurnId = effectiveTurnId;
+ 			session.mapState.clientToolRoute = clientToolRoute;
++			const toolUpdates = this._workbenchToolUpdates(session);
+ 			session.pendingTurnPermissions = turnOptions;
+ 			session.modifiedTime = Date.now();
+ 			this._startTurnStopWatch(session);
+@@ -6952,6 +7006,8 @@
+ 				permissions: currentCustomizationLaunch.skillPermissionProfile ? undefined : turnOptions.permissions,
+ 				additionalContext: {
+ 					...(hostInstructions?.length ? { 'vscode.agentHost': { kind: 'application' as const, value: hostInstructions.join('\n\n') } } : {}),
++					// 扩展贡献的说明仅作为工具数据, 不提升为应用指令. Codex 对相同内容自动去重.
++					...(toolUpdates ? { 'vscode.clientTools': { kind: 'untrusted' as const, name: 'updated_workbench_tool_definitions', value: JSON.stringify(toolUpdates) } } : {}),
+ 					'vscode.clientSkills': { kind: 'application', value: currentCustomizationLaunch.clientSkillInstructions },
+ 				},
+ 			}, this._traceContext(session));
+@@ -6961,8 +7017,7 @@
+ 				session.pendingTurnPermissions = undefined;
+ 				this._splitHostTurn(session, active, effectiveTurnId);
+ 			}
+-			// The thread now has committed history; client tools are locked to
+-			// what was registered at `thread/start` and won't be re-applied.
++			session.hasToolUpdates = !!toolUpdates?.length;
+ 			session.firstTurnSent = true;
+ 			if (session.pendingModelProviderSwitch === providerSwitch) {
+ 				session.pendingModelProviderSwitch = undefined;
+@@ -8000,6 +8055,10 @@
+ 						this._assertCurrentConnection(conn);
+ 					}
+ 				}
++				if (!session.threadTools && resumeResult.thread) {
++					session.threadTools = await this._readThreadTools(resumeResult.thread);
++					this._assertCurrentConnection(conn);
++				}
+ 				if (session.disposed) {
+ 					try {
+ 						await conn.client.request<'thread/unsubscribe'>('thread/unsubscribe', { threadId });
+--- a/lib/vscode/src/vs/platform/agentHost/node/codex/codexMapAppServerEvents.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/codex/codexMapAppServerEvents.ts
+@@ -72,7 +72,7 @@
+ 	 * execution back to it) resolved via {@link ActiveClientToolSet.ownerOf}.
+ 	 */
+ 	clientToolSet: ActiveClientToolSet;
+-	/** thread/start 实际发布的工具快照, 后续窗口重新注册不改变它. */
++	/** 本轮提供给模型的工作台工具快照, 轮内重新注册不改变它. */
+ 	appliedClientTools?: readonly ToolDefinition[];
+ 	/** 轮次只记录发送者. 窗口可能中途重连, 每次新调用都重新检查订阅. */
+ 	clientToolRoute?: { readonly turnId: string; readonly senderClientId?: string; readonly isClientConnectedToChat?: (clientId: string) => boolean };
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexCreateChat.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexCreateChat.test.ts
+@@ -35,6 +35,7 @@
+ import { createUnknownAgentHostClientTelemetryContext } from '../../../common/agentHostTelemetry.js';
+ import { buildChatUri, buildDefaultChatUri, MessageAttachmentKind, MessageKind, ResponsePartKind, SessionStatus } from '../../../common/state/sessionState.js';
+ import { ActionType } from '../../../common/state/sessionActions.js';
++import { withAgentToolOrigin } from '../../../common/meta/agentToolDefinitionMeta.js';
+ import { readUsageInfoMeta } from '../../../common/meta/agentUsageMeta.js';
+ import { chatTurnComplete, chatTurnStarted } from '../../common/chatActionBuilders.js';
+ import { CustomizationType, McpServerStatus } from '../../../common/state/protocol/channels-session/state.js';
+@@ -4620,6 +4621,100 @@
+ 		return action;
+ 	}
+ 
++	test('resumed Codex chat advertises only changed registered workbench tools and pins the sending window schema', async () => {
++		const agent = await createAgent(disposables);
++		const peer = disposables.add(createTestPeer());
++		connect(agent, peer);
++		const session = AgentSession.uri('codex', 'schema-upgrade');
++		const chat = URI.parse(buildDefaultChatUri(session));
++		const context = { ...hostChatContext(session, chat), isClientConnectedToChat: () => true };
++		const folder = URI.file('/repo');
++		await createSessionBackedChat(agent, chat, context, { workingDirectories: [folder], model: { id: COPILOT_TEST_MODEL } });
++		const entry = agent['_sessions'].get(AgentSession.id(session))!;
++		const threadId = 'schema-upgrade-thread';
++		entry.threadId = threadId;
++		entry.needsResume = true;
++		entry.firstTurnSent = true;
++		agent['_sessionIdByThreadId'].set(threadId, entry.sessionId);
++		const old = { name: 'configureAutomation', description: 'create', inputSchema: { type: 'object' as const } };
++		const current = { ...old, description: 'create or edit', inputSchema: { type: 'object' as const, properties: { preScript: { type: 'string' } } } };
++		const unchanged = { name: 'listAutomations', description: 'list', inputSchema: { type: 'object' as const } };
++		const file = URI.file('/repo/schema-upgrade.jsonl');
++		const meta = { type: 'session_meta', payload: { id: threadId, dynamic_tools: [old, unchanged].map(tool => ({ type: 'function', ...tool })) } };
++		await agent['_fileService'].writeFile(file, VSBuffer.fromString(JSON.stringify(meta) + '\nnot metadata'));
++		const calls: ITestWireRequest[] = [];
++		peer.outbound.on('data', (chunk: Buffer) => {
++			const r = JSON.parse(chunk.toString()) as ITestWireRequest;
++			calls.push(r);
++			const result = r.method === 'thread/resume'
++				? { thread: { id: threadId, cwd: folder.fsPath, path: file.fsPath, source: 'vscode' } }
++				: { data: [], nextCursor: null };
++			queueMicrotask(() => peer.push({ id: r.id, result }));
++		});
++		entry.clientToolSet.set('old', [old]);
++		entry.clientToolSet.set('sender', [current, unchanged, { name: 'notRegistered' }]);
++		await agent.chats.sendMessage(chat, 'continue', [folder], undefined, 'turn-2', 'sender', undefined, context);
++		const request = calls.find(r => r.method === 'turn/start')!;
++		assert.strictEqual(request.params.threadId, threadId);
++		assert.ok(!calls.some(r => r.method === 'thread/start'));
++		const update = request.params.additionalContext?.['vscode.clientTools'];
++		assert.ok(update);
++		assert.strictEqual(update.kind, 'untrusted');
++		assert.deepStrictEqual(JSON.parse(update.value), [current]);
++		const turn = { id: 'native-2', rootTurnId: null, items: [], itemsView: 'notLoaded' as const, error: null, startedAt: 1, durationMs: null };
++		agent['_handleTurnStartedNotification'](entry, { threadId, turn: { ...turn, status: 'inProgress', completedAt: null } });
++		const p = { agent, entry, threadId };
++		assert.deepStrictEqual(startWorkbenchTool(p, 'upgraded', old.name).contributor, { kind: 'client', clientId: 'sender' });
++		// 发送后切换定义, 不能把本轮的新参数转交给只认识旧参数的窗口.
++		entry.clientToolSet.set('sender', [old]);
++		assert.strictEqual(startWorkbenchTool(p, 'stale', old.name).contributor, undefined);
++		agent['_dispatchTurnCompleted']({ threadId, turn: { ...turn, status: 'completed', completedAt: 2 } });
++		await agent.waitForTurnEdits(chat, 'turn-2');
++		// 窗口切回原定义时, 显式撤销前一轮补充的参数.
++		await agent.chats.sendMessage(chat, 'again', [folder], undefined, 'turn-3', 'sender', undefined, context);
++		const next = calls.filter(r => r.method === 'turn/start').at(-1)!;
++		assert.strictEqual(next.params.additionalContext?.['vscode.clientTools']?.value, '[]');
++	});
++
++	test('live Codex chat updates its existing tool without restarting or publishing another origin', async () => {
++		const agent = await createAgent(disposables, { sdkResolvableWithoutDownload: true, sessionStore: createTestSessionStore() });
++		const peer = disposables.add(createTestPeer());
++		connect(agent, peer);
++		const session = AgentSession.uri('codex', 'live-schema');
++		const chat = URI.parse(buildDefaultChatUri(session));
++		const folder = URI.file('/repo');
++		const context = { ...hostChatContext(session, chat), isClientConnectedToChat: (id: string) => id !== 'gone' };
++		const old = { name: 'lookup', description: 'before', inputSchema: { type: 'object' as const } };
++		const current = { ...old, description: 'after' };
++		const other = { ...old, name: 'other' };
++		await createSessionBackedChat(agent, chat, context, {
++			workingDirectories: [folder], model: { id: COPILOT_TEST_MODEL }, activeClient: { clientId: 'gone', tools: [old, other] },
++		});
++		const start = await readNextRequest(peer.outbound);
++		const threadId = 'live-schema-thread';
++		peer.push({ id: start.id, result: { thread: { id: threadId, cwd: folder.fsPath } } });
++		const entry = agent['_sessions'].get(AgentSession.id(session))!;
++		await entry.materializePromise;
++		const send = async (id: string) => {
++			const sending = agent.chats.sendMessage(chat, 'go', [folder], undefined, id, undefined, undefined, context);
++			const request = await readNextRequest(peer.outbound);
++			assert.strictEqual(request.method, 'turn/start');
++			assert.strictEqual(request.params.threadId, threadId);
++			peer.push({ id: request.id, result: {} });
++			await sending;
++			return request.params.additionalContext?.['vscode.clientTools'];
++		};
++		assert.strictEqual(await send('turn-1'), undefined);
++		const turn = { id: 'native', rootTurnId: null, items: [], itemsView: 'notLoaded' as const, error: null, startedAt: 1, durationMs: null };
++		agent['_handleTurnStartedNotification'](entry, { threadId, turn: { ...turn, status: 'inProgress', completedAt: null } });
++		agent['_dispatchTurnCompleted']({ threadId, turn: { ...turn, status: 'completed', completedAt: 2 } });
++		await agent.waitForTurnEdits(chat, 'turn-1');
++		entry.clientToolSet.set('web', [current, withAgentToolOrigin({ ...other, description: 'app' }, 'mcpApp')]);
++		const update = await send('turn-2');
++		assert.ok(update);
++		assert.deepStrictEqual(JSON.parse(update.value), [current]);
++	});
++
+ 	test('workbench routing keeps the schema actually offered at Codex thread start', async () => {
+ 		const agent = await createAgent(disposables, { sdkResolvableWithoutDownload: true, sessionStore: createTestSessionStore() });
+ 		const peer = disposables.add(createTestPeer());
