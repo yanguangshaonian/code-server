@@ -1,0 +1,405 @@
+--- a/lib/vscode/src/vs/platform/agentHost/node/agentHostSavedChatService.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/agentHostSavedChatService.ts
+@@ -471,7 +471,7 @@
+ 			if (origin?.kind !== ChatOriginKind.Tool) {
+ 				turns = applyPersistedTurnUsage(turns, usages);
+ 			}
+-			turns = applyPersistedFailedTurns(turns, records.filter(record => record.kind === 'failed'), this._logService);
++			turns = await applyPersistedFailedTurns(turns, records.filter(record => record.kind === 'failed'), this._logService, storage?.object);
+ 			turns = applySavedWorkspaceTransitions(turns, transitions);
+ 			const ownedWorktree = worktrees.find(worktree => worktree.chat === chat.toString());
+ 			const noticeResource = saved.isDefault ? session : ownedWorktree ? detachedWorktreeRecordUri(ownedWorktree.handle) : undefined;
+--- a/lib/vscode/src/vs/platform/agentHost/node/chatContributions/persistedFailedTurns/persistedFailedTurnsContribution.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/chatContributions/persistedFailedTurns/persistedFailedTurnsContribution.ts
+@@ -9,8 +9,8 @@
+ import { ILogService } from '../../../../log/common/log.js';
+ import { createChatMementoKey, type IAgentHostChatContribution, type IAgentHostChatContributionContext, type IHydrationContext, type ITurnEnd } from '../../../common/agentHostChatContributionsService.js';
+ import { IAgentHostSessionStateStore } from '../../../common/agentHostSessionStateStore.js';
+-import type { IPersistedTurnRecord } from '../../../common/sessionDataService.js';
+-import { isAhpChatChannel, type Turn } from '../../../common/state/sessionState.js';
++import { ISessionDataService, type IPersistedTurnRecord, type ISessionDatabase } from '../../../common/sessionDataService.js';
++import { isAhpChatChannel, ResponsePartKind, ToolCallStatus, type Turn } from '../../../common/state/sessionState.js';
+ import { AgentHostStateManager, IAgentHostStateManager } from '../../agentHostStateManager.js';
+ import { IAgentHostLocalTurns, parsePersistedTurn } from '../../agentHostLocalTurns.js';
+ 
+@@ -32,6 +32,7 @@
+ 		@IAgentHostStateManager private readonly _stateManager: AgentHostStateManager,
+ 		@IAgentHostLocalTurns private readonly _localTurns: IAgentHostLocalTurns,
+ 		@IAgentHostSessionStateStore private readonly _sessionStateStore: IAgentHostSessionStateStore,
++		@ISessionDataService private readonly _sessionDataService: ISessionDataService,
+ 		@ILogService private readonly _logService: ILogService,
+ 	) {
+ 		super();
+@@ -80,7 +81,13 @@
+ 				this._enqueueMutation(context.chat, record.turnId, () => this._delete(context.session, context.chat, record.turnId));
+ 			}
+ 		}
+-		return applyPersistedFailedTurns(turns, records, this._logService);
++		// 分叉聊天有独立的轮次编号. 只读该聊天自己的映射, 不从所属会话猜测.
++		const storage = turns.length ? await this._sessionDataService.tryOpenDatabase(URI.parse(context.storageResource)) : undefined;
++		try {
++			return await applyPersistedFailedTurns(turns, records, this._logService, storage?.object);
++		} finally {
++			storage?.dispose();
++		}
+ 	}
+ 
+ 	private _enqueueMutation(chat: string, turnId: string, mutation: () => Promise<void>): void {
+@@ -109,22 +116,47 @@
+ }
+ 
+ /** Restores failed turns without pruning persisted records or seeding live mementos. */
+-export function applyPersistedFailedTurns(turns: readonly Turn[], records: readonly IPersistedTurnRecord[], logService: ILogService): readonly Turn[] {
++export async function applyPersistedFailedTurns(turns: readonly Turn[], records: readonly IPersistedTurnRecord[], logService: ILogService, storage: ISessionDatabase | undefined): Promise<readonly Turn[]> {
+ 	const existing = new Set(turns.map(turn => turn.id));
++	// 同一轮在实时事件中用工作台 ID, 回放时可能用原生 ID. 仅采用本次历史中确实存在的编号.
++	const aliases = new Map<string, string>();
++	if (storage && turns.length) {
++		const ids = new Set(records.flatMap(record => record.anchorTurnId ? [record.turnId, record.anchorTurnId] : [record.turnId]));
++		for (const id of ids) {
++			if (!existing.has(id)) {
++				const eventId = await storage.getTurnEventId(id);
++				if (eventId && existing.has(eventId)) {
++					aliases.set(id, eventId);
++				}
++			}
++		}
++	}
+ 	const restored: Turn[] = [...turns];
+ 	for (const record of records) {
+-		if (existing.has(record.turnId)) {
++		if (existing.has(record.turnId) || aliases.has(record.turnId)) {
+ 			continue;
+ 		}
+ 		const turn = parsePersistedTurn(record, logService, PersistedFailedTurnsContribution.id);
+ 		if (!turn) {
+ 			continue;
+ 		}
+-		const anchorIndex = record.anchorTurnId === undefined ? -1 : restored.findIndex(candidate => candidate.id === record.anchorTurnId);
++		const anchor = record.anchorTurnId && (aliases.get(record.anchorTurnId) ?? record.anchorTurnId);
++		const anchorIndex = anchor === undefined ? -1 : restored.findIndex(candidate => candidate.id === anchor);
+ 		if (record.anchorTurnId !== undefined && anchorIndex === -1) {
+ 			logService.warn(`[PersistedFailedTurnsContribution] Skipping failed turn ${record.turnId} because its anchor is unavailable`);
+ 			continue;
+ 		}
++		// 旧记录把压缩失败写成工具未回执. 仅修正刚反序列化的占位提示, 不覆盖工具自己的错误.
++		const error = turn.responseParts.findLast(part => part.kind === ResponsePartKind.Error)?.error;
++		if (error?.errorType === 'CodexError' && error.message) {
++			for (const part of turn.responseParts) {
++				if (part.kind === ResponsePartKind.ToolCall && part.toolCall.status === ToolCallStatus.Completed && part.toolCall.toolName === 'compact' && !part.toolCall.contributor
++					&& !part.toolCall.success && part.toolCall.error?.message === 'Turn completed before the tool reported completion') {
++					part.toolCall.pastTenseMessage = error.message;
++					part.toolCall.error.message = error.message;
++				}
++			}
++		}
+ 		restored.splice(anchorIndex + 1, 0, turn);
+ 		existing.add(turn.id);
+ 	}
+--- a/lib/vscode/src/vs/platform/agentHost/node/codex/codexAgent.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/codex/codexAgent.ts
+@@ -6352,15 +6352,25 @@
+ 			try {
+ 				const forkedRead = await this._readSession(session.sessionUri);
+ 				const forkedTurns = forkedRead?.thread.turns ?? [];
++				// 轮次完成后反向映射已清空. 从本次复制的工作台轮次还原, 同一原生轮次取最后一段.
++				const sourceHostIds = new Map<string, string>();
++				for (const id of fork.turnIdMapping.keys()) {
++					sourceHostIds.set(sourceSession?.codexTurnIdByHostTurnId.get(id) ?? id, id);
++				}
+ 				const entries = planForkedTurnIdMap(
+ 					sourceTurns.map(t => t.id),
+ 					forkedTurns.map(t => t.id),
+ 					keepThroughIndex,
+-					sourceSession?.hostTurnIdByAppTurnId,
++					sourceHostIds,
+ 					fork.turnIdMapping,
+ 				);
++				// 只有分叉边界会成为首条新消息的前驱. 写入新聊天自己的映射, 不复制源聊天历史.
++				const boundaryId = fork.turnIdMapping.get(fork.turnId);
+ 				for (const [hostTurnId, forkedCodexTurnId] of entries) {
+ 					session.codexTurnIdByHostTurnId.set(hostTurnId, forkedCodexTurnId);
++					if (hostTurnId === boundaryId) {
++						this._persistTurnEventId(session, hostTurnId, forkedCodexTurnId);
++					}
+ 				}
+ 			} catch (err) {
+ 				this._logService.warn(`[Codex:${newThreadId}] failed to seed forked turn-id map: ${err instanceof Error ? err.message : String(err)}`);
+--- a/lib/vscode/src/vs/platform/agentHost/node/codex/codexMapAppServerEvents.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/codex/codexMapAppServerEvents.ts
+@@ -232,20 +232,24 @@
+ 	return [...state.itemToToolCall.values()].some(entry => entry.toolName === CodexItemToolName.Shell);
+ }
+ 
+-function completeOrphanedToolCalls(state: ICodexSessionMapState, errorMessage: string): (SessionAction | ChatAction)[] {
++function completeOrphanedToolCalls(state: ICodexSessionMapState, errorMessage: string, failedTurn?: { id: string; message: string }): (SessionAction | ChatAction)[] {
+ 	const orphanedToolCalls = [...state.itemToToolCall.values()];
+ 	state.itemToToolCall.clear();
+-	return orphanedToolCalls.map(entry => ({
+-		type: ActionType.ChatToolCallComplete,
+-		turnId: entry.turnId,
+-		toolCallId: entry.toolCallId,
+-		result: {
+-			success: false,
+-			pastTenseMessage: `Stopped ${entry.toolName}`,
+-			content: entry.output ? [{ type: ToolResultContentType.Text as const, text: entry.output }] : undefined,
+-			error: { message: errorMessage },
+-		},
+-	}));
++	return orphanedToolCalls.map(entry => {
++		// 压缩失败时 Codex 只结束轮次, 不再单独发送 item/completed. 不把该错误归给并行工具.
++		const compactError = entry.toolName === CodexItemToolName.Compact && entry.turnId === failedTurn?.id ? failedTurn.message : undefined;
++		return {
++			type: ActionType.ChatToolCallComplete,
++			turnId: entry.turnId,
++			toolCallId: entry.toolCallId,
++			result: {
++				success: false,
++				pastTenseMessage: compactError || `Stopped ${entry.toolName}`,
++				content: entry.output ? [{ type: ToolResultContentType.Text as const, text: entry.output }] : undefined,
++				error: { message: compactError || errorMessage },
++			},
++		};
++	});
+ }
+ 
+ /**
+@@ -1308,9 +1312,12 @@
+ 			: typeof fallbackDuration === 'number' && Number.isFinite(fallbackDuration)
+ 				? Math.max(0, fallbackDuration)
+ 				: 0;
+-	const orphanedToolCallActions = completeOrphanedToolCalls(state, status === 'interrupted' ? 'Turn interrupted before the tool completed' : 'Turn completed before the tool reported completion');
++	const error = status === 'failed' && params.turn.error ? mapCodexTurnError(params.turn.error) : undefined;
++	const orphanedToolCallActions = completeOrphanedToolCalls(state,
++		status === 'interrupted' ? 'Turn interrupted before the tool completed' : 'Turn completed before the tool reported completion',
++		error && { id: turnId, message: error.message });
+ 	const deferredResponseActions = flushDeferredResponseActions(state);
+-	if (status === 'failed' && params.turn.error) {
++	if (error) {
+ 		return [
+ 			...recoveredToolCallActions,
+ 			...preflightFlush,
+@@ -1320,7 +1327,7 @@
+ 				type: ActionType.ChatError,
+ 				turnId,
+ 				duration,
+-				part: createErrorResponsePart(mapCodexTurnError(params.turn.error)),
++				part: createErrorResponsePart(error),
+ 			},
+ 			{
+ 				type: ActionType.ChatTurnComplete,
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/agentHostSavedChatService.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/agentHostSavedChatService.test.ts
+@@ -258,6 +258,34 @@
+ 		});
+ 	});
+ 
++	test('saved fork restores a missing compact after a native failure using only the peer mapping', async () => {
++		const { sessionDatabase, peerDatabase, readers, createService } = await fixture('codex');
++		const failed = { ...turn('native', 'Question'), state: TurnState.Error };
++		const retry = turn('retry', '/compact');
++		readers.set('codex', { read: async () => [failed, retry] });
++		await peerDatabase.setTurnEventId('request', failed.id);
++		await sessionDatabase.setTurnEventId('request', retry.id);
++		const message = '503 Service Unavailable';
++		const compact = {
++			...turn('compact', '/compact'), state: TurnState.Error,
++			responseParts: [
++				{ kind: ResponsePartKind.ToolCall, toolCall: { toolName: 'compact', status: 'completed', success: false, pastTenseMessage: 'Stopped compact', error: { message: 'Turn completed before the tool reported completion' } } },
++				{ kind: ResponsePartKind.Error, error: { errorType: 'CodexError', message } },
++			],
++		};
++		for (const [item, anchorTurnId] of [[turn('request', 'Question'), 'old-fork-id'], [compact, 'request']] as const) {
++			await sessionDatabase.insertPersistedTurn({ kind: 'failed', chatUri: peerChat.toString(), turnId: item.id, anchorTurnId, payload: JSON.stringify(item) });
++		}
++		const before = await sessionDatabase.getPersistedTurns();
++		const saved = await createService().readSavedChat(session, peerChat);
++		assert.deepStrictEqual(saved.turns.map(item => item.id), ['native', 'compact', 'retry']);
++		const part = saved.turns[1].responseParts[0];
++		assert.ok(part.kind === ResponsePartKind.ToolCall && part.toolCall.status === 'completed');
++		assert.strictEqual(part.toolCall.pastTenseMessage, message);
++		assert.strictEqual(part.toolCall.error?.message, message);
++		assert.deepStrictEqual(await sessionDatabase.getPersistedTurns(), before);
++	});
++
+ 	test('keeps explicit workspaceless intent despite a saved scratch working directory', async () => {
+ 		const { sessionDatabase, createService } = await fixture();
+ 		await sessionDatabase.setMetadata(AH_META_WORKSPACELESS_DB_KEY, 'true');
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/chatContributions.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/chatContributions.test.ts
+@@ -4658,6 +4658,31 @@
+ 		});
+ 	});
+ 
++	test('restores chained failures after a fork boundary by native id without replaying an existing failure', async () => {
++		const { service, database } = createBuiltInContributions(disposables);
++		const context = hydrationContext();
++		for (const [id, anchorTurnId] of [['request', 'fork-host'], ['compact', 'request'], ['removed', 'truncated']]) {
++			const failed = { ...hydrationTurn(id), state: TurnState.Error };
++			await database.insertPersistedTurn({ kind: 'failed', turnId: id, chatUri: context.chat, anchorTurnId, payload: JSON.stringify(failed) });
++		}
++		await database.setTurnEventId('fork-host', 'fork-native');
++		await database.setTurnEventId('request', 'failed-native');
++		await database.setTurnEventId('compact', 'compact-native');
++
++		// 原生历史可能只保留了用户问题, 而没有失败的压缩项.
++		const first = hydrationTurn('fork-native');
++		const last = hydrationTurn('retry');
++		const partial = [first, { ...hydrationTurn('failed-native'), state: TurnState.Error }, last];
++		for (const [input, expected] of [
++			[[first, last], ['fork-native', 'request', 'compact', 'retry']],
++			[partial, ['fork-native', 'failed-native', 'compact', 'retry']],
++			[[first, last], ['fork-native', 'request', 'compact', 'retry']],
++		] as const) {
++			const restored = await service.hydrateTurns(context, input);
++			assert.deepStrictEqual(restored.map(turn => turn.id), expected);
++		}
++	});
++
+ 	test('persists neither resumable failures nor failures that later complete successfully', async () => {
+ 		const contributions = createBuiltInContributions(disposables);
+ 		const chat = buildDefaultChatUri(contributions.session);
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexCreateChat.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexCreateChat.test.ts
+@@ -2013,7 +2013,8 @@
+ 	});
+ 
+ 	test('forking an additional chat goes through createChat({ fork }) like every other creation', async () => {
+-		const agent = await createAgent(disposables, { sdkResolvableWithoutDownload: true });
++		const sessionStore = createTestSessionStore();
++		const agent = await createAgent(disposables, { sdkResolvableWithoutDownload: true, sessionStore });
+ 		const peer = disposables.add(createTestPeer());
+ 		connectPeer(agent, peer);
+ 
+@@ -2028,13 +2029,15 @@
+ 		const sessionStart = await readNextRequest(peer.outbound);
+ 		peer.push({ id: sessionStart.id, result: { thread: { id: 'fork-chat-source', cwd: folder.fsPath } } });
+ 		await agent['_sessions'].get('session-fork-chat')!.materializePromise;
++		// 已完成的源轮次只保留工作台到原生 ID 的映射.
++		agent['_sessions'].get('session-fork-chat')!.codexTurnIdByHostTurnId.set('host-1', 'turn-1');
+ 
+ 		// There is no separate fork entry point: a fork is a create whose
+ 		// options name the source chat to branch from.
+ 		const forking = agent.chats.createChat(forkChat, { sessionSettings: undefined, launchWorkingDirectories: undefined, workspaceless: false, owner: fixedChatOwnerRef(sessionUri), resource: forkChat }, {
+ 			model: { id: COPILOT_TEST_MODEL },
+ 			workingDirectories: [folder],
+-			fork: { source: sessionChat, turnId: 'turn-1' },
++			fork: { source: sessionChat, turnId: 'host-1', turnIdMapping: new Map([['host-1', 'fork-host']]) },
+ 		});
+ 		const read = await readNextRequest(peer.outbound);
+ 		peer.push({
+@@ -2048,7 +2051,18 @@
+ 		});
+ 		const fork = await readNextRequest(peer.outbound);
+ 		peer.push({ id: fork.id, result: { thread: { id: 'fork-chat-thread', cwd: folder.fsPath }, cwd: folder.fsPath } });
++		// 分叉后的原生 ID 也可能重建, 以重新读取的结果为准.
++		const inventory = await readNextRequest(peer.outbound);
++		assert.strictEqual(inventory.method, 'mcpServerStatus/list');
++		peer.push({ id: inventory.id, result: { data: [], nextCursor: null } });
++		for (const turns of [[], [{ id: 'fork-native' }]]) {
++			const request = await readNextRequest(peer.outbound);
++			assert.strictEqual(request.method, 'thread/read');
++			peer.push({ id: request.id, result: { thread: { id: 'fork-chat-thread', cwd: folder.fsPath, historyMode: 'legacy', turns } } });
++		}
+ 		const forked = await forking;
++		assert.strictEqual(await sessionStore.databaseFor(forkChat).getTurnEventId('fork-host'), 'fork-native');
++		assert.strictEqual(await sessionStore.databaseFor(sessionUri).getTurnEventId('fork-host'), undefined);
+ 
+ 		assert.deepStrictEqual({
+ 			forkRequest: { method: fork.method, threadId: fork.params.threadId },
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexMapAppServerEvents.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexMapAppServerEvents.test.ts
+@@ -504,6 +504,58 @@
+ 		});
+ 	});
+ 
++	test('failed compaction reports the turn error only on its unfinished compact item', () => {
++		const state = createCodexSessionMapState();
++		mapItemStarted(state, {
++			item: { type: 'contextCompaction', id: 'compact' },
++			threadId: 'thread', turnId: 'turn', startedAtMs: 0,
++		});
++		state.itemToToolCall.set('cmd', { toolCallId: 'shell', turnId: 'turn', toolName: 'shell', output: 'partial' });
++		const message = '503 Service Unavailable: no capacity';
++		const actions = mapTurnCompleted(state, {
++			threadId: 'thread',
++			turn: {
++				id: 'turn', rootTurnId: null, items: [], itemsView: 'notLoaded', status: 'failed',
++				error: { message, additionalDetails: null, codexErrorInfo: null, misalignment: null },
++				startedAt: null, completedAt: null, durationMs: 42,
++			},
++		});
++		assert.deepStrictEqual(actions.map(action => {
++			if (action.type === ActionType.ChatToolCallComplete) {
++				return [action.result.success, action.result.pastTenseMessage, action.result.error?.message];
++			}
++			return action.type === ActionType.ChatError ? action.part.error.message : action.type;
++		}), [
++			[false, message, message],
++			[false, 'Stopped shell', 'Turn completed before the tool reported completion'],
++			message, ActionType.ChatTurnComplete,
++		]);
++		assert.strictEqual(state.itemToToolCall.size, 0);
++	});
++
++	test('a cancelled compact and a completed automatic compact do not inherit a turn failure', () => {
++		for (const status of ['interrupted', 'failed'] as const) {
++			const state = createCodexSessionMapState();
++			const item = { type: 'contextCompaction', id: 'compact' } as const;
++			const params = { threadId: 'thread', turnId: 'turn', item };
++			mapItemStarted(state, { ...params, startedAtMs: 0 });
++			// 自动压缩已成功时, 后续模型请求失败不能改写压缩结果.
++			if (status === 'failed') {
++				mapItemCompleted(state, { ...params, completedAtMs: 1 });
++			}
++			const actions = mapTurnCompleted(state, {
++				threadId: 'thread',
++				turn: {
++					id: 'turn', rootTurnId: null, items: [], itemsView: 'notLoaded', status,
++					error: { message: 'later error', additionalDetails: null, codexErrorInfo: null, misalignment: null },
++					startedAt: null, completedAt: null, durationMs: 2,
++				},
++			});
++			const calls = actions.filter(action => action.type === ActionType.ChatToolCallComplete);
++			assert.deepStrictEqual(calls.map(action => action.result.error?.message), status === 'failed' ? [] : ['Turn interrupted before the tool completed']);
++		}
++	});
++
+ 	test('item/completed for agentMessage clears the mapping', () => {
+ 		const state = createCodexSessionMapState();
+ 		mapItemStarted(state, {
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/stateToProgressAdapter.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/stateToProgressAdapter.ts
+@@ -2838,7 +2838,9 @@
+ 		}
+ 	}
+ 
+-	let pastTenseMsg = imageTerminalMessage ?? (isSuccess
++	// 内置压缩没有输入输出详情, 失败原因就在结束文案中. 回放不能退回到 "Compacting conversation".
++	const isCompact = tc.status === ToolCallStatus.Completed && tc.toolName === 'compact' && !tc.contributor;
++	let pastTenseMsg = imageTerminalMessage ?? (isSuccess || isCompact
+ 		? stringOrMarkdownToString(presentation.pastTenseMessage, connectionAuthority) ?? invocationMsg
+ 		: invocationMsg);
+ 	pastTenseMsg = modelComparisonReference(tc) ?? pastTenseMsg;
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/stateToProgressAdapter.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/stateToProgressAdapter.test.ts
+@@ -1613,6 +1613,19 @@
+ 			});
+ 		});
+ 
++		test('failed compact keeps the final reason instead of reverting to running text on reload', () => {
++			const message = '503 Service Unavailable';
++			const fields = { toolName: 'compact', invocationMessage: 'Compacting conversation' };
++			const completed = createCompletedToolCall({ ...fields, success: false, pastTenseMessage: message, error: { message } });
++			const live = toolCallStateToInvocation(createToolCallState(fields));
++			finalizeToolInvocation(live, completed);
++			const restored = completedToolCallToSerialized(completed, undefined, URI.file('/'), 'local');
++
++			assert.deepStrictEqual([live, restored].map(tool => [tool.pastTenseMessage, IChatToolInvocation.resultError(tool)]), [
++				[message, message], [message, message],
++			]);
++		});
++
+ 		test('generic failed tool call in history uses error text as output', () => {
+ 			const turn = createTurn({
+ 				responseParts: [{
