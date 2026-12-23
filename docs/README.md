@@ -79,6 +79,8 @@ VS Code 1.150.0 支持通过原生 Model Source 向独立远程 Agent Host 注�
 
 在网页端发送普通聊天消息时，先显示“正在发送, 等待服务器确认…”。看到“服务器已接收, 可以关闭页面”后，就可以关掉浏览器或访问电脑。等待确认时关页可能丢失尚未送达的消息。重连时，工作台也可以根据服务器快照确认同一轮次。拒收会显示错误，不会显示已接收。[聊天发送回执补丁](../patches/my_cloud_studio/chat-turn-receipt-1.150.0.diff)
 
+如果服务器快照或完成事件先于开始回执抵达, 迟到的回执不会清空已有进度、重开已完成的回答或覆盖后续轮次. [迟到回执补丁](../patches/my_cloud_studio/chat-late-turn-echo-1.150.0.diff)
+
 回执在轮次结束时被删除。删除后，已完成回答里的工具步骤和思考仍排在正文之前，不会落到正文之后，也不会多出重复的步骤汇总。[进度消息删除对齐补丁](../patches/my_cloud_studio/chat-progress-removal-realign-1.150.0.diff)
 
 轮次进行中，若工作台读不到这一轮所在会话或对话的状态（例如重连后订阅无法恢复），会重新订阅并继续跟随这一轮：服务器已经结束的回答会补进当前回答，不会停在“正在分析”。重新订阅也失败时，这一轮以明确的错误结束。[轮次状态恢复补丁](../patches/my_cloud_studio/chat-turn-subscription-recovery-1.150.0.diff)
@@ -112,6 +114,10 @@ Linux x64 独立包随附 [OpenAI Codex CLI](https://github.com/openai/codex) 0.
 3. 确认工作目录和权限。根据所选权限，需审批的操作会在会话里等待确认。工作台中可对原生文件编辑检查差异并保留或撤销。命令行产生的所有副作用并不一定可撤销。
 4. 切换引擎请新建对话。已发送的聊天仍属于原智能体，保留在会话列表中。若刷新后显示新对话，可以通过命令面板的 `Show Agent Sessions Sidebar` 打开列表并继续。Copilot 的 BYOK 配置、调用明细和工具专属逻辑仍由 Copilot 处理。
 
+Codex 的模式和权限菜单使用工作台语言, 可选项和审批规则仍由宿主决定. [菜单本地化补丁](../patches/my_cloud_studio/codex-picker-localization-1.150.0.diff)
+
+首轮发送与工具同步同时要求重建预热线程时, 共用同一次启动结果. 首轮已经发出后, 配置刷新不再用空线程替换当前对话. [线程重建补丁](../patches/my_cloud_studio/codex-thread-restart-1.150.0.diff)
+
 #### 在网页中使用自有 Responses API
 
 自有网关支持 OpenAI Responses API 时，无需登录 ChatGPT。登录提示可以关闭。按 F1 搜索 `Codex: 配置 API`，也可以从“自定义 → 工具 → Codex → 配置 API”或手机的模式和模型面板进入。
@@ -143,6 +149,20 @@ requires_openai_auth = false
 在 VS Code 用户设置 JSON 中，`chat.codex.allowedModelPatterns` 控制 Codex 模型菜单。默认值为 `["^gpt-"]`，只显示 GPT 系列。每条正则匹配去掉提供方前缀的原始模型 ID，任一匹配即可。空列表显示全部可选模型，无效表达式不匹配任何模型。这个设置不改变网关授权或 Local、Copilot 的模型列表。[模型筛选补丁](../patches/my_cloud_studio/codex-model-visibility-1.150.0.diff)
 
 推理强度和图片输入优先采用网关返回的 `supported_reasoning_efforts` 和 `input_modalities`。缺少某项时，Codex 启动后会从原生模型目录按完整模型 ID 补充。两边都没有对应信息时，不显示该模型的推理档位或启用图片输入。
+
+如需手动指定档位, 在同一份用户设置中增加 `chat.codex.modelReasoningEfforts`. 下面的例子让 GLM 和 MiniMax 出现在菜单里, 只覆盖两个指定模型的推理档位, GPT 继续使用原有档位. [推理档位补丁](../patches/my_cloud_studio/codex-model-reasoning-efforts-1.150.0.diff)
+
+```json
+{
+  "chat.codex.allowedModelPatterns": ["^gpt-", "^glm-", "^minimax-"],
+  "chat.codex.modelReasoningEfforts": {
+    "^glm-5\\.3-flash$": ["low", "medium", "high"],
+    "^minimax-m4$": ["low", "high"]
+  }
+}
+```
+
+规则区分大小写, 按不带提供方前缀的原始 ID 匹配, 保留模型命名空间. 第一条匹配且有有效档位的规则生效. 无效正则、未知档位和重复值会被忽略. 默认值为 `{}`, 不覆盖任何模型. 保存后菜单自动更新, 旧选项不在新列表时下一轮改用有效默认值. 配置只决定 Codex 可以选择和发送的档位, 实际支持范围取决于网关和模型.
 
 **网页手填**时，选“自定义 Responses API”，依次输入基础地址、模型 ID（多个用逗号分隔）和密钥。输入密钥需要通过 HTTPS 或 localhost 打开工作台。设置供当前服务器实例共用，手填密钥以明文保存在服务器 `$CODEX_HOME/code-server-api.json`，Linux 文件权限为 `0600`。切回服务器或原生配置会移除手填密钥。选择服务器配置只保存来源，不复制密钥。
 

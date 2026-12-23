@@ -1,0 +1,222 @@
+--- a/lib/vscode/src/vs/base/node/automationsZhCn.ts
++++ b/lib/vscode/src/vs/base/node/automationsZhCn.ts
+@@ -102,7 +102,16 @@
+ 	'vs/platform/agentHost/common/agentHostStarter.config.contribution': {
+ 		'chat.codex.modelReasoningEfforts': '按原始模型 ID 设置 Codex 推理档位. 使用第一条匹配且包含有效档位的正则规则. 未匹配时保留模型原有档位.'
+ 	},
++	'vs/platform/agentHost/common/codexSessionConfigKeys': {
++		'codex.sessionConfig.permissionsPreset.autoReview': '自动审查',
++		'codex.sessionConfig.permissionsPreset.fullAccess': '完全访问'
++	},
+ 	'vs/platform/agentHost/common/agentHostSchema': {
++		'codex.sessionConfig.permissionsPreset': '审批',
++		'codex.sessionConfig.permissionsPresetDescription': '选择 Codex 在请求审批前可以自行执行的操作。',
++		'codex.sessionConfig.permissionsPreset.defaultDescription': '可读写工作区文件并在沙箱内执行常规命令。联网或扩大权限前会询问你。',
++		'codex.sessionConfig.permissionsPreset.autoReviewDescription': '与默认权限使用相同的沙箱，审批请求交由自动审查器处理，不再询问你。',
++		'codex.sessionConfig.permissionsPreset.fullAccessDescription': '无需询问即可修改工作区外的文件和访问网络。仅在需要完全访问本机时使用。',
+ 		'agentHost.config.codexModelReasoningEfforts.title': 'Codex 模型推理档位'
+ 	},
+ 	"vs/platform/agentHost/common/automationConfig": {
+--- a/lib/vscode/src/vs/platform/agentHost/common/agentHostSchema.ts
++++ b/lib/vscode/src/vs/platform/agentHost/common/agentHostSchema.ts
+@@ -8,6 +8,7 @@
+ import type { IMcpServerConfiguration } from '../../mcp/common/mcpPlatformTypes.js';
+ import { TelemetryConfiguration, TelemetryLevel } from '../../telemetry/common/telemetry.js';
+ import { telemetryLevelToAgentHostValue } from './agentHostTelemetry.js';
++import { CODEX_DEFAULT_PERMISSIONS_PRESET, CODEX_PERMISSIONS_PRESET_LABELS, CODEX_PERMISSIONS_PRESETS, CodexSessionConfigKey, type CodexPermissionsPreset } from './codexSessionConfigKeys.js';
+ import { SessionConfigKey, type SessionSandboxEnabled } from './sessionConfigKeys.js';
+ import { MissionControlUseLocalCredentialsConfigKey } from './missionControlEnvironment.js';
+ import type { IShellInitScript } from './shellInitScript.js';
+@@ -439,6 +440,46 @@
+ 	[SessionConfigKey.SensitiveEditLocations]: sensitiveEditLocationsProperty,
+ });
+ 
++export const codexPermissionsPresetSchema = schemaProperty<CodexPermissionsPreset>({
++	type: 'string',
++	title: localize('codex.sessionConfig.permissionsPreset', "Approvals"),
++	description: localize('codex.sessionConfig.permissionsPresetDescription', "How much Codex can do on its own before asking for approval."),
++	enum: [...CODEX_PERMISSIONS_PRESETS],
++	enumLabels: CODEX_PERMISSIONS_PRESETS.map(preset => CODEX_PERMISSIONS_PRESET_LABELS[preset]),
++	enumDescriptions: [
++		localize('codex.sessionConfig.permissionsPreset.defaultDescription', "Codex can read and edit workspace files and run routine local commands under the platform sandbox. It asks before using the internet or requesting broader access."),
++		localize('codex.sessionConfig.permissionsPreset.autoReviewDescription', "Same sandboxed access as Default, but approval requests are routed through the auto-reviewer instead of prompting you."),
++		localize('codex.sessionConfig.permissionsPreset.fullAccessDescription', "Codex can edit files outside the workspace and use the internet without asking. Use only when you want full machine access."),
++	],
++	default: CODEX_DEFAULT_PERMISSIONS_PRESET,
++	sessionMutable: true,
++	chatMutable: true,
++});
++
++/** 远程宿主可能用另一种语言. 只替换 Codex 的显示文本, 选项顺序、权限和可写性仍由宿主决定. */
++export function localizeCodexSessionSchema(schema: SessionConfigSchema): SessionConfigSchema {
++	if (!schema.properties[CodexSessionConfigKey.PermissionsPreset]) {
++		return schema;
++	}
++	const properties = { ...schema.properties };
++	for (const key of [CodexSessionConfigKey.PermissionsPreset, SessionConfigKey.Mode]) {
++		const property = properties[key];
++		if (!property?.enum) {
++			continue;
++		}
++		const local = key === SessionConfigKey.Mode ? platformSessionSchema.definition[SessionConfigKey.Mode].protocol : codexPermissionsPresetSchema.protocol;
++		const indexes = property.enum.map(value => local.enum!.indexOf(value));
++		properties[key] = {
++			...property,
++			title: local.title,
++			description: local.description,
++			enumLabels: indexes.map((index, i) => local.enumLabels?.[index] ?? property.enumLabels?.[i] ?? String(property.enum![i])),
++			enumDescriptions: indexes.map((index, i) => local.enumDescriptions?.[index] ?? property.enumDescriptions?.[i] ?? ''),
++		};
++	}
++	return { ...schema, properties };
++}
++
+ /**
+  * Rewrites a legacy `autoApprove='autopilot'` config value — used before
+  * Autopilot moved from the `autoApprove` axis onto the orthogonal `mode`
+--- a/lib/vscode/src/vs/platform/agentHost/node/codex/codexAgent.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/codex/codexAgent.ts
+@@ -29,7 +29,7 @@
+ import { IProductService } from '../../../product/common/productService.js';
+ import { ITelemetryService } from '../../../telemetry/common/telemetry.js';
+ import { IAgentHostStartupPerformance } from '../agentHostStartupPerformance.js';
+-import { createSchema, platformRootSchema, platformSessionSchema, schemaProperty, AgentHostAutoApprovePolicyRestrictedConfigKey, AgentHostCodexModelReasoningEffortsConfigKey, AgentHostGitHubMcpServerEnabledConfigKey, AgentHostMcpServersConfigKey, AgentHostWorkspaceTrustConfigKey, type ISchemaProperty, type SessionMode } from '../../common/agentHostSchema.js';
++import { codexPermissionsPresetSchema, createSchema, platformRootSchema, platformSessionSchema, schemaProperty, AgentHostAutoApprovePolicyRestrictedConfigKey, AgentHostCodexModelReasoningEffortsConfigKey, AgentHostGitHubMcpServerEnabledConfigKey, AgentHostMcpServersConfigKey, AgentHostWorkspaceTrustConfigKey, type ISchemaProperty, type SessionMode } from '../../common/agentHostSchema.js';
+ import { isAgentHostWorkspaceTrusted } from '../../common/agentHostWorkspaceTrust.js';
+ import { createPricingMetaFromBilling, normalizeCAPIBilling, type ICAPIModelBilling } from '../../common/meta/agentModelMeta.js';
+ import { ContextSizeConfigKey, createContextSizeConfigSchemaProperty, createContextSizeConfigSchemaPropertyFromLimits, getModelContextSize } from '../../common/agentModelConfiguration.js';
+@@ -123,7 +123,7 @@
+ import { getCodexAccountTelemetryContext } from './codexAccountTelemetry.js';
+ import type { IAgentProviderTurnTelemetryContext } from '../../common/agentHostTelemetry.js';
+ import { CodexProfileImageStore, fetchCodexProfileImage } from './codexProfileImage.js';
+-import { CodexSessionConfigKey, CODEX_DEFAULT_PERMISSIONS_PRESET, CODEX_PERMISSIONS_PRESETS, CODEX_PERMISSIONS_PRESET_LABELS, collaborationModeKind, getCodexAutonomousSessionConfig, migrateCodexPermissionValues, narrowAdditionalDirectories, narrowBoolean, narrowPersonality, narrowReasoningEffort, narrowReasoningSummary, narrowWebSearchMode, resolveCodexPermissions, restrictCodexPermissions, type CodexApprovalPolicy, type CodexPermissionsPreset, type ICodexResolvedPermissions } from './codexSessionConfigKeys.js';
++import { CodexSessionConfigKey, CODEX_DEFAULT_PERMISSIONS_PRESET, collaborationModeKind, getCodexAutonomousSessionConfig, migrateCodexPermissionValues, narrowAdditionalDirectories, narrowBoolean, narrowPersonality, narrowReasoningEffort, narrowReasoningSummary, narrowWebSearchMode, resolveCodexPermissions, restrictCodexPermissions, type CodexApprovalPolicy, type CodexPermissionsPreset, type ICodexResolvedPermissions } from './codexSessionConfigKeys.js';
+ import type { ReasoningEffort } from './protocol/generated/ReasoningEffort.js';
+ import type { ReasoningSummary } from './protocol/generated/ReasoningSummary.js';
+ import type { Personality } from './protocol/generated/Personality.js';
+@@ -424,21 +424,7 @@
+ }
+ 
+ const codexSessionConfigSchema = createSchema({
+-	[CodexSessionConfigKey.PermissionsPreset]: schemaProperty<CodexPermissionsPreset>({
+-		type: 'string',
+-		title: localize('codex.sessionConfig.permissionsPreset', "Approvals"),
+-		description: localize('codex.sessionConfig.permissionsPresetDescription', "How much Codex can do on its own before asking for approval."),
+-		enum: [...CODEX_PERMISSIONS_PRESETS],
+-		enumLabels: CODEX_PERMISSIONS_PRESETS.map(preset => CODEX_PERMISSIONS_PRESET_LABELS[preset]),
+-		enumDescriptions: [
+-			localize('codex.sessionConfig.permissionsPreset.defaultDescription', "Codex can read and edit workspace files and run routine local commands under the platform sandbox. It asks before using the internet or requesting broader access."),
+-			localize('codex.sessionConfig.permissionsPreset.autoReviewDescription', "Same sandboxed access as Default, but approval requests are routed through the auto-reviewer instead of prompting you."),
+-			localize('codex.sessionConfig.permissionsPreset.fullAccessDescription', "Codex can edit files outside the workspace and use the internet without asking. Use only when you want full machine access."),
+-		],
+-		default: CODEX_DEFAULT_PERMISSIONS_PRESET,
+-		sessionMutable: true,
+-		chatMutable: true,
+-	}),
++	[CodexSessionConfigKey.PermissionsPreset]: codexPermissionsPresetSchema,
+ 	[CodexSessionConfigKey.ApprovalPolicy]: schemaProperty<CodexApprovalPolicy>({
+ 		type: 'string',
+ 		title: localize('codex.sessionConfig.approvalPolicy', "Approvals"),
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostChatInputPicker.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostChatInputPicker.ts
+@@ -27,6 +27,7 @@
+ import { IActionWidgetService } from '../../../../../../platform/actionWidget/browser/actionWidget.js';
+ import { getCodexApprovalsPickerListOptions, showCodexPermissionsChangeNotice } from '../../../../../../platform/agentHost/browser/codexApprovalsPicker.js';
+ import { createAgentHostSandboxToggle, equalsAgentHostSandboxTogglePresentation, getAgentHostSandboxCollapsedState, preserveAgentHostSandboxToggleSelection } from '../../../../../../platform/agentHost/browser/agentHostSandboxToggle.js';
++import { localizeCodexSessionSchema } from '../../../../../../platform/agentHost/common/agentHostSchema.js';
+ import { IAgentHostEnablementService } from '../../../../../../platform/agentHost/common/agentHostEnablementService.js';
+ import { affectsAgentHostProviderPreference, IAgentConnection, IAgentHostService, isLocalAgentHostProviderDisabledByPolicy } from '../../../../../../platform/agentHost/common/agentService.js';
+ import { IAgentHostConnectionsService, IAgentHostSessionResolution } from '../../../../../../platform/agentHost/common/agentHostConnectionsService.js';
+@@ -1048,7 +1049,9 @@
+ 					: undefined,
+ 			};
+ 		}
+-		return { key, configSchema, values, propertySchema, schema: propertySchema, value: values[key] ?? propertySchema.default };
++		// 写入和审批仍校验宿主原始定义, 本地化只用于菜单、触发按钮和悬停说明.
++		const schema = localizeCodexSessionSchema(configSchema).properties[key];
++		return { key, configSchema, values, propertySchema, schema, value: values[key] ?? propertySchema.default };
+ 	}
+ 
+ 	private _readContext(property = this._property): IConfigPickerContext | undefined {
+--- a/lib/vscode/src/vs/workbench/contrib/sessions/providers/agentHost/browser/baseAgentHostSessionsProvider.ts
++++ b/lib/vscode/src/vs/workbench/contrib/sessions/providers/agentHost/browser/baseAgentHostSessionsProvider.ts
+@@ -58,7 +58,7 @@
+ import { filterSessionConfigValues, getChatConfigChain, getChatConfigWriteTarget, getEffectiveSessionApprovalValue, hasChatConfigProperties, isChatConfigProperty, mergeChatConfigChain, getSessionApprovalProperty, getSessionWorkspaceProperties, isSessionConfigWritable, readSessionIsolation, validateChatConfigWrite, validateSessionConfigWrite, writeSessionIsolation } from '../../../../../../platform/agentHost/common/sessionConfigProperties.js';
+ import { ChatAgentFilesLocationsSettingId, ChatHookFilesLocationsSettingId, getChatSensitiveEditLocations, mergeChatSensitiveEditLocations, readChatSensitiveEditLocations, type IChatSensitiveEditLocation } from '../../../../../../platform/chat/common/chatSettings.js';
+ import { applyLegacyAutomationSessionConfig } from '../../../../../../platform/agentHost/common/automationConfig.js';
+-import { migrateLegacyAutopilotConfig } from '../../../../../../platform/agentHost/common/agentHostSchema.js';
++import { localizeCodexSessionSchema, migrateLegacyAutopilotConfig } from '../../../../../../platform/agentHost/common/agentHostSchema.js';
+ import { ChatProvidersConfigKey, ChatProvidersSettingId, toAgentHostChatHarness } from '../../../../../../platform/agentHost/common/agentHostChatProviders.js';
+ import { observableConfigValue } from '../../../../../../platform/observable/common/platformObservableUtils.js';
+ import { readAgentDevContainerWorktreeMetadata, withAgentDevContainerWorktreeMetadata, type IAgentDevContainerWorktreeMetadata } from '../../../../../../platform/agentHost/common/meta/agentDevContainerWorktreeMeta.js';
+@@ -7049,6 +7049,15 @@
+ 	}
+ 
+ 	getSessionConfig(sessionId: string, chat: URI): ResolveSessionConfigResult | undefined {
++		const config = this._getChatSessionConfig(sessionId, chat);
++		if (!config) {
++			return undefined;
++		}
++		const schema = localizeCodexSessionSchema(config.schema);
++		return schema === config.schema ? config : { ...config, schema };
++	}
++
++	private _getChatSessionConfig(sessionId: string, chat: URI): ResolveSessionConfigResult | undefined {
+ 		// New-session config wins (during pre-creation flow). Otherwise lazily
+ 		// subscribe to the session's state so the running picker can seed its
+ 		// schema/values from the AHP `SessionState.config` snapshot for sessions
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentHostChatInputPicker.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentHostChatInputPicker.test.ts
+@@ -66,7 +66,7 @@
+ import { SessionConfigKey } from '../../../../../../platform/agentHost/common/sessionConfigKeys.js';
+ import { withSessionSandboxPolicy } from '../../../../../../platform/agentHost/common/meta/agentSandboxPolicyMeta.js';
+ import { withSessionSandboxState } from '../../../../../../platform/agentHost/common/meta/agentSandboxStateMeta.js';
+-import { CodexSessionConfigKey } from '../../../../../../platform/agentHost/common/codexSessionConfigKeys.js';
++import { CODEX_PERMISSIONS_PRESET_LABELS, CodexSessionConfigKey } from '../../../../../../platform/agentHost/common/codexSessionConfigKeys.js';
+ import type { ResolveSessionConfigResult, SessionConfigPropertySchema, SessionConfigValueItem } from '../../../../../../platform/agentHost/common/state/protocol/commands.js';
+ import { ActionType } from '../../../../../../platform/agentHost/common/state/protocol/actions.js';
+ import { AgentHostChatInputPicker, getAgentHostSandboxSettingId, getConfigPickerAccessibleTriggerLabel, getConfigPickerItemHover, getConfigPickerListOptions, getConfigPickerTriggerHover, getConfigPickerTriggerLabel, isGenericConfigPickerProperty, resolveConfigChipValue } from '../../../browser/agentSessions/agentHost/agentHostChatInputPicker.js';
+@@ -630,6 +630,25 @@
+ 		return { ...rig, picker, property, permissionDialog, permissionPrompt };
+ 	}
+ 
++	test('Codex picker uses local mode and permission text by value without changing the host schema', async () => {
++		const rig = await setupCodexPermissions('default', false);
++		const properties = rig.config.schema.properties;
++		properties.mode = { ...properties.mode, enum: ['plan', 'interactive'], enumLabels: ['Host plan', 'Host interactive'] };
++		properties[rig.property] = {
++			...properties[rig.property], enum: ['auto-review', 'full-access', 'default', 'future'],
++			enumLabels: ['Host review', 'Host full', 'Host default', 'Future'], enumDescriptions: ['a', 'b', 'c', 'Custom'],
++		};
++		const modes = rig.modePicker['_readContext']()!.schema;
++		const permissions = rig.picker['_readContext']()!.schema;
++		assert.deepStrictEqual(modes.enumLabels, ['Plan', 'Interactive']);
++		assert.deepStrictEqual(modes.enumDescriptions, ['Plan first, execute when ready', 'Step-by-step collaboration']);
++		assert.deepStrictEqual(permissions.enumLabels, ['Auto-Review', 'Full Access', 'Default Permissions', 'Future']);
++		assert.ok(permissions.enumDescriptions?.[0].includes('auto-reviewer'));
++		assert.strictEqual(permissions.enumDescriptions?.[3], 'Custom');
++		assert.deepStrictEqual(permissions.enum, properties[rig.property].enum);
++		assert.strictEqual(properties[rig.property].enumLabels?.[0], 'Host review');
++	});
++
+ 	for (const [initial, selected, running, prompts] of [
+ 		['default', 'full-access', true, 1],
+ 		['full-access', 'default', true, 1],
+@@ -640,7 +659,7 @@
+ 	] as const) {
+ 		test(`Codex permissions notice for ${initial} to ${selected} while running=${running}`, async () => {
+ 			const rig = await setupCodexPermissions(initial, running);
+-			await rig.actionWidget.select(selected);
++			await rig.actionWidget.select(CODEX_PERMISSIONS_PRESET_LABELS[selected]);
+ 			assert.deepStrictEqual({ prompts: rig.permissionPrompt.callCount, submissions: rig.submissions }, { prompts, submissions: [] });
+ 		});
+ 	}
+@@ -651,7 +670,7 @@
+ 			const decision = new DeferredPromise<void>();
+ 			rig.permissionDialog.apply = true;
+ 			rig.permissionDialog.decision = decision.p;
+-			const selecting = rig.actionWidget.select('full-access');
++			const selecting = rig.actionWidget.select(CODEX_PERMISSIONS_PRESET_LABELS['full-access']);
+ 			await timeout(0);
+ 			assert.strictEqual(rig.permissionPrompt.callCount, 1);
+ 			rig.config.values[rig.property] = 'full-access';

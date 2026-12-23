@@ -1,0 +1,333 @@
+--- a/lib/vscode/src/vs/base/node/automationsZhCn.ts
++++ b/lib/vscode/src/vs/base/node/automationsZhCn.ts
+@@ -98,6 +98,12 @@
+ 		"phoneCodex.api": "配置 Codex API",
+ 		"phoneCodex.signIn": "登录 ChatGPT",
+ 		"phoneCodex.pickHarness": "切换智能体"
++	},
++	'vs/platform/agentHost/common/agentHostStarter.config.contribution': {
++		'chat.codex.modelReasoningEfforts': '按原始模型 ID 设置 Codex 推理档位. 使用第一条匹配且包含有效档位的正则规则. 未匹配时保留模型原有档位.'
++	},
++	'vs/platform/agentHost/common/agentHostSchema': {
++		'agentHost.config.codexModelReasoningEfforts.title': 'Codex 模型推理档位'
+ 	},
+ 	"vs/platform/agentHost/common/automationConfig": {
+ 		"codexScheduleTools": "Codex 本机调度工具",
+--- a/lib/vscode/src/vs/platform/agentHost/common/agentHostSchema.ts
++++ b/lib/vscode/src/vs/platform/agentHost/common/agentHostSchema.ts
+@@ -518,6 +518,7 @@
+  * provider when this is `true`; disabling requires an agent host restart.
+  */
+ export const AgentHostCodexEnabledConfigKey = 'codexAgentEnabled';
++export const AgentHostCodexModelReasoningEffortsConfigKey = 'codexModelReasoningEfforts';
+ 
+ /** Root config key carrying the effective edit auto-approve patterns. */
+ export const AgentHostEditAutoApprovePatternsConfigKey = 'editAutoApprovePatterns';
+@@ -997,6 +998,11 @@
+ 		],
+ 		default: 'copilot',
+ 	}),
++	[AgentHostCodexModelReasoningEffortsConfigKey]: schemaProperty<Record<string, unknown>>({
++		type: 'object',
++		title: localize('agentHost.config.codexModelReasoningEfforts.title', "Codex Model Reasoning Efforts"),
++		default: {},
++	}),
+ 	[AgentHostCodexEnabledConfigKey]: schemaProperty<boolean>({
+ 		type: 'boolean',
+ 		title: localize('agentHost.config.codexAgentEnabled.title', "Codex Agent"),
+--- a/lib/vscode/src/vs/platform/agentHost/common/agentHostStarter.config.contribution.ts
++++ b/lib/vscode/src/vs/platform/agentHost/common/agentHostStarter.config.contribution.ts
+@@ -55,6 +55,7 @@
+ 	AgentHostByokModelsEnabledDefault,
+ 	AgentHostCanvasesEnabledConfigKey,
+ 	AgentHostCodexEnabledConfigKey,
++	AgentHostCodexModelReasoningEffortsConfigKey,
+ 	AgentHostGitHubMcpServerEnabledConfigKey,
+ 	AgentHostBrowserUseEnabledConfigKey,
+ 	AgentHostMcpToolRoutingEnabledConfigKey,
+@@ -69,6 +70,7 @@
+ 	AgentHostWorkspaceSnapshotEnabledConfigKey,
+ 	AgentHostMcpSkillsEnabledConfigKey,
+ } from './agentHostSchema.js';
++import { reasoningEffortLevels } from './reasoningEffort.js';
+ import { AgentMergeConfigKey, AgentMergeSettingId, AGENT_MERGE_SETTING_TAG } from './agentMerge.js';
+ import { ChatProvidersConfigKey, ChatProvidersSettingId } from './agentHostChatProviders.js';
+ import { artifactToolsConfigurationProperties } from './artifactToolsConfiguration.js';
+@@ -452,6 +454,18 @@
+ 			experiment: { mode: 'startup' },
+ 			agentHost: { key: AgentHostByokModelsEnabledConfigKey, scope: AgentHostConfigurationSyncScope.Local },
+ 		},
++		['chat.codex.modelReasoningEfforts']: {
++			type: 'object',
++			scope: ConfigurationScope.APPLICATION,
++			default: {},
++			propertyNames: { minLength: 1, format: 'regex' },
++			additionalProperties: {
++				type: 'array', minItems: 1, uniqueItems: true,
++				items: { type: 'string', enum: [...reasoningEffortLevels, 'persistent'] },
++			},
++			description: nls.localize('chat.codex.modelReasoningEfforts', "Override Codex reasoning levels by original model ID. The first matching regular expression with valid levels wins. Unmatched models keep their reported levels."),
++			agentHost: { key: AgentHostCodexModelReasoningEffortsConfigKey, scope: AgentHostConfigurationSyncScope.Ambient },
++		},
+ 		[AgentHostCodexAgentEnabledSettingId]: {
+ 			type: 'boolean',
+ 			description: nls.localize('chat.agentHost.codexAgent.enabled', "When enabled, the agent host registers the Codex provider (subject to the Codex SDK being reachable). Enabling takes effect without restarting the agent host."),
+--- a/lib/vscode/src/vs/platform/agentHost/node/codex/codexAgent.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/codex/codexAgent.ts
+@@ -15,12 +15,12 @@
+ import { ResourceMap } from '../../../../base/common/map.js';
+ import { Schemas } from '../../../../base/common/network.js';
+ import { equals } from '../../../../base/common/objects.js';
+-import { type IObservable, observableValue } from '../../../../base/common/observable.js';
++import { derived, type IObservable, observableFromEvent, observableValue } from '../../../../base/common/observable.js';
+ import { basename, dirname, isAbsolute, join, normalize, resolve, sep } from '../../../../base/common/path.js';
+ import { extUriBiasedIgnorePathCase, isEqual } from '../../../../base/common/resources.js';
+ import { StopWatch } from '../../../../base/common/stopwatch.js';
+ import { URI } from '../../../../base/common/uri.js';
+-import { hasKey } from '../../../../base/common/types.js';
++import { hasKey, isDefined } from '../../../../base/common/types.js';
+ import { generateUuid } from '../../../../base/common/uuid.js';
+ import { IInstantiationService } from '../../../instantiation/common/instantiation.js';
+ import { localize } from '../../../../nls.js';
+@@ -29,11 +29,12 @@
+ import { IProductService } from '../../../product/common/productService.js';
+ import { ITelemetryService } from '../../../telemetry/common/telemetry.js';
+ import { IAgentHostStartupPerformance } from '../agentHostStartupPerformance.js';
+-import { createSchema, platformRootSchema, platformSessionSchema, schemaProperty, AgentHostAutoApprovePolicyRestrictedConfigKey, AgentHostGitHubMcpServerEnabledConfigKey, AgentHostMcpServersConfigKey, AgentHostWorkspaceTrustConfigKey, type ISchemaProperty, type SessionMode } from '../../common/agentHostSchema.js';
++import { createSchema, platformRootSchema, platformSessionSchema, schemaProperty, AgentHostAutoApprovePolicyRestrictedConfigKey, AgentHostCodexModelReasoningEffortsConfigKey, AgentHostGitHubMcpServerEnabledConfigKey, AgentHostMcpServersConfigKey, AgentHostWorkspaceTrustConfigKey, type ISchemaProperty, type SessionMode } from '../../common/agentHostSchema.js';
+ import { isAgentHostWorkspaceTrusted } from '../../common/agentHostWorkspaceTrust.js';
+ import { createPricingMetaFromBilling, normalizeCAPIBilling, type ICAPIModelBilling } from '../../common/meta/agentModelMeta.js';
+ import { ContextSizeConfigKey, createContextSizeConfigSchemaProperty, createContextSizeConfigSchemaPropertyFromLimits, getModelContextSize } from '../../common/agentModelConfiguration.js';
+ import { CHATGPT_SUBSCRIPTION_MODEL_SOURCE_ID, createAgentModelGroupMeta, createAgentModelSourceMeta } from '../../common/agentModelSource.js';
++import { withAgentModelConfigurationDefaults } from '../../common/meta/agentModelConfigurationMeta.js';
+ import { withCodexSessionModel } from '../../common/meta/codexSessionModel.js';
+ import { AgentSystemNotificationKind, AgentSystemNotificationSeverity, toAgentSystemNotificationMeta } from '../../common/meta/agentSystemNotificationMeta.js';
+ import { toToolCallMeta } from '../../common/meta/agentToolCallMeta.js';
+@@ -237,6 +238,26 @@
+ 
+ const CODEX_THINKING_LEVEL_KEY = 'thinkingLevel';
+ 
++// 将模型菜单和每轮请求共用的正则按配置顺序编译, 首条有效匹配优先.
++function compileCodexEffortRules(settings: Record<string, unknown> | undefined) {
++	const rules: { pattern: RegExp; levels: string[] }[] = [];
++	for (const [pattern, values] of Object.entries(settings ?? {})) {
++		if (!pattern || !Array.isArray(values)) {
++			continue;
++		}
++		const levels = [...new Set(values.map(narrowReasoningEffort).filter(isDefined))];
++		if (!levels.length) {
++			continue;
++		}
++		try {
++			rules.push({ pattern: new RegExp(pattern), levels });
++		} catch {
++			// 编辑中的无效正则不影响其余规则.
++		}
++	}
++	return rules.length ? (id: string) => rules.find(rule => rule.pattern.test(id))?.levels : undefined;
++}
++
+ /**
+  * User-agent prefix applied to the Codex agent's outbound CAPI calls (e.g. the
+  * model-list fetch) so the traffic is identifiable server-side. Mirrors
+@@ -1200,7 +1221,32 @@
+ 	readonly onMcpNotification = this._onMcpNotification.event;
+ 
+ 	private readonly _models = observableValue<readonly IAgentModelInfo[]>(this, []);
+-	readonly models: IObservable<readonly IAgentModelInfo[]> = this._models;
++	private readonly _effortRules: IObservable<ReturnType<typeof compileCodexEffortRules>>;
++
++	readonly models: IObservable<readonly IAgentModelInfo[]> = derived(reader => {
++		const models = this._models.read(reader);
++		const lookup = this._effortRules.read(reader);
++		if (!lookup) {
++			return models;
++		}
++		return models.map((model): IAgentModelInfo => {
++			const { modelId } = parseCodexModelSelection(model);
++			const levels = lookup(modelId);
++			if (!levels) {
++				return model;
++			}
++			// 只替换推理档位, 保留上下文长度、图片输入以及仍有效的默认值.
++			const properties = model.configSchema?.properties;
++			const original = narrowReasoningEffort(properties?.[CODEX_THINKING_LEVEL_KEY]?.default);
++			const effort = this._createModelConfigSchema(levels.map(reasoningEffort => ({ reasoningEffort })), original, modelId)!;
++			return {
++				...model,
++				configSchema: { ...effort, ...model.configSchema, properties: { ...properties, ...effort.properties } },
++				// 原生选择器据此校验旧会话的选择, 不再显示已被规则删除的档位.
++				_meta: withAgentModelConfigurationDefaults(model._meta, [CODEX_THINKING_LEVEL_KEY]),
++			};
++		});
++	});
+ 	private readonly _desktopThreadIds = new Set<string>();
+ 	private readonly _desktopRolloutPrefixLimiter = this._register(new Limiter<string | null>(CODEX_DESKTOP_ROLLOUT_PREFIX_CONCURRENCY));
+ 	private readonly _coldSessionReadLimiter = this._register(new Limiter<ICodexSessionRead | undefined>(CODEX_COLD_SESSION_READ_CONCURRENCY));
+@@ -1403,6 +1449,9 @@
+ 	) {
+ 		super();
+ 		this._worktree = worktree;
++		this._effortRules = observableFromEvent(this, this._configurationService.onDidRootConfigChange,
++			() => this._configurationService.getRootValue(platformRootSchema, AgentHostCodexModelReasoningEffortsConfigKey)
++		).map(compileCodexEffortRules);
+ 		this._metadataStore = this._instantiationService.createInstance(CodexSessionMetadataStore);
+ 		this._githubMcpServerEnabled = this._isGitHubMcpServerEnabled();
+ 		this._autoApprovePolicyRestricted = this._isAutoApprovePolicyRestricted();
+@@ -2004,8 +2053,17 @@
+ 		return Object.keys(properties).length > 0 ? { type: 'object', properties } : undefined;
+ 	}
+ 
+-	private _getReasoningEffort(session: ICodexSession, configResource: URI): ReasoningEffort | undefined {
++	private _getReasoningEffort(session: ICodexSession, modelId: string, configResource: URI): ReasoningEffort | undefined {
+ 		const modelConfigEffort = narrowReasoningEffort(session.model?.config?.[CODEX_THINKING_LEVEL_KEY]);
++		// 恢复会话时目录可能尚未加载. 仍按当前模型检查已保存的档位, 与菜单使用同一套默认值.
++		const levels = this._effortRules.get()?.(modelId);
++		if (levels) {
++			if (modelConfigEffort && levels.includes(modelConfigEffort)) {
++				return modelConfigEffort;
++			}
++			const original = this._models.get().find(model => model.id === session.model?.id)?.configSchema?.properties[CODEX_THINKING_LEVEL_KEY];
++			return resolveDefaultReasoningEffort(levels, narrowReasoningEffort(original?.default), modelId);
++		}
+ 		if (modelConfigEffort) {
+ 			return modelConfigEffort;
+ 		}
+@@ -2107,7 +2165,7 @@
+ 		const approvalsReviewer = resolvedPermissions.approvalsReviewer;
+ 		const permissions = this._permissionProfile(config, sandboxMode, session.agentMergeTurn ? false : undefined);
+ 		const runtimeWorkspaceRoots = this._permissionRuntimeWorkspaceRoots(this._runtimeWorkspaceRoots(session), config, sandboxMode);
+-		const effort = this._getReasoningEffort(session, configResource);
++		const effort = this._getReasoningEffort(session, modelId, configResource);
+ 		const personality = narrowPersonality(config[CodexSessionConfigKey.Personality]) ?? codexSessionConfigDefaults[CodexSessionConfigKey.Personality];
+ 		const summary = narrowReasoningSummary(config[CodexSessionConfigKey.ReasoningSummary]) ?? codexSessionConfigDefaults[CodexSessionConfigKey.ReasoningSummary];
+ 		// Map the platform-generic Agent Mode to codex's native collaboration
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexModelRefresh.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexModelRefresh.test.ts
+@@ -10,7 +10,7 @@
+ import { CancellationToken } from '../../../../../base/common/cancellation.js';
+ import { Event } from '../../../../../base/common/event.js';
+ import { DisposableStore } from '../../../../../base/common/lifecycle.js';
+-import { waitForState } from '../../../../../base/common/observable.js';
++import { autorun, waitForState } from '../../../../../base/common/observable.js';
+ import { URI } from '../../../../../base/common/uri.js';
+ import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../base/test/common/utils.js';
+ import { runWithFakedTimers } from '../../../../../base/test/common/virtualScheduling/index.js';
+@@ -43,6 +43,7 @@
+ import { IAgentHostOTelService } from '../../../common/otel/agentHostOTelService.js';
+ import { createNoopCustomizationEnablementService } from '../testCustomizationEnablementService.js';
+ import { createTestAgentHostProxyResolver } from '../agentServiceTestUtils.js';
++import { readAgentModelConfigurationDefaults } from '../../../common/meta/agentModelConfigurationMeta.js';
+ import { readCodexAccountInfo } from '../../../common/codexAccount.js';
+ import type { GetAccountResponse } from '../../../node/codex/protocol/generated/v2/GetAccountResponse.js';
+ import type { GetAccountRateLimitsResponse } from '../../../node/codex/protocol/generated/v2/GetAccountRateLimitsResponse.js';
+@@ -817,6 +818,62 @@
+ 		assert.deepStrictEqual(agent.models.get().map(model => model.id), [toCodexModelSelectionId('openai', 'gpt-5.6-sol')]);
+ 	});
+ 
++	test('model effort rules match raw gateway IDs and update the published catalog without refetching', async () => {
++		const { agent, configurationService } = createAgentContext(disposables, async () => []);
++		const gateway = {
++			provider: 'custom-test', label: 'Test', models: [], revision: 'test',
++			discover: async () => [{ id: 'glm-5' }, { id: 'vendor/minimax-m2' }, { id: 'gpt-5.6-sol' }],
++		};
++		agent['_connection'] = { ...createChatGPTConnection(null), gateway } as never;
++		await agent.refreshModels();
++		const original = agent.models.get();
++		assert.strictEqual(original[0].configSchema, undefined);
++		assert.strictEqual(original[2].configSchema?.properties.thinkingLevel.default, 'low');
++
++		// 已显示的目录随配置变化. 非法规则、空档位和错误类型不能吞掉后面的有效规则.
++		let published = original;
++		disposables.add(autorun(reader => { published = agent.models.read(reader); }));
++		configurationService.updateRootConfig({ codexModelReasoningEfforts: {
++			'[': ['high'], '': ['none'], '^@provider=': ['none'], 'glm': 'high', '^glm': [false, 'unknown'],
++			'^glm-5$': ['high', 'medium', 'high', 'unknown'], '^glm-': ['low'],
++			'^vendor/minimax-': ['low', 'high'], '^gpt-': [],
++		} });
++		const [glm, minimax, gpt] = published;
++		const level = glm.configSchema?.properties.thinkingLevel;
++		assert.deepStrictEqual(level?.enum, ['high', 'medium']);
++		assert.strictEqual(level?.default, 'medium');
++		assert.deepStrictEqual(readAgentModelConfigurationDefaults(glm), ['thinkingLevel']);
++		assert.strictEqual(level?.enumLabels?.length, 2);
++		assert.strictEqual(level?.enumDescriptions?.length, 2);
++		assert.strictEqual(minimax.configSchema?.properties.thinkingLevel.default, 'low');
++		assert.deepStrictEqual(gpt, original[2]);
++
++		// 有原生档位时允许显式覆盖, 保留可用默认值及其他能力. 清空后恢复未修改的目录.
++		configurationService.updateRootConfig({ codexModelReasoningEfforts: { '^gpt-': ['high', 'low'] } });
++		const updated = published[2];
++		assert.deepStrictEqual(updated.configSchema?.properties.thinkingLevel.enum, ['high', 'low']);
++		assert.strictEqual(updated.configSchema?.properties.thinkingLevel.default, 'low');
++		assert.strictEqual(updated.supportsVision, true);
++		assert.strictEqual(agent.models.get()[0].configSchema, undefined);
++		configurationService.updateRootConfig({ codexModelReasoningEfforts: {} });
++		assert.deepStrictEqual(published, original);
++	});
++
++	test('model effort rules preserve context choices and match model IDs, not display names', async () => {
++		const { agent, configurationService } = createAgentContext(disposables, async () => []);
++		agent['_connection'] = {
++			...createChatGPTConnection(),
++			readModelContextWindows: async () => new Map([['gpt-5.6-sol', { defaultSize: 272_000, maxSize: 872_000 }]]),
++		} as never;
++		configurationService.updateRootConfig({ codexModelReasoningEfforts: { '^GPT-': ['none'], '^gpt-': ['high', 'max'] } });
++		await agent.refreshModels();
++		const model = agent.models.get()[0];
++		assert.deepStrictEqual(model.configSchema?.properties.thinkingLevel.enum, ['high', 'max']);
++		assert.strictEqual(model.configSchema?.properties.thinkingLevel.default, 'high');
++		assert.deepStrictEqual(model.configSchema?.properties.contextSize.enum, [272_000, 872_000]);
++		assert.strictEqual(model._meta?.modelGroupId, 'chatgpt');
++	});
++
+ 	test('a gateway uses matching native capabilities without publishing unrelated native models', async () => {
+ 		const agent = createAgent(disposables, async () => []);
+ 		const requests: string[] = [];
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexPrewarmEviction.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexPrewarmEviction.test.ts
+@@ -3688,6 +3688,44 @@
+ 		}
+ 	});
+ 
++	test('model effort rules send the selected level and replace stale levels on the next turn', async () => {
++		const agent = await createAgent(disposables);
++		agent['_schedulePrewarm'] = () => { };
++		agent['_refreshSkillHookCustomizations'] = async () => { };
++		const peer = disposables.add(createTestPeer());
++		agent['_connection'] = {
++			kind: 'ready', client: new CodexAppServerClient(peer.transport),
++			usageSource: 'openai', child: { kill: () => true },
++		} as never;
++		const id = toCodexModelSelectionId('openai', 'glm-5');
++		agent['_configurationService'].updateRootConfig({ codexModelReasoningEfforts: { '^glm-': ['low', 'high'] } });
++		agent['_models'].set([{ provider: 'codex', id, name: 'GLM Test', supportsVision: false }], undefined);
++		const folder = URI.file('/repo/model-efforts');
++		const { session } = await createSession(agent, { workingDirectories: [folder], model: { id, config: { thinkingLevel: 'high' } } });
++		try {
++			for (const expected of ['high', 'low']) {
++				if (expected === 'low') {
++					agent['_configurationService'].updateRootConfig({ codexModelReasoningEfforts: { '^glm-': ['low'] } });
++				}
++				const send = agent.chats.sendMessage(defaultChatOf(session), 'Check', [folder], undefined, expected);
++				if (expected === 'high') {
++					const start = await readNextRequest(peer.outbound);
++					peer.push({ id: start.id, result: { thread: { id: 'efforts', cwd: folder.fsPath } } });
++					assert.strictEqual(start.method, 'thread/start');
++				}
++				const turn = await readNextRequest(peer.outbound);
++				peer.push({ id: turn.id, result: {} });
++				await send;
++				assert.strictEqual(turn.method, 'turn/start');
++				assert.strictEqual(turn.params.model, 'glm-5');
++				assert.strictEqual(turn.params.effort, expected);
++				assert.strictEqual(turn.params.collaborationMode?.settings.reasoning_effort, expected);
++			}
++		} finally {
++			peer.exit();
++		}
++	});
++
+ 	test('keeps link instructions on the thread and uses native Codex instructions across mode changes', async () => {
+ 		const agent = await createAgent(disposables, { sessionConfig: {} });
+ 		agent['_schedulePrewarm'] = () => { };

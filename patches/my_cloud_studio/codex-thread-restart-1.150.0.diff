@@ -1,0 +1,227 @@
+--- a/lib/vscode/src/vs/platform/agentHost/node/codex/codexAgent.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/codex/codexAgent.ts
+@@ -6391,32 +6391,22 @@
+ 	}
+ 
+ 	/**
+-	 * Lazily start (or resume) a codex thread for `session`. Idempotent:
+-	 * if `threadId` is already populated, just returns. Called from
+-	 * `sendMessage` before the first `turn/start`.
+-	 */
+-	private async _materializeIfNeeded(session: ICodexSession, configResource: URI = this._launchOwner(session), fireMaterializedEvent = true): Promise<void> {
++	 * 预热和首次发送共用同一个启动入口. 仅在首轮前显式要求重建时替换已有线程.
++	 */
++	private async _materializeIfNeeded(session: ICodexSession, configResource: URI = this._launchOwner(session), fireMaterializedEvent = true, restart = false): Promise<void> {
+ 		if (session.disposed || !session.chatChannel) {
+ 			return;
+ 		}
+ 		this._advertiseServerTools(session, session.owner.get());
+-		if (session.threadId !== undefined) {
+-			if (fireMaterializedEvent) {
+-				this._fireMaterialized(session);
+-			}
+-			return;
++		// 退订和新建属于同一次操作. 预热、首发和后台同步都等待同一个结果, 失败后才允许重试.
++		if (!session.materializePromise && (session.threadId === undefined || restart)) {
++			session.materializePromise = this._materialize(session, configResource).finally(() => {
++				session.materializePromise = undefined;
++			});
+ 		}
+ 		if (session.materializePromise) {
+ 			await session.materializePromise;
+-			if (fireMaterializedEvent) {
+-				this._fireMaterialized(session);
+-			}
+-			return;
+-		}
+-		session.materializePromise = this._materialize(session, configResource).finally(() => {
+-			session.materializePromise = undefined;
+-		});
+-		await session.materializePromise;
++		}
+ 		if (fireMaterializedEvent) {
+ 			this._fireMaterialized(session);
+ 		}
+@@ -6459,6 +6449,9 @@
+ 	}
+ 
+ 	private async _materialize(session: ICodexSession, configResource: URI): Promise<void> {
++		if (session.threadId !== undefined) {
++			await this._detachPrewarm(session, session.threadId);
++		}
+ 		if (session.disposed || !session.chatChannel) {
+ 			return;
+ 		}
+@@ -6594,26 +6587,29 @@
+ 	 * Only safe before history exists; refreshes an already-published materialization receipt but keeps unsent drafts provisional.
+ 	 */
+ 	private async _restartThreadWithCurrentTools(session: ICodexSession, configResource: URI = this._launchOwner(session)): Promise<void> {
++		// turn/start 已经发出但可能还没收到回执. 这时绝不能再替换承载对话的线程.
++		if (session.currentTurnId || session.firstTurnSent) {
++			this._markSessionForReload(session);
++			return;
++		}
++		await this._materializeIfNeeded(session, configResource, session.materializedEventFired, true);
++	}
++
++	private async _detachPrewarm(session: ICodexSession, oldThreadId: string): Promise<void> {
++		session.threadId = undefined;
++		session.materializedEventFired = false;
+ 		const conn = this._connection;
+-		const oldThreadId = session.threadId;
+ 		this._logService.info(`[Codex:${session.sessionId}] restarting thread ${oldThreadId} to apply client tools [${session.clientToolSet.merged().map(t => t.name).join(', ') || '(none)'}]`);
+-		if (oldThreadId !== undefined) {
+-			this._removeThreadRouteIfOwned(oldThreadId, session.sessionId);
+-			this._mcpInventory.deleteThread(oldThreadId);
+-			if (conn.kind === 'ready') {
+-				try {
+-					await conn.client.request<'thread/unsubscribe'>('thread/unsubscribe', { threadId: oldThreadId });
+-				} catch (err) {
+-					this._logService.info(`[Codex:${oldThreadId}] thread/unsubscribe during tool restart failed: ${err instanceof Error ? err.message : String(err)}`);
+-				}
+-			}
+-		}
+-		session.threadId = undefined;
++		this._removeThreadRouteIfOwned(oldThreadId, session.sessionId);
++		this._mcpInventory.deleteThread(oldThreadId);
+ 		this._applyMcpInventoryToSession(session);
+-		session.materializePromise = undefined;
+-		const wasMaterialized = session.materializedEventFired;
+-		session.materializedEventFired = false;
+-		await this._materializeIfNeeded(session, configResource, wasMaterialized);
++		if (conn.kind === 'ready') {
++			try {
++				await conn.client.request<'thread/unsubscribe'>('thread/unsubscribe', { threadId: oldThreadId });
++			} catch (err) {
++				this._logService.info(`[Codex:${oldThreadId}] thread/unsubscribe during tool restart failed: ${err instanceof Error ? err.message : String(err)}`);
++			}
++		}
+ 	}
+ 
+ 	private _fireMaterialized(session: ICodexSession): void {
+@@ -8180,6 +8176,11 @@
+ 			if (session.disposed) {
+ 				throw new CancellationError();
+ 			}
++			// 连接检查也可能落在退订与重建之间. 等待后重新核对会话是否已被销毁.
++			if (session.materializePromise) {
++				await session.materializePromise;
++				continue;
++			}
+ 			const threadId = session.threadId;
+ 			if (!threadId) {
+ 				throw new Error(`Cannot use Codex session ${session.sessionId}: no backing thread`);
+@@ -8982,10 +8983,15 @@
+ 		if (session.disposed) {
+ 			return;
+ 		}
+-		if (session.threadId === undefined) {
++		const threadId = session.threadId;
++		if (threadId === undefined) {
+ 			return;
+ 		}
+ 		const launch = await this._buildCustomizationLaunch(session);
++		// 首发会在提交前核对最新配置. 不用旧线程的异步检查结果重启新线程.
++		if (session.disposed || session.threadId !== threadId || (!session.firstTurnSent && session.pendingStart)) {
++			return;
++		}
+ 		const mcpSignature = mcpServersSignature(this._buildSessionMcpServers(session));
+ 		if (launch.signature === session.materializedCustomizationsSig && mcpSignature === session.materializedMcpSig) {
+ 			return;
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexPrewarmEviction.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexPrewarmEviction.test.ts
+@@ -475,6 +475,94 @@
+ 			unsubscribe: { method: 'thread/unsubscribe', threadId: 'prewarm-thread' },
+ 			after: ['global'],
+ 		});
++		peer.exit();
++	});
++
++	for (const phase of ['unsubscribe', 'start', 'failure'] as const) {
++		test(`pre-turn restart shares the replacement during ${phase}`, async () => {
++			const agent = await createAgent(disposables);
++			agent['_schedulePrewarm'] = () => { };
++			agent['_refreshSkillHookCustomizations'] = async () => { };
++			const peer = disposables.add(createTestPeer());
++			agent['_connection'] = {
++				kind: 'ready', client: new CodexAppServerClient(peer.transport),
++				usageSource: 'github', child: { kill: () => true },
++			} as never;
++			const { session } = await createSession(agent, { workingDirectories: [URI.file('/repo')], model: { id: COPILOT_TEST_MODEL } });
++			const entry = agent['_sessions'].get(AgentSession.id(session))!;
++			entry.threadId = 'prewarm';
++			agent['_sessionIdByThreadId'].set(entry.threadId, entry.sessionId);
++			const paused = new DeferredPromise<void>();
++			const release = new DeferredPromise<void>();
++			const requests: ITestWireRequest[] = [];
++			peer.outbound.on('data', async (chunk: Buffer) => {
++				const request = JSON.parse(chunk.toString('utf8')) as ITestWireRequest;
++				requests.push(request);
++				const attempt = requests.filter(r => r.method === 'thread/start').length;
++				if (request.method === (phase === 'unsubscribe' ? 'thread/unsubscribe' : 'thread/start') && !paused.isSettled) {
++					paused.complete();
++					await release.p;
++				}
++				if (phase === 'failure' && request.method === 'thread/start' && attempt === 1) {
++					peer.push({ id: request.id, error: { code: -1, message: 'start failed' } });
++				} else {
++					peer.push({ id: request.id, result: { thread: { id: 'thread-' + attempt } } });
++				}
++			});
++
++			// 首发和自定义同步交错, 退订和新建期间都不能拿到旧线程或再建一个.
++			const first = agent['_restartThreadWithCurrentTools'](entry);
++			await paused.p;
++			const second = agent['_restartThreadWithCurrentTools'](entry);
++			const sendReady = agent['_materializeIfNeeded'](entry).then(() => entry.threadId);
++			const connection = agent['_ensureThreadConnection'](entry).then(result => result.threadId);
++			release.complete();
++			const outcomes = await Promise.allSettled([first, second, sendReady, connection]);
++			if (phase === 'failure') {
++				assert.deepStrictEqual(outcomes.map(result => result.status === 'rejected' && /start failed/.test(String(result.reason))), [true, true, true, true]);
++				assert.strictEqual(entry.threadId, undefined);
++				await agent['_materializeIfNeeded'](entry);
++			} else {
++				assert.deepStrictEqual(await Promise.all([sendReady, connection]), ['thread-1', 'thread-1']);
++				await Promise.all([first, second]);
++			}
++			const threadId = phase === 'failure' ? 'thread-2' : 'thread-1';
++			await agent.chats.sendMessage(defaultChatOf(session), 'hello', undefined, undefined, 'first');
++			assert.deepStrictEqual(requests.filter(r => r.method === 'thread/unsubscribe').map(r => r.params.threadId), ['prewarm']);
++			assert.strictEqual(requests.filter(r => r.method === 'thread/start').length, phase === 'failure' ? 2 : 1);
++			assert.deepStrictEqual(requests.filter(r => r.method === 'turn/start').map(r => r.params.threadId), [threadId]);
++			assert.deepStrictEqual([...agent['_sessionIdByThreadId'].keys()], [threadId]);
++			peer.exit();
++		});
++	}
++
++	test('pre-turn restart cannot detach a thread while the first turn is awaiting acknowledgement', async () => {
++		const agent = await createAgent(disposables);
++		agent['_schedulePrewarm'] = () => { };
++		agent['_refreshSkillHookCustomizations'] = async () => { };
++		const peer = disposables.add(createTestPeer());
++		agent['_connection'] = {
++			kind: 'ready', client: new CodexAppServerClient(peer.transport),
++			usageSource: 'github', child: { kill: () => true },
++		} as never;
++		const { session } = await createSession(agent, { workingDirectories: [URI.file('/repo')], model: { id: COPILOT_TEST_MODEL } });
++		const entry = agent['_sessions'].get(AgentSession.id(session))!;
++		const sending = agent.chats.sendMessage(defaultChatOf(session), 'hello', undefined, undefined, 'first');
++		const start = await readNextRequest(peer.outbound);
++		peer.push({ id: start.id, result: { thread: { id: 'active' } } });
++		const turn = await readNextRequest(peer.outbound);
++		assert.strictEqual(turn.method, 'turn/start');
++		entry.materializedMcpSig = undefined;
++		const updates: string[] = [];
++		peer.outbound.on('data', (chunk: Buffer) => {
++			const request = JSON.parse(chunk.toString('utf8')) as ITestWireRequest;
++			updates.push(request.method);
++			peer.push({ id: request.id, result: { thread: { id: 'unexpected' } } });
++		});
++		await agent['_reconcileMaterializedCustomizations'](entry);
++		peer.push({ id: turn.id, result: {} });
++		await sending;
++		assert.deepStrictEqual({ updates, thread: entry.threadId, reload: entry.needsResume }, { updates: [], thread: 'active', reload: true });
+ 		peer.exit();
+ 	});
+ 

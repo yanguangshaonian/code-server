@@ -1,0 +1,92 @@
+--- a/lib/vscode/src/vs/platform/agentHost/common/state/agentSubscription.ts
++++ b/lib/vscode/src/vs/platform/agentHost/common/state/agentSubscription.ts
+@@ -550,12 +550,14 @@
+ 		this._recomputeOptimistic();
+ 	}
+ 
++	private _hasVisibleTurn(turnId: string): boolean {
++		return this._confirmedState?.activeTurn?.id === turnId || !!this._confirmedState?.turns.some(turn => turn.id === turnId);
++	}
++
+ 	private _acknowledgeVisibleTurns(): void {
+-		const state = this._confirmedState;
+ 		for (let i = this._pendingActions.length - 1; i >= 0; i--) {
+ 			const action = this._pendingActions[i].action;
+-			if (action.type === ActionType.ChatTurnStarted
+-				&& (state?.activeTurn?.id === action.turnId || state?.turns.some(turn => turn.id === action.turnId))) {
++			if (action.type === ActionType.ChatTurnStarted && this._hasVisibleTurn(action.turnId)) {
+ 				this._pendingActions.splice(i, 1);
+ 			}
+ 		}
+@@ -583,7 +585,11 @@
+ 				}
+ 				this._pendingActions.splice(idx, 1);
+ 			} else if (!envelope.rejectionReason) {
+-				this._confirmedApply(envelope.action);
++				// 快照或终态可能已经确认了本地首发. 迟到的开始回执不能清空进度或重开历史轮次.
++				const action = envelope.action;
++				if (action.type !== ActionType.ChatTurnStarted || !this._hasVisibleTurn(action.turnId)) {
++					this._confirmedApply(action);
++				}
+ 			}
+ 		} else if (!envelope.rejectionReason) {
+ 			this._promotePendingTurnStartIfTerminal(envelope.action);
+--- a/lib/vscode/src/vs/platform/agentHost/test/common/agentSubscription.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/common/agentSubscription.test.ts
+@@ -905,6 +905,34 @@
+ 			value: chatReducer(snapshot, start, noop),
+ 			pending: [{ channel: chatUri, clientSeq, action: start }],
+ 		});
++	});
++
++	for (const next of [false, true]) {
++		test(`late start echo cannot reopen a settled turn or replace its successor (next=${next})`, () => {
++			const sub = createSub();
++			sub.handleSnapshot(makeChatState(chatUri), 0);
++			const start = chatTurnStarted('old', 'first', '2025-01-01T00:00:00.000Z');
++			const clientSeq = sub.applyOptimistic(start);
++			sub.receiveEnvelope(makeEnvelope(chatTurnComplete('old', 1000), 1));
++			if (next) {
++				sub.receiveEnvelope(makeEnvelope(chatTurnStarted('next', 'second', '2025-01-01T00:00:02.000Z'), 2));
++			}
++			const before = sub.verifiedValue;
++			sub.receiveEnvelope(makeEnvelope(start, 3, { clientId: 'c1', clientSeq }));
++			assert.deepStrictEqual(sub.value, before);
++			assert.deepStrictEqual(sub.getPendingActions(), []);
++		});
++	}
++
++	test('late start echo preserves progress already present in the snapshot', () => {
++		const sub = createSub();
++		const start = chatTurnStarted('active', 'hello', '2025-01-01T00:00:00.000Z');
++		const clientSeq = sub.applyOptimistic(start);
++		const active = chatReducer(makeChatState(chatUri), start, noop);
++		const snapshot = chatReducer(active, chatToolCallStart('active', 'tool', 'reply', 'Reply'), noop);
++		sub.handleSnapshot(snapshot, 2);
++		sub.receiveEnvelope(makeEnvelope(start, 3, { clientId: 'c1', clientSeq }));
++		assert.deepStrictEqual(sub.value, snapshot);
+ 	});
+ 
+ 	test('server terminal turn action drops stale optimistic turn start', () => {
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentHostChatContribution.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentHostChatContribution.test.ts
+@@ -2591,6 +2591,19 @@
+ 			});
+ 		}
+ 
++		test('late start echo after completion does not reopen a response in the workbench', async () => {
++			const harness = await openWireSession();
++			const starts: string[] = [];
++			disposables.add(harness.chatSession.onDidStartServerRequest!(request => starts.push(request.id)));
++			const first = await harness.startRequest({}, { acknowledge: false });
++			await first.finish();
++			harness.echo(first.sent);
++			assert.deepStrictEqual({ complete: harness.chatSession.isCompleteObs?.get(), starts }, { complete: true, starts: [] });
++			const next = await harness.startRequest({ requestId: 'next' });
++			await next.finish();
++			assert.strictEqual(harness.chatSession.isCompleteObs?.get(), true);
++		});
++
+ 		test('server receipt waits for the matching remote turn and clears on completion', async () => {
+ 			const { startRequest, echo, peer } = await openWireSession();
+ 			Object.assign(peer, { clientConnectionKind: AgentHostClientConnectionKind.RemoteExtensionHost });
