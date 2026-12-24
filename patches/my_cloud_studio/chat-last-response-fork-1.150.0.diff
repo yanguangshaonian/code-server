@@ -1,0 +1,243 @@
+--- a/lib/vscode/src/vs/sessions/contrib/providers/agentHost/browser/agentHostForkActions.ts
++++ b/lib/vscode/src/vs/sessions/contrib/providers/agentHost/browser/agentHostForkActions.ts
+@@ -49,7 +49,9 @@
+ 
+ 			const requests = chatService.getSession(sourceSessionResource)?.getRequests();
+ 			let turnId: string | undefined;
+-			if (request) {
++			if (options?.sourceRequestId) {
++				turnId = options.sourceRequestId;
++			} else if (request) {
+ 				const requestIdx = requests?.findIndex(r => r.id === request.id) ?? -1;
+ 				if (requestIdx <= 0) {
+ 					return false;
+--- a/lib/vscode/src/vs/sessions/contrib/providers/agentHost/test/browser/agentHostForkActions.test.ts
++++ b/lib/vscode/src/vs/sessions/contrib/providers/agentHost/test/browser/agentHostForkActions.test.ts
+@@ -20,16 +20,15 @@
+ import { ForkConversationActionId } from '../../../../../../workbench/contrib/chat/browser/actions/chatForkActions.js';
+ import { IChatWidgetService } from '../../../../../../workbench/contrib/chat/browser/chat.js';
+ import { IChatService } from '../../../../../../workbench/contrib/chat/common/chatService/chatService.js';
+-import { ChatSessionForkError, IChatSession, IChatSessionsService } from '../../../../../../workbench/contrib/chat/common/chatSessionsService.js';
++import { ChatSessionForkError, IChatSession, IChatSessionForkOptions, IChatSessionsService } from '../../../../../../workbench/contrib/chat/common/chatSessionsService.js';
+ import { IChatModel, IChatRequestModel } from '../../../../../../workbench/contrib/chat/common/model/chatModel.js';
+-import { IChatRequestViewModel } from '../../../../../../workbench/contrib/chat/common/model/chatViewModel.js';
++import { IChatRequestViewModel, IChatResponseViewModel } from '../../../../../../workbench/contrib/chat/common/model/chatViewModel.js';
+ import { LOCAL_AGENT_HOST_PROVIDER_ID } from '../../../../../../workbench/contrib/sessions/common/agentHostSessionsProvider.js';
+ import { IOpenSessionOptions, ISessionNavigationRequest, ISessionsService } from '../../../../../../workbench/contrib/sessions/browser/sessionsService.js';
+ import { IFocusedSessionHostService } from '../../../../../../workbench/services/sessions/browser/sessionHost.js';
+ import { focusedSessionHostServiceOf, ITestSessionsService, ITestSessionWithChat } from '../../../../../../workbench/contrib/sessions/test/browser/sessionHostTestUtils.js';
+ import { IChat, ISession } from '../../../../../../workbench/services/sessions/common/session.js';
+ import { ISessionsChangeEvent, ISessionsManagementService } from '../../../../../../workbench/contrib/sessions/common/sessionsManagement.js';
+-import { IForkChatOptions } from '../../../../../../workbench/contrib/sessions/common/sessionsProvider.js';
+ import '../../browser/agentHostForkActions.js';
+ 
+ const forkCommand = CommandsRegistry.getCommand(ForkConversationActionId)!;
+@@ -61,7 +60,7 @@
+ 		let historyGate: Promise<void> | undefined;
+ 		let forkError: Error | undefined;
+ 		const forkCalls: { kind: string; source: URI; requestId: string | undefined }[] = [];
+-		const forkOptions: IForkChatOptions[] = [];
++		const forkOptions: IChatSessionForkOptions[] = [];
+ 		const opens: { kind: string; resource: URI; options?: IOpenSessionOptions & { referenceChatResource?: URI; referenceSessionId?: string } }[] = [];
+ 		const recoveryChoices: IPromptChoice[] = [];
+ 
+@@ -136,6 +135,10 @@
+ 				}
+ 			},
+ 			setForkError: (error: Error | undefined) => forkError = error,
++			runFromResponse: (requestId: string, toSide: boolean) => {
++				const response = upcastPartial<IChatResponseViewModel>({ requestId, sessionResource: sourceChat.resource, isComplete: true, setVote: () => { } });
++				return instantiationService.invokeFunction(forkCommand.handler, toSide ? { element: response, toSide } : response);
++			},
+ 			run: async (toSide: boolean, slashCommand = false, title?: string, initialMessage?: { readonly text: string }) => {
+ 				const options = toSide || title !== undefined || initialMessage !== undefined ? { ...(toSide ? { toSide: true } : {}), ...(title !== undefined ? { title } : {}), ...(initialMessage ? { initialMessage } : {}) } : undefined;
+ 				await instantiationService.invokeFunction(
+@@ -148,6 +151,20 @@
+ 	}
+ 
+ 	for (const multipleChats of [false, true]) {
++		for (const toSide of [false, true]) {
++			test(`includes the clicked response in a ${multipleChats ? 'chat' : 'session'} fork ${toSide ? 'beside the source' : 'from the first turn'}`, async () => {
++				// 即使列表随后已有第三轮, 也不能把第二轮的点击解释为第一轮或最新一轮.
++				const requests = toSide ? ['request-1', 'request-2', 'request-3'] : ['request-1'];
++				const target = toSide ? 'request-2' : 'request-1';
++				const harness = createHarness(multipleChats, toSide, requests);
++				await harness.runFromResponse(target, toSide);
++				assert.strictEqual(harness.forkCalls.length, 1);
++				assert.deepStrictEqual(harness.forkCalls[0].source, harness.sourceChat.resource);
++				assert.strictEqual(multipleChats ? harness.forkCalls[0].requestId : harness.forkOptions[0]?.sourceRequestId, target);
++				assert.strictEqual(harness.opens[0]?.kind, multipleChats ? toSide ? 'chatToSide' : 'chat' : toSide ? 'sessionToSide' : 'session');
++			});
++		}
++
+ 		for (const peer of [false, true]) {
+ 			for (const toSide of [false, true]) {
+ 				test(`forks a ${peer ? 'peer' : 'main'} chat into a ${multipleChats ? 'chat' : 'session'}${toSide ? ' to the side' : ' normally'}`, async () => {
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/actions/chatForkActions.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/actions/chatForkActions.ts
+@@ -110,6 +110,20 @@
+ 			precondition: ContextKeyExpr.and(ChatContextKeys.enabled, ChatContextKeys.readOnly.negate()),
+ 			menu: [
+ 				{
++					// 前面的轮次已有下一条问题的检查点. 只在末条回答完成后补上派生入口.
++					id: MenuId.ChatMessageCheckpoint,
++					group: 'navigation',
++					order: 3,
++					when: ContextKeyExpr.and(
++						ChatContextKeys.isResponse,
++						ContextKeyExpr.in(ChatContextKeys.itemId.key, ChatContextKeys.lastItemId.key),
++						ContextKeyExpr.in(ChatContextKeys.itemId.key, ChatContextKeys.lastCompleteResponseId.key),
++						ChatContextKeyExprs.isAgentHostSession,
++						ChatContextKeys.chatSessionSupportsFork,
++						ChatContextKeys.readOnly.negate(),
++					)
++				},
++				{
+ 					id: MenuId.ChatMessageCheckpoint,
+ 					group: 'navigation',
+ 					order: 3,
+@@ -198,9 +212,9 @@
+ 			return;
+ 		}
+ 
+-		// When invoked from the checkpoint menu, args[0] is a ChatTreeItem.
++		// Checkpoint and response footer actions carry the selected chat item.
+ 		const arg = args[0] as (IForkConversationOptions & { element?: unknown; context?: unknown; item?: unknown }) | undefined;
+-		const options: IForkConversationOptions | undefined = arg?.toSide === true ? { toSide: true } : undefined;
++		let options: IForkConversationOptions | undefined = arg?.toSide === true ? { toSide: true } : undefined;
+ 		let item: ChatTreeItem | undefined = isChatTreeItem(arg)
+ 			? arg
+ 			: isChatTreeItem(arg?.element)
+@@ -233,9 +247,13 @@
+ 		// Check if this is a contributed session that supports forking
+ 		const contentProviderSchemes = chatSessionsService.getContentProviderSchemes();
+ 		if (contentProviderSchemes.includes(getChatSessionType(sessionResource))) {
++			// 问题检查点不包含本轮, 回答按钮则包含本轮. 在异步读取历史前固定点击的边界.
++			if (isResponseVM(item) && isAgentHostTarget(getChatSessionType(sessionResource))) {
++				options = { ...options, sourceRequestId: targetRequestId };
++			}
+ 			const contributedSession = await chatSessionsService.getOrCreateChatSession(sessionResource, CancellationToken.None);
+ 			let request = contributedSession.history.find((entry): entry is IChatSessionRequestHistoryItem => entry.type === 'request' && entry.id === targetRequestId);
+-			if (!request) {
++			if (!request && !options?.sourceRequestId) {
+ 				const chatModel = chatService.getSession(sessionResource);
+ 				const serializedData = chatModel?.toJSON();
+ 				for (const [, entry] of serializedData?.requests.entries() ?? []) {
+@@ -359,7 +377,7 @@
+ 
+ 	private async forkContributedChatSession(sourceSessionResource: URI, request: IChatSessionRequestHistoryItem | undefined, openForkedSessionImmediately: boolean, chatSessionsService: IChatSessionsService, instantiationService: IInstantiationService, options: IForkConversationOptions | undefined, canOpenFork: () => boolean) {
+ 		const title = options?.title?.trim() || undefined;
+-		const forkOptions: IChatSessionForkOptions | undefined = title || options?.initialMessage
++		const forkOptions: IChatSessionForkOptions | undefined = title || options?.initialMessage || options?.sourceRequestId
+ 			? { ...(title ? { title } : {}), ...(options?.initialMessage ? { initialMessage: options.initialMessage } : {}), ...(options?.sourceRequestId ? { sourceRequestId: options.sourceRequestId } : {}) }
+ 			: undefined;
+ 		const initialMessage = options?.initialMessage;
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/chatListRenderer.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/chatListRenderer.ts
+@@ -2342,7 +2342,12 @@
+ 		const isConsecutiveRequest = isRequestVM(element) && isRequestVM(transcriptItems[index - 1]);
+ 		const isStickyScrollRow = !!dom.findParentWithClass(templateData.rowContainer, 'monaco-tree-sticky-row');
+ 
+-		templateData.checkpointContainer.classList.toggle('hidden', isStickyScrollRow || isResponseVM(element) || isPendingRequest || isConsecutiveRequest || isSystemInitiatedRequest || !(checkpointEnabled));
++		// 列表会复用行模板. 问题的检查点在正文前, 回答的检查点在底部工具栏之后.
++		const checkpointAnchor = isResponseVM(element) ? templateData.footerToolbarContainer : templateData.requestHover;
++		if (checkpointAnchor.nextElementSibling !== templateData.checkpointContainer) {
++			checkpointAnchor.after(templateData.checkpointContainer);
++		}
++		templateData.checkpointContainer.classList.toggle('hidden', isStickyScrollRow || isPendingRequest || isConsecutiveRequest || isSystemInitiatedRequest || !checkpointEnabled);
+ 
+ 		// Force toolbars to synchronously re-evaluate after context key changes
+ 		// to avoid size measurement issues from the debounced menu update.
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/media/chat.css
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/media/chat.css
+@@ -5324,6 +5324,7 @@
+ 	.checkpoint-container:focus-within,
+ 	.checkpoint-container.group-hovered,
+ 	.checkpoint-container:has(.chat-restore-checkpoint-item.confirming),
++	.interactive-item-container.interactive-response:hover > .checkpoint-container,
+ 	.interactive-item-container.interactive-request:not(.editing):hover .checkpoint-container,
+ 	.monaco-tree-sticky-row .interactive-item-container.interactive-request .request-hover {
+ 		opacity: 1;
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widget/chatListWidget.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widget/chatListWidget.test.ts
+@@ -40,7 +40,7 @@
+ import { AGENT_HOST_SCHEME, toAgentHostUri } from '../../../../../../platform/agentHost/common/agentHostUri.js';
+ import { Action2, IMenuService, MenuId, registerAction2 } from '../../../../../../platform/actions/common/actions.js';
+ import { MenuService } from '../../../../../../platform/actions/common/menuService.js';
+-import { ICommandService } from '../../../../../../platform/commands/common/commands.js';
++import { CommandsRegistry, ICommandService } from '../../../../../../platform/commands/common/commands.js';
+ import { IConfigurationChangeEvent, IConfigurationService } from '../../../../../../platform/configuration/common/configuration.js';
+ import { TestConfigurationService } from '../../../../../../platform/configuration/test/common/testConfigurationService.js';
+ import { ContextKeyExpr, IContextKeyService } from '../../../../../../platform/contextkey/common/contextkey.js';
+@@ -60,6 +60,7 @@
+ import { IChatOutputRendererService } from '../../../browser/chatOutputItemRenderer.js';
+ import { registerChatNativeComponentsRenderer } from '../../../browser/widget/chatContentParts/chatNativeComponents.js';
+ import { chatNativeComponentsRenderer } from '../../../browser/widget/chatContentParts/chatNativeComponentsPart.js';
++import { ForkConversationAction, ForkConversationActionId } from '../../../browser/actions/chatForkActions.js';
+ import { IChatOutputPartStateCache, IOutputPartState } from '../../../browser/widget/chatContentParts/chatOutputPartStateCache.js';
+ import { ChatFindWidget, IChatFindHost } from '../../../browser/widget/chatFind/chatFindWidget.js';
+ import { IChatResponseFileChangesService } from '../../../browser/chatResponseFileChangesService.js';
+@@ -184,6 +185,63 @@
+ 		});
+ 	});
+ 
++	test('centers the fork checkpoint below the last completed Agent Host response and forwards that response', async () => {
++		if (!CommandsRegistry.getCommand(ForkConversationActionId)) {
++			store.add(registerAction2(ForkConversationAction));
++		}
++		const execute = sinon.stub().resolves(undefined);
++		const { model, container, widget, contextKeyService } = createWidget({}, (configuration, services) => {
++			services.stub(ICommandService, upcastPartial<ICommandService>({ executeCommand: execute }));
++			services.stub(IChatResponseFileChangesService, {
++				getChangesForRequest: () => constObservable([]),
++				getFileEditsForRequest: () => constObservable([]),
++			});
++			configuration.setUserConfiguration(ChatConfiguration.CheckpointsEnabled, true);
++			services.stub(IContextKeyService, store.add(services.createInstance(ContextKeyService)));
++			services.stub(IMenuService, store.add(services.createInstance(MenuService)));
++		}, false, undefined, undefined, URI.parse('agent-host-codex:/fork'));
++		ChatContextKeys.enabled.bindTo(contextKeyService).set(true);
++		ChatContextKeys.chatIsAgentHostSession.bindTo(contextKeyService).set(true);
++		const supportsFork = ChatContextKeys.chatSessionSupportsFork.bindTo(contextKeyService);
++		supportsFork.set(true);
++		const buttons = () => container.querySelectorAll<HTMLElement>('.interactive-response .checkpoint-container:not(.hidden) .chat-fork-action-label');
++		const checkpoints = () => container.querySelectorAll('.interactive-request .checkpoint-container:not(.hidden) .chat-fork-action-label');
++
++		// 第一轮就能从回答末尾派生. 新问题到达后, 上一轮只保留原生问题检查点.
++		for (const [text, width] of [['First', 500], ['Second', 320]] as const) {
++			widget.layout(500, width);
++			const request = model.addRequest({ text, parts: [] }, { variables: [] }, 0);
++			model.acceptResponseProgress(request, { kind: 'markdownContent', content: new MarkdownString('Answer: ' + text) });
++			widget.refresh();
++			await timeout(100);
++			assert.strictEqual(buttons().length, 0);
++			assert.strictEqual(checkpoints().length, text === 'First' ? 0 : 1);
++
++			request.response!.complete();
++			widget.refresh();
++			await timeout(100);
++			assert.strictEqual(buttons().length, 1);
++			// 分隔线排在回答工具栏下方, 只保留派生按钮, 不重复显示在复制旁边.
++			const checkpoint = buttons()[0].closest('.checkpoint-container')!;
++			assert.ok(checkpoint.previousElementSibling?.classList.contains('chat-footer-toolbar'));
++			assert.ok(checkpoint.querySelector('.checkpoint-line-left + .monaco-toolbar + .checkpoint-line-right'));
++			assert.strictEqual(checkpoint.querySelectorAll('.action-label').length, 1);
++			assert.strictEqual(container.querySelector('.chat-footer-toolbar .chat-fork-action-label'), null);
++			buttons()[0].click();
++			assert.strictEqual(execute.lastCall.args[0], ForkConversationActionId);
++			const response = execute.lastCall.args[1];
++			assert.ok(isResponseVM(response));
++			assert.strictEqual(response.requestId, request.id);
++		}
++		supportsFork.set(false);
++		await timeout(100);
++		assert.strictEqual(buttons().length, 0);
++		supportsFork.set(true);
++		ChatContextKeys.readOnly.bindTo(contextKeyService).set(true);
++		await timeout(100);
++		assert.strictEqual(buttons().length, 0);
++	});
++
+ 	for (const persistent of [false, true]) {
+ 		test(`names the last complete response that shows its toolbar, and keeps that toolbar visible while it has a persistent action (persistent=${persistent})`, async () => {
+ 			// The footer's menu needs to evaluate the context of each row.
