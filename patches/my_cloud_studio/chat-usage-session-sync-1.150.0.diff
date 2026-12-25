@@ -1,6 +1,6 @@
 --- a/lib/vscode/src/vs/platform/agentHost/common/usageDashboard.ts
 +++ b/lib/vscode/src/vs/platform/agentHost/common/usageDashboard.ts
-@@ -30,11 +30,19 @@
+@@ -30,11 +30,21 @@
  	readonly nanoAiu?: number;
  }
 
@@ -18,42 +18,109 @@
 -	readonly rows: readonly (IUsageSnapshot & { key: string; title?: string })[];
 +	readonly rows: readonly (IUsageSnapshot & { key: string; storage?: string; title?: string })[];
 +	readonly sources?: readonly IUsageSourceLabel[];
++	// 末页给出本次确认已不存在的本地项目, 与用量增量游标无关.
++	readonly missingProjects?: readonly string[];
  }
 
  // 主线程上下文不是消耗量. 只取整轮数据, 不再叠加 direct、olderUsage 或子聊天.
 --- a/lib/vscode/src/vs/platform/agentHost/node/usageLedger.ts
 +++ b/lib/vscode/src/vs/platform/agentHost/node/usageLedger.ts
-@@ -11,9 +11,9 @@
+@@ -3,17 +3,21 @@
+  *  Licensed under the MIT License. See License.txt in the project root for license information.
+  *--------------------------------------------------------------------------------------------*/
+
++import { stat } from 'fs/promises';
+ import { groupByMap } from '../../../base/common/collections.js';
+-import { basename } from '../../../base/common/resources.js';
++import { getOrSet } from '../../../base/common/map.js';
++import { Schemas } from '../../../base/common/network.js';
++import { basename, isEqualOrParent } from '../../../base/common/resources.js';
+ import { URI } from '../../../base/common/uri.js';
+ import type { ILogService } from '../../log/common/log.js';
+ import { CODEX_AGENT_PROVIDER_ID, COPILOT_CLI_AGENT_PROVIDER_ID, type IAgentChatCompactionSignal } from '../common/agent.js';
  import { type IAgentModelCallDiagnostics, readAgentModelCallDiagnostics } from '../common/meta/agentModelCallMeta.js';
  import type { ISessionDataService } from '../common/sessionDataService.js';
  import { readUsageInfoMeta, type UsageInfo } from '../common/state/sessionState.js';
 -import { type IUsagePage, type IUsageSnapshot, usageSamples } from '../common/usageDashboard.js';
 +import { type IUsagePage, type IUsageSnapshot, type IUsageSourceLabel, usageSamples } from '../common/usageDashboard.js';
++import { workspacelessChatsRoot } from '../common/workspacelessScratchDir.js';
  import { decodeAgentHostCatalogPayloadData } from './agentHostCatalogProjection.js';
 -import type { IAgentHostDatabase, IAgentHostDatabaseChatV2NormalizationChat } from './agentHostDatabase.js';
 +import { AGENT_HOST_CATALOG_SNAPSHOT_SESSION_LIMIT, type IAgentHostDatabase, type IAgentHostDatabaseChatV2NormalizationChat } from './agentHostDatabase.js';
  import type { ITitleModelUsage } from './agentHostSessionTitleController.js';
  import type { AgentHostStateManager } from './agentHostStateManager.js';
  import { loadUsageHistory } from './usageHistory.js';
-@@ -31,6 +31,8 @@
+@@ -31,6 +35,8 @@
 
  export class UsageLedger {
  	private _backfill?: Promise<boolean>;
-+	// 仅回传看板已读取过用量的聊天, 不在内存缓存标题或对话内容.
-+	private readonly _usageStorage = new Set<string>();
++	// 同一聊天的历史用量可以属于不同项目. 未记录项目的旧快照沿用目录中的归属.
++	private readonly _projectsByStorage = new Map<string, Set<string | undefined>>();
  	// 修正只对已核实的快照版本生效. 实时更新会获得新的 revision, 不覆写原始用量.
  	private readonly _replayedPrefixes = new Set<number>();
 
-@@ -198,6 +200,8 @@
+@@ -198,8 +204,9 @@
  		while (true) {
  			const page = await this._db.readUsageSnapshots(cursor);
  			for (const { storage, turn, snapshot, revision } of page) {
 +				// 宿主重启后, 看板可能直接使用上次的增量游标.
-+				this._usageStorage.add(storage);
++				const value = this._readSnapshot(storage, snapshot);
  				if (sources.has(storage)) {
- 					const value = JSON.parse(snapshot) as IUsageSnapshot;
+-					const value = JSON.parse(snapshot) as IUsageSnapshot;
  					const needsDate = !!this._userHome && value.samples.some(sample => !sample.endedAt);
-@@ -311,34 +315,88 @@
+ 					if (!value.compaction && !turn.startsWith('title:') && (this._userHome || (value.provider === COPILOT_CLI_AGENT_PROVIDER_ID && !value.restoredKey))) {
+ 						const list = pending.get(storage) ?? [];
+@@ -304,6 +311,49 @@
+ 		}
+ 	}
+
++	private _readSnapshot(storage: string, snapshot: string): IUsageSnapshot {
++		const value = JSON.parse(snapshot) as IUsageSnapshot;
++		getOrSet(this._projectsByStorage, storage, new Set<string | undefined>()).add(value.project);
++		return value;
++	}
++
++	// 无工作区聊天的宿主临时目录不是真实项目, 仍保留聊天用量.
++	private _project(uri: string | undefined): string | undefined {
++		return uri && this._userHome && isEqualOrParent(URI.parse(uri), workspacelessChatsRoot(URI.file(this._userHome))) ? undefined : uri;
++	}
++
++	// 只在末页检查仍有用量的项目, 每个目录每次刷新只查一次.
++	private async _missingProjects(sources: ReadonlyMap<string, { project?: string }>): Promise<string[]> {
++		const projects = new Set<string>();
++		for (const [storage, source] of sources) {
++			for (const recorded of this._projectsByStorage.get(storage)!) {
++				const project = this._project(recorded ?? source.project);
++				if (project) {
++					projects.add(project);
++				}
++			}
++		}
++		const missing: string[] = [];
++		await Promise.all(Array.from(projects, async project => {
++			const uri = URI.parse(project);
++			if (uri.scheme !== Schemas.file || uri.authority) {
++				return;
++			}
++			try {
++				if (!(await stat(uri.fsPath)).isDirectory()) {
++					missing.push(project);
++				}
++			} catch (error) {
++				// 无权限或临时 I/O 错误不能证明目录已删除.
++				const code = (error as NodeJS.ErrnoException).code;
++				if (code === 'ENOENT' || code === 'ENOTDIR') {
++					missing.push(project);
++				}
++			}
++		}));
++		return missing;
++	}
++
+ 	async read(after: number): Promise<IUsagePage> {
+ 		this._backfill ??= this._importHistory().catch(error => {
+ 			this._backfill = undefined;
+@@ -311,34 +361,90 @@
  		});
  		const incomplete = await this._backfill;
  		const page = await this._db.readUsageSnapshots(after);
@@ -74,26 +141,27 @@
 -		if (missing.length) {
 -			for (const entry of await this._db.readSessionListCatalogs(missing)) {
 +		const more = page.length === 200;
-+		const pageStorage = new Set(page.map(row => row.storage));
-+		for (const storage of pageStorage) {
-+			this._usageStorage.add(storage);
-+		}
-+		const sources = await this._readSources(pageStorage);
++		const snapshots = page.map(row => this._readSnapshot(row.storage, row.snapshot));
++		const sources = await this._readSources();
 +		const rows: IUsagePage['rows'][number][] = [];
-+		for (const { storage, turn, snapshot, revision } of page) {
++		for (const [index, { storage, turn, revision }] of page.entries()) {
 +			const source = sources.get(storage);
 +			if (!source) {
 +				continue;
 +			}
-+			const value = JSON.parse(snapshot) as IUsageSnapshot;
++			const value = snapshots[index];
 +			const samples = this._replayedPrefixes.has(revision) ? value.samples.slice(1) : value.samples;
-+			rows.push({ ...value, ...source, key: JSON.stringify([storage, turn]), project: value.project ?? source.project, samples });
++			rows.push({ ...value, ...source, key: JSON.stringify([storage, turn]), project: this._project(value.project ?? source.project), samples });
 +		}
 +		// 即使整页都已删除也必须按原始页推进. 末页携带当前归属, 让打开的看板同步旧行.
-+		return { cursor: page.at(-1)?.revision ?? after, more, rows, incomplete, sources: more ? undefined : Array.from(sources.values(), ({ storage, session, title }) => ({ storage, session, title })) };
++		return {
++			cursor: page.at(-1)?.revision ?? after, more, rows, incomplete,
++			sources: more ? undefined : Array.from(sources.values(), ({ storage, session, title }) => ({ storage, session, title })),
++			missingProjects: more ? undefined : await this._missingProjects(sources),
++		};
 +	}
 +
-+	private async _readSources(pageStorage: ReadonlySet<string>): Promise<Map<string, IUsageSourceLabel & { project?: string }>> {
++	private async _readSources(): Promise<Map<string, IUsageSourceLabel & { project?: string }>> {
 +		const sources = new Map<string, IUsageSourceLabel & { project?: string }>();
 +		const catalog = new Map((await this._db.readCatalogSnapshot()).map(entry => [entry.session, entry]));
 +		const missing = new Set<string>();
@@ -110,9 +178,10 @@
 +			const project = live?.project?.uri ?? live?.workingDirectories?.[0] ?? stored?.workingDirectories?.[0];
 +			const add = (resource: string) => {
 +				const storage = basename(this._data.getSessionDataDir(URI.parse(resource)));
-+				if (this._usageStorage.has(storage)) {
++				const projects = this._projectsByStorage.get(storage);
++				if (projects) {
 +					sources.set(storage, { storage, session, title, project });
-+					if (!title || (!project && pageStorage.has(storage))) {
++					if (!title || (!project && projects.has(undefined))) {
 +						missing.add(session);
 +					}
 +				}
@@ -136,7 +205,7 @@
 +			}
 +		}
 +
-+		// 只补缺失的标题和本页需要的项目, 不用会话摘要覆盖主聊天名.
++		// 只补缺失的标题和旧快照需要的项目, 不用会话摘要覆盖主聊天名.
 +		const ids = [...missing];
 +		const fallback = new Map<string, { title?: string; project?: string }>();
 +		for (let i = 0; i < ids.length; i += AGENT_HOST_CATALOG_SNAPSHOT_SESSION_LIMIT) {
@@ -170,7 +239,7 @@
  }
 --- a/lib/vscode/src/vs/platform/agentHost/test/node/usageDashboard.test.ts
 +++ b/lib/vscode/src/vs/platform/agentHost/test/node/usageDashboard.test.ts
-@@ -57,6 +57,96 @@
+@@ -57,6 +57,134 @@
  			assert.deepStrictEqual([day.total.total, day.total.calls, day.credits], [102, 1, undefined]);
  			assert.strictEqual(summarizeUsage(page.rows, { ...range, model: 'a' }).total.total, 15);
  			assert.strictEqual(summarizeUsage(page.rows, { ...range, provider: 'codex' }).total.calls, 0);
@@ -245,6 +314,44 @@
 +		}
 +	});
 +
++	test('only missing local projects are excluded, including earlier pages and fallback directories', async () => {
++		const log = new NullLogService();
++		const state = new AgentHostStateManager(log);
++		const db = new AgentHostDatabase(':memory:');
++		const session = 'codex:/projects';
++		const file = URI.parse(import.meta.url);
++		const home = URI.joinPath(file, '..');
++		const gone = URI.joinPath(home, 'missing project 组件').toString();
++		const child = URI.joinPath(file, 'not-a-directory').toString();
++		const scratch = URI.joinPath(home, '.copilot', 'chats', 'scratch').toString();
++		const now = new Date().toISOString();
++		try {
++			state.createSession({ resource: session, defaultChat: buildDefaultChatUri(session), provider: 'codex', title: 'Project', createdAt: now, modifiedAt: now, status: SessionStatus.Idle, workingDirectories: [gone] });
++			const save = (turn: string, project?: string) => db.setUsageSnapshot('projects', turn, JSON.stringify({ session, provider: 'codex', project, samples: usageSamples(usage) }), false);
++			// 同一聊天有不同历史项目. 首页无项目字段的旧快照使用所属目录, 不按当前项目整组丢弃.
++			for (let i = 0; i < 200; i += 1) {
++				await save(String(i));
++			}
++			for (const project of [home.toString(), file.toString(), child, 'vscode-remote://remote/missing', scratch]) {
++				await save(project, project);
++			}
++			const ledger = new UsageLedger(db, createSessionDataService(), state, log, home.fsPath);
++			const first = await ledger.read(0);
++			assert.strictEqual(first.more, true);
++			assert.strictEqual(first.rows[0].project, gone);
++			const last = await ledger.read(first.cursor);
++			const missing = new Set([gone, file.toString(), child]);
++			assert.deepStrictEqual(new Set(last.missingProjects), missing);
++			assert.strictEqual(last.rows.at(-1)?.project, undefined);
++			// 不产生新用量也须复查旧目录. 宿主重启后沿用旧游标, 结果应当一致.
++			const reopened = new UsageLedger(db, createSessionDataService(), state, log, home.fsPath);
++			assert.deepStrictEqual(new Set((await reopened.read(last.cursor)).missingProjects), missing);
++		} finally {
++			state.dispose();
++			await db.close();
++		}
++	});
++
 +	test('a full deleted page still advances to the next visible session', async () => {
 +		const log = new NullLogService();
 +		const state = new AgentHostStateManager(log);
@@ -267,7 +374,7 @@
  		} finally {
  			state.dispose();
  			await db.close();
-@@ -161,7 +251,7 @@
+@@ -161,7 +289,7 @@
  			assert.strictEqual((await storage.getTurnUsages(true)).size, 2);
  			assert.deepStrictEqual(await read(), page);
  			await db.tombstoneAndUnregisterSession(session);
@@ -276,7 +383,7 @@
  		} finally {
  			state.dispose();
  			await storage.close();
-@@ -301,9 +391,10 @@
+@@ -301,9 +429,10 @@
  			assert.strictEqual(summarizeUsage(first.rows, range).total.total, 7 * 117);
  			await chat.truncateFromTurn('turn-1');
  			assert.strictEqual((await chat.getTurnUsages(true)).size, 1);
@@ -288,7 +395,7 @@
  		} finally {
  			state.dispose();
  			await chat.close();
-@@ -532,7 +623,7 @@
+@@ -532,7 +661,7 @@
  		}
  	});
 
@@ -299,12 +406,31 @@
  		try {
 --- a/lib/vscode/src/vs/sessions/contrib/automations/browser/usageDashboard.ts
 +++ b/lib/vscode/src/vs/sessions/contrib/automations/browser/usageDashboard.ts
-@@ -263,12 +263,30 @@
+@@ -5,6 +5,7 @@
+
+ import * as dom from '../../../../base/browser/dom.js';
+ import { RunOnceScheduler } from '../../../../base/common/async.js';
++import { equalSets } from '../../../../base/common/collections.js';
+ import { Disposable, type IDisposable } from '../../../../base/common/lifecycle.js';
+ import { basename } from '../../../../base/common/resources.js';
+ import { URI } from '../../../../base/common/uri.js';
+@@ -76,6 +77,7 @@
+ 	private drag?: { id: number; start: string; end: string };
+ 	private readonly scheduler = this._register(new RunOnceScheduler(() => this.refresh(), 4000));
+ 	private readonly rows = new Map<string, IUsagePage['rows'][number]>();
++	private missingProjects = new Set<string>();
+ 	private readonly colors = new Map<string, string>();
+ 	private readonly modelAgents = new Map<string, Set<string>>();
+ 	private today = new Date();
+@@ -263,12 +265,33 @@
  					this.rows.set(row.key, row);
  				}
  			} while (page.more);
 +			// 改名、删除或移动不改变用量游标. 先统一旧行, 再刷新筛选项、图表和排行.
-+			let changed = false;
++			// 目录可能在没有新增用量时删除或恢复. 保留原始行, 不需要重置游标重拉历史.
++			const missing = new Set(page.missingProjects);
++			let changed = !equalSets(this.missingProjects, missing);
++			this.missingProjects = missing;
 +			if (page.sources) {
 +				const sources = new Map(page.sources.map(source => [source.storage, source]));
 +				for (const [key, row] of this.rows) {
@@ -331,6 +457,27 @@
  				this.render(true);
  				this.status.classList.remove('error');
  				this.status.textContent = localize('live', "Updated {0} · {1}", now.toLocaleTimeString(), Intl.DateTimeFormat().resolvedOptions().timeZone);
+@@ -299,8 +322,10 @@
+ 		if (this.drag) {
+ 			return;
+ 		}
++		// 模型筛选和所有统计卡片只使用同一批可见记录.
++		const rows = Array.from(this.rows.values()).filter(row => !row.project || !this.missingProjects.has(row.project));
+ 		this.modelAgents.clear();
+-		for (const row of this.rows.values()) {
++		for (const row of rows) {
+ 			if (this.provider && row.provider !== this.provider) {
+ 				continue;
+ 			}
+@@ -344,7 +369,7 @@
+ 		const scroll = this.root.scrollTop;
+ 		const positions = live ? Array.from(this.content.querySelectorAll('.usage-list'), list => list.scrollTop) : [];
+ 		const body = $('.usage-body');
+-		const data = summarizeUsage(this.rows.values(), { provider: this.provider, model: this.model, ...range });
++		const data = summarizeUsage(rows, { provider: this.provider, model: this.model, ...range });
+ 		this.renderData(body, data, range);
+ 		// 同步替换数据区, 保留筛选输入、焦点与滚动位置.
+ 		const restore = active && this.content.contains(active);
 --- a/lib/vscode/src/vs/sessions/contrib/automations/test/browser/usageDashboard.test.ts
 +++ b/lib/vscode/src/vs/sessions/contrib/automations/test/browser/usageDashboard.test.ts
 @@ -5,6 +5,8 @@
@@ -342,7 +489,7 @@
  import { Disposable, toDisposable } from '../../../../../base/common/lifecycle.js';
  import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../base/test/common/utils.js';
  import { usageDay } from '../../../../../platform/agentHost/common/usageDashboard.js';
-@@ -12,6 +14,36 @@
+@@ -12,6 +14,72 @@
 
  suite('Usage dashboard calendar', () => {
  	const store = ensureNoDisposablesAreLeakedInTestSuite();
@@ -373,6 +520,42 @@
 +			await timeout(4010);
 +			assert.deepStrictEqual([titles(), total()], [[], '0']);
 +			assert.strictEqual(parent.querySelector('.usage-rank, .usage-cell, button[data-model]'), null);
++			dashboard.dispose();
++		});
++	});
++
++	test('missing projects leave all cards and filters until the directory returns', async () => {
++		await runWithFakedTimers({}, async () => {
++			const parent = dom.append(dom.getActiveDocument().body, dom.$('div.usage-editor'));
++			store.add(toDisposable(() => parent.remove()));
++			await timeout(1);
++			const project = 'file:///deleted';
++			const rows = [project, 'file:///active', undefined].map((folder, index) => ({
++				key: String(index), session: String(index), provider: 'codex', project: folder, title: 'Chat ' + index,
++				samples: [{ model: 'model-' + index, calls: 1, inputTokens: 10, outputTokens: 5, cacheReadTokens: 0, endedAt: Date.now() }],
++			}));
++			let missingProjects = [project];
++			const dashboard = store.add(new UsageDashboard(parent, async cursor => ({
++				cursor: 3, more: false, incomplete: false, rows: cursor ? [] : rows, missingProjects,
++			}), Disposable.None));
++			await Promise.resolve();
++			const totals = () => [
++				parent.querySelector('.usage-stats strong')?.textContent,
++				parent.querySelectorAll('[data-card="projects"] .usage-rank').length,
++				parent.querySelectorAll('[data-card="sessions"] .usage-rank').length,
++				parent.querySelectorAll('input[name="usage-model"]').length - 1,
++			];
++			assert.deepStrictEqual(totals(), ['30', 2, 2, 2]);
++			assert.strictEqual(parent.querySelector('button[data-model="model-0"]'), null);
++			missingProjects = [];
++			await timeout(4010);
++			assert.deepStrictEqual(totals(), ['45', 3, 3, 3]);
++			parent.querySelector<HTMLButtonElement>('button[data-model="model-0"]')!.click();
++			assert.strictEqual(totals()[0], '15');
++			missingProjects = [project];
++			await timeout(4010);
++			assert.deepStrictEqual(totals(), ['30', 2, 2, 2]);
++			assert.strictEqual(parent.querySelector('input[name="usage-model"]:checked')?.getAttribute('value'), '');
 +			dashboard.dispose();
 +		});
 +	});
