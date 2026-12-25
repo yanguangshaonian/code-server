@@ -1,0 +1,1955 @@
+--- a/lib/vscode/src/vs/base/node/automationsZhCn.ts
++++ b/lib/vscode/src/vs/base/node/automationsZhCn.ts
+@@ -305,6 +305,21 @@
+ 		"cron.weekdayCaption": "星期",
+ 		"cron.weekdayHint": "每天用 * 表示，也可指定星期一 (1) 至星期日 (7 或 0)"
+ 	},
++	"vs/sessions/contrib/automations/browser/automationModelPicker": {
++		"automation.order.label": "模型顺序",
++		"automation.order.inherit": "默认",
++		"automation.order.effort": "推理强度: {0}",
++		"automation.order.reset": "重置",
++		"automation.order.search": "搜索模型",
++		"automation.order.follow": "跟随会话",
++		"automation.order.default": "默认模型",
++		"automation.order.required": "尚未关联会话, 请至少选择一个具体模型.",
++		"automation.order.skip": "无会话时跳过",
++		"automation.order.missing": "不可用",
++		"automation.order.up": "提高优先级",
++		"automation.order.down": "降低优先级",
++		"automation.order.empty": "没有匹配的模型",
++	},
+ 	"vs/sessions/contrib/automations/browser/automationDialog": {
+ 		"automation.advanced": "高级设置",
+ 		"automation.allowedToolsTitle": "允许使用的工具",
+@@ -477,6 +492,7 @@
+ 		"automationDropUnsupported": "只能导入 .automation.md 文件。"
+ 	},
+ 	"vs/sessions/contrib/automations/browser/automationRunHistory": {
++		"automation.modelAttempt": "第 {0} 次",
+ 		"automationRunDelivered": "已投递",
+ 		"automationOriginalChatUnavailable": "原对话已不可用。",
+ 		"automationHistoryDeletedStatus": "已删除“{0}”的运行历史",
+--- /dev/null
++++ b/lib/vscode/src/vs/platform/agentHost/common/automationModels.ts
+@@ -0,0 +1,73 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import type { IJSONSchema } from '../../../base/common/jsonSchema.js';
++
++export const followSession = '$followSession';
++const key = 'vscode.automationModels';
++// 未指定档位时保留原有的字符串. 档位和模型一起移动、去重和移除.
++export type AutomationModel = string | { readonly id: string; readonly reasoningEffort: string };
++
++export function automationModelId(item: AutomationModel): string {
++	return typeof item === 'string' ? item : item.id;
++}
++
++export function mapAutomationModels(models: readonly AutomationModel[] | undefined, mapId: (id: string) => string): AutomationModel[] | undefined {
++	return models?.map(item => item === followSession ? item : typeof item === 'string' ? mapId(item) : { ...item, id: mapId(item.id) });
++}
++
++export const modelsProperty = {
++	type: 'array', uniqueItems: true,
++	items: {
++		anyOf: [
++			{ type: 'string', minLength: 1 },
++			{ type: 'object', additionalProperties: false, required: ['id', 'reasoningEffort'], properties: {
++				id: { type: 'string', minLength: 1 }, reasoningEffort: { type: 'string', minLength: 1 },
++			} },
++		],
++	},
++	description: 'Agent Host recurring/manual: ordered IDs or {"id":"model-id","reasoningEffort":"high"} for a supported effort. A bare ID keeps its normal settings. "$followSession" inherits model and effort; include a concrete model unless already bound. [] resets, omit to preserve. Only pre-output model rejections can fall back.',
++} satisfies IJSONSchema;
++
++export function validateModels(value: unknown): asserts value is AutomationModel[] | undefined {
++	if (value === undefined) {
++		return;
++	}
++	if (!Array.isArray(value)) {
++		throw new Error('模型顺序必须为数组');
++	}
++	const ids = new Set<string>();
++	for (const item of value) {
++		const id = typeof item === 'string' ? item : item?.id;
++		if (typeof id !== 'string' || !id || id !== id.trim() || ids.has(id)) {
++			throw new Error('模型顺序需要不重复的非空模型 ID');
++		}
++		if (typeof item !== 'string' && (id === followSession || Object.keys(item).length !== 2
++			|| typeof item.reasoningEffort !== 'string' || !item.reasoningEffort || item.reasoningEffort !== item.reasoningEffort.trim())) {
++			throw new Error('只有具体模型可指定非空的 reasoningEffort');
++		}
++		ids.add(id);
++	}
++}
++
++export function readModels(meta: Record<string, unknown> | undefined): AutomationModel[] | undefined {
++	const models = meta?.[key];
++	validateModels(models);
++	return models?.length ? models : undefined;
++}
++
++export function withModels(meta: Record<string, unknown> | undefined, models: readonly AutomationModel[] | undefined): Record<string, unknown> {
++	const result = { ...meta };
++	if (models?.length) {
++		result[key] = models;
++	} else {
++		delete result[key];
++	}
++	return result;
++}
++
++export function needsConcreteModel(models: readonly AutomationModel[] | undefined, hasSession: boolean): boolean {
++	return !hasSession && models?.length === 1 && models[0] === followSession;
++}
+--- a/lib/vscode/src/vs/platform/agentHost/node/agentHostAutomationService.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/agentHostAutomationService.ts
+@@ -3,6 +3,10 @@
+  *  Licensed under the MIT License. See License.txt in the project root for license information.
+  *--------------------------------------------------------------------------------------------*/
+ 
++import { readForwardedChatErrorFetchType } from '../common/meta/vscode/agentErrorMeta.js';
++import { CopilotReasoningEffortConfigKey, withExplicitModelConfiguration } from '../common/agentModelConfiguration.js';
++import { ReasoningEffortConfigKey } from '../common/reasoningEffort.js';
++import { automationModelId, followSession, needsConcreteModel, readModels } from '../common/automationModels.js';
+ import { checkKey, readPreScript, maxCheckSeconds, type IAutomationCheck } from '../common/automationPreScript.js';
+ import { runPreScript, mergePrompts, type ICheckOutput } from './automationPreScript.js';
+ import { toErrorMessage } from '../../../base/common/errorMessage.js';
+@@ -27,13 +31,13 @@
+ import { AgentSession } from '../common/agent.js';
+ import { omitTransientSessionConfigValues, SessionConfigKey } from '../common/sessionConfigKeys.js';
+ import { ActionType, type ActionEnvelope, type AutomationCreateRequestedAction, type AutomationRemovedAction, type AutomationRunCancelRequestedAction, type AutomationRunLifecycleChangedAction, type AutomationRunPrimarySessionChangedAction, type AutomationRunSessionSetAction, type AutomationUpdateRequestedAction } from '../common/state/sessionActions.js';
+-import { AUTOMATION_CATALOG_URI, type AutomationState, type ErrorInfo, type Message, type SessionActiveClient } from '../common/state/sessionState.js';
++import { AUTOMATION_CATALOG_URI, type AutomationState, type ErrorInfo, type Message, type ModelSelection, type SessionActiveClient } from '../common/state/sessionState.js';
+ import { automationReducer } from '../common/state/sessionReducers.js';
+ import type { AutomationCapabilities } from '../common/state/protocol/common/commands.js';
+ import type { FetchAutomationRunsParams, FetchAutomationRunsResult, ListAutomationTriggerDefinitionsParams, ListAutomationTriggerDefinitionsResult, RunAutomationParams, RunAutomationResult } from '../common/state/protocol/channels-automation/commands.js';
+ import { AutomationMisfirePolicy, AutomationOperation, AutomationTargetKind, AutomationTriggerKind, type AutomationDefinition, type AutomationEntry, type AutomationSessionTemplate } from '../common/state/protocol/channels-automation/state.js';
+ import { AutomationRunOriginKind, AutomationRunStatus, type AutomationRunLifecycle, type AutomationRunOrigin, type AutomationRunState, type AutomationRunSummary } from '../common/state/protocol/channels-automation-run/state.js';
+-import { MessageKind, PendingMessageKind } from '../common/state/protocol/channels-chat/state.js';
++import { MessageKind, PendingMessageKind, ResponsePartKind } from '../common/state/protocol/channels-chat/state.js';
+ import { IAgentHostStateManager, type AgentHostStateManager } from './agentHostStateManager.js';
+ import { IAgentHostChatOwnershipService } from './agentHostChatOwnershipService.js';
+ import { IAgentHostStorageService } from './agentHostStorageService.js';
+@@ -112,7 +116,9 @@
+ 	readonly supportsOneTimeAutomation?: boolean;
+ 	readonly supportsExistingConversation?: boolean;
+ 	/** Resolves the exact existing target without submitting; the returned callback performs normal queue admission. */
+-	prepareConversation?(conversation: IAgentHostScheduledChatConversation, message: Message, messageId: string): Promise<() => void>;
++	getChatSelection?(chat: string): { provider: string; model?: ModelSelection } | undefined;
++	restoreChatModel?(chat: string, attempted: ModelSelection, original: ModelSelection): Promise<void>;
++	prepareConversation?(conversation: IAgentHostScheduledChatConversation, message: Message, messageId: string): Promise<(model?: ModelSelection) => void>;
+ 	isSessionTemplateAvailable(template: AutomationSessionTemplate, reader?: IReader): boolean;
+ 	/** Chooses an unused session identity without reserving resources; callers may discard it without cleanup. */
+ 	allocateSession(template: AutomationSessionTemplate): Promise<{ readonly session: URI; readonly provider: string }>;
+@@ -126,7 +132,7 @@
+ 	 * drive it. Throws when the session couldn't be checked, such as when restoring it failed.
+ 	 * The returned callback gives the session `activeClient`, the run's customizations, and queues `message` in its default chat.
+ 	 */
+-	prepareSessionMessage?(session: URI, provider: string, template: AutomationSessionTemplate, message: Message, messageId: string, activeClient: SessionActiveClient | undefined): Promise<(() => void) | undefined>;
++	prepareSessionMessage?(session: URI, provider: string, template: AutomationSessionTemplate, message: Message, messageId: string, activeClient: SessionActiveClient | undefined): Promise<((model?: ModelSelection) => void) | undefined>;
+ 	/** Cancels the session's running turn, only when it is `turnId` if given. */
+ 	cancelSession(session: URI, turnId?: string, chat?: string): Promise<boolean>;
+ 	/** Resumes a session's latest turn if it failed with a resumable error; returns whether it resumed. */
+@@ -197,6 +203,7 @@
+ 	private readonly _manuallyRequestedRuns = new Set<string>();
+ 	/** The {@link toSessionShape} of the template each session that a run created was created from, by session. */
+ 	private _sessionShapes = new Map<string, string>();
++	private readonly _modelRuns = new Map<string, { message: Message; original?: ModelSelection; remaining: ModelSelection[]; attempted: ModelSelection[] }>();
+ 	/** Runs whose message was queued in an existing session, with the turn that started from it once one did. */
+ 	private readonly _queuedRuns = new Map<string, string | undefined>();
+ 	/** Starts previous-session runs one at a time per Automation, so overlapping runs share one session. */
+@@ -236,6 +243,7 @@
+ 			this._pendingChecks.clear();
+ 			this._lastChecks.clear();
+ 			this._checkPrompts.clear();
++			this._modelRuns.clear();
+ 		}));
+ 		this._customizations = new AgentHostAutomationCustomizations(pluginManager.hostPluginsPath, fileService, this._logService, environmentService.userHome);
+ 		this._register(toDisposable(() => this._mcpAuthenticationChallenges.clear()));
+@@ -495,7 +503,7 @@
+ 			|| isAgentHostOneTimeChat(existing.definition) !== isAgentHostOneTimeChat(automation.definition)) {
+ 			throw new Error('An automation cannot change its scheduled-chat purpose or existing conversation target.');
+ 		}
+-		this._validateDefinition(automation.definition);
++		this._validateDefinition(automation.definition, existing.resource);
+ 		if (!getAgentHostScheduledChat(automation.definition)?.conversation && action.changes.session !== undefined) {
+ 			automation.customizations = await this._customizations.capture(clientId, action.changes.session.customizations, existing, clientId !== undefined && this._clientConnections.isLocalClient(clientId));
+ 		}
+@@ -1494,6 +1502,72 @@
+ 		};
+ 	}
+ 
++	// 每次运行只解析一次. 队列重试复用消息和同一份检测结果, 不再次执行前置命令.
++	private _selectModel(resource: string, definition: AutomationDefinition, message: Message, chat?: string): ModelSelection | undefined {
++		const order = readModels(definition._meta);
++		if (!order) {
++			return undefined;
++		}
++		const selection = chat ? this._execution.getChatSelection?.(chat) : undefined;
++		const provider = selection?.provider ?? definition.session.provider;
++		const agent = this._providerService.resolveProvider(provider);
++		const available = agent?.models.get() ?? [];
++		const choices = new Map<string, ModelSelection>();
++		for (const item of order) {
++			const id = item === followSession ? selection?.model?.id : automationModelId(item);
++			const catalog = available.find(model => model.id === id);
++			if (!id || choices.has(id) || (available.length && !catalog)) {
++				continue;
++			}
++			let model: ModelSelection = selection?.model?.id === id ? selection.model : message.model?.id === id ? message.model : { id };
++			if (typeof item !== 'string') {
++				// 以本次触发时的目录为准. 档位已下架时继续找下一项, 不把强度静默改成别的值.
++				const properties = catalog?.configSchema?.properties;
++				const key = properties?.[ReasoningEffortConfigKey] ? ReasoningEffortConfigKey : CopilotReasoningEffortConfigKey;
++				const property = properties?.[key];
++				if (property?.readOnly || !property?.enum?.includes(item.reasoningEffort)) {
++					continue;
++				}
++				model = withExplicitModelConfiguration(model, { [key]: item.reasoningEffort });
++			}
++			if (this._execution.isSessionTemplateAvailable({ provider, model })) {
++				choices.set(id, model);
++			}
++		}
++		// 只有跟随项且宿主尚未公开当前模型时, 交给已绑定的原会话沿用自己的默认选择.
++		if (chat && order.length === 1 && order[0] === followSession && !selection?.model) {
++			return undefined;
++		}
++		const [first, ...remaining] = choices.values();
++		if (!first) {
++			throw new Error('没有可用的候选模型, 请检查模型顺序和关联会话');
++		}
++		// 新会话直接启动首选项. 已有对话等队列真正开始轮次后再记录, 撤回消息不算一次尝试.
++		this._modelRuns.set(resource, chat
++			? { message, original: selection?.model, remaining: [first, ...remaining], attempted: [] }
++			: { message, original: first, remaining, attempted: [first] });
++		return first;
++	}
++
++	private _retryModel(run: AutomationRunState, chat: string, turnId: string, error: ErrorInfo): boolean {
++		const plan = this._modelRuns.get(run.resource);
++		if (!plan?.remaining.length || !isModelRejection(error)) {
++			return false;
++		}
++		// 只有本次请求尚未产出内容或执行工具才允许重发. 不重放断线和状态未知的轮次.
++		const state = this._stateManager.getChatState(chat);
++		const turn = state?.turns.at(-1);
++		if (!turn || turn.id !== turnId || state?.activeTurn || turn.responseParts.some(part => part.kind !== ResponsePartKind.Error)) {
++			return false;
++		}
++		const model = plan.remaining[0];
++		this._submitQueuedRun(run.resource, () => this._stateManager.dispatchServerAction(chat, {
++			type: ActionType.ChatPendingMessageSet, kind: PendingMessageKind.Queued, id: run.resource,
++			message: { ...plan.message, model },
++		}));
++		return true;
++	}
++
+ 	private async _startRun(initialRun: AutomationRunState, definition: AutomationDefinition): Promise<void> {
+ 		// A run whose message is queued in its session starts once that chat consumes the message.
+ 		if (this._startingRuns.has(initialRun.resource) || this._queuedRuns.has(initialRun.resource)) {
+@@ -1553,7 +1627,7 @@
+ 						} else if (isStopped || queued) {
+ 							await this._cancelRun(resource);
+ 						} else {
+-							this._submitQueuedRun(resource, submit);
++							this._submitQueuedRun(resource, () => submit(this._selectModel(resource, definition, conversationMessage(definition.message), conversation.chat)));
+ 						}
+ 						return;
+ 					}
+@@ -1575,7 +1649,7 @@
+ 			}, entry.customizations ?? []);
+ 			const template = { ...sessionTemplate, agent };
+ 			const activeClient = this._customizations.toRunActiveClient(entry);
+-			if (!this._execution.isSessionTemplateAvailable(template)) {
++			if (!this._isExecutionAvailable(entry)) {
+ 				this._logService.info(`[AgentHostAutomationService] Deferring Automation run until its provider is available: run=${initialRun.resource}.`);
+ 				return;
+ 			}
+@@ -1587,12 +1661,14 @@
+ 				...(template.agent !== undefined ? { agent: template.agent } : {}),
+ 			};
+ 			const startInNewSession = async () => {
+-				const allocation = await this._execution.allocateSession(template);
++				const model = this._selectModel(initialRun.resource, definition, message);
++				const selectedTemplate = model ? { ...template, model } : template;
++				const allocation = await this._execution.allocateSession(selectedTemplate);
+ 				const running = await this._enqueueMutation(() => this._markRunRunning(initialRun.resource, allocation));
+ 				if (!running) {
+ 					return;
+ 				}
+-				const session = await this._execution.createSession({ ...template, provider: allocation.provider }, running, allocation.session, activeClient);
++				const session = await this._execution.createSession({ ...selectedTemplate, provider: allocation.provider }, running, allocation.session, activeClient);
+ 				const shouldStart = await this._enqueueMutation(() => this._linkRunSession(running.resource, session.toString(), configuration, allocation.provider, toSessionShape(template)));
+ 				if (running._meta?.checked && !this._checkPrompts.has(running.resource)) {
+ 					await this._enqueueMutation(() => this._cancelRun(running.resource));
+@@ -1603,11 +1679,11 @@
+ 					await this._execution.cancelSession(session);
+ 					return;
+ 				}
+-				await this._execution.startSession(session, message);
++				await this._execution.startSession(session, model ? { ...message, model } : message);
+ 			};
+ 			if (definition.target?.kind === AutomationTargetKind.PreviousSession) {
+ 				await this._previousSessionStarts.queue(entry.resource, async () => {
+-					if (!await this._queueInPreviousSession(initialRun.resource, template, message, activeClient, configuration)) {
++					if (!await this._queueInPreviousSession(initialRun.resource, definition, template, message, activeClient, configuration)) {
+ 						await startInNewSession();
+ 					}
+ 				});
+@@ -1638,7 +1714,7 @@
+ 	 * Throws when the session couldn't be checked, so the run fails instead of starting over in a new session.
+ 	 * A run already linked to its session, such as before a restart, queues its message there again, or fails.
+ 	 */
+-	private async _queueInPreviousSession(resource: string, template: AutomationSessionTemplate, message: Message, activeClient: SessionActiveClient | undefined, configuration: IAutomationConfigurationTelemetry): Promise<boolean> {
++	private async _queueInPreviousSession(resource: string, definition: AutomationDefinition, template: AutomationSessionTemplate, message: Message, activeClient: SessionActiveClient | undefined, configuration: IAutomationConfigurationTelemetry): Promise<boolean> {
+ 		const run = this._runs.get(resource);
+ 		if (!run || run.lifecycle.status !== AutomationRunStatus.Pending) {
+ 			return true;
+@@ -1655,7 +1731,7 @@
+ 		const provider = previous && this._runProviders.get(previous.resource);
+ 		// A session keeps the folders and configuration it was created with, so a run never continues one created otherwise.
+ 		const submit = session && provider && (linked || this._sessionShapes.get(session) === toSessionShape(template))
+-			? await this._execution.prepareSessionMessage?.(URI.parse(session), provider, template, message, resource, activeClient)
++			? await this._execution.prepareSessionMessage?.(URI.parse(session), provider, template, readModels(definition._meta) ? { ...message, model: undefined } : message, resource, activeClient)
+ 			: undefined;
+ 		if (!session || !provider || !submit) {
+ 			if (linked) {
+@@ -1675,7 +1751,7 @@
+ 				return;
+ 			}
+ 			if (this._runs.get(resource)?.lifecycle.status === AutomationRunStatus.Pending) {
+-				this._submitQueuedRun(resource, submit);
++				this._submitQueuedRun(resource, () => submit(this._selectModel(resource, definition, message, this._chatOwnership.getDefaultChat(session))));
+ 			}
+ 		});
+ 		return true;
+@@ -1752,7 +1828,7 @@
+ 			throw new Error(`Automation run is already terminal: ${resource}`);
+ 		}
+ 		// A run waiting to resume after a wake has no active turn to cancel, nor has one whose queued message no turn started from.
+-		const waitsForTurn = run.lifecycle.status === AutomationRunStatus.Pending && this._queuedRuns.get(resource) === undefined;
++		const waitsForTurn = (run.lifecycle.status === AutomationRunStatus.Pending || this._queuedRuns.has(resource)) && this._queuedRuns.get(resource) === undefined;
+ 		if (typeof run._meta?.conversationChat === 'string' && this._queuedRuns.get(resource) !== undefined) {
+ 			const owner = this._chatOwnership.getChatOwner(run._meta.conversationChat);
+ 			if (owner) {
+@@ -1827,6 +1903,10 @@
+ 		}
+ 		if (action.type === ActionType.ChatTurnStarted && action.queuedMessageId !== undefined && this._queuedRuns.has(action.queuedMessageId)) {
+ 			const resource = action.queuedMessageId;
++			const plan = this._modelRuns.get(resource);
++			if (plan?.remaining.length && this._queuedRuns.get(resource) === undefined) {
++				plan.attempted.push(plan.remaining.shift()!);
++			}
+ 			this._queuedRuns.set(resource, action.turnId);
+ 			void this._enqueueMutation(() => this._markRunRunning(resource)).catch(error => this._logService.error(`[AgentHostAutomationService] Failed to persist running automation lifecycle: run=${resource}, error=${toErrorMessage(error)}`));
+ 		}
+@@ -1866,7 +1946,7 @@
+ 		}
+ 		void this._enqueueMutation(async () => {
+ 			const current = this._runs.get(run.resource);
+-			if (!current || isTerminalLifecycle(current.lifecycle)) {
++			if (!current || isTerminalLifecycle(current.lifecycle) || this._activeRunForChat(envelope.channel, action.turnId)?.resource !== current.resource) {
+ 				return;
+ 			}
+ 			const completedAt = new Date().toISOString();
+@@ -1893,6 +1973,14 @@
+ 						this._scheduleResumesAfterWake();
+ 						return;
+ 					}
++					try {
++						if (this._retryModel(current, envelope.channel, action.turnId, action.part.error)) {
++							return;
++						}
++					} catch (error) {
++						await this._failRun(current.resource, error);
++						return;
++					}
+ 					lifecycle = toFailedLifecycle(current.lifecycle, completedAt, action.part.error);
+ 					break;
+ 				}
+@@ -2067,6 +2155,10 @@
+ 	): Promise<void> {
+ 		const catalog = this._requireCatalog();
+ 		const previous = this._runs.get(run.resource);
++		const plan = this._modelRuns.get(run.resource);
++		if (plan?.attempted.length && isTerminalLifecycle(run.lifecycle)) {
++			run = { ...run, _meta: { ...run._meta, modelAttempts: plan.attempted.map(model => model.id) } };
++		}
+ 		const nextCatalog = this._catalogWithRun(catalog, run);
+ 		const nextRuns = new Map(this._runs);
+ 		nextRuns.set(run.resource, run);
+@@ -2086,6 +2178,12 @@
+ 					durationMs: Date.parse(run.lifecycle.completedAt) - Date.parse(run.lifecycle.createdAt),
+ 				});
+ 			}
++			this._modelRuns.delete(run.resource);
++			const chat = typeof run._meta?.conversationChat === 'string' ? run._meta.conversationChat : run.primarySession && this._chatOwnership.getDefaultChat(run.primarySession);
++			const attempted = plan?.attempted.at(-1);
++			if (chat && plan?.original && attempted && !equals(plan.original, attempted)) {
++				await this._execution.restoreChatModel?.(chat, attempted, plan.original).catch(error => this._logService.warn('恢复会话模型失败', error));
++			}
+ 			this._sleptRuns.delete(run.resource);
+ 			this._queuedRuns.delete(run.resource);
+ 			this._resumesAfterWake.delete(run.resource);
+@@ -2172,7 +2270,7 @@
+ 		}
+ 	}
+ 
+-	private _validateDefinition(definition: AutomationDefinition): void {
++	private _validateDefinition(definition: AutomationDefinition, resource?: string): void {
+ 		if (definition.title.trim().length === 0) {
+ 			throw new Error('Automation title must not be empty.');
+ 		}
+@@ -2188,6 +2286,18 @@
+ 			throw new Error(`Automation target is not available: ${target}`);
+ 		}
+ 		const oneTime = definition.triggers.some(trigger => trigger.kind === AutomationTriggerKind.OneTime);
++		const models = readModels(definition._meta);
++		if (oneTime && models) {
++			throw new Error('一次性延后发送不支持模型顺序');
++		}
++		if (needsConcreteModel(models, !!getAgentHostScheduledChat(definition)?.conversation)) {
++			const previous = [...this._runs.values()].filter(run => run.automation === resource && run.primarySession)
++				.sort((a, b) => Date.parse(b.lifecycle.createdAt) - Date.parse(a.lifecycle.createdAt))[0];
++			if (target !== AutomationTargetKind.PreviousSession || !previous?.primarySession
++				|| this._sessionShapes.get(previous.primarySession) !== toSessionShape(getExecutionSessionTemplate(definition))) {
++				throw new Error('尚未关联会话, 请至少选择一个具体模型');
++			}
++		}
+ 		const { preScript, preScriptTimeoutSeconds: seconds } = readPreScript(definition._meta);
+ 		if (preScript !== undefined && (typeof preScript !== 'string' || !preScript.trim() || preScript.includes('\0') || oneTime)) {
+ 			throw new Error('前置命令仅支持本机周期和手动任务, 命令不能为空');
+@@ -2243,9 +2353,18 @@
+ 	 * template readiness; an unusable target fails the run during preparation instead.
+ 	 */
+ 	private _isExecutionAvailable(automation: AutomationEntry, reader?: IReader): boolean {
+-		return getAgentHostScheduledChat(automation.definition)?.conversation
+-			? !!this._execution.supportsExistingConversation
+-			: this._execution.isSessionTemplateAvailable(getExecutionSessionTemplate(automation.definition), reader);
++		if (getAgentHostScheduledChat(automation.definition)?.conversation) {
++			return !!this._execution.supportsExistingConversation;
++		}
++		const template = getExecutionSessionTemplate(automation.definition);
++		const order = readModels(automation.definition._meta);
++		if (!order) {
++			return this._execution.isSessionTemplateAvailable(template, reader);
++		}
++		// BYOK 可能只有具体模型可用, 不能只检查默认模型或已下架的模板模型.
++		const ready = (id?: string) => this._execution.isSessionTemplateAvailable({ ...template, model: id ? { id } : undefined }, reader);
++		return ready() || order.some(item => item !== followSession && ready(automationModelId(item)))
++			|| order.includes(followSession) && !!this._providerService.resolveProvider(template.provider)?.models.read(reader).some(model => ready(model.id));
+ 	}
+ 
+ 	private _requireOperation(automation: AutomationEntry, operation: AutomationOperation): void {
+@@ -2308,12 +2427,23 @@
+ 		session: session && { ...session, config: session.config ?? {}, workingDirectories: session.workingDirectories ?? [], customizations: session.customizations ?? [] },
+ 		conversation,
+ 		target: definition.target?.kind ?? AutomationTargetKind.NewSession,
++		models: readModels(definition._meta),
+ 		preScript: readPreScript(definition._meta),
+ 		conditions: definition.disableConditions ?? [],
+ 		triggers: triggers.sort(),
+ 	});
+ }
+ 
++function isModelRejection(error: ErrorInfo): boolean {
++	const type = readForwardedChatErrorFetchType(error);
++	if (type) {
++		return ['rateLimited', 'quotaExceeded', 'modelNotFound', 'modelUnavailable', 'modelOverloaded'].includes(type);
++	}
++	const reason = error.errorType + ' ' + error.message;
++	return /(?:^|http\s*|status(?: code)?[: ]+)(?:401|403|429|503)\b/i.test(error.message)
++		|| /rate[ _-]?limit|quota[ _-]?exceeded|insufficient[ _-]?(?:quota|balance|credits)|model(?: ['"`][^'"`]+['"`])?(?: is)?[ _-]?(?:not[ _-]?(?:found|available|supported)|unavailable|overloaded|does not exist)|额度不足|模型不可用/i.test(reason);
++}
++
+ function conversationMessage(message: Message): Message {
+ 	const { model: _model, agent: _agent, ...queued } = message;
+ 	return queued;
+@@ -2351,7 +2481,7 @@
+ }
+ 
+ /** Revalidates exact ownership immediately before handing the request to the ordinary queue. */
+-export function enqueueAutomationConversation(stateManager: AgentHostStateManager, chatOwnership: IAgentHostChatOwnershipService, conversation: IAgentHostScheduledChatConversation, message: Message, messageId: string): void {
++export function enqueueAutomationConversation(stateManager: AgentHostStateManager, chatOwnership: IAgentHostChatOwnershipService, conversation: IAgentHostScheduledChatConversation, message: Message, messageId: string, model?: ModelSelection): void {
+ 	if (!stateManager.getSessionState(conversation.session) || !stateManager.getChatState(conversation.chat)
+ 		|| chatOwnership.getChatOwner(conversation.chat) !== conversation.session) {
+ 		throw new Error('The scheduled conversation was deleted, moved, or is unavailable.');
+@@ -2360,7 +2490,7 @@
+ 		type: ActionType.ChatPendingMessageSet,
+ 		kind: PendingMessageKind.Queued,
+ 		id: messageId,
+-		message: conversationMessage(message),
++		message: model ? { ...conversationMessage(message), model } : conversationMessage(message),
+ 	});
+ }
+ 
+--- a/lib/vscode/src/vs/platform/agentHost/node/agentService.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/agentService.ts
+@@ -1399,6 +1399,39 @@
+ 		this._automationService = this._register(instantiationService.createInstance(AgentHostAutomationService, {
+ 			supportsOneTimeAutomation: supportsScheduledConversations,
+ 			supportsExistingConversation: supportsScheduledConversations,
++			getChatSelection: chat => {
++				const owner = this._chatOwnership.getChatOwner(chat);
++				const provider = owner && this._providerService.getProviderForChat(owner, chat);
++				if (!owner || !provider) {
++					return undefined;
++				}
++				const session = URI.parse(owner);
++				const uri = URI.parse(chat);
++				const state = this._stateManager.getChatState(chat);
++				const summary = this._stateManager.getSessionState(owner);
++				const model = state?.draft?.model ?? provider.chats.getModel?.(uri, this._chatContext(session, uri, this._chatStorageResource(session, uri)))
++					?? (summary?.defaultChat === chat ? readCodexSessionModel(summary) : undefined)
++					?? state?.turns.findLast(turn => turn.message.origin.kind !== MessageKind.Automation && !!turn.message.model)?.message.model;
++				return { provider: provider.id, model };
++			},
++			restoreChatModel: async (chat, attempted, original) => {
++				const owner = this._chatOwnership.getChatOwner(chat);
++				const provider = owner && this._providerService.getProviderForChat(owner, chat);
++				if (!owner || !provider || this._stateManager.getChatState(chat)?.activeTurn) {
++					return;
++				}
++				const session = URI.parse(owner);
++				const uri = URI.parse(chat);
++				const context = this._chatContext(session, uri, this._chatStorageResource(session, uri));
++				// 用户已经切换模型时不覆盖新选择.
++				if (equals(provider.chats.getModel?.(uri, context), attempted)) {
++					await provider.chats.changeModel(uri, original, context);
++					const state = this._stateManager.getSessionState(owner);
++					if (provider.id === CODEX_AGENT_PROVIDER_ID && state?.defaultChat === chat && original.id !== attempted.id && readCodexSessionModel(state)?.id === attempted.id) {
++						this._stateManager.setSessionMeta(owner, withCodexSessionModel(state._meta, original));
++					}
++				}
++			},
+ 			prepareConversation: async (conversation, message, messageId) => {
+ 				const session = URI.parse(conversation.session);
+ 				const registration = await this._orchestratorDatabase.getSessionV2Registration(conversation.session);
+@@ -1415,11 +1448,11 @@
+ 					|| !this._providerService.getProviderForChat(conversation.session, conversation.chat)) {
+ 					throw new Error('The scheduled conversation or its provider is unavailable.');
+ 				}
+-				return () => {
++				return model => {
+ 					if (this._catalogSyncService.isSessionDeletionFenced(session) || this._sessionResidency.isBeingDisposed(session)) {
+ 						throw new Error('The scheduled conversation is being deleted.');
+ 					}
+-					enqueueAutomationConversation(this._stateManager, this._chatOwnership, conversation, message, messageId);
++					enqueueAutomationConversation(this._stateManager, this._chatOwnership, conversation, message, messageId, model);
+ 				};
+ 			},
+ 			isSessionTemplateAvailable: (template, reader) => {
+@@ -1488,7 +1521,7 @@
+ 				if (chat === undefined || isSessionStatusArchived(this._stateManager.getSessionSummary(key)?.status) || !await this._stateManager.resolveChatState(chat)) {
+ 					return undefined;
+ 				}
+-				return () => {
++				return model => {
+ 					if (this._catalogSyncService.isSessionDeletionFenced(session) || this._sessionResidency.isBeingDisposed(session) || !this._stateManager.getChatState(chat)) {
+ 						throw new Error('The session is being deleted.');
+ 					}
+@@ -1499,7 +1532,7 @@
+ 						this._stateManager.dispatchServerAction(key, action);
+ 						this._sideEffects.handleAction(key, action);
+ 					}
+-					this._stateManager.dispatchServerAction(chat, { type: ActionType.ChatPendingMessageSet, kind: PendingMessageKind.Queued, id: messageId, message });
++					this._stateManager.dispatchServerAction(chat, { type: ActionType.ChatPendingMessageSet, kind: PendingMessageKind.Queued, id: messageId, message: model ? { ...message, model } : message });
+ 				};
+ 			},
+ 			cancelSession: (session, turnId, chat) => this._cancelAutomationSession(session, turnId, chat),
+--- a/lib/vscode/src/vs/platform/agentHost/node/chatContributions/queueDrain/queueDrainContribution.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/chatContributions/queueDrain/queueDrainContribution.ts
+@@ -310,7 +310,10 @@
+ 		const message = independentOnly
+ 			? state.queuedMessages?.find(pending => {
+ 				const run = this._stateManager.getAutomationRunState(pending.id);
+-				return pending.kind !== PendingMessageKind.Steering && run?.lifecycle.status === AutomationRunStatus.Pending && run._meta?.conversationChat === channel;
++				if (!run || pending.kind === PendingMessageKind.Steering || (run.lifecycle.status !== AutomationRunStatus.Pending && run.lifecycle.status !== AutomationRunStatus.Running)) {
++					return false;
++				}
++				return run._meta?.conversationChat === channel || !!run.primarySession && this._chatOwnership.getDefaultChat(run.primarySession) === channel;
+ 			})
+ 			: steering[0] ?? state.queuedMessages?.find(message => message.kind !== PendingMessageKind.Steering);
+ 		if (!message || (retryMessageId !== undefined && message.id !== retryMessageId)) {
+--- a/lib/vscode/src/vs/platform/agentHost/node/shared/automationServerTools.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/shared/automationServerTools.ts
+@@ -3,6 +3,7 @@
+  *  Licensed under the MIT License. See License.txt in the project root for license information.
+  *--------------------------------------------------------------------------------------------*/
+ 
++import { type AutomationModel, modelsProperty, readModels, validateModels, withModels } from '../../common/automationModels.js';
+ import { preScriptProperties, readPreScript, withPreScript, type IAutomationPreScript } from '../../common/automationPreScript.js';
+ import { createHash } from 'node:crypto';
+ import { getAutomationAfterDate, getAutomationDisableConditionsError, isAutomationDisableConditions } from '../../common/automationDisableConditions.js';
+@@ -17,6 +18,7 @@
+ 
+ const fields = {
+ 	...preScriptProperties,
++	models: modelsProperty,
+ 	title: { type: 'string', minLength: 1 },
+ 	prompt: { type: 'string', description: 'Required unless preScript is set. With a pre-run command, this is optional task context.' },
+ 	cron: { type: 'string', description: 'Five-field cron expression. Supply timeZone too.' },
+@@ -74,6 +76,7 @@
+ 				return JSON.stringify({ scope: 'currentHost', currentTime: new Date().toISOString(), timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+ 					automations: entries.map(({ resource, definition, operations, nextRunAt, runs }) => ({
+ 						...readPreScript(definition._meta),
++						models: readModels(definition._meta),
+ 						id: resource, title: definition.title, enabled: definition.enabled, triggers: definition.triggers, disableConditions: definition.disableConditions,
+ 						target: getAgentHostScheduledChat(definition)?.conversation ? 'currentChat' : definition.target?.kind ?? 'newSession', operations, nextRunAt, lastRun: runs[0],
+ 					})),
+@@ -92,6 +95,10 @@
+ 				if (key === 'disableConditions' || (value === undefined && !tool.required.includes(key))) {
+ 					continue;
+ 				}
++				if (key === 'models') {
++					validateModels(value);
++					continue;
++				}
+ 				if (key === 'preScript' || key === 'preScriptTimeoutSeconds' || key === 'prompt') {
+ 					if (typeof value !== (key === 'preScriptTimeoutSeconds' ? 'number' : 'string')) {
+ 						throw new Error('Invalid automation parameter: ' + key);
+@@ -122,7 +129,8 @@
+ 				throw new Error('Supply either runAt or a cron expression with timeZone.');
+ 			}
+ 			const { preScript, preScriptTimeoutSeconds } = args as IAutomationPreScript;
+-			const changed = preScript !== undefined || preScriptTimeoutSeconds !== undefined;
++			const models = args.models as AutomationModel[] | undefined;
++			const changed = models !== undefined || preScript !== undefined || preScriptTimeoutSeconds !== undefined;
+ 			const saved = readPreScript(existing?.definition._meta);
+ 			const script = { preScript: preScript ?? saved.preScript, preScriptTimeoutSeconds: preScriptTimeoutSeconds ?? saved.preScriptTimeoutSeconds };
+ 			if (!script.preScript?.trim() && (creating || prompt !== undefined) && !prompt?.trim()) {
+@@ -152,11 +160,11 @@
+ 					throw new Error('Choose currentChat or newSession.');
+ 				}
+ 				const conversation = target === 'currentChat' ? { session: sessionUri, chat: chatUri } : undefined;
+-				const meta = withPreScript(conversation || runAt ? withAgentHostScheduledChat(undefined, { conversation }) : undefined, script);
++				const meta = withModels(withPreScript(conversation || runAt ? withAgentHostScheduledChat(undefined, { conversation }) : undefined, script), models);
+ 				await service.handleCreate({ type: ActionType.AutomationCreateRequested, resource, definition: {
+ 					title: title!, message: { text: prompt ?? '', origin: { kind: MessageKind.Automation } }, enabled: enabled ?? true, triggers,
+ 					...(disableConditions !== undefined ? { disableConditions } : {}),
+-					session: conversation ? {} : { provider: chat.provider ?? session.provider, model: chat.activeTurn.message.model, workingDirectories: chat.workingDirectories ?? session.workingDirectories },
++					session: conversation ? { provider: chat.provider ?? session.provider } : { provider: chat.provider ?? session.provider, model: chat.activeTurn.message.model, workingDirectories: chat.workingDirectories ?? session.workingDirectories },
+ 					...(Object.keys(meta).length ? { _meta: meta } : {}),
+ 				} }, undefined, true);
+ 			} else {
+@@ -164,7 +172,7 @@
+ 					throw new Error('Specify at least one change.');
+ 				}
+ 				await service.handleUpdate({ type: ActionType.AutomationUpdateRequested, resource, changes: {
+-					...(changed ? { _meta: withPreScript(existing!.definition._meta, script) } : {}),
++					...(changed ? { _meta: withModels(withPreScript(existing!.definition._meta, script), models ?? readModels(existing!.definition._meta)) } : {}),
+ 					...(title !== undefined ? { title } : {}), ...(enabled !== undefined ? { enabled } : {}),
+ 					...(prompt !== undefined ? { message: { ...existing!.definition.message, text: prompt } } : {}),
+ 					...(triggers.length ? { triggers } : {}),
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/agentHostAutomationService.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/agentHostAutomationService.test.ts
+@@ -159,8 +159,8 @@
+ 
+ 	function createService(execution?: Partial<IAgentHostAutomationExecution>, nextWake?: IAgentHostNextWakePublisher): AgentHostAutomationService {
+ 		const models: IAgentModelInfo[] = [
+-			{ provider: 'copilotcli', id: 'catalog-model', name: 'Catalog model', supportsVision: false },
+-			{ provider: 'copilotcli', id: 'private-byok-model', name: 'Private model', supportsVision: false, _meta: createAgentModelByokMeta('private/vendor/model') },
++			{ provider: 'copilotcli', id: 'catalog-model', name: 'Catalog model', supportsVision: false, configSchema: { type: 'object', properties: { thinkingLevel: { type: 'string', title: 'Effort', enum: ['low', 'high'] } } } },
++			{ provider: 'copilotcli', id: 'private-byok-model', name: 'Private model', supportsVision: false, configSchema: { type: 'object', properties: { reasoningEffort: { type: 'string', title: 'Effort', enum: ['medium', 'high'] } } }, _meta: createAgentModelByokMeta('private/vendor/model') },
+ 		];
+ 		const agent = upcastPartial<IAgent>({ id: 'copilotcli', models: constObservable(models) });
+ 		const providers = new class extends mock<IAgentHostProviderService>() {
+@@ -172,6 +172,8 @@
+ 			supportsOneTimeAutomation: execution?.supportsOneTimeAutomation,
+ 			supportsExistingConversation: execution?.supportsExistingConversation,
+ 			prepareConversation: execution?.prepareConversation,
++			getChatSelection: execution?.getChatSelection,
++			restoreChatModel: execution?.restoreChatModel,
+ 			isSessionTemplateAvailable: execution?.isSessionTemplateAvailable ?? (() => true),
+ 			allocateSession: execution?.allocateSession ?? (async template => ({ session: URI.parse(`mock:/${generateUuid()}`), provider: template.provider ?? 'copilotcli' })),
+ 			createSession: execution?.createSession ?? (async () => { throw new Error('Unexpected session creation'); }),
+@@ -3264,12 +3266,16 @@
+ 		for (const name of ['create_host_automation', 'update_host_automation', 'run_host_automation', 'delete_host_automation']) {
+ 			assert.ok(host.requiresConfirmation(chat, name), name);
+ 		}
+-		const args = { title: 'Review', prompt: 'review changes', cron: '* * * * *', timeZone: 'UTC', target: 'currentChat' };
++		const args = { title: 'Review', prompt: 'review changes', cron: '* * * * *', timeZone: 'UTC', target: 'currentChat', models: [{ id: 'one', reasoningEffort: 'high' }, '$followSession'] };
+ 		await assert.rejects(invoke('create_host_automation', { ...args, cron: 'invalid' }), /cron|schedule/i);
+ 		const { id } = await invoke('create_host_automation', args);
+ 		assert.strictEqual((await invoke('create_host_automation', args)).id, id);
+ 		assert.deepStrictEqual((await invoke('list_host_automations', {})).automations.map((a: { id: string }) => a.id), [id]);
+ 		assert.deepStrictEqual((await invoke('list_host_automations', {}, main)).automations, []);
++		assert.deepStrictEqual((await invoke('list_host_automations', {})).automations[0].models, args.models);
++		assert.strictEqual(stateManager.getAutomationCatalogState()!.entries[0].definition.session.provider, 'mock');
++		await invoke('update_host_automation', { id, models: [] });
++		assert.strictEqual((await invoke('list_host_automations', {})).automations[0].models, undefined);
+ 		await assert.rejects(invoke('delete_host_automation', { id }, main), /not found/i);
+ 		await invoke('update_host_automation', { id, prompt: 'updated', enabled: false });
+ 		const run = await invoke('run_host_automation', { id });
+@@ -3284,6 +3290,200 @@
+ 		assert.ok(stateManager.getChatState(chat));
+ 	}));
+ 
++	test('model priority: same model overrides only effort, restores the exact selection and preserves follow precedence', async () => {
++		const session = 'copilotcli:/effort';
++		const chat = buildDefaultChatUri(session);
++		const original = { id: 'catalog-model', config: { contextSize: 64000, reasoningEffort: 'low' } };
++		const restored: unknown[] = [];
++		stateManager.createSession({ resource: session, provider: 'copilotcli', title: 'Test', status: SessionStatus.Idle, createdAt: new Date().toISOString(), modifiedAt: new Date().toISOString(), defaultChat: chat });
++		const service = createService({
++			supportsExistingConversation: true,
++			getChatSelection: () => ({ provider: 'copilotcli', model: original }),
++			restoreChatModel: async (channel, attempted, previous) => { restored.push({ channel, attempted, previous }); },
++			prepareConversation: async (target, message, id) => model => enqueueAutomationConversation(stateManager, createTestChatOwnershipService(stateManager), target, message, id, model),
++		});
++		const automation = createAction().resource;
++		const explicit = { id: original.id, reasoningEffort: 'high' };
++		const meta = (models: unknown[]) => ({ ...scheduledChatMeta({ session, chat }), 'vscode.automationModels': models });
++		await service.handleCreate({ ...createAction(), definition: { ...scheduledDefinition(), enabled: false, _meta: meta([explicit, '$followSession']) } });
++		const run = async (turnId: string) => {
++			const queued = nextQueuedMessage();
++			const { resource } = await service.runAutomation({ channel: AUTOMATION_CATALOG_URI, automation, requestId: turnId });
++			await queued;
++			const model = stateManager.getChatState(chat)?.queuedMessages?.[0].message.model;
++			startTurn(chat, turnId, resource);
++			stateManager.dispatchServerAction(chat, chatTurnComplete(turnId, 1));
++			await service.whenIdle();
++			return model;
++		};
++		const attempted = await run('explicit');
++		assert.strictEqual(attempted?.config?.thinkingLevel, 'high');
++		assert.strictEqual(attempted?.config?.contextSize, 64000);
++		assert.strictEqual(attempted?.config?.reasoningEffort, undefined);
++		assert.strictEqual(original.config.reasoningEffort, 'low');
++		assert.deepStrictEqual(restored, [{ channel: chat, attempted, previous: original }]);
++		await service.handleUpdate({ type: ActionType.AutomationUpdateRequested, resource: automation, changes: { _meta: meta(['$followSession', explicit]) } });
++		assert.deepStrictEqual(await run('follow'), original);
++		assert.strictEqual(restored.length, 1);
++
++		// 首选临时提高强度后被拒绝, 在备用项尚未启动时取消, 应恢复真正尝试过的那一项.
++		await service.handleUpdate({ type: ActionType.AutomationUpdateRequested, resource: automation, changes: { _meta: meta([explicit, 'private-byok-model']) } });
++		const queued = nextQueuedMessage();
++		const { resource } = await service.runAutomation({ channel: AUTOMATION_CATALOG_URI, automation, requestId: 'cancel' });
++		await queued;
++		startTurn(chat, 'limited', resource);
++		stateManager.dispatchServerAction(chat, { type: ActionType.ChatError, turnId: 'limited', duration: 1,
++			part: { kind: ResponsePartKind.Error, error: { errorType: 'requestFailed', message: 'HTTP 429' } } });
++		await service.whenIdle();
++		assert.strictEqual(stateManager.getChatState(chat)?.queuedMessages?.[0].message.model?.id, 'private-byok-model');
++		await service.handleCancel(resource, { type: ActionType.AutomationRunCancelRequested });
++		await service.whenIdle();
++		assert.deepStrictEqual(restored[1], { channel: chat, attempted, previous: original });
++		assert.deepStrictEqual(stateManager.getAutomationCatalogState()?.entries[0].runs[0]._meta?.modelAttempts, ['catalog-model']);
++	});
++
++	test('model priority skips follow without a chat, allows it after the first run and restores after fallback', async () => {
++		const session = URI.parse('copilotcli:/reusable');
++		const chat = buildDefaultChatUri(session.toString());
++		const automation = createAction().resource;
++		const chosen: string[] = [];
++		const restored: string[] = [];
++		const service = createService({
++			isSessionTemplateAvailable: template => !!template.model && template.model.id !== 'retired',
++			getChatSelection: () => ({ provider: 'copilotcli', model: { id: 'private-byok-model' } }),
++			restoreChatModel: async (channel, attempted, original) => { restored.push([channel, attempted.id, original.id].join(':')); },
++			createSession: async template => {
++				chosen.push(template.model!.id);
++				assert.strictEqual(template.model!.config?.thinkingLevel, 'high');
++				stateManager.createSession({ resource: session.toString(), provider: 'copilotcli', title: 'Test', status: SessionStatus.Idle, createdAt: new Date().toISOString(), modifiedAt: new Date().toISOString(), defaultChat: chat });
++				return session;
++			},
++			startSession: async (_session, message) => {
++				chosen.push(message.model!.id);
++				assert.strictEqual(message.model!.config?.thinkingLevel, 'high');
++				startTurn(chat, 'first');
++				stateManager.dispatchServerAction(chat, chatTurnComplete('first', 1));
++			},
++			prepareSessionMessage: async (_session, _provider, _template, message, id) => model =>
++				stateManager.dispatchServerAction(chat, { type: ActionType.ChatPendingMessageSet, kind: PendingMessageKind.Queued, id, message: { ...message, model } }),
++		});
++		const meta = (models: unknown[]) => ({ 'vscode.automationModels': models });
++		await service.handleCreate({ ...createAction(), definition: {
++			...previousSessionDefinition(), session: { provider: 'copilotcli', model: { id: 'retired' } }, _meta: meta(['$followSession', 'retired', { id: 'private-byok-model', reasoningEffort: 'retired' }, { id: 'catalog-model', reasoningEffort: 'high' }]),
++		} });
++		const run = (requestId: string) => service.runAutomation({ channel: AUTOMATION_CATALOG_URI, automation, requestId });
++		await terminalRun((await run('first')).resource);
++		assert.deepStrictEqual(chosen, ['catalog-model', 'catalog-model']);
++		const update = (models: string[]) => service.handleUpdate({ type: ActionType.AutomationUpdateRequested, resource: automation, changes: { _meta: meta(models) } });
++		await update(['$followSession']);
++		const queued = nextQueuedMessage();
++		const second = await run('second');
++		await queued;
++		assert.strictEqual(stateManager.getChatState(chat)?.queuedMessages?.[0].message.model?.id, 'private-byok-model');
++		startTurn(chat, 'second', second.resource);
++		stateManager.dispatchServerAction(chat, chatTurnComplete('second', 1));
++		await terminalRun(second.resource);
++		await update(['catalog-model', '$followSession']);
++		const pending = nextQueuedMessage();
++		const third = await run('third');
++		await pending;
++		startTurn(chat, 'third', third.resource);
++		stateManager.dispatchServerAction(chat, chatTurnComplete('third', 1));
++		await terminalRun(third.resource);
++		await service.whenIdle();
++		assert.deepStrictEqual(restored, [chat + ':catalog-model:private-byok-model']);
++		assert.deepStrictEqual(chosen, ['catalog-model', 'catalog-model']);
++	});
++
++	test('model priority requires a concrete choice before a session exists', async () => {
++		const service = createService({ prepareSessionMessage: async () => undefined });
++		for (const models of [['$followSession'], [''], [1], 'model', ['a', 'a'], ['a', { id: 'a', reasoningEffort: 'low' }], [{ id: '$followSession', reasoningEffort: 'high' }], [{ id: 'a', reasoningEffort: '' }], [{ id: 'a', reasoningEffort: 1 }]]) {
++			await assert.rejects(service.handleCreate({ ...createAction(), definition: {
++				...definition(), target: { kind: AutomationTargetKind.PreviousSession }, _meta: { 'vscode.automationModels': models },
++			} }), /模型/);
++		}
++	});
++
++	test('model priority resolves the peer again each run and retries only rejected models', () => runWithFakedTimers({ useFakeTimers: true, startTime: Date.UTC(2026, 0, 1), maxTaskCount: 200 }, async () => {
++		const conversation = { session: 'copilotcli:/existing', chat: 'ahp-chat:/peer' };
++		const { session, chat } = conversation;
++		stateManager.createSession({ resource: session, provider: 'copilotcli', title: 'Existing', defaultChat: buildDefaultChatUri(session), status: SessionStatus.Idle, createdAt: new Date().toISOString(), modifiedAt: new Date().toISOString() });
++		stateManager.addChat(session, chat, session);
++		let selected = 'catalog-model';
++		const service = createService({
++			supportsExistingConversation: true,
++			getChatSelection: () => ({ provider: 'copilotcli', model: { id: selected } }),
++			prepareConversation: async (target, message, id) => model => enqueueAutomationConversation(stateManager, createTestChatOwnershipService(stateManager), target, message, id, model),
++		});
++		const models = ['removed', '$followSession', 'catalog-model', { id: 'private-byok-model', reasoningEffort: 'medium' }];
++		await service.handleCreate({ ...createAction(), definition: { ...scheduledDefinition(), _meta: { ...scheduledChatMeta(conversation), 'vscode.automationModels': models } } });
++		const next = () => stateManager.getChatState(chat)!.queuedMessages![0];
++		const fail = (turnId: string, message: string) => stateManager.dispatchServerAction(chat, {
++			type: ActionType.ChatError, turnId, duration: 1,
++			part: { kind: ResponsePartKind.Error, error: { errorType: 'requestFailed', message }, resumable: true },
++		});
++		await timeout(61_000);
++		const first = next();
++		assert.strictEqual(first.message.model?.id, 'catalog-model');
++		startTurn(chat, 'a', first.id);
++		fail('a', 'HTTP 429');
++		await service.whenIdle();
++		assert.strictEqual(next().id, first.id);
++		assert.strictEqual(next().message.model?.id, 'private-byok-model');
++		assert.strictEqual(next().message.model?.config?.reasoningEffort, 'medium');
++		assert.strictEqual(next().message.text, first.message.text);
++		startTurn(chat, 'b', first.id);
++		stateManager.dispatchServerAction(chat, chatTurnComplete('b', 1));
++		await service.whenIdle();
++		assert.strictEqual(stateManager.getAutomationRunState(first.id)!.lifecycle.status, AutomationRunStatus.Completed);
++		await timeout(60_000);
++		assert.strictEqual(next().message.model?.id, 'catalog-model');
++		const second = next().id;
++		startTurn(chat, 'c', second);
++		fail('c', 'Offline');
++		await service.whenIdle();
++		assert.strictEqual(stateManager.getAutomationRunState(second)!.lifecycle.status, AutomationRunStatus.Failed);
++		selected = 'private-byok-model';
++		await timeout(60_000);
++		assert.strictEqual(next().message.model?.id, selected);
++		const third = next().id;
++		startTurn(chat, 'd', third);
++		fail('d', 'model unavailable');
++		await service.whenIdle();
++		assert.strictEqual(next().message.model?.id, 'catalog-model');
++		startTurn(chat, 'e', third);
++		fail('e', 'HTTP 429');
++		await service.whenIdle();
++		assert.strictEqual(stateManager.getAutomationRunState(third)!.lifecycle.status, AutomationRunStatus.Failed);
++		await timeout(60_000);
++		const fourth = next().id;
++		startTurn(chat, 'output', fourth);
++		stateManager.dispatchServerAction(chat, { type: ActionType.ChatResponsePart, turnId: 'output', part: { kind: ResponsePartKind.Markdown, id: 'part', content: 'Working' } });
++		fail('output', 'HTTP 429');
++		await service.whenIdle();
++		assert.strictEqual(stateManager.getAutomationRunState(fourth)!.lifecycle.status, AutomationRunStatus.Failed);
++		await timeout(60_000);
++		const fifth = next().id;
++		startTurn(chat, 'tool', fifth);
++		stateManager.dispatchServerAction(chat, { type: ActionType.ChatToolCallStart, turnId: 'tool', toolCallId: 'id', toolName: 'runTests', displayName: 'Run Tests' });
++		fail('tool', 'quota exceeded');
++		await service.whenIdle();
++		assert.strictEqual(stateManager.getAutomationRunState(fifth)!.lifecycle.status, AutomationRunStatus.Failed);
++		await timeout(60_000);
++		const sixth = next().id;
++		startTurn(chat, 'structured', sixth);
++		stateManager.dispatchServerAction(chat, {
++			type: ActionType.ChatError, turnId: 'structured', duration: 1, part: { kind: ResponsePartKind.Error,
++				error: { errorType: 'requestFailed', message: 'Rejected', _meta: { chatError: { fetchError: { type: 'rateLimited' } } } } },
++		});
++		await service.whenIdle();
++		assert.strictEqual(next().id, sixth);
++		assert.strictEqual(next().message.model?.id, 'catalog-model');
++		await service.handleCancel(sixth, { type: ActionType.AutomationRunCancelRequested });
++		assert.strictEqual(stateManager.getAutomationRunState(sixth)!.lifecycle.status, AutomationRunStatus.Cancelled);
++		assert.strictEqual(stateManager.getChatState(chat)?.queuedMessages?.length ?? 0, 0);
++	}));
++
+ 	test('recurring follow-up tracks the exact peer turn through failure and the next scheduled success', () => runWithFakedTimers({ useFakeTimers: true, startTime: Date.UTC(2026, 0, 1), maxTaskCount: 200 }, async () => {
+ 		const conversation = { session: 'mock:/existing', chat: 'ahp-chat:/peer' };
+ 		const main = buildDefaultChatUri(conversation.session);
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/chatContributions.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/chatContributions.test.ts
+@@ -2485,6 +2485,27 @@
+ 		});
+ 	}
+ 
++	test('queue drain admits a fallback in the original session only and leaves unrelated messages waiting', () => {
++		const queue = createQueueDrainContributions(disposables);
++		const { stateManager, chat, session } = queue;
++		const createdAt = '2026-01-01T00:00:00.000Z';
++		stateManager.dispatchServerAction(chat, chatTurnStarted('rejected', 'original', createdAt));
++		stateManager.dispatchServerAction(chat, { type: ActionType.ChatError, turnId: 'rejected', duration: 1,
++			part: { kind: ResponsePartKind.Error, error: { errorType: 'quotaExceeded', message: 'Rejected' }, resumable: true } });
++		for (const [id, primarySession] of [['other', 'mock:/other'], ['retry', session]]) {
++			stateManager.setAutomationRunState({
++				resource: id, automation: 'ahp-automation:/example', sessions: [primarySession], primarySession,
++				origin: { kind: AutomationRunOriginKind.Manual },
++				lifecycle: { status: AutomationRunStatus.Running, createdAt, startedAt: createdAt },
++			});
++			const pending = queuedMessage(id, id);
++			stateManager.dispatchServerAction(chat, pending);
++			queue.service.didDispatchAction(dispatchedAction(chat, session, pending));
++		}
++		assert.deepStrictEqual(queue.admitted.map(item => item.message.text), ['retry']);
++		assert.deepStrictEqual(stateManager.getChatState(chat)?.queuedMessages?.map(item => item.id), ['other']);
++	});
++
+ 	test('queue drain defers stale queued actions until a resumable turn completes', () => {
+ 		const queue = createQueueDrainContributions(disposables);
+ 		queue.stateManager.dispatchServerAction(queue.chat, chatTurnStarted('resumable-turn', 'running', '2025-01-01T00:00:00.000Z'));
+--- a/lib/vscode/src/vs/sessions/contrib/automations/browser/automationCommands.ts
++++ b/lib/vscode/src/vs/sessions/contrib/automations/browser/automationCommands.ts
+@@ -749,6 +749,7 @@
+ 					...(automation.ownership ? { ownership: automation.ownership } : {}),
+ 					prompt: automation.prompt,
+ 					// 复制任务保留检测条件, 不复制原任务的检测结果.
++					...(automation.models ? { models: automation.models } : {}),
+ 					...(automation.preScript ? { preScript: automation.preScript, preScriptTimeoutSeconds: automation.preScriptTimeoutSeconds } : {}),
+ 					schedule: automation.schedule,
+ 					...(automation.disableConditions !== undefined ? { disableConditions: automation.disableConditions } : {}),
+--- a/lib/vscode/src/vs/sessions/contrib/automations/browser/automationDialog.ts
++++ b/lib/vscode/src/vs/sessions/contrib/automations/browser/automationDialog.ts
+@@ -3,6 +3,9 @@
+  *  Licensed under the MIT License. See License.txt in the project root for license information.
+  *--------------------------------------------------------------------------------------------*/
+ 
++import { type AutomationModel, needsConcreteModel } from '../../../../platform/agentHost/common/automationModels.js';
++import { AutomationModelPicker } from './automationModelPicker.js';
++import { ISessionsProvidersService } from '../../../../workbench/contrib/sessions/browser/sessionsProvidersService.js';
+ import { defaultCheckSeconds, maxCheckSeconds } from '../../../../platform/agentHost/common/automationPreScript.js';
+ import * as DOM from '../../../../base/browser/dom.js';
+ import { StandardKeyboardEvent } from '../../../../base/browser/keyboardEvent.js';
+@@ -235,6 +238,8 @@
+ }
+ 
+ export interface IFormState extends IAutomationTriggerFormState {
++	models?: readonly AutomationModel[];
++	hasPreviousSession?: boolean;
+ 	preScript?: string;
+ 	preScriptTimeoutSeconds?: number;
+ 	name: string;
+@@ -265,6 +270,7 @@
+ 
+ export interface IValidationState {
+ 	endDateError?: string;
++	modelError?: boolean;
+ 	scheduleError?: string;
+ 	cronError?: string;
+ 	nameError: string | undefined;
+@@ -1212,7 +1218,12 @@
+ 	const continueSessionSwitch = disposables.add(new Switch({ ariaLabel: continueSessionLabel.textContent!, title: continueSessionDescription }));
+ 	continueSessionSwitch.domNode.setAttribute('aria-labelledby', 'automation-continue-session-label');
+ 	activateOnSpace(continueSessionSwitch);
+-	disposables.add(continueSessionSwitch.onChange(checked => state.continueSession = checked));
++	let refreshModelOrder = () => { };
++	disposables.add(continueSessionSwitch.onChange(checked => {
++		state.continueSession = checked;
++		refreshModelOrder();
++		revalidate();
++	}));
+ 	DOM.append(continueSessionRow, continueSessionSwitch.domNode);
+ 	DOM.append(continueSessionRow, $('span.automation-visually-hidden', { id: 'automation-continue-session-description' }, continueSessionDescription));
+ 	const continueSessionReason = DOM.append(continueSessionRow, $('span.automation-continue-session-reason', { id: 'automation-continue-session-reason' }, localize('automation.form.continueSessionCloud', "Not available in the cloud")));
+@@ -1232,8 +1243,9 @@
+ 		anchorPosition: AnchorPosition.ABOVE,
+ 		maxVisibleOptions: 6,
+ 	};
+-	const scheduleSelect = (options: ISelectOptionItem[], selected: number, ariaLabel: string) => disposables.add(presentation.createScheduleSelect?.(options, selected, ariaLabel)
+-		?? new SelectBox(options, selected, contextViewService, defaultSelectBoxStyles, { ...scheduleSelectOptions, ariaLabel }));
++	const createSelect = (options: ISelectOptionItem[], selected: number, ariaLabel: string) => presentation.createScheduleSelect?.(options, selected, ariaLabel)
++		?? new SelectBox(options, selected, contextViewService, defaultSelectBoxStyles, { ...scheduleSelectOptions, ariaLabel });
++	const scheduleSelect = (options: ISelectOptionItem[], selected: number, ariaLabel: string) => disposables.add(createSelect(options, selected, ariaLabel));
+ 
+ 	const intervalGroup = DOM.append(scheduleRow, $('.automation-form-schedule-group'));
+ 	DOM.append(intervalGroup, $('span.automation-form-label', undefined, localize('automation.form.trigger', "Trigger")));
+@@ -1449,13 +1461,20 @@
+ 		getActiveSessionProvider: () => sessionTypePicker.modelTargetChatSessionType.get(),
+ 		onDidChangeActiveSessionProvider: onDidChangeSessionType.event,
+ 	};
++	const setModelTarget = (providerId: string | undefined, sessionTypeId: string | undefined) => {
++		if (sessionTypeId && state.sessionTypeId && (sessionTypeId !== state.sessionTypeId || providerId !== state.providerId)) {
++			state.models = undefined;
++		}
++		state.providerId = providerId;
++		state.sessionTypeId = sessionTypeId;
++		refreshModelOrder();
++	};
+ 	const syncStateFromPicker = () => {
+ 		if (state.conversation || switchingTarget) {
+ 			return;
+ 		}
+ 		const pick = sessionTypePicker.selectedPick;
+-		state.providerId = pick?.providerId;
+-		state.sessionTypeId = pick?.sessionTypeId;
++		setModelTarget(pick?.providerId, pick?.sessionTypeId);
+ 		const configuration = cloudConfiguration.get();
+ 		const target = configuration?.getWorkspaceTarget(state.folderUri).get();
+ 		const preservesExistingPublicTarget = isEdit && initialTarget?.kind === 'workspace'
+@@ -1665,8 +1684,7 @@
+ 				?? types[0];
+ 			const pick = first ? { providerId: first.providerId, sessionTypeId: first.sessionType.id } : undefined;
+ 			sessionTypePicker.setFolderSource(isolationModel.folderUriObs, { initialPick: pick });
+-			state.providerId = pick?.providerId;
+-			state.sessionTypeId = pick?.sessionTypeId;
++			setModelTarget(pick?.providerId, pick?.sessionTypeId);
+ 			if (restoreLocalTarget && isEqual(uri, localTarget.folderUri)) {
+ 				state.isolationMode = localTarget.isolationMode;
+ 				if (localTarget.branch) {
+@@ -1815,6 +1833,37 @@
+ 	ChatContextKeys.inAutomationsDialog.bindTo(scopedContextKeyService).set(true);
+ 	const newChatModelPickerService = new NewChatModelPickerService();
+ 	const sessionModelSelection = disposables.add(instantiationService.createInstance(SessionModelSelection, { session: activeAutomationSession, chat: activeAutomationChat }, { modelConfiguration: true }));
++	// 原对话只读取对应聊天的模型目录, 不修改用户当前选择. 独立任务沿用已有草稿的目录和模型配置.
++	const order = disposables.add(new AutomationModelPicker(models => {
++		state.models = models;
++		revalidate();
++	}, createSelect));
++	sessionSection.insertBefore(order.element, promptSection);
++	const providerId = originalSession?.providerId ?? state.providerId;
++	const originalProvider = state.conversation && providerId ? instantiationService.invokeFunction(accessor =>
++		accessor.get(ISessionsProvidersService).getProvider(providerId, originalSession?.sessionId)) : undefined;
++	refreshModelOrder = () => {
++		const draft = sessionModelSelection.state.get();
++		if (!state.conversation) {
++			order.update(draft.models, state.models, hasAutomationSession(state), draft.currentModel?.metadata.name);
++			return;
++		}
++		const catalog = originalSession ? originalProvider?.getModelsSnapshot(originalSession.sessionId, undefined, state.conversation.chatResource)
++			: state.sessionTypeId ? originalProvider?.getModelsSnapshotForCreation?.(state.folderUri, state.sessionTypeId) : undefined;
++		order.update(catalog?.models ?? [], state.models, true);
++	};
++	if (originalProvider) {
++		disposables.add(originalProvider.onDidChangeModels(refreshModelOrder));
++	}
++	disposables.add(autorun(reader => {
++		sessionModelSelection.state.read(reader);
++		const cloud = runInCloud.read(reader);
++		order.element.hidden = cloud;
++		if (cloud) {
++			state.models = undefined;
++		}
++		refreshModelOrder();
++	}));
+ 	// The dialog drafts in the host of the window it shows in: the window of its form.
+ 	const automationHost = instantiationService.invokeFunction(accessor => {
+ 		const sessionHostService = accessor.get(ISessionHostService);
+@@ -2760,6 +2809,10 @@
+ 	return options;
+ }
+ 
++function hasAutomationSession(state: IFormState): boolean {
++	return !!state.conversation || !!(state.continueSession && state.hasPreviousSession);
++}
++
+ export function updateSaveButtonState(
+ 	saveButton: IButton | undefined,
+ 	state: IFormState,
+@@ -2831,7 +2884,8 @@
+ 		? getAutomationCronValidationError(state.cronExpression ?? '', state.cronTimeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone)
+ 		: undefined;
+ 	const cronComplete = state.interval !== 'cron' || !!state.cronExpression?.trim();
+-	const valid = cronComplete && !validation.cronError && !validation.nameError && !validation.promptError && !validation.folderError && !validation.sessionTypeError && !validation.branchError && !validation.scheduleError && !validation.endDateError;
++	validation.modelError = needsConcreteModel(state.models, hasAutomationSession(state));
++	const valid = !validation.modelError && cronComplete && !validation.cronError && !validation.nameError && !validation.promptError && !validation.folderError && !validation.sessionTypeError && !validation.branchError && !validation.scheduleError && !validation.endDateError;
+ 	if (saveButton) {
+ 		saveButton.enabled = valid && !state.targetPending;
+ 	}
+--- a/lib/vscode/src/vs/sessions/contrib/automations/browser/automationDialogService.ts
++++ b/lib/vscode/src/vs/sessions/contrib/automations/browser/automationDialogService.ts
+@@ -223,6 +223,8 @@
+ 
+ 		const state: IFormState = {
+ 			name: initial?.name ?? '',
++			models: initial?.models,
++			hasPreviousSession: !!existing && this.automationService.runs.get().some(run => run.automationId === existing.id && !!run.sessionResource),
+ 			preScript: initial?.preScript,
+ 			preScriptTimeoutSeconds: initial?.preScriptTimeoutSeconds,
+ 			ownership: initial?.ownership ?? 'user',
+@@ -365,6 +367,7 @@
+ 			if (existing) {
+ 				const patch: IUpdateAutomationOptions = {
+ 					...script,
++					...(state.models || existing.models ? { models: state.models ?? [] } : {}),
+ 					name: state.name,
+ 					prompt,
+ 					...(!state.cloudTrigger && (existing.schedule.timeZone !== 'UTC' || state.interval !== initialSchedule?.interval || state.hour !== initialSchedule?.scheduleHour
+@@ -386,6 +389,7 @@
+ 			];
+ 			const create: ICreateAutomationOptions = {
+ 				...script,
++				...(state.models?.length ? { models: state.models } : {}),
+ 				...(this.automationService.getProviderConfiguration?.(state.providerId) && state.ownership === 'repository' ? { ownership: state.ownership } : {}),
+ 				name: state.name.trim() ? state.name : deriveAutomationName(prompt) || localize('automation.dialog.scriptName', "Command check"),
+ 				prompt,
+@@ -425,7 +429,7 @@
+ 			if (state.targetPending) {
+ 				return;
+ 			}
+-			if (validation.nameError || validation.promptError || validation.folderError || validation.sessionTypeError || validation.branchError || validation.scheduleError || validation.cronError || validation.endDateError
++			if (validation.modelError || validation.nameError || validation.promptError || validation.folderError || validation.sessionTypeError || validation.branchError || validation.scheduleError || validation.cronError || validation.endDateError
+ 				|| (state.interval === 'cron' && !state.cronExpression?.trim())) {
+ 				dialogTelemetry.validationFailed();
+ 				return;
+--- /dev/null
++++ b/lib/vscode/src/vs/sessions/contrib/automations/browser/automationModelPicker.ts
+@@ -0,0 +1,185 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import './media/automationModelPicker.css';
++import * as DOM from '../../../../base/browser/dom.js';
++import { Disposable, DisposableStore } from '../../../../base/common/lifecycle.js';
++import type { ISelectBoxDelegate, ISelectOptionItem } from '../../../../base/browser/ui/selectBox/selectBox.js';
++import type { ILanguageModelConfigurationSchema } from '../../../../workbench/contrib/chat/common/languageModels.js';
++import { CopilotReasoningEffortConfigKey } from '../../../../platform/agentHost/common/agentModelConfiguration.js';
++import { getReasoningEffortLabel, ReasoningEffortConfigKey } from '../../../../platform/agentHost/common/reasoningEffort.js';
++import { type AutomationModel, automationModelId, followSession, needsConcreteModel } from '../../../../platform/agentHost/common/automationModels.js';
++import { localize } from '../../../../nls.js';
++
++const $ = DOM.$;
++type Model = { readonly identifier: string; readonly metadata: { readonly name: string; readonly configurationSchema?: ILanguageModelConfigurationSchema } };
++
++export class AutomationModelPicker extends Disposable {
++	readonly element = $('.automation-model-order');
++	private readonly header = DOM.append(this.element, $('.order-header'));
++	private readonly toggle = DOM.append(this.header, $('button.order-toggle', { type: 'button', 'aria-expanded': 'false' }));
++	private readonly summary = DOM.append(this.toggle, $('span.order-summary'));
++	private readonly reset = DOM.append(this.header, $('button.order-reset', { type: 'button' }, localize('automation.order.reset', "Reset")));
++	private readonly section = DOM.append(this.element, $('.order-section'));
++	private readonly search = DOM.append(this.section, $('input.order-search', { type: 'search', placeholder: localize('automation.order.search', "Search models") })) as HTMLInputElement;
++	private readonly list = DOM.append(this.section, $('.order-list'));
++	private readonly warning = DOM.append(this.element, $('.order-warning', { role: 'status' }));
++	private readonly rows = this._register(new DisposableStore());
++	private readonly labels = new Map<string, string>();
++	private readonly efforts = new Map<string, { value: string; text: string }[]>();
++	private selected: AutomationModel[] = [];
++	private hasSession = false;
++	private defaultName?: string;
++
++	constructor(
++		private readonly onChange: (models: AutomationModel[]) => void,
++		private readonly createSelect: (options: ISelectOptionItem[], selected: number, label: string) => ISelectBoxDelegate,
++	) {
++		super();
++		this.toggle.prepend($('span.order-label', undefined, localize('automation.order.label', "Model priority")));
++		this.search.setAttribute('aria-label', this.search.placeholder);
++		this.section.hidden = true;
++		this._register(DOM.addDisposableListener(this.toggle, 'click', () => this.expand(!!this.section.hidden)));
++		this._register(DOM.addDisposableListener(this.search, 'input', () => this.render()));
++		this._register(DOM.addDisposableListener(this.reset, 'click', () => {
++			this.search.value = '';
++			this.change([]);
++			this.toggle.focus();
++		}));
++		this._register(DOM.addDisposableListener(this.element, 'keydown', event => {
++			if (event.key === 'Escape' && !this.section.hidden) {
++				event.preventDefault();
++				event.stopPropagation();
++				this.expand(false);
++			}
++		}));
++	}
++
++	update(models: readonly Model[], order: readonly AutomationModel[] | undefined, hasSession: boolean, defaultName?: string): void {
++		this.defaultName = defaultName;
++		this.labels.clear();
++		this.efforts.clear();
++		this.labels.set(followSession, localize('automation.order.follow', "Follow session"));
++		for (const model of models) {
++			this.labels.set(model.identifier, model.metadata.name);
++			// 直接使用当前智能体的原生档位和翻译. Copilot 可能同时发布两个同义键.
++			const properties = model.metadata.configurationSchema?.properties;
++			const field = properties?.[ReasoningEffortConfigKey] ?? properties?.[CopilotReasoningEffortConfigKey];
++			if (field?.enum?.length && !field.readOnly) {
++				const options = field.enum.flatMap((value, i) => typeof value === 'string' && !field.enumItemDisabled?.[i]
++					? [{ value, text: field.enumItemLabels?.[i] ?? getReasoningEffortLabel(value) }] : []);
++				if (options.length) {
++					this.efforts.set(model.identifier, options);
++				}
++			}
++		}
++		this.selected = [...(order ?? [])];
++		this.hasSession = hasSession;
++		this.render();
++	}
++
++	private expand(open: boolean): void {
++		this.section.hidden = !open;
++		this.toggle.setAttribute('aria-expanded', String(open));
++		(open ? this.search : this.toggle).focus();
++	}
++
++	private change(order: AutomationModel[], focus?: string): void {
++		this.selected = order;
++		this.render(focus);
++		this.onChange(order);
++	}
++
++	private updateSummary(): void {
++		const names = this.selected.map(item => {
++			const id = automationModelId(item);
++			const name = this.labels.get(id) ?? id;
++			if (typeof item === 'string') {
++				return name;
++			}
++			const effort = this.efforts.get(id)?.find(option => option.value === item.reasoningEffort);
++			return name + ' · ' + (effort?.text ?? localize('automation.order.missing', "Unavailable"));
++		});
++		this.summary.textContent = names.join(' → ') || this.defaultName || (this.hasSession ? this.labels.get(followSession)! : localize('automation.order.default', "Default model"));
++		this.summary.title = this.summary.textContent;
++		this.reset.toggleAttribute('disabled', !names.length);
++		this.warning.textContent = needsConcreteModel(this.selected, this.hasSession)
++			? localize('automation.order.required', "No linked chat yet. Select at least one specific model.") : '';
++	}
++
++	private renderEffort(row: HTMLElement, index: number, id: string, label: string): void {
++		const levels = this.efforts.get(id);
++		if (!levels) {
++			return;
++		}
++		const item = this.selected[index];
++		const options: ISelectOptionItem[] = [{ text: localize('automation.order.inherit', "Default") }, ...levels];
++		let selected = 0;
++		if (typeof item !== 'string') {
++			selected = levels.findIndex(level => level.value === item.reasoningEffort) + 1;
++			if (!selected) {
++				selected = options.length;
++				options.push({ text: localize('automation.order.missing', "Unavailable"), isDisabled: true });
++			}
++		}
++		const select = this.rows.add(this.createSelect(options, selected, localize('automation.order.effort', "Reasoning effort: {0}", label)));
++		select.render(DOM.append(row, $('.order-effort')));
++		this.rows.add(select.onDidSelect(event => {
++			const level = levels[event.index - 1];
++			// 不重绘列表, 避免关闭下拉菜单时丢失键盘焦点或滚动位置.
++			this.selected = this.selected.slice();
++			this.selected[index] = level ? { id, reasoningEffort: level.value } : id;
++			this.updateSummary();
++			this.onChange(this.selected);
++		}));
++	}
++
++	private render(focus?: string): void {
++		this.rows.clear();
++		const top = this.list.scrollTop;
++		DOM.clearNode(this.list);
++		this.updateSummary();
++		const query = this.search.value.trim().toLowerCase();
++		// 保留失效的已选项供用户移除. 搜索和重排都不改变候选列表位置.
++		for (const id of new Set([...this.labels.keys(), ...this.selected.map(automationModelId)])) {
++			const label = this.labels.get(id) ?? id;
++			if (!(label + ' ' + id).toLowerCase().includes(query)) {
++				continue;
++			}
++			const index = this.selected.findIndex(item => automationModelId(item) === id);
++			const row = DOM.append(this.list, $('.order-row'));
++			const choice = DOM.append(row, $('button.order-choice', { type: 'button', title: id === followSession ? label : id, 'aria-pressed': String(index >= 0) }));
++			DOM.append(choice, $('span.order-number', undefined, index < 0 ? '' : String(index + 1)));
++			DOM.append(choice, $('span.order-name', undefined, label));
++			if (!this.labels.has(id) || id === followSession && !this.hasSession) {
++				DOM.append(choice, $('span.order-muted', undefined, id === followSession ? localize('automation.order.skip', "Skip without chat") : localize('automation.order.missing', "Unavailable")));
++			}
++			this.rows.add(DOM.addDisposableListener(choice, 'click', () => this.change(index < 0 ? [...this.selected, id] : this.selected.filter(item => automationModelId(item) !== id), id)));
++			if (focus === id) {
++				choice.focus({ preventScroll: true });
++			}
++			if (index >= 0) {
++				this.renderEffort(row, index, id, label);
++			}
++			if (index >= 0 && this.selected.length > 1) {
++				for (const offset of [-1, 1]) {
++					const title = offset < 0 ? localize('automation.order.up', "Move earlier") : localize('automation.order.down', "Move later");
++					const move = DOM.append(row, $('button.order-move', { type: 'button', title, 'aria-label': title + ': ' + label }, offset < 0 ? '↑' : '↓'));
++					move.toggleAttribute('disabled', index + offset < 0 || index + offset >= this.selected.length);
++					this.rows.add(DOM.addDisposableListener(move, 'click', () => {
++						const order = [...this.selected];
++						const [item] = order.splice(index, 1);
++						order.splice(index + offset, 0, item);
++						this.change(order, id);
++					}));
++				}
++			}
++		}
++		if (!this.list.childElementCount) {
++			DOM.append(this.list, $('.order-muted', undefined, localize('automation.order.empty', "No matching models")));
++		}
++		this.list.scrollTop = top;
++	}
++}
+--- a/lib/vscode/src/vs/sessions/contrib/automations/browser/automationRunHistory.ts
++++ b/lib/vscode/src/vs/sessions/contrib/automations/browser/automationRunHistory.ts
+@@ -734,10 +734,12 @@
+ 					const date = new Date(run.startedAt);
+ 					const label = conversation && !run.tracksConversationTurn && run.status === 'completed' ? localize('automationRunDelivered', "Delivered") : formatAutomationRunStatus(run);
+ 					titleElement.textContent = name;
+-					description.textContent = run.errorMessage ? label + ': ' + run.errorMessage : label;
++					const attempts = run.modelAttempts;
++					const used = attempts?.length ? ' · ' + attempts.at(-1) + (attempts.length > 1 ? ' (' + localize('automation.modelAttempt', "attempt {0}", attempts.length) + ')' : '') : '';
++					description.textContent = label + used + (run.errorMessage ? ': ' + run.errorMessage : '');
+ 					timestamp.textContent = date.toLocaleTimeString();
+ 					statusIcon.setStatus(run.status === 'completed' ? SessionStatus.Completed : run.status === 'failed' ? SessionStatus.Error : run.needsInput ? SessionStatus.NeedsInput : SessionStatus.InProgress, true, false);
+-					const details = [folder, description.textContent, date.toLocaleString()].filter(Boolean).join(' · ');
++					const details = [folder, description.textContent, attempts && attempts.length > 1 ? attempts.join(' → ') : undefined, date.toLocaleString()].filter(Boolean).join(' · ');
+ 					element.title = name + '\n' + details;
+ 					element.setAttribute('aria-label', sessionResource ? localize('automationOpenRunSession', "Open session: {0}, {1}", name, details)
+ 						: localize('automationRunState', "{0}, {1}", name, details));
+--- /dev/null
++++ b/lib/vscode/src/vs/sessions/contrib/automations/browser/media/automationModelPicker.css
+@@ -0,0 +1,147 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++.automation-model-order {
++	min-width: 0;
++	font-size: var(--vscode-font-size, 13px);
++	color: var(--vscode-foreground);
++}
++
++.automation-model-order :is(.order-header, .order-row, .order-choice, .order-toggle) {
++	display: flex;
++	align-items: center;
++	gap: 6px;
++	min-width: 0;
++}
++
++.automation-model-order button {
++	border: 0;
++	border-radius: 4px;
++	background: none;
++	font: inherit;
++	color: inherit;
++	padding: 4px 6px;
++	min-height: 28px;
++	cursor: pointer;
++}
++
++.automation-model-order button:hover:not(:disabled) {
++	background: var(--vscode-toolbar-hoverBackground);
++}
++
++.automation-model-order button:disabled {
++	opacity: .4;
++	cursor: default;
++}
++
++.automation-model-order :is(button, input):focus-visible {
++	outline: 1px solid var(--vscode-focusBorder);
++	outline-offset: -1px;
++}
++
++.automation-model-order :is(.order-choice, .order-toggle) {
++	flex: 1;
++	text-align: left;
++}
++
++.automation-model-order .order-label {
++	flex: none;
++	font-weight: 500;
++}
++
++.automation-model-order .order-toggle::before {
++	content: '';
++	width: 5px;
++	height: 5px;
++	margin-right: 3px;
++	border: solid currentColor;
++	border-width: 0 1px 1px 0;
++	transform: rotate(-45deg);
++	flex: none;
++}
++
++.automation-model-order .order-toggle[aria-expanded=true]::before {
++	transform: rotate(45deg);
++}
++
++.automation-model-order :is(.order-summary, .order-name) {
++	overflow: hidden;
++	text-overflow: ellipsis;
++	white-space: nowrap;
++}
++
++.automation-model-order :is(.order-summary, .order-muted, .order-reset) {
++	color: var(--vscode-descriptionForeground);
++}
++
++.automation-model-order .order-muted {
++	font-size: 12px;
++	margin-left: auto;
++	flex: none;
++}
++
++.automation-model-order .order-section {
++	padding: 5px;
++	border: 1px solid var(--vscode-widget-border, var(--vscode-input-border, var(--vscode-panel-border)));
++	border-radius: 5px;
++}
++
++.automation-model-order .order-search {
++	width: 100%;
++	box-sizing: border-box;
++	border: 1px solid var(--vscode-input-border, transparent);
++	border-radius: 3px;
++	background: var(--vscode-input-background);
++	color: var(--vscode-input-foreground);
++	font: inherit;
++	padding: 4px 7px;
++}
++
++.automation-model-order .order-list {
++	max-height: min(190px, 25vh);
++	overflow: auto;
++	overscroll-behavior: contain;
++	margin-top: 4px;
++	scrollbar-width: thin;
++}
++
++.automation-model-order .order-effort {
++	flex: 0 0 80px;
++	min-width: 0;
++}
++
++.automation-model-order .order-effort .monaco-select-box {
++	box-sizing: border-box;
++	width: 100%;
++	min-width: 0;
++	height: 24px;
++	padding: 2px 20px 2px 7px;
++	font-size: 12px;
++	border-radius: 4px;
++}
++
++.automation-model-order .order-number {
++	display: grid;
++	place-items: center;
++	flex: none;
++	height: 16px;
++	min-width: 16px;
++	border-radius: 4px;
++	box-shadow: inset 0 0 0 1px var(--vscode-checkbox-border, var(--vscode-descriptionForeground));
++	font-size: 11px;
++	font-variant-numeric: tabular-nums;
++}
++
++.automation-model-order [aria-pressed=true] .order-number {
++	background: var(--vscode-button-background);
++	color: var(--vscode-button-foreground);
++	box-shadow: none;
++}
++
++.automation-model-order .order-warning:not(:empty) {
++	margin-top: 4px;
++	font-size: 12px;
++	color: var(--vscode-inputValidation-warningForeground, var(--vscode-editorWarning-foreground));
++}
+--- a/lib/vscode/src/vs/sessions/contrib/automations/test/browser/automationDialog.test.ts
++++ b/lib/vscode/src/vs/sessions/contrib/automations/test/browser/automationDialog.test.ts
+@@ -71,6 +71,7 @@
+ import { Menus } from '../../../../../workbench/contrib/sessions/browser/menus.js';
+ import { AgentsWindowMenus } from '../../../../browser/agentsWindowMenus.js';
+ import { MobileSessionTypePicker } from '../../../../../workbench/contrib/sessions/browser/chat/mobile/mobileSessionTypePicker.js';
++import { EMPTY_MODEL_SELECTION_STATE } from '../../../../../workbench/contrib/sessions/browser/chat/sessionModelPickerState.js';
+ import { SessionModelSelection } from '../../../../../workbench/contrib/sessions/browser/chat/sessionModelSelection.js';
+ import { GITHUB_REMOTE_FILE_SCHEME, ISession, ISessionWorkspace, SessionTypeAuthRequirement } from '../../../../../workbench/services/sessions/common/session.js';
+ import { IAutomationSessionConfiguration, ISessionsProvider } from '../../../../../workbench/contrib/sessions/common/sessionsProvider.js';
+@@ -113,6 +114,21 @@
+ 		assert.deepStrictEqual(actual, { session: true, chat: true });
+ 	});
+ 
++	test('model priority: new chat requires a concrete model, reset returns to the existing default', async () => {
++		const dialog = openDialog();
++		dialog.setPrompt('Review');
++		const form = dialog.container.querySelector<HTMLElement>('.automation-form')!;
++		const click = (selector: string) => form.querySelector<HTMLButtonElement>(selector)!.click();
++		click('.order-toggle');
++		click('.order-choice');
++		assert.ok(form.querySelector('.order-warning')!.textContent);
++		assert.strictEqual(dialog.saveButton.getAttribute('aria-disabled'), 'true');
++		click('.order-reset');
++		assert.strictEqual(form.querySelector('.order-warning')!.textContent, '');
++		dialog.cancelButton.click();
++		await dialog.result;
++	});
++
+ 	function openDialog({ phoneNavigation, softDispatch, ...options }: IShowAutomationDialogOptions & { phoneNavigation?: Parameters<typeof registerMobileSheetNavigation>[1]; softDispatch?: IKeybindingService['softDispatch'] } = {}, cloudConfigurationOrChoices?: IAutomationProviderConfiguration | IAutomationService['getCustomizationChoices'], sessionOverrides?: Partial<ISessionsManagementService>, repository?: IGitRepository, cloudCreatable = true, cloudEnabledAtOpen = true, canUpdate = true, inputEditorOptions?: IChatInputPartOptions['inputEditorOptions'], automationOverrides?: Partial<IAutomationService>) {
+ 		const cloudConfiguration = typeof cloudConfigurationOrChoices === 'function' ? undefined : cloudConfigurationOrChoices;
+ 		const getCustomizationChoices = typeof cloudConfigurationOrChoices === 'function' ? cloudConfigurationOrChoices : undefined;
+@@ -195,6 +211,7 @@
+ 			availableProviders: providers,
+ 			getProviderConfiguration: id => id === 'cloud' && cloudEnabled.get() ? cloudConfiguration : undefined,
+ 			automations: constObservable(options.existing ? [options.existing] : []),
++			runs: constObservable([]),
+ 			catalogueState: constObservable('ready'),
+ 			canUpdateAutomation: () => canUpdate,
+ 			refresh: () => refresh(),
+@@ -225,7 +242,7 @@
+ 			dispose: () => { },
+ 		};
+ 		instantiationService.stubInstance(MobileAutomationsWorkspacePicker, workspacePicker);
+-		instantiationService.stubInstance(SessionModelSelection, { dispose: () => { } });
++		instantiationService.stubInstance(SessionModelSelection, { state: constObservable(EMPTY_MODEL_SELECTION_STATE), dispose: () => { } });
+ 		instantiationService.stubInstance(AutomationInputCompletions, { dispose: () => { } });
+ 		const promptChanged = disposables.add(new Emitter<void>());
+ 		const promptInput = document.createElement('textarea');
+@@ -3595,7 +3612,7 @@
+ 			render: () => { },
+ 			dispose: () => { },
+ 		});
+-		instantiationService.stubInstance(SessionModelSelection, { dispose: () => { } });
++		instantiationService.stubInstance(SessionModelSelection, { state: constObservable(EMPTY_MODEL_SELECTION_STATE), dispose: () => { } });
+ 		instantiationService.stubInstance(AutomationInputCompletions, { dispose: () => { } });
+ 		const promptInput = document.createElement('textarea');
+ 		promptInput.setAttribute('aria-label', 'Prompt');
+@@ -3643,6 +3660,9 @@
+ 		disposables.add(registerAutomationDialogKeyboardNavigation(DOM.getWindow(form), handle.getFocusableElements, () => false));
+ 		workspaceButton.focus();
+ 		dispatchKey(workspaceButton, 'keydown', 'Tab');
++		const orderButton = form.querySelector<HTMLButtonElement>('.order-toggle')!;
++		assert.strictEqual(document.activeElement === orderButton, true);
++		dispatchKey(orderButton, 'keydown', 'Tab');
+ 
+ 		const targetRow = form.querySelector('.automation-target-row')!;
+ 		const promptSection = form.querySelector('.automation-prompt-section')!;
+@@ -5152,7 +5172,7 @@
+ 			missingTarget: validation,
+ 		}, {
+ 			validTarget: {
+-				scheduleError: undefined,
++				modelError: false, scheduleError: undefined,
+ 				cronError: undefined,
+ 				nameError: undefined,
+ 				promptError: undefined,
+@@ -5161,7 +5181,7 @@
+ 				branchError: undefined,
+ 			},
+ 			missingTarget: {
+-				scheduleError: undefined,
++				modelError: false, scheduleError: undefined,
+ 				cronError: undefined,
+ 				nameError: undefined,
+ 				promptError: undefined,
+@@ -5191,7 +5211,7 @@
+ 			folderError: undefined,
+ 			sessionTypeError: 'Session type is required.',
+ 			branchError: undefined,
+-			scheduleError: undefined,
++			modelError: false, scheduleError: undefined,
+ 		});
+ 	});
+ 
+@@ -5392,7 +5412,7 @@
+ 			render: () => { },
+ 			dispose: () => { },
+ 		});
+-		instantiationService.stubInstance(SessionModelSelection, { dispose: () => { } });
++		instantiationService.stubInstance(SessionModelSelection, { state: constObservable(EMPTY_MODEL_SELECTION_STATE), dispose: () => { } });
+ 		instantiationService.stubInstance(AutomationInputCompletions, { dispose: () => { } });
+ 		const promptInput = document.createElement('textarea');
+ 		const inputToolbar = document.createElement('div');
+--- /dev/null
++++ b/lib/vscode/src/vs/sessions/contrib/automations/test/browser/automationModelPicker.test.ts
+@@ -0,0 +1,87 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import assert from 'assert';
++import type { IContextViewProvider } from '../../../../../base/browser/ui/contextview/contextview.js';
++import { SelectBox } from '../../../../../base/browser/ui/selectBox/selectBox.js';
++import { mock } from '../../../../../base/test/common/mock.js';
++import type { AutomationModel } from '../../../../../platform/agentHost/common/automationModels.js';
++import { defaultSelectBoxStyles } from '../../../../../platform/theme/browser/defaultStyles.js';
++import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../base/test/common/utils.js';
++import { AutomationModelPicker } from '../../browser/automationModelPicker.js';
++
++suite('Automation model priority', () => {
++	const disposables = ensureNoDisposablesAreLeakedInTestSuite();
++
++	const createSelect = (options: { text: string }[], selected: number, ariaLabel: string) =>
++		new SelectBox(options, selected, new class extends mock<IContextViewProvider>() { }, defaultSelectBoxStyles, { ariaLabel });
++
++	test('effort follows the chosen model through search, moves, edits and reset', () => {
++		let order: AutomationModel[] = [];
++		const picker = disposables.add(new AutomationModelPicker(value => order = value, createSelect));
++		const models: Parameters<AutomationModelPicker['update']>[0] = [
++			{ identifier: 'a', metadata: { name: 'Alpha', configurationSchema: { properties: { thinkingLevel: { enum: ['low', 'high'], enumItemLabels: ['Low', 'High'] } } } } },
++			{ identifier: 'b', metadata: { name: 'Beta', configurationSchema: { properties: { reasoningEffort: { enum: ['medium', 'max'] } } } } },
++			{ identifier: 'c', metadata: { name: 'Gamma' } },
++			{ identifier: 'd', metadata: { name: 'Delta', configurationSchema: { properties: { thinkingLevel: { enum: ['low'], readOnly: true } } } } },
++		];
++		const selects = () => picker.element.querySelectorAll('select');
++		const click = (selector: string, i = 0) => picker.element.querySelectorAll<HTMLButtonElement>(selector)[i].click();
++		picker.update(models, ['$followSession', 'c', 'd'], true);
++		click('.order-toggle');
++		assert.strictEqual(selects().length, 0);
++		click('.order-choice', 1);
++		click('.order-choice', 2);
++		assert.strictEqual(selects().length, 2);
++		const select = selects()[0];
++		assert.deepStrictEqual(Array.from(select.options, option => option.text), ['Default', 'Low', 'High']);
++		select.selectedIndex = 2;
++		select.dispatchEvent(new Event('change'));
++		const explicit = { id: 'a', reasoningEffort: 'high' };
++		assert.deepStrictEqual(order, ['$followSession', 'c', 'd', explicit, 'b']);
++		click('.order-move', 2);
++		assert.deepStrictEqual(order, ['$followSession', 'c', explicit, 'd', 'b']);
++		const search = picker.element.querySelector('input')!;
++		search.value = 'alpha';
++		search.dispatchEvent(new Event('input'));
++		assert.strictEqual(selects().length, 1);
++		assert.strictEqual(selects()[0].selectedIndex, 2);
++		picker.update(models, [explicit, { id: 'b', reasoningEffort: 'max' }], true);
++		selects()[0].selectedIndex = 0;
++		selects()[0].dispatchEvent(new Event('change'));
++		assert.deepStrictEqual(order, ['a', { id: 'b', reasoningEffort: 'max' }]);
++		click('.order-reset');
++		assert.deepStrictEqual(order, []);
++		assert.strictEqual(selects().length, 0);
++	});
++
++	test('filters without losing order, moves, renumbers, keeps unavailable items removable, and resets', () => {
++		let order: AutomationModel[] = [];
++		const picker = disposables.add(new AutomationModelPicker(value => order = value, createSelect));
++		const models = ['one', 'two', 'three'].map(identifier => ({ identifier, metadata: { name: identifier } }));
++		picker.update(models, [], false);
++		const click = (selector: string, index = 0) => picker.element.querySelectorAll<HTMLButtonElement>(selector)[index].click();
++		click('.order-toggle');
++		click('.order-choice');
++		assert.ok(picker.element.querySelector('.order-warning')!.textContent);
++		click('.order-choice', 3);
++		click('.order-choice', 1);
++		assert.deepStrictEqual(order, ['$followSession', 'three', 'one']);
++		click('.order-move', 1);
++		assert.deepStrictEqual(order, ['three', '$followSession', 'one']);
++		click('.order-choice', 0);
++		assert.deepStrictEqual(order, ['three', 'one']);
++		const search = picker.element.querySelector('input')!;
++		search.value = 'ONE';
++		search.dispatchEvent(new Event('input'));
++		assert.strictEqual(picker.element.querySelector('.order-number')!.textContent, '2');
++		click('.order-reset');
++		assert.deepStrictEqual(order, []);
++		picker.update(models, ['$followSession', 'unknown'], true);
++		click('.order-choice', 4);
++		assert.deepStrictEqual(order, ['$followSession']);
++		assert.strictEqual(picker.element.querySelector('.order-warning')!.textContent, '');
++	});
++});
+--- a/lib/vscode/src/vs/sessions/contrib/automations/test/browser/automationTools.test.ts
++++ b/lib/vscode/src/vs/sessions/contrib/automations/test/browser/automationTools.test.ts
+@@ -1309,6 +1309,41 @@
+ 		});
+ 	});
+ 
++	test('model priority: an independent task inherits the origin model and an edit sends the exact replacement', async () => {
++		const current = createSession({ quickChat: true });
++		const sessions = new FakeSessionsManagementService(current, true);
++		sessions.getSessionForChatResource = () => ({ session: current, chat: upcastPartial<IChat>({ resource: CHAT_RESOURCE, modelId: constObservable('gpt-test') }) });
++		const existing = createAutomation();
++		const service = new FakeAutomationService([existing]);
++		const tool = createConfigureAutomationTool(service, sessions, createConfigurationService());
++		const send = (args: Record<string, unknown>) => invoke(tool, args, SESSION_RESOURCE, CancellationToken.None, undefined, undefined, CHAT_RESOURCE);
++		const created = await send({ name: 'Independent', prompt: 'Review', schedule: { interval: 'daily' } });
++		assert.ok(!created.toolResultError, getText(created));
++		assert.deepStrictEqual(service.created[0].models, ['gpt-test']);
++		for (const models of [[{ id: 'two', reasoningEffort: 'low' }, '$followSession', 'one'], []]) {
++			const result = await send({ automationId: existing.id, models });
++			assert.ok(!result.toolResultError, getText(result));
++			assert.deepStrictEqual(service.updated.at(-1)?.patch.models, models);
++		}
++	});
++
++	test('model priority: currentChat carries the ordered list independently of its template', async () => {
++		const service = new FakeAutomationService();
++		const sessions = new FakeSessionsManagementService(createSession({ quickChat: true }), true);
++		const tool = createConfigureAutomationTool(service, sessions, createConfigurationService());
++		const send = (models: unknown) => invoke(tool, {
++			name: 'Review', prompt: 'Review', schedule: { interval: 'daily' }, target: { kind: 'currentChat' }, models,
++		}, SESSION_RESOURCE, CancellationToken.None, undefined, undefined, CHAT_RESOURCE);
++		assert.ok((await send(['a', 'a'])).toolResultError);
++		assert.ok((await send(['  '])).toolResultError);
++		assert.ok((await send([{ id: '$followSession', reasoningEffort: 'high' }])).toolResultError);
++		const models = ['$followSession', { id: 'one', reasoningEffort: 'high' }, 'two'];
++		const result = await send(models);
++		assert.deepStrictEqual(service.created[0]?.models, models);
++		assert.strictEqual(service.created[0]?.sessionTemplate, undefined);
++		assert.deepStrictEqual(JSON.parse(getText(result)).automation.models, models);
++	});
++
+ 	test('a recurring currentChat request binds the originating chat without creating a Send Later handoff', async () => {
+ 		const service = new FakeAutomationService();
+ 		const sessions = new FakeSessionsManagementService(createSession({ quickChat: true }), true);
+--- a/lib/vscode/src/vs/sessions/contrib/providers/agentHost/test/browser/agentHostAutomationStore.test.ts
++++ b/lib/vscode/src/vs/sessions/contrib/providers/agentHost/test/browser/agentHostAutomationStore.test.ts
+@@ -541,11 +541,16 @@
+ 				target: { session: backend.session.toString(), chat: backend.chat.toString() },
+ 				model: undefined, config: undefined, customizations: undefined, request,
+ 			});
++			const models = ['$followSession', 'copilotcli:one', { id: 'copilotcli:private:two', reasoningEffort: 'high' }];
+ 			const recurring = await store.createAutomation({
+-				...createOptions(), conversation,
++				...createOptions(), conversation, models,
+ 				schedule: { interval: 'daily', scheduleHour: 9, scheduleMinute: 0, scheduleDay: 0 },
+ 			});
+ 			assert.deepStrictEqual(recurring.conversation, conversation);
++			assert.deepStrictEqual(recurring.models, models);
++			const registered = connection.dispatched.at(-1)!.action;
++			assert.ok(registered.type === ActionType.AutomationCreateRequested);
++			assert.deepStrictEqual(registered.definition._meta?.['vscode.automationModels'], ['$followSession', 'one', { id: 'private:two', reasoningEffort: 'high' }]);
+ 			assert.strictEqual(recurring.purpose, undefined);
+ 			assert.strictEqual(recurring.schedule.interval, 'daily');
+ 			const paused = await store.updateAutomation(recurring.id, { enabled: false });
+@@ -1992,6 +1997,24 @@
+ 		});
+ 	});
+ 
++	test('model priority round-trips, survives a partial update and resets independently', async () => {
++		const connection = disposables.add(new TestAutomationConnection());
++		const storage = disposables.add(new InMemoryStorageService());
++		const store = disposables.add(new AgentHostAutomationStore('local-agent-host', connection, undefined, new NullLogService(), storage, activeClientService));
++		const models = ['one', '$followSession', 'two'];
++		const task = await store.createAutomation({
++			name: 'Health', prompt: 'Review', models, preScript: 'check',
++			schedule: { interval: 'manual', scheduleHour: 0, scheduleMinute: 0, scheduleDay: 0 },
++			target: { kind: 'quickChat', providerId: 'local-agent-host', sessionTypeId: 'mock' },
++		});
++		assert.deepStrictEqual(task.models, models);
++		assert.deepStrictEqual((await store.updateAutomation(task.id, { name: 'Updated' })).models, models);
++		assert.deepStrictEqual((await store.updateAutomation(task.id, { models: ['two', 'one'] })).models, ['two', 'one']);
++		const reset = await store.updateAutomation(task.id, { models: [] });
++		assert.strictEqual(reset.models, undefined);
++		assert.strictEqual(reset.preScript, 'check');
++	});
++
+ 	test('pre-script: round trip, partial edit and removal', async () => {
+ 		const connection = disposables.add(new TestAutomationConnection());
+ 		const storage = disposables.add(new InMemoryStorageService());
+--- a/lib/vscode/src/vs/workbench/contrib/chat/common/automations/automation.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/common/automations/automation.ts
+@@ -3,6 +3,7 @@
+  *  Licensed under the MIT License. See License.txt in the project root for license information.
+  *--------------------------------------------------------------------------------------------*/
+ 
++import type { AutomationModel } from '../../../../../platform/agentHost/common/automationModels.js';
+ import type { IAutomationPreScript, IAutomationCheck } from '../../../../../platform/agentHost/common/automationPreScript.js';
+ import { URI } from '../../../../../base/common/uri.js';
+ import { ThemeIcon } from '../../../../../base/common/themables.js';
+@@ -111,6 +112,7 @@
+ 
+ /** A single automation with immutable identity and provider-owned execution configuration. */
+ export interface IAutomationDescriptor extends IAutomationPreScript {
++	readonly models?: readonly AutomationModel[];
+ 	readonly lastCheck?: IAutomationCheck;
+ 	/** Stable client handoff identity, when supplied at creation. */
+ 	readonly creationId?: string;
+@@ -192,6 +194,7 @@
+ export type AutomationRunTrigger = 'schedule' | 'catch_up' | 'manual' | 'external';
+ 
+ export interface IAutomationRun {
++	readonly modelAttempts?: readonly string[];
+ 	/** Opaque identifier, unique across concrete providers and historical archives. */
+ 	readonly id: string;
+ 	readonly automationId: string;
+--- a/lib/vscode/src/vs/workbench/contrib/chat/common/automations/automationService.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/common/automations/automationService.ts
+@@ -3,6 +3,7 @@
+  *  Licensed under the MIT License. See License.txt in the project root for license information.
+  *--------------------------------------------------------------------------------------------*/
+ 
++import type { AutomationModel } from '../../../../../platform/agentHost/common/automationModels.js';
+ import type { IAutomationPreScript } from '../../../../../platform/agentHost/common/automationPreScript.js';
+ import { IObservable } from '../../../../../base/common/observable.js';
+ import { CancellationToken } from '../../../../../base/common/cancellation.js';
+@@ -128,6 +129,7 @@
+  * `nextRunAt`.
+  */
+ export interface ICreateAutomationOptions extends IAutomationPreScript {
++	readonly models?: readonly AutomationModel[];
+ 	/** Client-generated UUID retained across retries of a scheduled-chat handoff. */
+ 	readonly creationId?: string;
+ 	/** Called by a scheduled-chat store with its opaque descriptor id before dispatch; throwing aborts creation. */
+@@ -178,6 +180,7 @@
+  * replaces the complete discriminated target atomically.
+  */
+ export interface IUpdateAutomationOptions extends IAutomationPreScript {
++	readonly models?: readonly AutomationModel[];
+ 	readonly name?: string;
+ 	readonly prompt?: string;
+ 	readonly purpose?: 'scheduledChat';
+@@ -236,6 +239,7 @@
+ 	return stableStringify({
+ 		name: automation.name,
+ 		prompt: automation.prompt,
++		models: automation.models,
+ 		preScript: automation.preScript,
+ 		preScriptTimeoutSeconds: automation.preScriptTimeoutSeconds,
+ 		purpose: automation.purpose,
+--- a/lib/vscode/src/vs/workbench/contrib/sessions/browser/automations/automationTools.ts
++++ b/lib/vscode/src/vs/workbench/contrib/sessions/browser/automations/automationTools.ts
+@@ -3,6 +3,7 @@
+  *  Licensed under the MIT License. See License.txt in the project root for license information.
+  *--------------------------------------------------------------------------------------------*/
+ 
++import { type AutomationModel, followSession, modelsProperty, validateModels } from '../../../../../platform/agentHost/common/automationModels.js';
+ import { defaultCheckSeconds, maxCheckSeconds, preScriptProperties, type IAutomationPreScript } from '../../../../../platform/agentHost/common/automationPreScript.js';
+ import { disposableTimeout, raceCancellation } from '../../../../../base/common/async.js';
+ import { CancellationToken, CancellationTokenSource } from '../../../../../base/common/cancellation.js';
+@@ -55,6 +56,7 @@
+ const uncertainAutomationRuns = new WeakMap<IAutomationProviderConfiguration, ReadonlyMap<string, string>>();
+ 
+ interface IAutomationToolOutput extends IAutomationPreScript {
++	readonly models?: readonly AutomationModel[];
+ 	readonly id: string;
+ 	readonly name: string;
+ 	readonly prompt: string;
+@@ -546,7 +548,7 @@
+ 
+ Create a new automation when the user explicitly asks for an automation, a recurring prompt, or a one-time request at a specified future time. Do not infer scheduling from requests merely to monitor, watch, follow, or keep something (such as a pull request) green. Do not schedule autonomous follow-ups or self-rescheduling without an explicit user request.
+ 
+-Omit "automationId" to create an automation; "name" and "schedule.interval" are then required. For local recurring or manual checks, prefer "preScript" when only anomalies or new data need the agent. "prompt" is required without "preScript"; with it, "prompt" is optional context, not a trigger. When updating a check, prefer editing its dedicated script if authorized; changing the command resets state. Call listAutomations first to obtain full IDs (the task ID in an alert is the resource suffix), current values, supported session types, scheduling availability, and provider configuration. One-time creation defaults to "currentChat": the exact calling conversation, including peer chats. For recurring reminders, messages or reports to the user here, explicitly set target={kind:"currentChat"} on a provider with scheduling.supportsExistingChat. Put the frequency in the schedule and only the work for one occurrence in the prompt, e.g. "Reply with hello only." Each occurrence queues in the original chat with its current configuration. Do not specify continueSession or a session template for this target.
++Omit "automationId" to create an automation; "name" and "schedule.interval" are then required. For local recurring or manual checks, prefer "preScript" when only anomalies or new data need the agent. "prompt" is required without "preScript"; with it, "prompt" is optional context, not a trigger. When updating a check, prefer editing its dedicated script if authorized; changing the command resets state. Call listAutomations first to obtain full IDs (the task ID in an alert is the resource suffix), current values, supported session types, scheduling availability, and provider configuration. One-time creation defaults to "currentChat": the exact calling conversation, including peer chats. For recurring reminders, messages or reports to the user here, explicitly set target={kind:"currentChat"} on a provider with scheduling.supportsExistingChat. Put the frequency in the schedule and only the work for one occurrence in the prompt, e.g. "Reply with hello only." Each occurrence queues in the original chat with its current configuration. Do not specify continueSession or a session template for this target. For Agent Host recurring or manual tasks, use models for ordered fallback; currentChat follows its chat by default.
+ 
+ Other recurring tasks with no target default to new sessions in the current environment. Explicit "currentSession", "workspace", and "quickChat" targets also create new sessions; "currentSession" copies the environment, not the conversation. The target must be an available Automation provider; there is no fallback. Include "automationId" to update only the fields that should change. An existing automation cannot move between providers; cloud repositories are also immutable.
+ 
+@@ -581,6 +583,7 @@
+ 						description: 'Automation name. Required when creating.',
+ 					},
+ 					...preScriptProperties,
++					models: modelsProperty,
+ 					prompt: {
+ 						type: 'string',
+ 						description: 'Required when creating unless preScript is set. With a pre-run command this is optional context; use an empty string to clear it.',
+@@ -1026,7 +1029,7 @@
+ 			throw new AutomationToolInputError('configureAutomation input must be an object.');
+ 		}
+ 		const input = rawInput;
+-		assertKnownProperties(input, ['automationId', 'name', 'prompt', 'preScript', 'preScriptTimeoutSeconds', 'schedule', 'target', 'modelId', 'mode', 'permissionLevel', 'sessionTemplate', 'enabled', 'disableConditions', 'continueSession'], 'configureAutomation input');
++		assertKnownProperties(input, ['automationId', 'name', 'prompt', 'preScript', 'preScriptTimeoutSeconds', 'models', 'schedule', 'target', 'modelId', 'mode', 'permissionLevel', 'sessionTemplate', 'enabled', 'disableConditions', 'continueSession'], 'configureAutomation input');
+ 
+ 		const automationId = readOptionalNonEmptyString(input, 'automationId');
+ 		const existing = automationId ? this.automationService.getAutomation(automationId) : undefined;
+@@ -1121,7 +1124,21 @@
+ 		if (command && ((schedule ?? existing?.schedule)?.interval === 'once' || this.automationService.getProviderConfiguration?.(target?.providerId ?? existing?.target.providerId))) {
+ 			throw new AutomationToolInputError('前置命令仅支持本机周期和手动任务');
+ 		}
++		try {
++			validateModels(input.models);
++		} catch (error) {
++			throw new AutomationToolInputError(String(error));
++		}
++		const local = !this.automationService.getProviderConfiguration?.(target?.providerId ?? existing?.target.providerId) && (schedule ?? existing?.schedule)?.interval !== 'once';
++		if (input.models !== undefined && !local) {
++			throw new AutomationToolInputError('模型顺序仅支持本机周期和手动任务');
++		}
++		// 新的独立任务沿用同一智能体当前选中的模型. 原对话任务每次运行直接跟随.
++		const inheritedModel = !existing && local && !conversation && modelId === undefined && sessionTemplate === undefined
++			&& currentChat && target?.sessionTypeId === currentChat.session.sessionType && target.providerId === currentChat.session.providerId
++			? currentChat.chat.modelId?.get() : undefined;
+ 		const script = {
++			...(input.models !== undefined ? { models: input.models } : inheritedModel ? { models: [inheritedModel] } : {}),
+ 			...(input.preScript !== undefined ? { preScript: command } : {}),
+ 			...(seconds !== undefined ? { preScriptTimeoutSeconds: seconds } : {}),
+ 		};
+@@ -1698,6 +1715,7 @@
+ 		id: automation.id,
+ 		name: automation.name,
+ 		prompt: automation.prompt,
++		...(automation.models ? { models: automation.models } : {}),
+ 		...(automation.preScript ? { preScript: automation.preScript, preScriptTimeoutSeconds: automation.preScriptTimeoutSeconds } : {}),
+ 		...(automation.purpose ? { purpose: automation.purpose } : {}),
+ 		...(automation.conversation ? { conversation: serializeConversation(automation.conversation) } : {}),
+@@ -1953,7 +1971,10 @@
+ 	return candidate;
+ }
+ 
+-function appendScriptConfirmation(message: MarkdownString, options: IAutomationPreScript): MarkdownString {
++function appendScriptConfirmation(message: MarkdownString, options: IAutomationPreScript & { models?: readonly AutomationModel[] }): MarkdownString {
++	if (options.models) {
++		message.appendText('\n\n模型顺序: ' + (options.models.map(item => item === followSession ? '跟随会话' : typeof item === 'string' ? item : item.id + ' (' + item.reasoningEffort + ')').join(' → ') || '重置'));
++	}
+ 	if (options.preScript) {
+ 		message.appendText('\n\n仅在 prompt 非空时将任务名、命令原文和检测结果发送给智能体. 前置命令 (' + (options.preScriptTimeoutSeconds ?? defaultCheckSeconds) + ' s):').appendCodeblock('sh', options.preScript);
+ 	}
+--- a/lib/vscode/src/vs/workbench/contrib/sessions/providers/agentHost/browser/agentHostAutomationStore.ts
++++ b/lib/vscode/src/vs/workbench/contrib/sessions/providers/agentHost/browser/agentHostAutomationStore.ts
+@@ -17,6 +17,7 @@
+ import { generateUuid, isUUID } from '../../../../../../base/common/uuid.js';
+ import { localize } from '../../../../../../nls.js';
+ import { type IAgentConnection } from '../../../../../../platform/agentHost/common/agentService.js';
++import { mapAutomationModels, readModels, withModels } from '../../../../../../platform/agentHost/common/automationModels.js';
+ import { checkKey, readPreScript, withPreScript, type IAutomationCheck } from '../../../../../../platform/agentHost/common/automationPreScript.js';
+ import { getAgentHostAutomationCreationId, getAgentHostAutomationHistoryState, getAgentHostAutomationScheduleKind, getAgentHostOneTimeRun, getAgentHostScheduledChat, supportsAgentHostAutomationHistory, supportsAgentHostAutomationHistoryDeletionState, supportsAgentHostAutomationHistoryReceipts, supportsAgentHostScheduledChatExistingConversation, withAgentHostAutomationCreationId, withAgentHostAutomationScheduleKind, withAgentHostScheduledChat } from '../../../../../../platform/agentHost/common/meta/agentHostAutomationsMeta.js';
+ import { applyLegacyAutomationSessionConfig } from '../../../../../../platform/agentHost/common/automationConfig.js';
+@@ -252,6 +253,7 @@
+ 			id: this._resourceId(resource),
+ 			name: options.name,
+ 			prompt: options.prompt,
++			...(options.models?.length ? { models: options.models } : {}),
+ 			preScript: options.preScript,
+ 			preScriptTimeoutSeconds: options.preScriptTimeoutSeconds,
+ 			purpose: options.purpose,
+@@ -602,6 +604,7 @@
+ 			return undefined;
+ 		}
+ 		const modelId = this._projectModelId(state.definition.session.model?.id, state.definition.session.provider);
++		const models = mapAutomationModels(readModels(state.definition._meta), id => this._projectModelId(id, state.definition.session.provider)!);
+ 		const newestRun = state.runs[0];
+ 		const disableConditions = state.definition.disableConditions;
+ 		const schedule = projectSchedule(state.definition);
+@@ -616,6 +619,7 @@
+ 			...(getAgentHostAutomationCreationId(state.definition) ? { creationId: getAgentHostAutomationCreationId(state.definition) } : {}),
+ 			name: state.definition.title,
+ 			prompt: state.definition.message.text,
++			...(models ? { models } : {}),
+ 			...readPreScript(state.definition._meta),
+ 			...(state._meta?.[checkKey] ? { lastCheck: state._meta[checkKey] as IAutomationCheck } : {}),
+ 			// 只有一次性请求属于 Send Later. 绑定原对话的周期任务仍在自动化列表里管理.
+@@ -671,6 +675,7 @@
+ 			id: this._resourceId(run.resource),
+ 			automationId: this._resourceId(run.automation),
+ 			...(getAgentHostScheduledChat(run) ? { purpose: 'scheduledChat' as const } : {}),
++			...(Array.isArray(run._meta?.modelAttempts) ? { modelAttempts: run._meta.modelAttempts } : {}),
+ 			...(run._meta?.conversationChat !== undefined ? { tracksConversationTurn: true } : {}),
+ 			status: lifecycle.status === AutomationRunStatus.Cancelled ? 'failed' : lifecycle.status,
+ 			trigger: run.origin.kind === AutomationRunOriginKind.Manual
+@@ -954,6 +959,7 @@
+ 			}
+ 		}
+ 		meta = withPreScript(meta, descriptor);
++		meta = withModels(meta, mapAutomationModels(descriptor.models, id => this._toHostModelId(id, provider)));
+ 		meta = withAgentHostScheduledChat(meta, conversation ? { conversation } : descriptor.purpose === 'scheduledChat' ? {} : undefined);
+ 		// Turning Same Chat off must replace the host's target, as an omitted one keeps it; other targets stay.
+ 		const target = descriptor.continueSession ? { kind: AutomationTargetKind.PreviousSession } as const
+@@ -1056,6 +1062,7 @@
+ 			...current,
+ 			...(patch.name !== undefined ? { name: patch.name } : {}),
+ 			...(patch.prompt !== undefined ? { prompt: patch.prompt } : {}),
++			models: patch.models ?? (targetAuthorityChanged ? undefined : current.models),
+ 			preScript: patch.preScript ?? current.preScript,
+ 			preScriptTimeoutSeconds: patch.preScriptTimeoutSeconds ?? current.preScriptTimeoutSeconds,
+ 			...(patch.purpose !== undefined ? { purpose: patch.purpose } : {}),

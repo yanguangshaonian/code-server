@@ -1,0 +1,690 @@
+--- a/lib/vscode/src/vs/platform/agentHost/node/agentHostAutomationService.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/agentHostAutomationService.ts
+@@ -128,7 +128,7 @@
+ 	 */
+ 	prepareSessionMessage?(session: URI, provider: string, template: AutomationSessionTemplate, message: Message, messageId: string, activeClient: SessionActiveClient | undefined): Promise<(() => void) | undefined>;
+ 	/** Cancels the session's running turn, only when it is `turnId` if given. */
+-	cancelSession(session: URI, turnId?: string): Promise<boolean>;
++	cancelSession(session: URI, turnId?: string, chat?: string): Promise<boolean>;
+ 	/** Resumes a session's latest turn if it failed with a resumable error; returns whether it resumed. */
+ 	resumeTurn(session: URI, turnId: string): Promise<boolean>;
+ }
+@@ -348,7 +348,7 @@
+ 		}
+ 		return [
+ 			...(getAgentHostOneTimeRun(automation) ? [] : [AutomationOperation.Update]),
+-			...(automation.runs.some(run => !isTerminalLifecycle(run.lifecycle)) ? [] : [AutomationOperation.Remove]),
++			...(automation.runs.some(blocksRemoval) ? [] : [AutomationOperation.Remove]),
+ 			...(this._isAutomationsEnabled() ? [AutomationOperation.Run] : []),
+ 		];
+ 	}
+@@ -597,9 +597,15 @@
+ 		}
+ 		this._requireOperation(existing, AutomationOperation.Remove);
+ 		const runs = [...this._runs.values()].filter(run => run.automation === resource);
+-		if (runs.some(run => !isTerminalLifecycle(run.lifecycle) || this._sessionCreations.has(run.resource))) {
++		if (runs.some(run => blocksRemoval(run) || this._sessionCreations.has(run.resource))) {
+ 			throw new Error(`Automation has an active or recovering run and cannot be removed: ${resource}`);
+ 		}
++		// 删除计划只结束对原对话的跟踪. 已经交给用户的消息和回答仍属于该对话.
++		for (const run of runs) {
++			if (!isTerminalLifecycle(run.lifecycle)) {
++				await this._cancelRun(run.resource);
++			}
++		}
+ 		const automation = this._historyOwner(existing, deleteHistory ? 'deleting' : 'retained');
+ 		const deletions = new Map(this._historyDeletions);
+ 		if (deleteHistory) {
+@@ -897,7 +903,8 @@
+ 		if (sessions.length === 0) {
+ 			return;
+ 		}
+-		const results = await Promise.allSettled(sessions.map(session => this._execution.cancelSession(URI.parse(session), this._queuedRuns.get(resource))));
++		const chat = this._runs.get(resource)?._meta?.conversationChat;
++		const results = await Promise.allSettled(sessions.map(session => this._execution.cancelSession(URI.parse(session), this._queuedRuns.get(resource), typeof chat === 'string' ? chat : undefined)));
+ 		let accepted = false;
+ 		for (const result of results) {
+ 			if (result.status === 'rejected') {
+@@ -1154,7 +1161,7 @@
+ 	}
+ 
+ 	private _checkBusy(entry: AutomationEntry): boolean {
+-		// 投递到已有对话时, 运行记录在入队后就已完成, 还需确认原对话真正空闲.
++		// 原对话可能正在处理用户消息, 前置命令的结果仍需合并等待.
+ 		const chat = getAgentHostScheduledChat(entry.definition)?.conversation?.chat;
+ 		return !!this._activeRunFor(entry.resource) || !!chat && !!(this._stateManager.getChatState(chat)?.activeTurn || this._queuedConversationRun(entry.resource, chat));
+ 	}
+@@ -1233,7 +1240,7 @@
+ 			// 原对话中已排队的请求或仍在准备的投递覆盖本次触发, 仍推进下一次触发时间.
+ 			const conversation = getAgentHostScheduledChat(current.definition)?.conversation;
+ 			let claimedForAutomation = conversation
+-				? current.runs.some(run => !isTerminalLifecycle(run.lifecycle)) || !!this._queuedConversationRun(current.resource, conversation.chat)
++				? current.runs.some(run => run.lifecycle.status === AutomationRunStatus.Pending)
+ 				: current.definition.target?.kind === AutomationTargetKind.PreviousSession
+ 					&& Iterable.some(this._runs.values(), run => run.automation === current.resource && run.lifecycle.status === AutomationRunStatus.Pending);
+ 			for (const trigger of current.definition.triggers) {
+@@ -1380,7 +1387,7 @@
+ 		}
+ 	}
+ 
+-	// 投递成功后运行记录已完成, 是否还在排队由原对话的消息队列决定.
++	// 对话恢复和手动触发都按消息 ID 复用已有队列项.
+ 	private _queuedConversationRun(automation: string, chat: string): AutomationRunState | undefined {
+ 		for (const message of this._stateManager.getChatState(chat)?.queuedMessages ?? []) {
+ 			const run = this._runs.get(message.id);
+@@ -1473,11 +1480,15 @@
+ 	}
+ 
+ 	private _createRunState(automation: string, origin: AutomationRunOrigin, createdAt: string): AutomationRunState {
++		const definition = this._catalog?.entries.find(entry => entry.resource === automation)?.definition;
++		// 原对话不属于运行创建的会话. 只记目标聊天, 不把用户会话纳入历史清理.
++		const chat = getAgentHostScheduledChat(definition)?.conversation?.chat;
++		const meta = isAgentHostOneTimeChat(definition) ? withAgentHostScheduledChat(undefined, {}) : chat ? { conversationChat: chat } : undefined;
+ 		return {
+ 			resource: URI.from({ scheme: 'ahp-automation-run', path: `/${generateUuid()}` }).toString(),
+ 			automation,
+ 			origin,
+-			...(isAgentHostOneTimeChat(this._catalog?.entries.find(entry => entry.resource === automation)?.definition) ? { _meta: withAgentHostScheduledChat(undefined, {}) } : {}),
++			...(meta ? { _meta: meta } : {}),
+ 			lifecycle: { status: AutomationRunStatus.Pending, createdAt },
+ 			sessions: [],
+ 		};
+@@ -1516,40 +1527,44 @@
+ 				if (!this._execution.supportsExistingConversation || !this._execution.prepareConversation) {
+ 					throw new Error('Scheduling follow-ups in an existing conversation is unavailable.');
+ 				}
+-				const running = await this._enqueueMutation(() => this._markRunRunning(initialRun.resource));
+-				if (!running) {
++				// 一次性延后发送以投递为准. 周期任务等对应的轮次开始后才转为 Running.
++				const { resource } = initialRun;
++				if (!initialRun._meta?.conversationChat && !await this._enqueueMutation(() => this._markRunRunning(resource))) {
+ 					return;
+ 				}
+-				const submit = await this._execution.prepareConversation(conversation, definition.message, running.resource);
++				const submit = await this._execution.prepareConversation(conversation, definition.message, resource);
+ 				await this._enqueueMutation(async () => {
+-					if (isTerminalLifecycle(this._runs.get(running.resource)!.lifecycle)) {
++					const current = this._runs.get(resource);
++					if (!current || isTerminalLifecycle(current.lifecycle)) {
+ 						return;
+ 					}
+-					if (running._meta?.checked && !this._checkPrompts.has(running.resource)) {
+-						await this._cancelRun(running.resource);
++					if (current._meta?.checked && !this._checkPrompts.has(resource)) {
++						await this._cancelRun(resource);
+ 						return;
+ 					}
+-					// 恢复原对话期间可能加载出之前的队列, 也可能已暂停本次周期计划.
+-					if (!isAgentHostOneTimeChat(definition)) {
+-						const isScheduled = running.origin.kind === AutomationRunOriginKind.Trigger && !this._manuallyRequestedRuns.has(running.resource);
+-						const latest = this._catalog?.entries.find(candidate => candidate.resource === running.automation);
++					if (current._meta?.conversationChat) {
++						// 恢复原对话期间可能加载出之前的队列, 也可能已暂停本次周期计划.
++						const isScheduled = current.origin.kind === AutomationRunOriginKind.Trigger && !this._manuallyRequestedRuns.has(resource);
++						const latest = this._catalog?.entries.find(candidate => candidate.resource === current.automation);
+ 						const isStopped = isScheduled && (!latest?.definition.enabled || isAutomationDisabledByCondition(latest));
+-						if (isStopped || this._queuedConversationRun(running.automation, conversation.chat)) {
+-							await this._cancelRun(running.resource);
+-							return;
++						const queued = this._queuedConversationRun(current.automation, conversation.chat);
++						if (queued?.resource === resource) {
++							this._queuedRuns.set(resource, undefined);
++						} else if (isStopped || queued) {
++							await this._cancelRun(resource);
++						} else {
++							this._submitQueuedRun(resource, submit);
+ 						}
++						return;
+ 					}
+ 					submit();
+-					const current = this._runs.get(running.resource)!;
+-					if (!isTerminalLifecycle(current.lifecycle)) {
+-						const lifecycle: AutomationRunLifecycle = {
+-							status: AutomationRunStatus.Completed,
+-							createdAt: current.lifecycle.createdAt,
+-							startedAt: running.lifecycle.status === AutomationRunStatus.Running ? running.lifecycle.startedAt : current.lifecycle.createdAt,
+-							completedAt: new Date().toISOString(),
+-						};
+-						await this._commitRun({ ...current, lifecycle }, [{ type: ActionType.AutomationRunLifecycleChanged, lifecycle }]);
+-					}
++					const lifecycle: AutomationRunLifecycle = {
++						status: AutomationRunStatus.Completed,
++						createdAt: current.lifecycle.createdAt,
++						startedAt: current.lifecycle.status === AutomationRunStatus.Running ? current.lifecycle.startedAt : current.lifecycle.createdAt,
++						completedAt: new Date().toISOString(),
++					};
++					await this._commitRun({ ...current, lifecycle }, [{ type: ActionType.AutomationRunLifecycleChanged, lifecycle }]);
+ 				});
+ 				return;
+ 			}
+@@ -1660,19 +1675,23 @@
+ 				return;
+ 			}
+ 			if (this._runs.get(resource)?.lifecycle.status === AutomationRunStatus.Pending) {
+-				// Registered first, as the chat may start a turn from the message at once.
+-				this._queuedRuns.set(resource, undefined);
+-				try {
+-					submit();
+-				} catch (error) {
+-					this._queuedRuns.delete(resource);
+-					throw error;
+-				}
++				this._submitQueuedRun(resource, submit);
+ 			}
+ 		});
+ 		return true;
+ 	}
+ 
++	// 入队会同步触发 ChatTurnStarted, 必须先登记消息 ID.
++	private _submitQueuedRun(resource: string, submit: () => void): void {
++		this._queuedRuns.set(resource, undefined);
++		try {
++			submit();
++		} catch (error) {
++			this._queuedRuns.delete(resource);
++			throw error;
++		}
++	}
++
+ 	private async _markRunRunning(resource: string, allocation?: { readonly session: URI; readonly provider: string }): Promise<AutomationRunState | undefined> {
+ 		const run = this._runs.get(resource);
+ 		if (!run || run.lifecycle.status !== AutomationRunStatus.Pending) {
+@@ -1734,6 +1753,12 @@
+ 		}
+ 		// A run waiting to resume after a wake has no active turn to cancel, nor has one whose queued message no turn started from.
+ 		const waitsForTurn = run.lifecycle.status === AutomationRunStatus.Pending && this._queuedRuns.get(resource) === undefined;
++		if (typeof run._meta?.conversationChat === 'string' && this._queuedRuns.get(resource) !== undefined) {
++			const owner = this._chatOwnership.getChatOwner(run._meta.conversationChat);
++			if (owner) {
++				return [owner];
++			}
++		}
+ 		if (run.sessions.length > 0 && !this._resumesAfterWake.has(resource) && !waitsForTurn) {
+ 			return run.sessions;
+ 		}
+@@ -1742,9 +1767,10 @@
+ 		return [];
+ 	}
+ 
+-	/** Removes the run's queued message from its session's default chat, so no turn starts from it. */
++	/** Removes only the queued message for this run, including in a peer chat. */
+ 	private _withdrawQueuedMessage(run: AutomationRunState): void {
+-		const chat = run.primarySession !== undefined ? this._chatOwnership.getDefaultChat(run.primarySession) : undefined;
++		const chat = typeof run._meta?.conversationChat === 'string' ? run._meta.conversationChat
++			: run.primarySession !== undefined ? this._chatOwnership.getDefaultChat(run.primarySession) : undefined;
+ 		if (chat !== undefined && this._stateManager.getChatState(chat)?.queuedMessages?.some(message => message.id === run.resource)) {
+ 			this._stateManager.dispatchServerAction(chat, { type: ActionType.ChatPendingMessageRemoved, kind: PendingMessageKind.Queued, id: run.resource });
+ 		}
+@@ -1881,9 +1907,9 @@
+ 	 */
+ 	private _activeRunForChat(chat: string, turnId: string): AutomationRunState | undefined {
+ 		const active = [...this._runs.values()].filter(candidate => !isTerminalLifecycle(candidate.lifecycle)
+-			&& candidate.sessions.some(session => this._chatOwnership.getDefaultChat(session) === chat));
++			&& (candidate._meta?.conversationChat === chat || candidate.sessions.some(session => this._chatOwnership.getDefaultChat(session) === chat)));
+ 		return active.find(candidate => this._queuedRuns.get(candidate.resource) === turnId)
+-			?? active.find(candidate => candidate.lifecycle.status === AutomationRunStatus.Running && !this._queuedRuns.has(candidate.resource));
++			?? active.find(candidate => !candidate._meta?.conversationChat && candidate.lifecycle.status === AutomationRunStatus.Running && !this._queuedRuns.has(candidate.resource));
+ 	}
+ 
+ 	private _scheduleResumesAfterWake(): void {
+@@ -1933,10 +1959,18 @@
+ 			for (const entry of this._catalog?.entries ?? []) {
+ 				const target = getAgentHostScheduledChat(entry.definition)?.conversation;
+ 				if (target?.session !== session || chat !== undefined && target.chat !== chat
+-					|| !entry.definition.enabled || isAgentHostOneTimeChat(entry.definition) || getAgentHostAutomationHistoryState(entry)) {
++					|| isAgentHostOneTimeChat(entry.definition) || getAgentHostAutomationHistoryState(entry)) {
+ 					continue;
+ 				}
+-				await this._handleUpdate({ type: ActionType.AutomationUpdateRequested, resource: entry.resource, changes: { enabled: false } });
++				if (entry.definition.enabled) {
++					await this._handleUpdate({ type: ActionType.AutomationUpdateRequested, resource: entry.resource, changes: { enabled: false } });
++				}
++				// 移出对话后不会再收到该轮的终态, 已暂停任务也要释放运行.
++				for (const run of entry.runs) {
++					if (!isTerminalLifecycle(run.lifecycle)) {
++						await this._cancelRun(run.resource);
++					}
++				}
+ 			}
+ 		}).catch(error => this._logService.error(`[AgentHostAutomationService] Failed to disable schedules after conversation removal: ${toErrorMessage(error)}`));
+ 	}
+@@ -2527,14 +2561,18 @@
+ 	};
+ }
+ 
++function blocksRemoval(run: AutomationRunSummary | AutomationRunState): boolean {
++	return !isTerminalLifecycle(run.lifecycle) && !run._meta?.conversationChat;
++}
++
+ function withRunSummary(automation: AutomationEntry, allRuns: ReadonlyMap<string, AutomationRunState>): AutomationEntry {
+ 	const terminalLimit = Math.max(RUN_HISTORY_PAGE_SIZE, automation.runs.filter(candidate => isTerminalLifecycle(candidate.lifecycle)).length);
+ 	const window = withRunWindow(automation, allRuns, terminalLimit);
+ 	const runs = window.runs;
+-	const hasActiveRun = runs.some(candidate => !isTerminalLifecycle(candidate.lifecycle));
++	const removalBlocked = runs.some(blocksRemoval);
+ 	return {
+ 		...window,
+-		operations: getAgentHostAutomationHistoryState(automation) === 'deleting' ? [] : hasActiveRun
++		operations: getAgentHostAutomationHistoryState(automation) === 'deleting' ? [] : removalBlocked
+ 			? automation.operations.filter(operation => operation !== AutomationOperation.Remove)
+ 			: withOperation(automation.operations, AutomationOperation.Remove),
+ 	};
+--- a/lib/vscode/src/vs/platform/agentHost/node/agentService.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/agentService.ts
+@@ -1502,7 +1502,7 @@
+ 					this._stateManager.dispatchServerAction(chat, { type: ActionType.ChatPendingMessageSet, kind: PendingMessageKind.Queued, id: messageId, message });
+ 				};
+ 			},
+-			cancelSession: (session, turnId) => this._cancelAutomationSession(session, turnId),
++			cancelSession: (session, turnId, chat) => this._cancelAutomationSession(session, turnId, chat),
+ 			resumeTurn: (session, turnId) => this._resumeAutomationTurn(session, turnId),
+ 		}, options.nextWakePublisher ?? (options.storageResource ? this._register(new AgentHostNextWakeFile(joinPath(resourcesDirname(options.storageResource), AGENT_HOST_NEXT_WAKE_FILE_NAME), this._logService)) : undefined)));
+ 		this._register(this._providerService.registerProviderInitializer(provider => this._initializeProvider(provider)));
+@@ -3382,8 +3382,11 @@
+ 		this._turnService.startTurnMessage(chat, message, credentials);
+ 	}
+ 
+-	private async _cancelAutomationSession(session: URI, turnId?: string): Promise<boolean> {
+-		const chat = this._defaultChat(session);
++	private async _cancelAutomationSession(session: URI, turnId?: string, targetChat?: string): Promise<boolean> {
++		if (targetChat && (!turnId || this._chatOwnership.getChatOwner(targetChat) !== session.toString())) {
++			return false;
++		}
++		const chat = targetChat ?? this._defaultChat(session);
+ 		const activeTurn = chat === undefined ? undefined : this._stateManager.getChatState(chat)?.activeTurn;
+ 		if (chat === undefined || !activeTurn || this._workspaceConversionService.isConversionTurn(chat, activeTurn.id)
+ 			|| (turnId !== undefined && activeTurn.id !== turnId)) {
+--- a/lib/vscode/src/vs/platform/agentHost/node/chatContributions/queueDrain/queueDrainContribution.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/chatContributions/queueDrain/queueDrainContribution.ts
+@@ -17,6 +17,7 @@
+ import { IAgentHostChatContributions, createChatMementoKey, type IAgentHostChatContribution, type IAgentHostChatContributionContext, type IAgentHostChatContributionHost, type IAppliedClientAction, type IDispatchedAction, type IQueuedMessageSender, type ITurnEnd } from '../../../common/agentHostChatContributionsService.js';
+ import { captureCredentialSource, isAuthRequiredError, type IAgentHostQueuedCredentialSource } from '../../../common/agentHostCredentials.js';
+ import { ActionType, isChatAction, type ChatAction, type ChatPendingMessageSetAction } from '../../../common/state/sessionActions.js';
++import { AutomationRunStatus } from '../../../common/state/protocol/channels-automation-run/state.js';
+ import { getErrorResponsePart, isAhpChatChannel, PendingMessageKind, TurnState, type Message, type URI as ProtocolURI } from '../../../common/state/sessionState.js';
+ import { AgentHostStateManager, IAgentHostStateManager } from '../../agentHostStateManager.js';
+ import { IAgentHostProviderService } from '../../agentHostProviderService.js';
+@@ -83,6 +84,9 @@
+ 		}
+ 		if (turn.reason.kind === 'success' || turn.reason.kind === 'localCommand') {
+ 			this._tryConsumeNextQueuedMessage(turn.channel);
++		} else if (turn.reason.kind === 'error') {
++			// 出错时只继续独立的周期任务, 不替用户恢复失败轮次或发送普通排队消息.
++			this._tryConsumeNextQueuedMessage(turn.channel, undefined, true);
+ 		}
+ 	}
+ 
+@@ -283,7 +287,7 @@
+ 		}
+ 	}
+ 
+-	private _tryConsumeNextQueuedMessage(channel: ProtocolURI, retryMessageId?: string): void {
++	private _tryConsumeNextQueuedMessage(channel: ProtocolURI, retryMessageId?: string, afterError = false): void {
+ 		if (this._conversionService.isPending(channel) || this._stateManager.isChatAdmissionHeld(channel)) {
+ 			return;
+ 		}
+@@ -301,11 +305,14 @@
+ 			return;
+ 		}
+ 		const latestTurn = state.turns.at(-1);
+-		if (latestTurn?.state === TurnState.Error && getErrorResponsePart(latestTurn)?.resumable) {
+-			return;
+-		}
+-		// Steering that arrived too late to steer a turn runs next, ahead of queued messages.
+-		const message = steering[0] ?? state.queuedMessages?.find(message => message.kind !== PendingMessageKind.Steering);
++		const independentOnly = afterError || (latestTurn?.state === TurnState.Error && getErrorResponsePart(latestTurn)?.resumable);
++		// 按宿主登记的运行和目标对话识别独立请求, 不凭消息文字或 ID 前缀跳过保护.
++		const message = independentOnly
++			? state.queuedMessages?.find(pending => {
++				const run = this._stateManager.getAutomationRunState(pending.id);
++				return pending.kind !== PendingMessageKind.Steering && run?.lifecycle.status === AutomationRunStatus.Pending && run._meta?.conversationChat === channel;
++			})
++			: steering[0] ?? state.queuedMessages?.find(message => message.kind !== PendingMessageKind.Steering);
+ 		if (!message || (retryMessageId !== undefined && message.id !== retryMessageId)) {
+ 			return;
+ 		}
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/agentHostAutomationService.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/agentHostAutomationService.test.ts
+@@ -3199,7 +3199,11 @@
+ 		const delivered: string[] = [];
+ 		const service = createService({
+ 			supportsExistingConversation: true,
+-			prepareConversation: async target => () => { delivered.push(target.chat); },
++			prepareConversation: async (target, _message, id) => () => {
++				delivered.push(target.chat);
++				startTurn(target.chat, id, id);
++				stateManager.dispatchServerAction(target.chat, chatTurnComplete(id, 1));
++			},
+ 		});
+ 		const host = new AgentServerToolHost(stateManager, buildServerToolGroups(undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, () => service));
+ 		const disableConditions = [{ kind: 'afterDate', date: '2026-01-01T08:10:15+08:00' }];
+@@ -3210,6 +3214,7 @@
+ 		stateManager.dispatchServerAction(chat, chatTurnComplete('turn', 1));
+ 		await timeout(12 * 60_000);
+ 		assert.deepStrictEqual(delivered, Array(10).fill(chat));
++		assert.ok(stateManager.getAutomationCatalogState()!.entries[0].runs.every(run => run.lifecycle.status === AutomationRunStatus.Completed));
+ 		const entry = stateManager.getAutomationCatalogState()!.entries[0];
+ 		assert.strictEqual(entry.definition.enabled, false);
+ 		assert.strictEqual(entry.nextRunAt, undefined);
+@@ -3274,10 +3279,95 @@
+ 		assert.deepStrictEqual(stateManager.getChatState(chat)?.queuedMessages?.map(item => item.message.text), ['updated']);
+ 		assert.strictEqual(stateManager.getChatState(main)?.queuedMessages, undefined);
+ 		await invoke('delete_host_automation', { id });
++		assert.deepStrictEqual(stateManager.getChatState(chat)?.queuedMessages?.map(item => item.message.text), ['updated']);
+ 		assert.deepStrictEqual((await invoke('list_host_automations', {})).automations, []);
+ 		assert.ok(stateManager.getChatState(chat));
+ 	}));
+ 
++	test('recurring follow-up tracks the exact peer turn through failure and the next scheduled success', () => runWithFakedTimers({ useFakeTimers: true, startTime: Date.UTC(2026, 0, 1), maxTaskCount: 200 }, async () => {
++		const conversation = { session: 'mock:/existing', chat: 'ahp-chat:/peer' };
++		const main = buildDefaultChatUri(conversation.session);
++		stateManager.createSession({ resource: conversation.session, provider: 'mock', title: 'Existing', defaultChat: main, status: SessionStatus.Idle, createdAt: new Date().toISOString(), modifiedAt: new Date().toISOString() });
++		stateManager.addChat(conversation.session, conversation.chat, conversation.session);
++		const service = createService({
++			supportsExistingConversation: true,
++			prepareConversation: async (target, message, id) => () => enqueueAutomationConversation(stateManager, createTestChatOwnershipService(stateManager), target, message, id),
++		});
++		await service.handleCreate({ ...createAction(), definition: { ...scheduledDefinition(), _meta: scheduledChatMeta(conversation) } });
++		const next = () => stateManager.getChatState(conversation.chat)!.queuedMessages![0].id;
++		const status = (id: string) => stateManager.getAutomationRunState(id)!.lifecycle.status;
++
++		startTurn(conversation.chat, 'user');
++		await timeout(61_000);
++		const first = next();
++		stateManager.dispatchServerAction(conversation.chat, chatTurnComplete('user', 1));
++		await service.whenIdle();
++		assert.strictEqual(status(first), AutomationRunStatus.Pending);
++		startTurn(conversation.chat, 'auto', first);
++		startTurn(main, 'auto');
++		stateManager.dispatchServerAction(main, chatTurnComplete('auto', 1));
++		await service.whenIdle();
++		assert.strictEqual(status(first), AutomationRunStatus.Running);
++		stateManager.dispatchServerAction(conversation.chat, {
++			type: ActionType.ChatError, turnId: 'auto', duration: 1,
++			part: { kind: ResponsePartKind.Error, error: { errorType: 'requestFailed', message: 'Offline' }, resumable: true },
++		});
++		await service.whenIdle();
++		const failed = stateManager.getAutomationRunState(first)!.lifecycle;
++		assert.strictEqual(failed.status, AutomationRunStatus.Failed);
++		assert.strictEqual(failed.error.message, 'Offline');
++
++		await timeout(60_000);
++		const second = next();
++		assert.notStrictEqual(second, first);
++		startTurn(conversation.chat, 'next', second);
++		stateManager.dispatchServerAction(conversation.chat, chatTurnComplete('next', 1));
++		await service.whenIdle();
++		assert.strictEqual(status(second), AutomationRunStatus.Completed);
++		assert.strictEqual(status(first), AutomationRunStatus.Failed);
++		assert.deepStrictEqual(stateManager.getAutomationRunState(second)!.sessions, []);
++
++		await timeout(60_000);
++		const waiting = next();
++		await service.handleCancel(waiting, { type: ActionType.AutomationRunCancelRequested });
++		assert.strictEqual(status(waiting), AutomationRunStatus.Cancelled);
++		assert.strictEqual(stateManager.getChatState(conversation.chat)?.queuedMessages?.length ?? 0, 0);
++	}));
++
++	test('a busy recurring turn coalesces new ticks and cancellation only targets its own peer turn', () => runWithFakedTimers({ useFakeTimers: true, startTime: Date.UTC(2026, 0, 1), maxTaskCount: 200 }, async () => {
++		const conversation = { session: 'mock:/existing', chat: 'ahp-chat:/peer' };
++		const main = buildDefaultChatUri(conversation.session);
++		stateManager.createSession({ resource: conversation.session, provider: 'mock', title: 'Existing', defaultChat: main, status: SessionStatus.Idle, createdAt: new Date().toISOString(), modifiedAt: new Date().toISOString() });
++		stateManager.addChat(conversation.session, conversation.chat, conversation.session);
++		const service = createService({
++			supportsExistingConversation: true,
++			prepareConversation: async (target, message, id) => () => enqueueAutomationConversation(stateManager, createTestChatOwnershipService(stateManager), target, message, id),
++			cancelSession: async (owner, turnId, chat) => {
++				assert.deepStrictEqual([owner.toString(), turnId, chat], [conversation.session, 'scheduled', conversation.chat]);
++				stateManager.dispatchServerAction(conversation.chat, { type: ActionType.ChatTurnCancelled, turnId: 'scheduled', duration: 1 });
++				return true;
++			},
++		});
++		await service.handleCreate({ ...createAction(), definition: { ...scheduledDefinition(), _meta: scheduledChatMeta(conversation) } });
++		const queue = () => stateManager.getChatState(conversation.chat)?.queuedMessages ?? [];
++		startTurn(main, 'unrelated');
++		await timeout(61_000);
++		const active = queue()[0].id;
++		startTurn(conversation.chat, 'scheduled', active);
++		await timeout(121_000);
++		assert.strictEqual(queue().length, 1);
++		const pending = queue()[0].id;
++		assert.notStrictEqual(pending, active);
++		await service.handleCancel(active, { type: ActionType.AutomationRunCancelRequested });
++		await service.whenIdle();
++		assert.strictEqual(stateManager.getChatState(main)?.activeTurn?.id, 'unrelated');
++		assert.strictEqual(stateManager.getAutomationRunState(active)?.lifecycle.status, AutomationRunStatus.Cancelled);
++		assert.strictEqual(stateManager.getAutomationRunState(pending)?.lifecycle.status, AutomationRunStatus.Pending);
++		stateManager.dispatchServerAction(conversation.chat, { type: ActionType.ChatPendingMessageRemoved, kind: PendingMessageKind.Queued, id: pending });
++		await service.whenIdle();
++		assert.strictEqual(stateManager.getAutomationRunState(pending)?.lifecycle.status, AutomationRunStatus.Cancelled);
++	}));
++
+ 	test('recurring follow-ups coalesce in the original peer chat, resume after restart and stop when it is removed', () => runWithFakedTimers({ useFakeTimers: true, startTime: Date.UTC(2026, 0, 1), maxTaskCount: 200 }, async () => {
+ 		const conversation = { session: 'mock:/existing', chat: 'ahp-chat:/peer' };
+ 		const mainChat = 'ahp-chat:/main';
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/chatContributions.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/chatContributions.test.ts
+@@ -6,6 +6,7 @@
+ import assert from 'assert';
+ import { DeferredPromise, timeout } from '../../../../base/common/async.js';
+ import { captureCredentialSource, type IAgentHostCredentialSource } from '../../common/agentHostCredentials.js';
++import { AutomationRunOriginKind, AutomationRunStatus } from '../../common/state/protocol/channels-automation-run/state.js';
+ import { AhpErrorCodes } from '../../common/state/sessionProtocol.js';
+ import { AgentHostAuthenticationScope } from '../../node/agentHostAuthenticationScope.js';
+ import { VSBuffer } from '../../../../base/common/buffer.js';
+@@ -2453,6 +2454,37 @@
+ 		});
+ 	});
+ 
++	for (const busy of [false, true]) {
++		test(`queue drain admits only an independent recurring run after a resumable error (busy: ${busy})`, () => {
++			const queue = createQueueDrainContributions(disposables);
++			const { stateManager, chat, session } = queue;
++			const error = { errorType: 'requestFailed', message: 'Offline' };
++			const fail = () => stateManager.dispatchServerAction(chat, { type: ActionType.ChatError, turnId: 'old', duration: 1, part: { kind: ResponsePartKind.Error, error, resumable: true } });
++			stateManager.dispatchServerAction(chat, chatTurnStarted('old', 'original', '2026-01-01T00:00:00.000Z'));
++			if (!busy) {
++				fail();
++			}
++			const id = 'ahp-automation-run:/scheduled';
++			stateManager.setAutomationRunState({
++				resource: id, automation: 'ahp-automation:/example', sessions: [],
++				origin: { kind: AutomationRunOriginKind.Trigger, triggerId: 'schedule' },
++				lifecycle: { status: AutomationRunStatus.Pending, createdAt: '2026-01-02T00:00:00.000Z' },
++				_meta: { conversationChat: chat },
++			});
++			for (const action of [queuedMessage('ordinary', 'waiting'), queuedMessage(id, 'scheduled')]) {
++				stateManager.dispatchServerAction(chat, action);
++				queue.service.didDispatchAction(dispatchedAction(chat, session, action));
++			}
++			if (busy) {
++				assert.strictEqual(queue.admitted.length, 0);
++				fail();
++				queue.service.turnEnd({ session, channel: chat, turnId: 'old', reason: { kind: 'error', error, resumable: true } });
++			}
++			assert.deepStrictEqual(queue.admitted.map(item => item.message.text), ['scheduled']);
++			assert.deepStrictEqual(stateManager.getChatState(chat)?.queuedMessages?.map(item => item.id), ['ordinary']);
++		});
++	}
++
+ 	test('queue drain defers stale queued actions until a resumable turn completes', () => {
+ 		const queue = createQueueDrainContributions(disposables);
+ 		queue.stateManager.dispatchServerAction(queue.chat, chatTurnStarted('resumable-turn', 'running', '2025-01-01T00:00:00.000Z'));
+--- a/lib/vscode/src/vs/sessions/contrib/automations/browser/automationRunHistory.ts
++++ b/lib/vscode/src/vs/sessions/contrib/automations/browser/automationRunHistory.ts
+@@ -732,7 +732,7 @@
+ 				element, sessionResource, title: titleElement, focus: () => element.focus(),
+ 				update: (run, name) => {
+ 					const date = new Date(run.startedAt);
+-					const label = conversation && run.status === 'completed' ? localize('automationRunDelivered', "Delivered") : formatAutomationRunStatus(run);
++					const label = conversation && !run.tracksConversationTurn && run.status === 'completed' ? localize('automationRunDelivered', "Delivered") : formatAutomationRunStatus(run);
+ 					titleElement.textContent = name;
+ 					description.textContent = run.errorMessage ? label + ': ' + run.errorMessage : label;
+ 					timestamp.textContent = date.toLocaleTimeString();
+--- a/lib/vscode/src/vs/sessions/contrib/automations/browser/automationsModalHistory.ts
++++ b/lib/vscode/src/vs/sessions/contrib/automations/browser/automationsModalHistory.ts
+@@ -82,7 +82,7 @@
+ 				message.textContent,
+ 				...runs.map(run => localize('automations.modal.historyRun', "{0}. {1}. {2}.",
+ 					sessions.get(run.id)?.title.read(reader) ?? automation?.name ?? '',
+-					automation?.conversation && run.status === 'completed' ? localize('automations.modal.delivered', "Delivered") : formatAutomationRunStatus(automationRunWithLocalProgress(run, chatModels, reader)),
++					automation?.conversation && !run.tracksConversationTurn && run.status === 'completed' ? localize('automations.modal.delivered', "Delivered") : formatAutomationRunStatus(automationRunWithLocalProgress(run, chatModels, reader)),
+ 					new Date(run.startedAt).toLocaleString())),
+ 			].filter(Boolean).join('\n');
+ 			this.history.layout();
+--- a/lib/vscode/src/vs/sessions/contrib/automations/browser/automationsModalWidget.ts
++++ b/lib/vscode/src/vs/sessions/contrib/automations/browser/automationsModalWidget.ts
+@@ -334,7 +334,7 @@
+ 				const runTime = last?.startedAt ?? automation.lastRunAt ?? '';
+ 				const requesting = this.startingRuns.read(reader).has(automation.id);
+ 				const label = last
+-					? automation.conversation && last.status === 'completed'
++					? automation.conversation && !last.tracksConversationTurn && last.status === 'completed'
+ 						? localize('automations.modal.delivered', "Delivered")
+ 						: formatAutomationRunStatus(automationRunWithLocalProgress(last, chatModels, reader))
+ 					: '';
+--- a/lib/vscode/src/vs/sessions/contrib/automations/test/browser/automationRunner.test.ts
++++ b/lib/vscode/src/vs/sessions/contrib/automations/test/browser/automationRunner.test.ts
+@@ -91,6 +91,17 @@
+ 		assert.deepStrictEqual(calls, ['automation']);
+ 	});
+ 
++	for (const status of ['pending', 'running'] as const) {
++		test(`manual recurring follow-up accepts a ${status} turn without a new session`, async () => {
++			const queued = { ...run, status, sessionResource: undefined, tracksConversationTurn: true };
++			const { runner, errors } = setup(async () => ({ kind: 'dispatched', run: queued, whenCompleted: Promise.resolve() }));
++			const operation = runner.runOnce({ ...automation, conversation: { sessionResource: run.sessionResource!, chatResource: URI.parse('agent-host-copilotcli:/peer') } });
++			assert.deepStrictEqual(await operation.whenDispatched, { kind: 'queued', run: queued });
++			await operation.whenCompleted;
++			assert.deepStrictEqual(errors, []);
++		});
++	}
++
+ 	test('queue admission succeeds without owning the existing conversation, even if cancellation arrives', async () => {
+ 		const token = disposables.add(new CancellationTokenSource());
+ 		const queued = { ...run, status: 'completed', sessionResource: undefined } as const;
+--- a/lib/vscode/src/vs/sessions/contrib/automations/test/browser/automationTools.test.ts
++++ b/lib/vscode/src/vs/sessions/contrib/automations/test/browser/automationTools.test.ts
+@@ -1565,6 +1565,13 @@
+ 		});
+ 	});
+ 
++	test('configureAutomation declares the nullable permission enum type for strict model providers', () => {
++		const tool = createConfigureAutomationTool(new FakeAutomationService(), new FakeSessionsManagementService(undefined), createConfigurationService());
++		const permission = tool.getToolData().inputSchema?.properties?.permissionLevel;
++		assert.deepStrictEqual(permission?.type, ['string', 'null']);
++		assert.deepStrictEqual(permission?.enum, ['default', 'assisted', 'autoApprove', 'autopilot', null]);
++	});
++
+ 	test('configureAutomation schema offers local weekdays and cron schedules', () => {
+ 		const tool = createConfigureAutomationTool(new FakeAutomationService(), new FakeSessionsManagementService(undefined), createConfigurationService());
+ 		const schedule = tool.getToolData().inputSchema?.properties?.schedule;
+--- a/lib/vscode/src/vs/sessions/contrib/automations/test/browser/automationsTable.test.ts
++++ b/lib/vscode/src/vs/sessions/contrib/automations/test/browser/automationsTable.test.ts
+@@ -250,6 +250,21 @@
+ 		assert.deepStrictEqual({ shown, hiddenAfterRemoval: detail.hidden }, { shown: { visible: true, name: 'Bravo daily', otherHidden: true }, hiddenAfterRemoval: true });
+ 	});
+ 
++	test('original chat tracks pending, running and the actual result of a recurring turn', () => {
++		const session = createTestSession('Original', { status: SessionStatus.Completed }).session;
++		const automation = tableAutomation('reminder', 'Reminder', { conversation: { sessionResource: session.resource, chatResource: session.resource } });
++		const { container, automations } = setup(false, [automation]);
++		container.querySelector<HTMLElement>('.automations-modal-table .monaco-list-row')!.click();
++		const run = { id: 'tracked', automationId: automation.id, tracksConversationTurn: true, trigger: 'schedule' as const, startedAt: '2026-02-01T10:00:00Z' };
++		for (const status of ['pending', 'running', 'completed', 'failed'] as const) {
++			automations.runs.set([{ ...run, status, errorMessage: status === 'failed' ? 'Offline' : undefined }], undefined);
++			const row = container.querySelector('.automations-modal-table .monaco-list-row')!.textContent!;
++			const history = container.querySelector('.automations-modal-history')!.textContent!;
++			assert.match(row, new RegExp(status, 'i'));
++			assert.match(history, status === 'failed' ? /Offline/ : new RegExp(status, 'i'));
++		}
++	});
++
+ 	test('original chat history keeps individual deliveries and opens the exact chat', async () => {
+ 		const session = createTestSession('Original', { status: SessionStatus.Completed }).session;
+ 		const chatResource = session.resource.with({ fragment: 'peer' });
+--- a/lib/vscode/src/vs/sessions/contrib/providers/agentHost/test/browser/agentHostAutomationStore.test.ts
++++ b/lib/vscode/src/vs/sessions/contrib/providers/agentHost/test/browser/agentHostAutomationStore.test.ts
+@@ -296,10 +296,12 @@
+ 		const resource = `ahp-automation-run:/run-${++this._serverSeq}`;
+ 		this.lastRunResource = resource;
+ 		const timestamp = new Date().toISOString();
++		const conversation = getAgentHostScheduledChat(automation.definition)?.conversation;
+ 		const run: AutomationRunSummary = {
+ 			resource,
+ 			automation: automation.resource,
+ 			origin: { kind: AutomationRunOriginKind.Manual },
++			...(conversation && !automation.definition.triggers.some(trigger => trigger.kind === AutomationTriggerKind.OneTime) ? { _meta: { conversationChat: conversation.chat } } : {}),
+ 			lifecycle: this.runPrimarySession === undefined
+ 				? { status: AutomationRunStatus.Pending, createdAt: timestamp }
+ 				: { status: AutomationRunStatus.Running, createdAt: timestamp, startedAt: timestamp },
+@@ -571,6 +573,18 @@
+ 				{ dispatchedAt: queuedAt, rejectedAt: undefined },
+ 				{ dispatchedAt: undefined, rejectedAt: undefined },
+ 			]);
++
++			// 原对话不需要解析新会话, 手动运行应立即返回排队状态, 但不能提前完成.
++			connection.runPrimarySession = undefined;
++			const dispatch = await store.runAutomation(recurring.id);
++			assert.strictEqual(dispatch.kind, 'dispatched');
++			assert.strictEqual(dispatch.run.status, 'pending');
++			assert.strictEqual(dispatch.run.tracksConversationTurn, true);
++			connection.completeRun(connection.lastRunResource);
++			await dispatch.whenCompleted;
++			const last = store.runs.get().find(item => item.id === dispatch.run.id);
++			assert.strictEqual(last?.status, 'completed');
++			assert.strictEqual(last.tracksConversationTurn, true);
+ 		});
+ 	}
+ 
+--- a/lib/vscode/src/vs/workbench/contrib/chat/common/automations/automation.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/common/automations/automation.ts
+@@ -197,6 +197,8 @@
+ 	readonly automationId: string;
+ 	/** Preserves scheduled-chat provenance after the definition is removed. */
+ 	readonly purpose?: 'scheduledChat';
++	/** An existing chat reports the outcome of its turn rather than delivery alone. */
++	readonly tracksConversationTurn?: boolean;
+ 	readonly status: AutomationRunStatus;
+ 	readonly trigger: AutomationRunTrigger;
+ 
+--- a/lib/vscode/src/vs/workbench/contrib/sessions/browser/automations/automationRunner.ts
++++ b/lib/vscode/src/vs/workbench/contrib/sessions/browser/automations/automationRunner.ts
+@@ -74,7 +74,7 @@
+ 			};
+ 			const cancellationListener = result.cancel ? token.onCancellationRequested(forwardCancellation) : undefined;
+ 			try {
+-				if (automation.conversation && result.run.status === 'completed') {
++				if (automation.conversation && (result.run.status === 'completed' || result.run.tracksConversationTurn && result.run.status !== 'failed')) {
+ 					await dispatched.complete({ kind: 'queued', run: result.run });
+ 				} else if (result.run.sessionResource) {
+ 					await dispatched.complete({ kind: 'started', run: result.run, sessionResource: result.run.sessionResource });
+--- a/lib/vscode/src/vs/workbench/contrib/sessions/browser/automations/automationTools.ts
++++ b/lib/vscode/src/vs/workbench/contrib/sessions/browser/automations/automationTools.ts
+@@ -675,6 +675,7 @@
+ 						description: 'Legacy Mode alias. Use sessionTemplate for provider-owned configuration.',
+ 					},
+ 					permissionLevel: {
++						type: ['string', 'null'],
+ 						enum: [...chatPermissionLevels, null],
+ 						description: 'Legacy Approvals alias. Use sessionTemplate for provider-owned configuration.',
+ 					},
+--- a/lib/vscode/src/vs/workbench/contrib/sessions/providers/agentHost/browser/agentHostAutomationStore.ts
++++ b/lib/vscode/src/vs/workbench/contrib/sessions/providers/agentHost/browser/agentHostAutomationStore.ts
+@@ -520,7 +520,7 @@
+ 			const sessionResolutionChanged = Event.any(this._boundaryMapper?.onDidChangeSessionResolution ?? Event.None, listener => token.onCancellationRequested(listener));
+ 			const hasResolvedSession = (run: AutomationRunSummary) => run.primarySession !== undefined && this._projectSessionResource(run.primarySession) !== undefined;
+ 			await this._waitForCatalog(state => state.entries.some(automation => automation.runs.some(run =>
+-				run.resource === result.resource && (hasResolvedSession(run) || isTerminalRun(run) || token.isCancellationRequested)
++				run.resource === result.resource && (run._meta?.conversationChat !== undefined || hasResolvedSession(run) || isTerminalRun(run) || token.isCancellationRequested)
+ 			)), undefined, null, sessionResolutionChanged);
+ 			// Session discovery can arrive after the host has already completed the run.
+ 			const catalog = await this._waitForCatalog(state => state.entries.some(automation => automation.runs.some(run =>
+@@ -671,6 +671,7 @@
+ 			id: this._resourceId(run.resource),
+ 			automationId: this._resourceId(run.automation),
+ 			...(getAgentHostScheduledChat(run) ? { purpose: 'scheduledChat' as const } : {}),
++			...(run._meta?.conversationChat !== undefined ? { tracksConversationTurn: true } : {}),
+ 			status: lifecycle.status === AutomationRunStatus.Cancelled ? 'failed' : lifecycle.status,
+ 			trigger: run.origin.kind === AutomationRunOriginKind.Manual
+ 				? 'manual'
