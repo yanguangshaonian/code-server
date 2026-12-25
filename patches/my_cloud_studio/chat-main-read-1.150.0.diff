@@ -1,0 +1,175 @@
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSessionListStore.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSessionListStore.ts
+@@ -13,7 +13,7 @@
+ import type { IAgentHostResourceUriMapper } from '../../../../../../platform/agentHost/common/agentHostUri.js';
+ import { ActionType, type IIsArchivedChangedAction, type IIsReadChangedAction, type INotification, type SessionAction } from '../../../../../../platform/agentHost/common/state/sessionActions.js';
+ import { SessionOriginKind } from '../../../../../../platform/agentHost/common/state/protocol/state.js';
+-import { readSessionMatchesByProjectRoot, readSessionMultiRootMetadata, readSessionWorkspaceless, SessionStatus, type SessionSummary } from '../../../../../../platform/agentHost/common/state/sessionState.js';
++import { isChatInSessionReadAggregate, isSessionStatusRead, readSessionMatchesByProjectRoot, readSessionMultiRootMetadata, readSessionWorkspaceless, SessionStatus, type SessionSummary } from '../../../../../../platform/agentHost/common/state/sessionState.js';
+ import { getRepositoryRootFromWorktree } from '../../../../../../platform/agentHost/common/worktreePaths.js';
+ import { IWorkspaceContextService, type IWorkspaceFolder } from '../../../../../../platform/workspace/common/workspace.js';
+ import { ILogService } from '../../../../../../platform/log/common/log.js';
+@@ -268,8 +268,12 @@
+ 	}
+
+ 	get canArchiveChat(): boolean {
++		return this._supportsChatFlag({ type: ActionType.ChatIsArchivedChanged, isArchived: false });
++	}
++
++	private _supportsChatFlag(action: ChatIsArchivedChangedAction | ChatIsReadChangedAction): boolean {
+ 		const result = this._connection.initializeResult?.get();
+-		return !!result && isActionKnownToVersion({ type: ActionType.ChatIsArchivedChanged, isArchived: false }, result.protocolVersion);
++		return !!result && isActionKnownToVersion(action, result.protocolVersion);
+ 	}
+
+ 	setChatArchived(chat: URI, archived: boolean): void {
+@@ -281,8 +285,7 @@
+ 	}
+
+ 	private _dispatchChatFlag(chat: URI, action: ChatIsArchivedChangedAction | ChatIsReadChangedAction): void {
+-		const result = this._connection.initializeResult?.get();
+-		if (!result || !isActionKnownToVersion(action, result.protocolVersion)) {
++		if (!this._supportsChatFlag(action)) {
+ 			throw new Error('This host does not support independent chat read or archive state.');
+ 		}
+ 		this._mutationGeneration++;
+@@ -290,6 +293,20 @@
+ 	}
+
+ 	setSessionRead(provider: string, session: URI, isRead: boolean): void {
++		const summary = this.getSession(provider, session)?.summary;
++		// 顶层行显示整组状态, 但打开它只读了宿主公布的主聊天.
++		if (isRead && summary?.chats && summary.chats.length > 1 && this._supportsChatFlag({ type: ActionType.ChatIsReadChanged, isRead })) {
++			const main = summary.chats.find(chat => chat.resource === summary.defaultChat);
++			if (main && !isSessionStatusRead(main.status)) {
++				this.setChatRead(URI.parse(main.resource), true);
++				return;
++			}
++			// 其他分支未读时保留汇总蓝点. 全部已读时仍可清除手动标记的会话未读.
++			if (main && summary.chats.some(chat => isChatInSessionReadAggregate(chat.resource, chat.origin, chat.interactivity) && !isSessionStatusRead(chat.status))) {
++				return;
++			}
++		}
++
+ 		this._setSessionFlag(provider, session, SessionStatus.IsRead, isRead, {
+ 			type: ActionType.SessionIsReadChanged,
+ 			isRead,
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsModel.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsModel.ts
+@@ -838,7 +838,8 @@
+ 						statusKnown: item.status !== undefined,
+ 						archived: item.archived,
+ 						canArchive: item.canArchive,
+-						providerIsRead: shouldKeepOpenSessionRead ? true : item.isRead,
++						// 打开主聊天不能覆盖分支的未读状态. 多聊天的顶层行等宿主返回汇总结果.
++						providerIsRead: shouldKeepOpenSessionRead && (parentSession || !item.children?.length) ? true : item.isRead,
+ 						timing: item.timing,
+ 						changes: normalizedChanges,
+ 						metadata: item.metadata,
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentHostChatContribution.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentHostChatContribution.test.ts
+@@ -7507,6 +7507,75 @@
+ 			});
+ 		});
+
++		test('reading the main chat clears only its own unread flag, not unread forks', async () => {
++			const { listController, agentHostService } = createContribution(disposables);
++			const session = URI.parse('host-session:/read-branches');
++			const main = 'host-chat:/conversation/main';
++			const read = SessionStatus.Idle | SessionStatus.IsRead;
++			// 默认聊天不一定排第一. 复现主聊天未读, 四个分支均已读的状态.
++			const chats = ['one', 'two', 'main', 'three', 'four'].map(id => ({
++				resource: 'host-chat:/conversation/' + id, title: id, status: id === 'main' ? SessionStatus.Idle : read,
++			}));
++			agentHostService.addSession({
++				session, provider: 'copilot', startTime: 1000, modifiedTime: 2000, status: SessionStatus.Idle,
++				chats: chats.map(chat => ({ chat: URI.parse(chat.resource), summary: chat.title, status: chat.status, kind: chat.resource === main ? 'default' : 'peer' })),
++			});
++			await listController.refresh(CancellationToken.None);
++			agentHostService.dispatchedActions.length = 0;
++			const resource = listController.items[0].resource;
++			listController.setChatSessionItemRead(resource, true);
++			assert.deepStrictEqual(agentHostService.dispatchedActions.map(({ channel, action }) => ({ channel, action })), [
++				{ channel: main, action: { type: ActionType.ChatIsReadChanged, isRead: true } },
++			]);
++
++			// 主聊天已读时, 另一条分支的未读回执不能被再次打开主聊天覆盖.
++			const update = (hasUnreadPeer: boolean) => agentHostService.fireNotification({
++				type: NotificationType.SessionSummaryChanged, channel: ROOT_STATE_URI, session: session.toString(),
++				changes: {
++					status: hasUnreadPeer ? SessionStatus.Idle : read,
++					chats: chats.map(chat => ({ ...chat, status: hasUnreadPeer && chat === chats[0] ? SessionStatus.Idle : read })),
++				},
++			});
++			update(true);
++			listController.setChatSessionItemRead(resource, true);
++			assert.strictEqual(listController.items[0].isRead, false);
++			assert.strictEqual(agentHostService.dispatchedActions.length, 1);
++			listController.setChatSessionItemRead(listController.items[0].children![0].resource, true);
++			assert.strictEqual(agentHostService.dispatchedActions[1].channel, chats[0].resource);
++			update(false);
++			assert.strictEqual(listController.items[0].isRead, true);
++		});
++
++		test('reading the main chat clears manual unread marks and falls back on legacy hosts', async () => {
++			const { listController, agentHostService } = createContribution(disposables);
++			const session = URI.parse('host-session:/read-legacy');
++			const read = SessionStatus.Idle | SessionStatus.IsRead;
++			agentHostService.addSession({
++				session, provider: 'copilot', startTime: 1000, modifiedTime: 2000, status: SessionStatus.Idle,
++				chats: [
++					{ chat: URI.parse('host-chat:/main'), kind: 'default', status: read },
++					{ chat: URI.parse('host-chat:/other'), kind: 'peer', status: read },
++				],
++			});
++			await listController.refresh(CancellationToken.None);
++			agentHostService.dispatchedActions.length = 0;
++			const resource = listController.items[0].resource;
++			listController.setChatSessionItemRead(resource, true);
++			agentHostService.setHostProtocolVersion('0.8.0');
++			agentHostService.fireNotification({
++				type: NotificationType.SessionSummaryChanged, channel: ROOT_STATE_URI, session: session.toString(),
++				changes: { status: SessionStatus.Idle, chats: [
++					{ resource: 'host-chat:/main', title: 'Main', status: SessionStatus.Idle },
++					{ resource: 'host-chat:/other', title: 'Other', status: read },
++				] },
++			});
++			listController.setChatSessionItemRead(resource, true);
++			assert.deepStrictEqual(agentHostService.dispatchedActions.map(({ channel, action }) => ({ channel, action })), [
++				{ channel: session.toString(), action: { type: ActionType.SessionIsReadChanged, isRead: true } },
++				{ channel: session.toString(), action: { type: ActionType.SessionIsReadChanged, isRead: true } },
++			]);
++		});
++
+ 		test('read mutations dispatch through AHP and reconcile server summaries', async () => {
+ 			const { instantiationService, agentHostService } = createTestServices(disposables);
+ 			const backendSession = AgentSession.uri('copilot', 'readable');
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentSessionViewModel.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentSessionViewModel.test.ts
+@@ -3166,6 +3166,26 @@
+
+ 		ensureNoDisposablesAreLeakedInTestSuite();
+
++		test('an open main chat keeps the aggregate unread while a fork is unread', async () => {
++			return runWithFakedTimers({}, async () => {
++				const resource = URI.parse('test-type://owned-session');
++				const controller = new ReadOwningController([{
++					resource, label: 'Main', timing: sessionTiming, isRead: false,
++					children: [{ resource: resource.with({ fragment: 'fork' }), label: 'Fork', timing: sessionTiming, isRead: false }],
++				}]);
++				// 主聊天在当前窗口打开, 宿主仍保留分支的未读状态.
++				controller.setChatSessionItemRead = (target, isRead) => controller.mutations.push({ resource: target.toString(), isRead });
++				instantiationService.stub(IChatWidgetService, new OpenChatWidgetService(resource));
++				disposables.add(mockChatSessionsService.registerChatSessionItemController(chatSessionTestType, controller));
++				viewModel = disposables.add(instantiationService.createInstance(AgentSessionsModel));
++				await viewModel.resolve(undefined);
++
++				assert.deepStrictEqual(controller.mutations, [{ resource: resource.toString(), isRead: true }]);
++				assert.strictEqual(viewModel.sessions[0].isRead(), false);
++				assert.strictEqual(viewModel.sessions[0].children![0].isRead(), false);
++			});
++		});
++
+ 		test('keeps an open session read when a later provider unread update arrives', async () => {
+ 			return runWithFakedTimers({}, async () => {
+ 				const resource = URI.parse('test-type://owned-session');
