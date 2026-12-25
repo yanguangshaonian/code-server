@@ -1,0 +1,427 @@
+--- a/lib/vscode/src/vs/platform/agentHost/node/agentService.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/agentService.ts
+@@ -15611,6 +15611,14 @@
+ 		if (await this._isSessionSuppressed(session, agent, registeredSession)) {
+ 			throw new ProtocolError(AHP_SESSION_NOT_FOUND, `Session was explicitly deleted: ${sessionStr}`);
+ 		}
++		// 直接订阅也要遵守发现阶段的排除记录. 同一内部线程可由原生或标准 URI 寻址.
++		if (agent.id === CODEX_AGENT_PROVIDER_ID && (!registeredSession || registeredSession.external)) {
++			const backing = AgentSession.uri(agent.id, AgentSession.id(session));
++			if ((await this._sessionRegistry.getSessionsV2Exclusion(agent.id, backing))?.reason === 'backing'
++				|| await this._isChatBacking(backing, this._chatOwnership.createRecordedOwnerLookup())) {
++				throw new ProtocolError(AHP_SESSION_NOT_FOUND, `Cannot restore an internal chat backing as a session: ${sessionStr}`);
++			}
++		}
+ 		// Warming the provider catalogue is O(catalogue) — ~48s on a large
+ 		// `~/.copilot` — and the only decision that needs it is whether a metadata
+ 		// miss is authoritative (#331648). Defer it so a session that resolves from
+--- a/lib/vscode/src/vs/platform/agentHost/node/codex/codexAgent.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/codex/codexAgent.ts
+@@ -1256,6 +1256,8 @@
+ 	private readonly _activeClientHandles = new Map<string, CodexActiveClientHandle>();
+ 	/** Host-supplied chat URI to Codex session id routing. */
+ 	private readonly _sessionIdByChatUri = new Map<string, string>();
++	// 仅在发送遇到已释放的运行实例时使用. 恢复期间也能取消尚未发出的输入.
++	private readonly _restoringSends = new Map<string, symbol>();
+ 	/** Inverse map: codex threadId → caller-facing sessionId, for routing codex notifications back to sessions. */
+ 	private readonly _sessionIdByThreadId = new Map<string, string>();
+ 	/** Thread creations of chats sharing a workspace root never overlap: Codex's Linux sandbox can't set up concurrently there. */
+@@ -5398,6 +5400,7 @@
+ 	private _recordChatTarget(chat: URI, sessionUri: URI, storage: URI): void {
+ 		const sessionId = AgentSession.id(sessionUri);
+ 		const session = this._sessions.get(sessionId);
++		this._checkChatBacking(chat, sessionId, session?.threadId ?? sessionId);
+ 		if (session) {
+ 			session.chatChannel = chat;
+ 			session.chatStorage = storage;
+@@ -5948,6 +5951,16 @@
+ 	 * by the backing thread id and bind it to the chat URI before its history is
+ 	 * read. Its first send issues a `thread/resume`.
+ 	 */
++	// 同一聊天可以换工作区或重复恢复, 不同聊天不能接管已绑定的实例或原生线程.
++	private _checkChatBacking(chat: URI, sessionId: string, threadId: string): void {
++		const routed = this._sessionIdByThreadId.get(threadId);
++		for (const [boundChat, id] of this._sessionIdByChatUri) {
++			if ((id === sessionId || id === routed) && boundChat !== chat.toString()) {
++				throw new Error(`Codex thread ${threadId} already belongs to another chat`);
++			}
++		}
++	}
++
+ 	materializeChat(chat: URI, context: URI | IAgentChatContext, providerData: string | undefined): Promise<IAgentCreateChatResult | void> {
+ 		return this._chatLifecycleSequencer.queue(chat.toString(), () => this._materializeChat(chat, context, providerData));
+ 	}
+@@ -5982,6 +5995,7 @@
+ 			this._throwIfShuttingDown();
+ 			existing = this._sessions.get(sessionId);
+ 			if (existing) {
++				this._checkChatBacking(chat, sessionId, existing.threadId ?? sessionId);
+ 				previousExistingState = {
+ 					chatChannel: existing.chatChannel,
+ 					chatStorage: existing.chatStorage,
+@@ -6014,6 +6028,8 @@
+ 			const savedModel = overlay.modelId ? { id: overlay.modelId } : decoded.model ?? this._codexChatMetadata.get(threadId)?.metadata.model;
+ 			const model = await this._resolveRestoredModel(savedModel);
+ 			this._throwIfShuttingDown();
++			// 不同聊天的恢复可并行. 在最后一次 await 之后检查, 与下面的注册同步完成.
++			this._checkChatBacking(chat, sessionId, threadId);
+ 			// Codex's session id == thread id convention: the backing thread already
+ 			// exists on the app-server, so the entry resumes on first send.
+ 			session = this._createResumedSessionEntry(sessionId, threadId, workingDirectory, model, target, undefined, overlay.agent);
+@@ -6813,11 +6829,36 @@
+ 			throw new Error(`Codex conversation is not bound: ${chat.toString()}`);
+ 		}
+ 		const sessionId = AgentSession.id(sessionUri);
+-		const session = this._sessions.get(sessionId);
+-		if (!session) {
+-			throw new Error(`Codex session not found: ${sessionUri.toString()} (chat=${chat.toString()}, binding=${this._sessionIdByChatUri.get(chat.toString()) ?? 'none'}, sessions=${[...this._sessions.keys()].join(',') || 'none'})`);
++		let session = this._sessions.get(sessionId);
++		if (!session?.chatChannel && operationContext) {
++			// 仅恢复原绑定, 不创建新线程, 不重放上一次输入. 与同一聊天的释放和删除串行.
++			const key = chat.toString();
++			const pending = Symbol();
++			if (this._restoringSends.has(key)) {
++				throw new Error(`Codex chat is already resuming: ${key}`);
++			}
++			this._restoringSends.set(key, pending);
++			try {
++				await this._chatLifecycleSequencer.queue(key, async () => {
++					if (this._restoringSends.get(key) === pending && this._sessionIdByChatUri.get(key) === sessionId) {
++						await this._materializeChat(chat, operationContext, encodeCodexChat({ sessionId }));
++					}
++				});
++				if (this._restoringSends.get(key) !== pending) {
++					return;
++				}
++				session = this._sessions.get(sessionId);
++			} finally {
++				// 取消后可以马上重发, 旧请求只清理自己的占位.
++				if (this._restoringSends.get(key) === pending) {
++					this._restoringSends.delete(key);
++				}
++			}
++		}
++		if (!session?.chatChannel || !isEqual(session.chatChannel, chat)) {
++			throw new Error(`Codex session not found: ${sessionUri.toString()} (chat=${chat.toString()})`);
+ 		}
+-		// 在第一次 await 之前就绑定本次输入. 取消排队中的输入不影响上一轮的中断.
++		// 实例就绪后立即接管本次输入. 取消排队中的输入不影响上一轮的中断.
+ 		const previous = session.pendingStart;
+ 		const truncation = session.truncation;
+ 		const start = { cancelled: false, finished: new DeferredPromise<void>() };
+@@ -7278,6 +7319,9 @@
+ 	}
+ 
+ 	private async _abort(chat: URI, context: URI | IAgentChatContext): Promise<void> {
++		if (this._restoringSends.delete(chat.toString())) {
++			return;
++		}
+ 		const operationContext = resolveAgentChatContext(context, chat);
+ 		const sessionUri = this._resolveConversationSession(chat, operationContext);
+ 		if (!sessionUri) {
+@@ -7285,7 +7329,7 @@
+ 		}
+ 		const sessionId = AgentSession.id(sessionUri);
+ 		const session = this._sessions.get(sessionId);
+-		if (!session) {
++		if (!session || (session.chatChannel && !isEqual(session.chatChannel, chat))) {
+ 			return;
+ 		}
+ 		// Clear any steering buffered for the turn we're aborting so its
+@@ -7371,7 +7415,7 @@
+ 		if (!runtimeSession) {
+ 			return;
+ 		}
+-		await this._disposeRuntimeSession(runtimeSession, true);
++		await this._disposeRuntimeSession(chat, runtimeSession, true);
+ 	}
+ 
+ 	/** A release waits for turn edits still being captured, which disposing the runtime's tracker would drop. */
+@@ -7406,7 +7450,7 @@
+ 		if (!runtimeSession) {
+ 			return;
+ 		}
+-		await this._disposeRuntimeSession(runtimeSession, false);
++		await this._disposeRuntimeSession(chat, runtimeSession, false);
+ 	}
+ 
+ 	/**
+@@ -7426,7 +7470,7 @@
+ 	 * working directory, and would let a still-running prewarm continuation
+ 	 * materialize a thread for a chat the host already considers gone.
+ 	 */
+-	private async _disposeRuntimeSession(sessionUri: URI, deleteManagedWorkingDirectory: boolean): Promise<void> {
++	private async _disposeRuntimeSession(chat: URI, sessionUri: URI, deleteManagedWorkingDirectory: boolean): Promise<void> {
+ 		const sessionId = AgentSession.id(sessionUri);
+ 		const session = this._sessions.get(sessionId);
+ 		if (!session) {
+@@ -7435,6 +7479,10 @@
+ 			}
+ 			return;
+ 		}
++		// 清理过期别名只解除该别名自身的绑定, 不能释放当前持有者.
++		if (session.chatChannel && !isEqual(session.chatChannel, chat)) {
++			return;
++		}
+ 		if (!deleteManagedWorkingDirectory) {
+ 			// Provisional sessions have no codex thread on disk to resume from;
+ 			// releasing them would lose their in-memory state. Leave them in
+@@ -7444,7 +7492,7 @@
+ 			// captured, e.g. for a child that outlived its turn, would be dropped
+ 			// with the tracker, so `canReleaseChat` defers the release until
+ 			// they are stored.
+-			if (session.threadId === undefined || session.currentTurnId !== undefined || this._holdsTurnEdits(session)) {
++			if (session.threadId === undefined || session.currentTurnId !== undefined || session.pendingStart || this._holdsTurnEdits(session)) {
+ 				return;
+ 			}
+ 			// Children waiting for a client stop being tracked with the runtime, so store what they captured first, as on a lost connection.
+@@ -7510,9 +7558,12 @@
+ 				this._logService.info(`[Codex] failed to remove customization folder ${dir}: ${err instanceof Error ? err.message : String(err)}`);
+ 			});
+ 		}
+-		if (session.threadId !== undefined) {
+-			this._removeThreadRouteIfOwned(session.threadId, sessionId);
+-			this._mcpInventory.deleteThread(session.threadId);
++		// 目录发现可能也持有同一原生线程的未绑定实例. 清理它时保留真正持有者的工具和订阅.
++		const threadId = session.threadId;
++		const ownsThread = threadId !== undefined && this._sessionIdByThreadId.get(threadId) === sessionId;
++		if (ownsThread) {
++			this._sessionIdByThreadId.delete(threadId);
++			this._mcpInventory.deleteThread(threadId);
+ 		}
+ 		// Unpark any pending approvals so codex doesn't deadlock waiting
+ 		// on a response we will never deliver.
+@@ -7541,8 +7592,7 @@
+ 			}
+ 		}
+ 		const conn = this._connection;
+-		if (conn.kind === 'ready' && session.threadId !== undefined) {
+-			const threadId = session.threadId;
++		if (conn.kind === 'ready' && ownsThread) {
+ 			// `thread/unsubscribe` is the codex-native way to release a
+ 			// session. Codex evicts after its 30-minute idle grace.
+ 			try {
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/agentService.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/agentService.test.ts
+@@ -27877,6 +27877,24 @@
+ 			});
+ 		});
+ 
++		test('Codex backing: direct restore cannot promote an excluded peer thread into a session', async () => {
++			const database = disposables.add(new AgentHostDatabase(':memory:'));
++			const svc = disposables.add(createTestAgentService(new NullLogService(), fileService, createSessionDataService(), { _serviceBrand: undefined } as IProductService, createNoopGitService(), undefined, undefined, undefined, undefined, undefined, [], undefined, undefined, database));
++			const agent = disposables.add(new MockAgent('codex'));
++			registerTestAgentProvider(svc, agent);
++			const id = 'd50c0f5b-33c5-4f2f-bdca-f4b5430e0062';
++			const backing = AgentSession.uri(agent.id, id);
++			await database.markSessionsV2Excluded({ provider: agent.id, session: backing.toString(), reason: 'backing', fingerprint: 'backing-v1' });
++
++			// 目录发现会排除内部线程, 直接订阅两种 URI 也不能绕过这条记录.
++			const alias = AgentSession.uri('ahp-session', id);
++			getTestAgentHostProviderService(svc).associateSession(alias, agent.id);
++			for (const target of [backing, alias]) {
++				await assert.rejects(svc.restoreSession(target), (error: unknown) => error instanceof ProtocolError && error.code === AHP_SESSION_NOT_FOUND && /chat backing/.test(error.message));
++				assert.strictEqual(getStateManager(svc).getSessionState(target.toString()), undefined);
++			}
++		});
++
+ 		test('rejects restoring a session that has been explicitly deleted (tombstoned) without resurrecting it', async () => {
+ 			const database = disposables.add(new AgentHostDatabase(':memory:'));
+ 			const svc = disposables.add(createTestAgentService(new NullLogService(), fileService, createSessionDataService(), { _serviceBrand: undefined } as IProductService, createNoopGitService(), undefined, undefined, undefined, undefined, undefined, [], undefined, undefined, database));
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexCreateChat.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexCreateChat.test.ts
+@@ -2258,6 +2258,78 @@
+ 		});
+ 	}
+ 
++	test('Codex backing: restoring an alias during compaction keeps completion on the original peer', async () => {
++		const agent = await createAgent(disposables);
++		const owner = AgentSession.uri('ahp-session', 'owner');
++		const chat = URI.parse(buildChatUri(owner, 'fork'));
++		const threadId = 'peer-thread';
++		const alias = AgentSession.uri('ahp-session', threadId);
++		const other = URI.parse(buildDefaultChatUri(alias));
++		const data = JSON.stringify({ sessionId: threadId, model: { id: COPILOT_TEST_MODEL } });
++		await agent.materializeChat(chat, hostChatContext(owner, chat), data);
++		const entry = agent['_sessions'].get(threadId)!;
++		entry.currentTurnId = 'host-turn';
++		const turn = { id: 'app-turn', rootTurnId: null, items: [], itemsView: 'full' as const, error: null, startedAt: 1, durationMs: null };
++		agent['_handleTurnStartedNotification'](entry, { threadId, turn: { ...turn, status: 'inProgress', completedAt: null } });
++		const signals: AgentSignal[] = [];
++		disposables.add(agent.onDidChatProgress(signal => signals.push(signal)));
++
++		const attempt = await Promise.allSettled([agent.materializeChat(other, hostChatContext(alias, other), undefined)]);
++		agent['_dispatchItemCompleted']({ item: { type: 'contextCompaction', id: 'compact-1' }, threadId, turnId: turn.id, completedAtMs: 123 });
++		agent['_dispatchTurnCompleted']({ threadId, turn: { ...turn, status: 'completed', completedAt: 2 } });
++		await timeout(0);
++		assert.deepStrictEqual(signals.flatMap(s => s.kind === 'chat_compaction' ? [s.chat.toString()] : []), [chat.toString()]);
++		assert.deepStrictEqual(signals.flatMap(s => s.kind === 'action' && s.action.type === ActionType.ChatTurnComplete ? [[s.resource.toString(), s.action.turnId]] : []), [[chat.toString(), 'host-turn']]);
++		assert.strictEqual(attempt[0].status, 'rejected');
++		await agent.chats.disposeChat(other, hostChatContext(alias, other));
++		assert.strictEqual(agent.chats.getModel?.(chat, hostChatContext(owner, chat))?.id, COPILOT_TEST_MODEL);
++	});
++
++	test('Codex backing: legacy recovery cannot claim a peer even while idle or released', async () => {
++		const agent = await createAgent(disposables);
++		const owner = AgentSession.uri('ahp-session', 'owner');
++		const chat = URI.parse(buildChatUri(owner, 'fork'));
++		const alias = AgentSession.uri('ahp-session', 'peer-id');
++		const other = URI.parse(buildDefaultChatUri(alias));
++		const context = hostChatContext(owner, chat);
++		await agent.materializeChat(chat, context, JSON.stringify({ sessionId: 'peer-id', model: { id: COPILOT_TEST_MODEL } }));
++		await assert.rejects(agent.recoverLegacyChat(other, hostChatContext(alias, other)), /another chat/);
++		await agent.chats.releaseChat?.(chat, context);
++		await assert.rejects(agent.recoverLegacyChat(other, hostChatContext(alias, other)), /another chat/);
++		await agent.chats.disposeChat(chat, context);
++		await agent.recoverLegacyChat(other, hostChatContext(alias, other));
++	});
++
++	test('Codex backing: stale alias release and disposal cannot remove another chat runtime', async () => {
++		const agent = await createAgent(disposables);
++		const owner = AgentSession.uri('ahp-session', 'owner');
++		const chat = URI.parse(buildChatUri(owner, 'fork'));
++		const context = hostChatContext(owner, chat);
++		const alias = AgentSession.uri('ahp-session', 'thread-id');
++		const other = URI.parse(buildDefaultChatUri(alias));
++		await agent.materializeChat(chat, context, JSON.stringify({ sessionId: 'thread-id', model: { id: COPILOT_TEST_MODEL } }));
++		// 复现旧实例遗留的反向引用. 当前实际持有者仍是派生聊天.
++		agent['_sessionIdByChatUri'].set(other.toString(), 'thread-id');
++		await agent.chats.releaseChat?.(other, hostChatContext(alias, other));
++		assert.strictEqual(agent.chats.getModel?.(chat, context)?.id, COPILOT_TEST_MODEL);
++		await agent.chats.disposeChat(other, hostChatContext(alias, other));
++		assert.strictEqual(agent.chats.getModel?.(chat, context)?.id, COPILOT_TEST_MODEL);
++	});
++
++	test('Codex backing: overlapping restores cannot attach another chat to the same native thread', async () => {
++		const agent = await createAgent(disposables);
++		const owner = AgentSession.uri('ahp-session', 'owner');
++		const chats = ['a', 'b'].map(id => URI.parse(buildChatUri(owner, id)));
++		const data = JSON.stringify({ sessionId: 'shared-thread', model: { id: COPILOT_TEST_MODEL } });
++		const results = await Promise.allSettled(chats.map(chat => agent.materializeChat(chat, hostChatContext(owner, chat), data)));
++		assert.strictEqual(results.filter(r => r.status === 'fulfilled').length, 1);
++		const winner = chats[results.findIndex(r => r.status === 'fulfilled')];
++		const losing = chats.find(chat => chat !== winner)!;
++		await agent.chats.releaseChat?.(losing, hostChatContext(owner, losing));
++		await agent.materializeChat(winner, hostChatContext(owner, winner), data);
++		assert.strictEqual(agent.chats.getModel?.(winner, hostChatContext(owner, winner))?.id, COPILOT_TEST_MODEL);
++	});
++
+ 	test('Codex forwards a completed compaction without requiring a visible tool or a token update', async () => {
+ 		const agent = await createAgent(disposables);
+ 		const session = AgentSession.uri('codex', 'compact');
+@@ -5841,8 +5913,8 @@
+ 			// through the production routing seam.
+ 			const ambient = second['_sessions'].get('codex-thread')!;
+ 			const cleaningAmbient = second['_teardownSessionInMemory'](ambient, ambient.sessionId, false);
+-			const ambientUnsubscribe = await readNextRequest(secondPeer.outbound);
+-			secondPeer.push({ id: ambientUnsubscribe.id, result: {} });
++			// 清理未绑定的发现项不能对另一个实例正在使用的原生线程退订.
++			assert.strictEqual(secondPeer.outbound.readableLength, 0);
+ 			await cleaningAmbient;
+ 			let notificationSession: string | undefined;
+ 			second['_dispatchByThread']('codex-thread', routed => {
+@@ -5872,7 +5944,6 @@
+ 				restoredConfigurationResource: restored?.owner.get().toString(),
+ 				restoredChatChannel: restored?.chatChannel?.toString(),
+ 				hasAmbientRuntime: second['_sessions'].has('codex-thread'),
+-				ambientUnsubscribe: { method: ambientUnsubscribe.method, threadId: ambientUnsubscribe.params.threadId },
+ 				notificationSession,
+ 				routedSession: second['_sessionIdByThreadId'].get('codex-thread'),
+ 				discovery: { method: discoveryRead.method, threadId: discoveryRead.params.threadId },
+@@ -5892,7 +5963,6 @@
+ 				restoredConfigurationResource: session.toString(),
+ 				restoredChatChannel: chat.toString(),
+ 				hasAmbientRuntime: false,
+-				ambientUnsubscribe: { method: 'thread/unsubscribe', threadId: 'codex-thread' },
+ 				notificationSession: 'host-session',
+ 				routedSession: 'host-session',
+ 				discovery: { method: 'thread/read', threadId: 'codex-thread' },
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexPrewarmEviction.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexPrewarmEviction.test.ts
+@@ -1271,7 +1271,7 @@
+ 		});
+ 	});
+ 
+-	test('immediately releases, restores, and sends a workspace-less peer before metadata flushes', async () => {
++	([true, false] as const).forEach(explicitRestore => test(`immediately releases, restores, and sends a workspace-less peer before metadata flushes (explicit restore: ${explicitRestore})`, async () => {
+ 		const userHome = createUserHome(disposables);
+ 		const agent = await createAgent(disposables, { userHome });
+ 		agent['_schedulePrewarm'] = () => { };
+@@ -1305,9 +1305,10 @@
+ 		await releasing;
+ 		assert.strictEqual(fs.existsSync(managedDirectory.fsPath), true);
+ 
+-		await agent.materializeChat(chat, parent.session, created.providerData);
+-		const restoredEntry = agent['_sessions'].get('thread-peer')!;
+-		const sending = agent.chats.sendMessage(chat, 'hello', undefined, undefined, 'turn-peer');
++		if (explicitRestore) {
++			await agent.materializeChat(chat, parent.session, created.providerData);
++		}
++		const sending = agent.chats.sendMessage(chat, 'hello', undefined, undefined, 'turn-peer', undefined, undefined, chatContext(parent.session, chat));
+ 		const read = await readNextRequest(peer.outbound);
+ 		peer.push({ id: read.id, result: { thread: { id: 'thread-peer', modelProvider: 'vscode-proxy' } } });
+ 		const reloadUnsubscribe = await readNextRequest(peer.outbound);
+@@ -1325,6 +1326,7 @@
+ 		const turn = await readNextRequest(peer.outbound);
+ 		peer.push({ id: turn.id, result: {} });
+ 		await sending;
++		const restoredEntry = agent['_sessions'].get('thread-peer')!;
+ 
+ 		assert.deepStrictEqual({
+ 			start: { method: start.method, cwd: start.params.cwd },
+@@ -1370,6 +1372,55 @@
+ 			independentChatDirectory: true,
+ 			resumeCwd: start.params.cwd,
+ 		});
++	}));
++
++	test('Codex backing: failed restore can be retried without replaying the rejected prompt', async () => {
++		const agent = await createAgent(disposables);
++		const owner = AgentSession.uri('codex', 'parent');
++		const chat = chatOf(owner, 'peer');
++		const context = chatContext(owner, chat);
++		await agent.materializeChat(chat, context, JSON.stringify({ sessionId: 'released' }));
++		await agent.chats.releaseChat?.(chat, context);
++		const send = (id: string) => agent.chats.sendMessage(chat, id, undefined, undefined, id, undefined, undefined, context);
++		const read = agent['_metadataStore'].read.bind(agent['_metadataStore']);
++		agent['_metadataStore'].read = async () => { throw new Error('metadata unavailable'); };
++		await assert.rejects(send('first'), /metadata unavailable/);
++		agent['_metadataStore'].read = read;
++		const sent: string[] = [];
++		agent['_launchTurn'] = async (_session, _start, prompt) => { sent.push(prompt); };
++		await send('second');
++		assert.deepStrictEqual(sent, ['second']);
++		await agent.chats.disposeChat(chat, context);
++		await assert.rejects(send('third'), /not bound/);
++	});
++
++	test('Codex backing: cancellation during lazy restore does not submit a turn', async () => {
++		const agent = await createAgent(disposables);
++		const owner = AgentSession.uri('codex', 'parent');
++		const chat = chatOf(owner, 'peer');
++		const context = chatContext(owner, chat);
++		await agent.materializeChat(chat, context, JSON.stringify({ sessionId: 'released' }));
++		await agent.chats.releaseChat?.(chat, context);
++		const reading = new DeferredPromise<void>();
++		const held = new DeferredPromise<void>();
++		const read = agent['_metadataStore'].read.bind(agent['_metadataStore']);
++		agent['_metadataStore'].read = async session => {
++			reading.complete();
++			await held.p;
++			return read(session);
++		};
++		const sent: string[] = [];
++		agent['_launchTurn'] = async (_session, _start, prompt) => { sent.push(prompt); };
++		const send = (id: string) => agent.chats.sendMessage(chat, id, undefined, undefined, id, undefined, undefined, context);
++		const sending = send('cancel');
++		await reading.p;
++		await assert.rejects(send('duplicate'), /already resuming/);
++		await agent.chats.abort(chat, context);
++		// 等待读盘时取消并立即重发, 旧输入的清理不能影响新输入.
++		const replacement = send('replacement');
++		await held.complete();
++		await Promise.all([sending, replacement]);
++		assert.deepStrictEqual(sent, ['replacement']);
+ 	});
+ 
+ 	test('cold chat restore waits for model refresh before validating its provider-qualified model', async () => {
