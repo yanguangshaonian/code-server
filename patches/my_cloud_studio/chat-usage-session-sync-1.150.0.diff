@@ -1,0 +1,381 @@
+--- a/lib/vscode/src/vs/platform/agentHost/common/usageDashboard.ts
++++ b/lib/vscode/src/vs/platform/agentHost/common/usageDashboard.ts
+@@ -30,11 +30,19 @@
+ 	readonly nanoAiu?: number;
+ }
+
++// 轮次按存储身份保存. 当前归属和主聊天名独立于用量游标, 改名和删除不产生新轮次.
++export interface IUsageSourceLabel {
++	readonly storage: string;
++	readonly session: string;
++	readonly title?: string;
++}
++
+ export interface IUsagePage {
+ 	readonly cursor: number;
+ 	readonly more: boolean;
+ 	readonly incomplete: boolean;
+-	readonly rows: readonly (IUsageSnapshot & { key: string; title?: string })[];
++	readonly rows: readonly (IUsageSnapshot & { key: string; storage?: string; title?: string })[];
++	readonly sources?: readonly IUsageSourceLabel[];
+ }
+
+ // 主线程上下文不是消耗量. 只取整轮数据, 不再叠加 direct、olderUsage 或子聊天.
+--- a/lib/vscode/src/vs/platform/agentHost/node/usageLedger.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/usageLedger.ts
+@@ -11,9 +11,9 @@
+ import { type IAgentModelCallDiagnostics, readAgentModelCallDiagnostics } from '../common/meta/agentModelCallMeta.js';
+ import type { ISessionDataService } from '../common/sessionDataService.js';
+ import { readUsageInfoMeta, type UsageInfo } from '../common/state/sessionState.js';
+-import { type IUsagePage, type IUsageSnapshot, usageSamples } from '../common/usageDashboard.js';
++import { type IUsagePage, type IUsageSnapshot, type IUsageSourceLabel, usageSamples } from '../common/usageDashboard.js';
+ import { decodeAgentHostCatalogPayloadData } from './agentHostCatalogProjection.js';
+-import type { IAgentHostDatabase, IAgentHostDatabaseChatV2NormalizationChat } from './agentHostDatabase.js';
++import { AGENT_HOST_CATALOG_SNAPSHOT_SESSION_LIMIT, type IAgentHostDatabase, type IAgentHostDatabaseChatV2NormalizationChat } from './agentHostDatabase.js';
+ import type { ITitleModelUsage } from './agentHostSessionTitleController.js';
+ import type { AgentHostStateManager } from './agentHostStateManager.js';
+ import { loadUsageHistory } from './usageHistory.js';
+@@ -31,6 +31,8 @@
+
+ export class UsageLedger {
+ 	private _backfill?: Promise<boolean>;
++	// 仅回传看板已读取过用量的聊天, 不在内存缓存标题或对话内容.
++	private readonly _usageStorage = new Set<string>();
+ 	// 修正只对已核实的快照版本生效. 实时更新会获得新的 revision, 不覆写原始用量.
+ 	private readonly _replayedPrefixes = new Set<number>();
+
+@@ -198,6 +200,8 @@
+ 		while (true) {
+ 			const page = await this._db.readUsageSnapshots(cursor);
+ 			for (const { storage, turn, snapshot, revision } of page) {
++				// 宿主重启后, 看板可能直接使用上次的增量游标.
++				this._usageStorage.add(storage);
+ 				if (sources.has(storage)) {
+ 					const value = JSON.parse(snapshot) as IUsageSnapshot;
+ 					const needsDate = !!this._userHome && value.samples.some(sample => !sample.endedAt);
+@@ -311,34 +315,88 @@
+ 		});
+ 		const incomplete = await this._backfill;
+ 		const page = await this._db.readUsageSnapshots(after);
+-		const snapshots = page.map(row => {
+-			const snapshot = JSON.parse(row.snapshot) as IUsageSnapshot;
+-			return this._replayedPrefixes.has(row.revision) ? { ...snapshot, samples: snapshot.samples.slice(1) } : snapshot;
+-		});
+-		// 标题只在显示时从当前目录读取, 不写进用量表. 删除的会话仍保留数字.
+-		const labels = new Map<string, { title?: string; project?: string }>();
+-		const sessions = new Set(snapshots.map(snapshot => snapshot.session));
+-		for (const session of sessions) {
+-			const summary = this._state.getSessionSummary(session) ?? this._state.getSurfacedSessionSummary(session);
+-			if (summary) {
+-				labels.set(session, { title: summary.title, project: summary.project?.uri ?? summary.workingDirectories?.[0] });
+-			}
+-		}
+-		const missing = [...sessions].filter(session => !labels.has(session));
+-		if (missing.length) {
+-			for (const entry of await this._db.readSessionListCatalogs(missing)) {
++		const more = page.length === 200;
++		const pageStorage = new Set(page.map(row => row.storage));
++		for (const storage of pageStorage) {
++			this._usageStorage.add(storage);
++		}
++		const sources = await this._readSources(pageStorage);
++		const rows: IUsagePage['rows'][number][] = [];
++		for (const { storage, turn, snapshot, revision } of page) {
++			const source = sources.get(storage);
++			if (!source) {
++				continue;
++			}
++			const value = JSON.parse(snapshot) as IUsageSnapshot;
++			const samples = this._replayedPrefixes.has(revision) ? value.samples.slice(1) : value.samples;
++			rows.push({ ...value, ...source, key: JSON.stringify([storage, turn]), project: value.project ?? source.project, samples });
++		}
++		// 即使整页都已删除也必须按原始页推进. 末页携带当前归属, 让打开的看板同步旧行.
++		return { cursor: page.at(-1)?.revision ?? after, more, rows, incomplete, sources: more ? undefined : Array.from(sources.values(), ({ storage, session, title }) => ({ storage, session, title })) };
++	}
++
++	private async _readSources(pageStorage: ReadonlySet<string>): Promise<Map<string, IUsageSourceLabel & { project?: string }>> {
++		const sources = new Map<string, IUsageSourceLabel & { project?: string }>();
++		const catalog = new Map((await this._db.readCatalogSnapshot()).map(entry => [entry.session, entry]));
++		const missing = new Set<string>();
++		// 和侧栏一样按 defaultChat 身份取名. 冷会话直接读规范化的聊天目录, 不恢复对话.
++		for (const session of new Set([...catalog.keys(), ...this._state.getSessionUris()])) {
++			const entry = catalog.get(session);
++			if (entry?.isChatBacking || (!entry && await this._db.isSessionTombstoned(session))) {
++				continue;
++			}
++			const live = this._state.getSessionSummary(session);
++			const main = entry?.header?.defaultChatUri;
++			const stored = entry?.chats.find(chat => chat.chat === main);
++			const title = live?.chats?.find(chat => chat.resource === live.defaultChat)?.title || stored?.metadata?.summary || live?.title;
++			const project = live?.project?.uri ?? live?.workingDirectories?.[0] ?? stored?.workingDirectories?.[0];
++			const add = (resource: string) => {
++				const storage = basename(this._data.getSessionDataDir(URI.parse(resource)));
++				if (this._usageStorage.has(storage)) {
++					sources.set(storage, { storage, session, title, project });
++					if (!title || (!project && pageStorage.has(storage))) {
++						missing.add(session);
++					}
++				}
++			};
++			// 只统计仍存在的聊天. 分支移走后沿用原存储身份, 按当前归属汇总.
++			if (entry?.authorityVersion === 2) {
++				for (const chat of entry.chats) {
++					if (!chat.parentChat) {
++						add(chat.storageResource ?? (chat.chat === main ? session : chat.chat));
++					}
++				}
++			} else if (live?.chats?.length) {
++				for (const chat of live.chats) {
++					add(this._state.resolveChatStorageResource(session, chat.resource));
++				}
++			} else {
++				add(session);
++				for (const peer of (await this._db.getSessionChatCatalog(session))?.chats ?? []) {
++					add(peer.chat);
++				}
++			}
++		}
++
++		// 只补缺失的标题和本页需要的项目, 不用会话摘要覆盖主聊天名.
++		const ids = [...missing];
++		const fallback = new Map<string, { title?: string; project?: string }>();
++		for (let i = 0; i < ids.length; i += AGENT_HOST_CATALOG_SNAPSHOT_SESSION_LIMIT) {
++			for (const entry of await this._db.readSessionListCatalogs(ids.slice(i, i + AGENT_HOST_CATALOG_SNAPSHOT_SESSION_LIMIT))) {
+ 				const decoded = decodeAgentHostCatalogPayloadData(entry.payload);
+ 				if (decoded.ok) {
+ 					const data = decoded.value;
+-					labels.set(entry.session, { title: data.summary, project: data.project?.uri ?? data.workingDirectories[0] });
+-				}
+-			}
+-		}
+-		const rows = snapshots.map((snapshot, index) => {
+-			const { storage, turn } = page[index];
+-			const label = labels.get(snapshot.session);
+-			return { ...snapshot, key: JSON.stringify([storage, turn]), title: label?.title, project: snapshot.project ?? label?.project };
+-		});
+-		return { cursor: page.at(-1)?.revision ?? after, more: page.length === 200, rows, incomplete };
++					const chats = entry.chatCatalog?.chats ?? data.chats;
++					fallback.set(entry.session, { title: chats.find(chat => chat.kind === 'default')?.summary || data.summary, project: data.project?.uri ?? data.workingDirectories[0] });
++				}
++			}
++		}
++		for (const [storage, source] of sources) {
++			const label = fallback.get(source.session);
++			if (label) {
++				sources.set(storage, { ...source, title: source.title || label.title, project: source.project ?? label.project });
++			}
++		}
++		return sources;
+ 	}
+ }
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/usageDashboard.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/usageDashboard.test.ts
+@@ -57,6 +57,96 @@
+ 			assert.deepStrictEqual([day.total.total, day.total.calls, day.credits], [102, 1, undefined]);
+ 			assert.strictEqual(summarizeUsage(page.rows, { ...range, model: 'a' }).total.total, 15);
+ 			assert.strictEqual(summarizeUsage(page.rows, { ...range, provider: 'codex' }).total.calls, 0);
++		} finally {
++			state.dispose();
++			await db.close();
++		}
++	});
++
++	test('the main chat label follows live renames without renaming forks or rewriting usage', async () => {
++		const state = new AgentHostStateManager(new NullLogService());
++		const db = new AgentHostDatabase(':memory:');
++		const session = 'codex:/owner';
++		const main = buildDefaultChatUri(session);
++		const fork = buildChatUri(session, 'fork');
++		const now = new Date().toISOString();
++		try {
++			state.createSession({ resource: session, defaultChat: main, provider: 'codex', title: 'Container', createdAt: now, modifiedAt: now, status: SessionStatus.Idle });
++			state.addChat(session, fork, fork);
++			const ledger = new UsageLedger(db, createSessionDataService(), state, new NullLogService());
++			await ledger.record(main, 'turn', usage);
++			await ledger.record(fork, 'other', usage);
++			state.updateChatTitle(session, main, 'Main');
++			state.updateChatTitle(session, fork, 'Fork');
++			const page = await ledger.read(0);
++			assert.deepStrictEqual(page.rows.map(row => row.title), ['Main', 'Main']);
++			state.updateChatTitle(session, main, 'Renamed');
++			const delta = await ledger.read(page.cursor);
++			assert.deepStrictEqual(delta.rows, []);
++			assert.deepStrictEqual(delta.sources?.map(source => source.title), ['Renamed', 'Renamed']);
++			assert.deepStrictEqual([...(summarizeUsage((await ledger.read(0)).rows, range)).sessions.keys()], [session]);
++			assert.ok(!JSON.stringify(await db.readUsageSnapshots(0)).includes('Renamed'));
++		} finally {
++			state.dispose();
++			await db.close();
++		}
++	});
++
++	test('the cold catalog keeps an archived main chat and excludes deleted branches and sessions', async () => {
++		const log = new NullLogService();
++		const state = new AgentHostStateManager(log);
++		const db = new AgentHostDatabase(':memory:');
++		const session = 'codex:/owner';
++		const main = buildDefaultChatUri(session);
++		const peer = buildChatUri(session, 'peer');
++		try {
++			await db.registerRuntimeSession(session, { provider: 'codex', startTime: 1, source: 'explicit' }, { checkTombstone: false });
++			await db.registerChatCatalogV2(session, {
++				defaultChat: { chat: main, storageResource: session, order: 1, archived: true, metadata: { summary: 'Main', titleSource: 'user' } },
++				peers: [{ chat: peer, storageResource: 'codex:/branch', order: 0, metadata: { summary: 'Fork', titleSource: 'user' } }],
++				privateDescendants: [],
++			});
++			const snapshot = JSON.stringify({ session, provider: 'codex', samples: usageSamples(usage) });
++			for (const key of ['owner', 'branch']) {
++				await db.setUsageSnapshot(key, 'turn', snapshot, false);
++			}
++			const ledger = new UsageLedger(db, createSessionDataService(), state, log);
++			const page = await ledger.read(0);
++			assert.deepStrictEqual(page.rows.map(row => row.title), ['Main', 'Main']);
++			// 宿主重启后看板仍可能携带前一页的游标.
++			const reopened = new UsageLedger(db, createSessionDataService(), state, log);
++			assert.deepStrictEqual((await reopened.read(page.cursor)).sources, page.sources);
++			const catalog = await db.getSessionChatCatalog(session);
++			await db.replaceSessionChatCatalog(session, [], catalog!.revision);
++			assert.strictEqual(summarizeUsage((await ledger.read(0)).rows, range).total.total, 117);
++			await db.tombstoneAndUnregisterSession(session);
++			assert.deepStrictEqual((await ledger.read(0)).rows, []);
++			assert.strictEqual((await db.readUsageSnapshots(0)).length, 2);
++		} finally {
++			state.dispose();
++			await db.close();
++		}
++	});
++
++	test('a full deleted page still advances to the next visible session', async () => {
++		const log = new NullLogService();
++		const state = new AgentHostStateManager(log);
++		const db = new AgentHostDatabase(':memory:');
++		try {
++			for (const storage of ['gone', 'kept']) {
++				const session = 'codex:/' + storage;
++				await db.registerRuntimeSession(session, { provider: 'codex', startTime: 1, source: 'explicit' }, { checkTombstone: false });
++				const snapshot = JSON.stringify({ session, provider: 'codex', samples: usageSamples(usage) });
++				for (let i = 0; i < (storage === 'gone' ? 200 : 1); i += 1) {
++					await db.setUsageSnapshot(storage, String(i), snapshot, false);
++				}
++			}
++			await db.tombstoneAndUnregisterSession('codex:/gone');
++			const ledger = new UsageLedger(db, createSessionDataService(), state, log);
++			const first = await ledger.read(0);
++			assert.deepStrictEqual([first.more, first.rows.length], [true, 0]);
++			const second = await ledger.read(first.cursor);
++			assert.deepStrictEqual(second.rows.map(row => row.session), ['codex:/kept']);
+ 		} finally {
+ 			state.dispose();
+ 			await db.close();
+@@ -161,7 +251,7 @@
+ 			assert.strictEqual((await storage.getTurnUsages(true)).size, 2);
+ 			assert.deepStrictEqual(await read(), page);
+ 			await db.tombstoneAndUnregisterSession(session);
+-			assert.strictEqual(summarizeUsage((await read()).rows, range).total.total, 117);
++			assert.strictEqual(summarizeUsage((await read()).rows, range).total.total, 0);
+ 		} finally {
+ 			state.dispose();
+ 			await storage.close();
+@@ -301,9 +391,10 @@
+ 			assert.strictEqual(summarizeUsage(first.rows, range).total.total, 7 * 117);
+ 			await chat.truncateFromTurn('turn-1');
+ 			assert.strictEqual((await chat.getTurnUsages(true)).size, 1);
++			assert.strictEqual((await ledger.read(0)).rows.length, 7);
+ 			await db.tombstoneAndUnregisterSession('codex:/cold');
+ 			const reopened = new UsageLedger(db, createSessionDataService(chat), state, log);
+-			assert.strictEqual((await reopened.read(0)).rows.length, 7);
++			assert.deepStrictEqual((await reopened.read(0)).rows, []);
+ 		} finally {
+ 			state.dispose();
+ 			await chat.close();
+@@ -532,7 +623,7 @@
+ 		}
+ 	});
+
+-	test('snapshots replace, backfill cannot overwrite live usage, deletion retains spending', async () => {
++	test('snapshots replace, backfill cannot overwrite live usage, deletion preserves raw snapshots', async () => {
+ 		const db = new AgentHostDatabase(':memory:');
+ 		const chat = await SessionDatabase.open(':memory:');
+ 		try {
+--- a/lib/vscode/src/vs/sessions/contrib/automations/browser/usageDashboard.ts
++++ b/lib/vscode/src/vs/sessions/contrib/automations/browser/usageDashboard.ts
+@@ -263,12 +263,30 @@
+ 					this.rows.set(row.key, row);
+ 				}
+ 			} while (page.more);
++			// 改名、删除或移动不改变用量游标. 先统一旧行, 再刷新筛选项、图表和排行.
++			let changed = false;
++			if (page.sources) {
++				const sources = new Map(page.sources.map(source => [source.storage, source]));
++				for (const [key, row] of this.rows) {
++					if (row.storage === undefined) {
++						continue;
++					}
++					const source = sources.get(row.storage);
++					if (!source) {
++						this.rows.delete(key);
++						changed = true;
++					} else if (row.title !== source.title || row.session !== source.session) {
++						this.rows.set(key, { ...row, session: source.session, title: source.title });
++						changed = true;
++					}
++				}
++			}
+ 			const now = new Date();
+ 			const rollover = usageDay(this.today) !== usageDay(now);
+ 			if (rollover) {
+ 				this.today = now;
+ 			}
+-			if (!this.content.childElementCount || previous !== this.cursor || rollover || this.status.classList.contains('error')) {
++			if (!this.content.childElementCount || previous !== this.cursor || changed || rollover || this.status.classList.contains('error')) {
+ 				this.render(true);
+ 				this.status.classList.remove('error');
+ 				this.status.textContent = localize('live', "Updated {0} · {1}", now.toLocaleTimeString(), Intl.DateTimeFormat().resolvedOptions().timeZone);
+--- a/lib/vscode/src/vs/sessions/contrib/automations/test/browser/usageDashboard.test.ts
++++ b/lib/vscode/src/vs/sessions/contrib/automations/test/browser/usageDashboard.test.ts
+@@ -5,6 +5,8 @@
+
+ import assert from 'assert';
+ import * as dom from '../../../../../base/browser/dom.js';
++import { timeout } from '../../../../../base/common/async.js';
++import { runWithFakedTimers } from '../../../../../base/test/common/timeTravelScheduler.js';
+ import { Disposable, toDisposable } from '../../../../../base/common/lifecycle.js';
+ import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../base/test/common/utils.js';
+ import { usageDay } from '../../../../../platform/agentHost/common/usageDashboard.js';
+@@ -12,6 +14,36 @@
+
+ suite('Usage dashboard calendar', () => {
+ 	const store = ensureNoDisposablesAreLeakedInTestSuite();
++
++	test('an open dashboard reconciles renamed and removed sources even without new usage', async () => {
++		await runWithFakedTimers({}, async () => {
++			const parent = dom.append(dom.getActiveDocument().body, dom.$('div.usage-editor'));
++			store.add(toDisposable(() => parent.remove()));
++			await timeout(1);
++			const sample = { model: 'one', calls: 1, inputTokens: 10, outputTokens: 5, cacheReadTokens: 0, endedAt: Date.now() };
++			const rows = ['main', 'branch'].map(storage => ({
++				key: storage, storage, session: 's', provider: 'codex', title: 'Before', project: 'file:///app',
++				samples: [{ ...sample, model: storage }],
++			}));
++			let sources = rows.map(({ storage, session, title }) => ({ storage, session, title }));
++			const dashboard = store.add(new UsageDashboard(parent, async cursor => ({
++				cursor: 2, more: false, incomplete: false, rows: cursor ? [] : rows, sources,
++			}), Disposable.None));
++			await Promise.resolve();
++			const titles = () => Array.from(parent.querySelectorAll('[data-card="sessions"] .usage-rank span'), el => el.textContent);
++			const total = () => parent.querySelector('.usage-stats strong')?.textContent;
++			assert.deepStrictEqual([titles(), total()], [['Before'], '30']);
++			sources = [{ ...sources[0], title: 'After' }];
++			await timeout(4010);
++			assert.deepStrictEqual([titles(), total()], [['After'], '15']);
++			assert.strictEqual(parent.querySelector('button[data-model="branch"]'), null);
++			sources = [];
++			await timeout(4010);
++			assert.deepStrictEqual([titles(), total()], [[], '0']);
++			assert.strictEqual(parent.querySelector('.usage-rank, .usage-cell, button[data-model]'), null);
++			dashboard.dispose();
++		});
++	});
+
+ 	test('model labels distinguish agent sources without changing filter keys or losing the focused row', async () => {
+ 		const parent = dom.append(dom.getActiveDocument().body, dom.$('div.usage-editor'));
