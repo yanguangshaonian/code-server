@@ -1,0 +1,1225 @@
+--- a/lib/vscode/src/vs/platform/agentHost/node/agentHostDiscardChangesOperationHandler.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/agentHostDiscardChangesOperationHandler.ts
+@@ -60,6 +60,8 @@
+ 
+ /** How to record and check a discard of a file's recorded changes. */
+ interface IDiscardRecording {
++	/** 工作集的 Undo 只撤销待审修改, 不删除用户随后写入的内容. */
++	readonly workingSetOnly?: boolean;
+ 	/** The database the file's edits are recorded in, where the discard is recorded. */
+ 	readonly db: ISessionDatabase;
+ 	/** Throws when a turn ran since the records were read. */
+@@ -361,7 +363,7 @@
+ 	 * the file is put back.
+ 	 */
+ 	private async _revertAndRecord(resource: URI, recording: IDiscardRecording, steps: readonly IFileEditRevertStep[], rows: (IFileEditRecord & IFileEditContent)[], token: CancellationToken): Promise<void> {
+-		const revert = await this._fileEditRevert.prepare(resource, steps, token);
++		const revert = await this._fileEditRevert.prepare(resource, steps, token, recording.workingSetOnly);
+ 		try {
+ 			await recording.db.storeFileEdits(rows, async () => {
+ 				recording.throwIfTurnRan();
+@@ -454,6 +456,7 @@
+ 				throw new ProtocolError(JsonRpcErrorCodes.InvalidParams, messages.noChanges);
+ 			}
+ 			const recording: IDiscardRecording = {
++				workingSetOnly: sinceAccepted,
+ 				db: source.db,
+ 				// A turn that ran meanwhile, in any chat, could have recorded
+ 				// edits that the rows would hide. While a turn runs, its edit tool
+--- a/lib/vscode/src/vs/platform/agentHost/node/agentHostFileEditRevert.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/agentHostFileEditRevert.ts
+@@ -7,6 +7,7 @@
+ import { CancellationToken } from '../../../base/common/cancellation.js';
+ import { CancellationError } from '../../../base/common/errors.js';
+ import type { IArcTextReplacement } from '../../../base/common/editArcTracker.js';
++import { dirname } from '../../../base/common/resources.js';
+ import { URI } from '../../../base/common/uri.js';
+ import { FileOperationResult, FileSystemProviderCapabilities, IFileService, toFileOperationResult } from '../../files/common/files.js';
+ import { IDiffComputeService } from '../common/diffComputeService.js';
+@@ -92,9 +93,8 @@
+  * step is undone with a line-based three-way merge, and the file is left
+  * untouched on any overlap.
+  *
+- * When the oldest step created the file, reverting deletes it along with any
+- * change made to it since, like undoing a file that a chat editing session
+- * created. The file goes to the trash where its file system supports that.
++ * 整轮丢弃允许删除新建文件. 工作集 Undo 则要求中间没有外部编辑,
++ * 且当前内容和已审阅的末版一致, 否则保留文件和审阅记录.
+  */
+ export class AgentHostFileEditRevert {
+ 
+@@ -103,7 +103,7 @@
+ 		@IDiffComputeService private readonly _diffComputeService: IDiffComputeService,
+ 	) { }
+ 
+-	async prepare(resource: URI, recordedSteps: readonly IFileEditRevertStep[], token: CancellationToken): Promise<IFileEditRevert> {
++	async prepare(resource: URI, recordedSteps: readonly IFileEditRevertStep[], token: CancellationToken, workingSetOnly = false): Promise<IFileEditRevert> {
+ 		// A step that changes nothing, such as a turn whose changes were already
+ 		// discarded, can't be merged when it created and deleted the file.
+ 		const steps = recordedSteps.filter(step => !bytesEqual(step.start, step.end));
+@@ -115,10 +115,12 @@
+ 		throwIfCancelled(token);
+ 
+ 		const oldestStart = steps[0].start;
+-		if (matchesRecorded(current.bytes, oldestStart)) {
++		if (workingSetOnly ? bytesEqual(current.bytes, oldestStart) : matchesRecorded(current.bytes, oldestStart)) {
+ 			return ALREADY_REVERTED;
+ 		}
+-		const target = oldestStart === undefined || (areStepsContiguous(steps) && matchesRecorded(current.bytes, steps[steps.length - 1].end))
++		// 派生聊天可能删除过父聊天创建的文件. 重新创建前的版本不属于当前文件.
++		const currentSteps = oldestStart === undefined && workingSetOnly ? steps.slice(steps.findLastIndex(step => step.start === undefined)) : steps;
++		const target = (oldestStart === undefined && !workingSetOnly) || (areStepsContiguous(currentSteps) && matchesRecorded(current.bytes, steps[steps.length - 1].end))
+ 			? oldestStart
+ 			: await this._mergeRevert(current.bytes, steps, token);
+ 		throwIfCancelled(token);
+@@ -129,7 +131,7 @@
+ 			apply: async () => {
+ 				mayHaveChanged = true;
+ 				try {
+-					mayHaveChanged = await this._replace(resource, current.bytes, target);
++					mayHaveChanged = await this._replace(resource, current.bytes, target, workingSetOnly);
+ 				} catch (error) {
+ 					// Conflicts are detected before anything is written.
+ 					if (error instanceof FileEditRevertConflictError) {
+@@ -143,7 +145,7 @@
+ 					return true;
+ 				}
+ 				try {
+-					await this._replace(resource, target, current.bytes);
++					await this._replace(resource, target, current.bytes, workingSetOnly);
+ 					return true;
+ 				} catch (error) {
+ 					if (error instanceof FileEditRevertConflictError) {
+@@ -209,7 +211,7 @@
+ 	 * still has `expected`, returning whether it changed the file.
+ 	 * Throws a conflict on unexpected content and leaves it untouched.
+ 	 */
+-	private async _replace(resource: URI, expected: Uint8Array | undefined, target: Uint8Array | undefined): Promise<boolean> {
++	private async _replace(resource: URI, expected: Uint8Array | undefined, target: Uint8Array | undefined, workingSetOnly: boolean): Promise<boolean> {
+ 		// Re-read just before writing so a change made while the merge was
+ 		// computed is reported instead of overwritten.
+ 		const latest = await this._read(resource);
+@@ -219,6 +221,14 @@
+ 		if (!bytesEqual(latest.bytes, expected)) {
+ 			throw new FileEditRevertConflictError(FileEditRevertConflictReason.ChangedDuringRevert);
+ 		}
++		// 审阅后文件或父目录可能换成了链接. 恢复删除的文件时校验实际落点的父目录.
++		if (workingSetOnly) {
++			const path = latest.bytes === undefined ? dirname(resource) : resource;
++			const real = await this._fileService.realpath(path);
++			if (real && real.fsPath !== path.fsPath) {
++				throw new FileEditRevertConflictError(FileEditRevertConflictReason.ChangedDuringRevert);
++			}
++		}
+ 		if (target === undefined) {
+ 			return this._delete(resource);
+ 		}
+--- a/lib/vscode/src/vs/platform/agentHost/node/codex/codexAgent.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/codex/codexAgent.ts
+@@ -109,6 +109,7 @@
+ import { buildUserInputRequest, emptyUserInputResponse, userInputResponseFromAnswers } from './codexUserInputMapper.js';
+ import { replayThreadToTurns, type ICodexReplayedCommand } from './codexReplayMapper.js';
+ import { codexRetainedCommandOutputContent, shouldRetainCodexCommandOutput } from './codexTerminalOutput.js';
++import { CodexShellEdits } from './codexShellEdits.js';
+ import { storeCodexTurnDiffs } from './codexTurnDiff.js';
+ import { CodexTurnDiffTracker } from './codexTurnDiffTracker.js';
+ import type { TurnDiffUpdatedNotification } from './protocol/generated/v2/TurnDiffUpdatedNotification.js';
+@@ -1189,6 +1190,7 @@
+ 	private readonly _pendingCommandOutputs = new WeakMap<ICodexSession, Map<string, Promise<ToolResultContent[]>>>();
+ 	private readonly _pendingChatProgress = new WeakMap<ICodexSession, Promise<void>>();
+ 	private readonly _turnDiffs = new WeakMap<ICodexSession, CodexTurnDiffTracker>();
++	private readonly _shellCaptures = new Set<CodexShellEdits>();
+ 
+ 	private readonly _onDidMaterializeChat = this._register(new Emitter<IAgentMaterializeChatEvent>());
+ 	readonly onDidMaterializeChat = this._onDidMaterializeChat.event;
+@@ -3021,7 +3023,12 @@
+ 			this._detachedChildTurnDiffs(params.threadId, params.turnId)?.tracker.update(params);
+ 			this._dispatchByThread(params.threadId, s => this._handleTurnDiffUpdated(s, params));
+ 		}));
+-		subscriptions.add(client.onNotification('item/started', params => this._dispatchByThread(params.threadId, s => this._handleItemStarted(s, params))));
++		subscriptions.add(client.onNotification('item/started', params => {
++			if (params.item.type === 'commandExecution') {
++				this._detachedCommandTracker(params.threadId)?.recordCommand(params.turnId, params.item, params.startedAtMs);
++			}
++			this._dispatchByThread(params.threadId, s => this._handleItemStarted(s, params));
++		}));
+ 		subscriptions.add(client.onNotification('item/agentMessage/delta', params => this._dispatchByThread(params.threadId, s => mapAgentMessageDelta(s.mapState, this._withHostTurnId(s, params)))));
+ 		subscriptions.add(client.onNotification('item/commandExecution/outputDelta', params => this._dispatchByThread(params.threadId, s => mapCommandExecutionOutputDelta(s.mapState, this._withHostTurnId(s, params)))));
+ 		subscriptions.add(client.onNotification('item/fileChange/patchUpdated', params => this._dispatchByThread(params.threadId, s => mapFileChangePatchUpdated(s.mapState, this._withHostTurnId(s, params)))));
+@@ -3619,6 +3626,13 @@
+ 		return { parent, tracker };
+ 	}
+ 
++	/** 复用子线程的命令同样只关联已启动的轮次, 不能通过迟到通知创建轮次. */
++	private _detachedCommandTracker(threadId: string): CodexTurnDiffTracker | undefined {
++		const owner = !this._subagentsByThreadId.has(threadId) && this._childTurnDiffOwners.get(threadId);
++		const parent = owner && this._sessions.get(owner.parentSessionId);
++		return parent ? this._turnDiffs.get(parent) : undefined;
++	}
++
+ 	/** Moves a reused child's later edits to the caller's current host turn. */
+ 	private _bindReusedChildren(session: ICodexSession, params: ItemStartedNotification | ItemCompletedNotification): void {
+ 		if (params.item.type !== 'collabAgentToolCall' || !CODEX_CHILD_REUSE_TOOLS.has(params.item.tool)) {
+@@ -3637,7 +3651,7 @@
+ 	private _getTurnDiffTracker(session: ICodexSession): CodexTurnDiffTracker {
+ 		let tracker = this._turnDiffs.get(session);
+ 		if (!tracker) {
+-			tracker = new CodexTurnDiffTracker(async (captures, relatedDiffs, discardedTurnIds) => {
++			tracker = new CodexTurnDiffTracker(async (captures, relatedDiffs, discardedTurnIds, shellEdits) => {
+ 				const storage = session.chatStorage;
+ 				const chat = session.chatChannel;
+ 				if (!storage || !chat || !session.workingDirectory || session.disposed) {
+@@ -3648,7 +3662,7 @@
+ 				try {
+ 					const nativeCwd = URI.file(await fs.promises.realpath(cwd.fsPath).catch(() => cwd.fsPath));
+ 					await storeCodexTurnDiffs(captures, {
+-						relatedDiffs, cwd, nativeCwd, fileService: this._fileService, logService: this._logService, discardedTurnIds,
++						relatedDiffs, shellEdits, cwd, nativeCwd, fileService: this._fileService, logService: this._logService, discardedTurnIds,
+ 						storeFileEdit: edit => this._fileEditCoordinator.storeFileEdit(chat, database.object, edit),
+ 					});
+ 				} finally {
+@@ -3701,7 +3715,11 @@
+ 		if (!tracker) {
+ 			return;
+ 		}
++		const shell = session === publisher ? tracker.getShellCapture(appTurnId) : undefined;
++		const turnId = this._hostTurnId(session, appTurnId);
++		let failed = false;
+ 		const captured = tracker.complete(appTurnId).catch(error => {
++			failed = true;
+ 			this._logService.warn(`[Codex:${session.threadId}] Failed to capture turn diff`, error);
+ 		});
+ 		// 父轮次可能比子任务先结束. 等关联快照保存完, 再检查线程是否已经空闲.
+@@ -3714,7 +3732,21 @@
+ 		});
+ 		if (!tracker.isWaitingForRelatedTurns(appTurnId)) {
+ 			const previous = this._pendingChatProgress.get(publisher);
+-			this._pendingChatProgress.set(publisher, Promise.all([previous, captured]).then(() => { }));
++			this._pendingChatProgress.set(publisher, Promise.all([previous, captured]).then(() => {
++				// 在工具输出之后、轮次完成之前提示推断的来源或缺口. 不把未能保存的文件说成已记录.
++				if (!publisher.disposed && publisher.chatChannel && (failed || shell?.incomplete || shell?.hasEdits)) {
++					const content = failed || shell?.incomplete
++						? localize('codex.reviewIncomplete', "部分文件无法安全记录. 请在撤销前核对工作区的实际修改.")
++						: localize('codex.reviewTerminal', "检测到终端命令执行期间的文件修改. 如果有其他程序同时写入, 请先核对差异再撤销.");
++					this._onDidChatProgress.fire({
++						kind: 'action', resource: publisher.chatChannel,
++						action: { type: ActionType.ChatResponsePart, turnId, part: {
++							kind: ResponsePartKind.SystemNotification, content,
++							_meta: toAgentSystemNotificationMeta({ severity: AgentSystemNotificationSeverity.Warning }),
++						} },
++					});
++				}
++			}));
+ 		}
+ 	}
+ 
+@@ -3789,6 +3821,12 @@
+ 	 */
+ 	private _handleItemStarted(session: ICodexSession, params: ItemStartedNotification): (SessionAction | ChatAction)[] {
+ 		params = normalizeCodexSpawn(params);
++		if (params.item.type === 'commandExecution') {
++			const owner = this._turnDiffOwner(session);
++			if (owner) {
++				this._turnDiffs.get(owner)?.recordCommand(params.turnId, params.item, params.startedAtMs);
++			}
++		}
+ 		this._bindReusedChildren(session, params);
+ 		if (params.item.type === 'userMessage') {
+ 			return this._handleSteeredUserMessage(session, params.item.content, params.item.clientId);
+@@ -4327,6 +4365,9 @@
+ 		if (!session) {
+ 			// A child reused after its subagent conversation completed still records the files it edits.
+ 			if (this._childTurnDiffOwners.has(params.threadId)) {
++				if (params.item.type === 'commandExecution') {
++					this._detachedCommandTracker(params.threadId)?.recordCommand(params.turnId, params.item, params.completedAtMs);
++				}
+ 				if (params.item.type === 'fileChange' && params.item.status === 'completed') {
+ 					this._detachedChildTurnDiffs(params.threadId, params.turnId)?.tracker.markEdited(params.turnId, fileChangePaths(params.item));
+ 				}
+@@ -4365,13 +4406,18 @@
+ 		}
+ 	}
+ 
+-	/** Uses native file-change notifications only for path ordering; contents come from cumulative turn diffs. */
++	/** 原生编辑记录路径顺序, 终端命令记录执行窗口. 两者共享轮次及子任务归属. */
+ 	private _recordTurnFileChanges(session: ICodexSession, params: ItemCompletedNotification): void {
+-		if (params.item.type !== 'fileChange' || params.item.status !== 'completed') {
++		if (params.item.type !== 'commandExecution' && (params.item.type !== 'fileChange' || params.item.status !== 'completed')) {
+ 			return;
+ 		}
+ 		const owner = this._turnDiffOwner(session);
+ 		if (owner) {
++			// 命令只附着在活动轮次上. 重连重放的完成消息不能重新打开已结束的轮次.
++			if (params.item.type === 'commandExecution') {
++				this._turnDiffs.get(owner)?.recordCommand(params.turnId, params.item, params.completedAtMs);
++				return;
++			}
+ 			const tracker = this._getTurnDiffTracker(owner);
+ 			const child = this._subagentsByThreadId.get(params.threadId);
+ 			tracker.start(params.threadId, params.turnId, child?.hostTurnId ?? this._hostTurnId(session, params.turnId));
+@@ -5026,6 +5072,9 @@
+ 				session.unsubscribeBeforeResume = false;
+ 			}
+ 			if (!session.currentAppTurnId) {
++				if (session.currentTurnId) {
++					this._turnDiffs.get(session)?.setShellCapture(session.currentTurnId, undefined);
++				}
+ 				this._finishStop(session);
+ 			}
+ 			// Unpark any pending approvals so awaiters unwind.
+@@ -7122,6 +7171,12 @@
+ 				turnOptions = this._turnStartOptions(session, resolvedModel.modelId, configResource);
+ 			}
+ 			const threadId = session.threadId!;
++			// 在请求发出前保存工作区原有修改, 不依赖可关闭的 Git 检查点.
++			if (this._productService.codeServerVersion && session.workingDirectory && !session.managedWorkingDirectory && session.chatStorage && !start.cancelled) {
++				const shell = new CodexShellEdits(this._shellCaptures, this._logService);
++				await shell.begin(this._runtimeWorkspaceRoots(session));
++				this._getTurnDiffTracker(session).setShellCapture(effectiveTurnId, shell);
++			}
+ 			// 准备期间已经停止的输入不再提交给模型.
+ 			if (start.cancelled) {
+ 				throw new CancellationError();
+@@ -7169,6 +7224,7 @@
+ 			// We don't await turn completion here — the notification
+ 			// stream emits ChatTurnComplete asynchronously.
+ 		} catch (err) {
++			this._turnDiffs.get(session)?.setShellCapture(effectiveTurnId, undefined);
+ 			// A transport exit finalizes and clears an owned turn in
+ 			// `_handleConnectionLost`. Do not start or complete it a second time.
+ 			if (turnRequestStarted && session.currentTurnId !== effectiveTurnId) {
+--- /dev/null
++++ b/lib/vscode/src/vs/platform/agentHost/node/codex/codexShellEdits.ts
+@@ -0,0 +1,313 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import { execFile } from 'child_process';
++import { constants, promises as fs } from 'fs';
++import { promisify } from 'util';
++import { dirname, isAbsolute, join, sep } from '../../../../base/common/path.js';
++import type { ILogService } from '../../../log/common/log.js';
++import type { ThreadItem } from './protocol/generated/v2/ThreadItem.js';
++
++const run = promisify(execFile);
++const fileLimit = 1024 * 1024;
++const snapshotLimit = 16 * fileLimit;
++const maxFiles = 512;
++
++export interface ICodexShellEdit {
++	readonly turnId: string;
++	readonly first: number;
++	readonly sequence: number;
++	readonly path: string;
++	readonly before: string | undefined;
++	readonly after: string | undefined;
++}
++
++interface ICommand {
++	readonly turnId: string;
++	sequence: number;
++	readonly start: number;
++	end?: number;
++}
++
++interface IDiskFile {
++	readonly text: string | undefined;
++	readonly time: number;
++}
++
++// 索引一致时只保存 blob ID. 已修改、未跟踪的文本保留磁盘原文, null 表示不可安全比较.
++type Baseline = string | IDiskFile | null;
++interface IRoot {
++	readonly cwd: string;
++	readonly real: string;
++	readonly files: Map<string, Baseline>;
++}
++
++async function git(cwd: string, args: string[], maxBuffer: number): Promise<Buffer> {
++	const { stdout } = await run('git', ['--no-optional-locks', '-c', 'core.fsmonitor=false', ...args], {
++		cwd, encoding: 'buffer', timeout: 3000, maxBuffer, windowsHide: true,
++		env: { ...process.env, GIT_NO_LAZY_FETCH: '1' },
++	});
++	return stdout;
++}
++
++// 不创建临时索引, 不写 Git 对象. -c 和 -m 会为脏文件各列一行, C 覆盖 H.
++async function listFiles(cwd: string): Promise<Map<string, string | null>> {
++	const raw = await git(cwd, ['ls-files', '-z', '-t', '--stage', '--cached', '--modified', '--others', '--exclude-standard', '--', '.'], snapshotLimit);
++	const files = new Map<string, string | null>();
++	for (const row of new TextDecoder('utf-8', { fatal: true }).decode(raw).split('\0')) {
++		if (!row) {
++			continue;
++		}
++		const entry = /^([HC]) (100644|100755) ([0-9a-f]+) 0\t/.exec(row);
++		// 未跟踪文件没有索引头. 跳过子模块、链接、冲突项和嵌套仓库.
++		if (!entry && !row.startsWith('? ')) {
++			continue;
++		}
++		const name = row.slice(entry?.[0].length ?? 2);
++		if (name && !name.endsWith('/') && !name.split('/').some(part => part === '..' || part === '.git') && !isAbsolute(name)) {
++			files.set(name, entry?.[1] === 'H' ? entry[3] : null);
++		}
++	}
++	return files;
++}
++
++function decode(bytes: Buffer): string | undefined {
++	if (bytes.length > fileLimit || bytes.includes(0)) {
++		return undefined;
++	}
++	return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
++}
++
++// 拒绝链接、硬链接、设备、越界路径和读取期间发生变化的文件. 缺失和无法读取不能混为一谈.
++async function readDisk(root: string, name: string): Promise<IDiskFile | null> {
++	const path = join(root, name);
++	const parent = dirname(path);
++	if (!path.startsWith(root + sep) || await fs.realpath(parent) !== parent) {
++		return null;
++	}
++	const stat = await fs.lstat(path).catch((error: NodeJS.ErrnoException) => {
++		if (error.code !== 'ENOENT') {
++			throw error;
++		}
++		return undefined;
++	});
++	if (!stat) {
++		return { text: undefined, time: (await fs.stat(parent)).ctimeMs };
++	}
++	if (!stat.isFile() || stat.nlink !== 1 || stat.size > fileLimit) {
++		return null;
++	}
++	const file = await fs.open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
++	try {
++		const opened = await file.stat();
++		if (!opened.isFile() || stat.dev !== opened.dev || stat.ino !== opened.ino || await fs.realpath(path) !== path) {
++			return null;
++		}
++		const buffer = Buffer.alloc(stat.size + 1);
++		const { bytesRead } = await file.read(buffer, 0, buffer.length, 0);
++		const last = await file.stat();
++		if (bytesRead !== stat.size || last.ctimeMs !== stat.ctimeMs || last.nlink !== 1) {
++			return null;
++		}
++		const text = decode(buffer.subarray(0, bytesRead));
++		return text === undefined ? null : { text, time: last.ctimeMs };
++	} finally {
++		await file.close();
++	}
++}
++
++// Linux 文件时间取自最近一次时钟更新, 短命令的 ctime 可能略早于毫秒级开始通知.
++function covers(command: ICommand, time: number): boolean {
++	return time >= command.start - 4 && time < (command.end ?? Infinity) + 1;
++}
++
++/** 每轮只在发送前建立基线. 快命令的 started 通知到达时, 写入可能已经完成. */
++export class CodexShellEdits {
++	private readonly _roots: IRoot[] = [];
++	private readonly _commands = new Map<string, ICommand>();
++	private readonly _others: ICommand[] = [];
++	private readonly _edits = new Map<string, ICodexShellEdit>();
++	private _pending: Promise<void> | undefined;
++	private _rescan = false;
++	private _bytes = 0;
++	private _partial = false;
++
++	get incomplete(): boolean {
++		return this._partial;
++	}
++
++	get hasEdits(): boolean {
++		return this._edits.size > 0;
++	}
++
++	constructor(
++		private readonly _active: Set<CodexShellEdits>,
++		private readonly _logService: ILogService,
++	) { }
++
++	async begin(directories: readonly string[]): Promise<void> {
++		for (const cwd of directories) {
++			try {
++				const real = await fs.realpath(cwd);
++				const files = new Map<string, Baseline>(await listFiles(real));
++				// 先保留全部路径. 超限或读取失败时标为未知, 不会把已有文件当作新建.
++				let count = 0;
++				for (const [name, base] of files) {
++					if (base === null && this._bytes < snapshotLimit && count < maxFiles) {
++						count += 1;
++						const file = await readDisk(real, name).catch(() => null);
++						files.set(name, file);
++						this._bytes += Buffer.byteLength(file?.text ?? '');
++					}
++				}
++				this._roots.push({ cwd, real, files });
++			} catch {
++				this._logService.debug('[Codex] 当前目录无法建立 Git 终端快照, 保留原生编辑跟踪.');
++			}
++		}
++		if (this._roots.length) {
++			this._active.add(this);
++		}
++	}
++
++	record(turnId: string, item: Extract<ThreadItem, { type: 'commandExecution' }>, time: number, sequence: number): void {
++		if (!this._active.has(this) || item.source === 'userShell' || (item.commandActions.length && item.commandActions.every(action => action.type !== 'unknown'))) {
++			return;
++		}
++		if (item.status === 'declined') {
++			this._commands.delete(item.id);
++			return;
++		}
++		let command = this._commands.get(item.id);
++		if (!command) {
++			if (item.status !== 'inProgress' && item.durationMs === null) {
++				return;
++			}
++			command = { turnId, sequence, start: item.status === 'inProgress' ? time : time - item.durationMs! };
++			this._commands.set(item.id, command);
++		}
++		// 失败的脚本也可能已写入部分文件. 尽早读取, 避免轮末再把用户保存的内容当成命令结果.
++		if (item.status !== 'inProgress' && command.end === undefined) {
++			command.end = time;
++			command.sequence = sequence;
++			this._scan();
++		}
++	}
++
++	private _scan(): void {
++		if (this._pending) {
++			this._rescan = true;
++			return;
++		}
++		this._pending = (async () => {
++			do {
++				this._rescan = false;
++				for (const root of this._roots) {
++					try {
++						await this._collect(root);
++					} catch {
++						this._partial = true;
++						this._logService.warn('[Codex] 无法读取终端变更, 保留已捕获的快照.');
++					}
++				}
++			} while (this._rescan);
++		})().finally(() => { this._pending = undefined; });
++	}
++
++	private async _collect(root: IRoot): Promise<void> {
++		if (await fs.realpath(root.cwd) !== root.real) {
++			this._partial = true;
++			return;
++		}
++		const current = await listFiles(root.real);
++		let count = 0;
++		for (const name of new Set([...root.files.keys(), ...current.keys()])) {
++			const base = root.files.get(name);
++			if (base === null || (typeof base === 'string' && current.get(name) === base)) {
++				continue;
++			}
++			// 缺失路径必须真的已删除. 忽略规则变化不能将仍在磁盘上的文件标成删除.
++			if (count >= maxFiles || this._bytes >= snapshotLimit) {
++				this._partial = true;
++				this._logService.warn('[Codex] 终端变更超出快照上限, 部分文件无法审阅.');
++				break;
++			}
++			count += 1;
++			const disk = await readDisk(root.real, name).catch(() => null);
++			if (!disk) {
++				this._partial = true;
++				continue;
++			}
++			if ((!current.has(name) && disk.text !== undefined) || (typeof base === 'object' && disk.text === base.text)) {
++				continue;
++			}
++			const command = [...this._commands.values()].findLast(cmd => cmd.end !== undefined && covers(cmd, disk.time));
++			if (!command) {
++				continue;
++			}
++			// 两个会话同时写同一工作区时, 时间无法区分写入者, 不给任一会话生成猜测的 Undo.
++			if (this._others.some(cmd => covers(cmd, disk.time)) || [...this._active].some(other => other !== this && other._overlaps(root) && [...other._commands.values()].some(cmd => covers(cmd, disk.time)))) {
++				this._partial = true;
++				continue;
++			}
++			let before = typeof base === 'object' ? base.text : undefined;
++			if (typeof base === 'string') {
++				// 即使命令中暂存或提交了文件, 仍从轮初固定的 blob 读取, 不跟随 HEAD.
++				try {
++					before = decode(await git(root.real, ['cat-file', 'blob', base], fileLimit));
++				} catch {
++					this._partial = true;
++					continue;
++				}
++				if (before === undefined) {
++					this._partial = true;
++					continue;
++				}
++			}
++			const path = join(root.cwd, name);
++			// 同一轮只保留首版和末版. 中途恢复到原文时, 末版仍要覆盖原生编辑.
++			const key = command.turnId + '\0' + path;
++			const prior = this._edits.get(key);
++			if (prior || before !== disk.text) {
++				this._bytes += Buffer.byteLength(before ?? '') + Buffer.byteLength(disk.text ?? '');
++				this._edits.set(key, {
++					turnId: command.turnId, first: prior?.first ?? command.sequence, sequence: command.sequence,
++					path, before: prior ? prior.before : before, after: disk.text,
++				});
++				root.files.set(name, disk);
++			}
++		}
++	}
++
++	private _overlaps(root: IRoot): boolean {
++		return this._roots.some(other => other.real === root.real || other.real.startsWith(root.real + sep) || root.real.startsWith(other.real + sep));
++	}
++
++	async finish(): Promise<ICodexShellEdit[]> {
++		// 连接中断或停止时可能只有 started. 只扫描到本轮结束, 不延长到下轮.
++		for (const command of this._commands.values()) {
++			if (command.end === undefined) {
++				command.end = Date.now();
++				this._rescan = true;
++			}
++		}
++		if (this._rescan && !this._pending) {
++			this._scan();
++		}
++		await this._pending;
++		this.dispose();
++		return [...this._edits.values()];
++	}
++
++	dispose(): void {
++		if (this._active.delete(this)) {
++			for (const other of this._active) {
++				if (other._roots.some(root => this._overlaps(root))) {
++					other._others.push(...this._commands.values());
++				}
++			}
++		}
++	}
++}
+--- a/lib/vscode/src/vs/platform/agentHost/node/codex/codexTurnDiff.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/codex/codexTurnDiff.ts
+@@ -12,6 +12,7 @@
+ import type { ILogService } from '../../../log/common/log.js';
+ import type { IFileEditContent, ISessionDatabase } from '../../common/sessionDataService.js';
+ import { FileEditKind } from '../../common/state/sessionState.js';
++import type { ICodexShellEdit } from './codexShellEdits.js';
+ import type { TurnDiffUpdatedNotification } from './protocol/generated/v2/TurnDiffUpdatedNotification.js';
+ 
+ interface IDiffHunk {
+@@ -53,8 +54,18 @@
+ }
+ 
+ /** Parses the git-style, three-context-line diffs emitted by Codex's turn diff tracker. */
+-function parseTurnDiff(diff: string, cwd: URI): IFileDiff[] {
+-	return diff.split(/(?=^diff --git )/m).filter(section => section.length > 0).map(section => {
++function parseTurnDiff(diff: string, cwd: URI, logService: ILogService): IFileDiff[] {
++	// 原生差异被截断时不能猜测原文, 但仍能保留其他独立文件的快照.
++	return diff.split(/(?=^diff --git )/m).filter(section => section.length > 0).flatMap(section => {
++		try {
++			return parseSection(section);
++		} catch (error) {
++			logService.warn('[Codex] 跳过无法解析的原生文件差异.', error);
++			return [];
++		}
++	});
++
++	function parseSection(section: string): IFileDiff {
+ 		const lines = section.split('\n');
+ 		const firstHunk = lines.findIndex(line => line.startsWith('@@ '));
+ 		const headers = firstHunk < 0 ? lines : lines.slice(0, firstHunk);
+@@ -128,7 +139,7 @@
+ 			hunks.push(hunk);
+ 		}
+ 		return { beforePath, afterPath, beforeHash: hashes[1], afterHash: hashes[2], hunks };
+-	});
++	}
+ }
+ 
+ /** Applies hunks in either direction, preserving unchanged text and line endings. */
+@@ -161,6 +172,7 @@
+  */
+ export async function storeCodexTurnDiffs(captures: readonly ICodexTurnDiffCapture[], context: {
+ 	readonly relatedDiffs: readonly string[];
++	readonly shellEdits?: readonly ICodexShellEdit[];
+ 	readonly cwd: URI;
+ 	readonly nativeCwd: URI;
+ 	readonly storeFileEdit: ISessionDatabase['storeFileEdit'];
+@@ -169,20 +181,29 @@
+ 	/** Host turns whose rows are no longer written; checked before each write, since a truncation can land mid-store. */
+ 	readonly discardedTurnIds?: ReadonlySet<string>;
+ }): Promise<void> {
++	const parse = (diff: string) => parseTurnDiff(diff, context.cwd, context.logService);
+ 	const parsed = captures.map(capture => ({
+-		initialFiles: capture.initialDiffs.flatMap(diff => parseTurnDiff(diff, context.cwd)),
++		initialFiles: capture.initialDiffs.flatMap(parse),
+ 		snapshots: capture.snapshots.map(snapshot => ({
+ 			...snapshot,
+ 			fileSequences: new Map([...snapshot.fileSequences].map(([path, sequence]) => [resolve(context.cwd.fsPath, relative(context.nativeCwd.fsPath, resolve(context.nativeCwd.fsPath, path))), sequence])),
+-			files: parseTurnDiff(snapshot.diff, context.cwd),
++			files: parse(snapshot.diff),
+ 		})),
+ 	}));
+ 	const files = [...parsed.flatMap(capture => [...capture.initialFiles, ...capture.snapshots.flatMap(snapshot => snapshot.files)]),
+-	...context.relatedDiffs.flatMap(diff => parseTurnDiff(diff, context.cwd))];
++	...context.relatedDiffs.flatMap(parse)];
+ 	const paths = new Set(files.flatMap(file => [file.beforePath, file.afterPath].filter(path => path !== undefined)));
+ 	const contents = new Map<string, string>();
+ 	const disk = new Map<string, string>();
+ 	const key = (path: string, hash: string) => `${path}\0${hash}`;
++	// Shell 和原生工具交替修改时, 仍按原生 blob 哈希匹配中间版本.
++	for (const edit of context.shellEdits ?? []) {
++		for (const text of [edit.before, edit.after]) {
++			if (text !== undefined && paths.has(edit.path)) {
++				contents.set(key(edit.path, blobHash(text)), text);
++			}
++		}
++	}
+ 	const warn = (path: string, error: unknown) => context.logService.warn(`[Codex] Failed to capture turn diff for ${path}`, error);
+ 	// 提前读取的文本只能作为候选, 仍以原生 diff 的路径和 blob 哈希校验两端.
+ 	for (const capture of parsed) {
+@@ -306,6 +327,19 @@
+ 			previous = current;
+ 		}
+ 	}
++	// 终端基线在发送前取得. 后续有原生编辑时保留它的末版, 同一轮每条路径只写一行.
++	for (const edit of context.shellEdits ?? []) {
++		const host = hosts.get(edit.turnId);
++		if (host) {
++			const native = host.files.get(edit.path);
++			host.files.set(edit.path, {
++				before: native && native.before.sequence < edit.first && native.before.content !== unavailable
++					? native.before : { content: edit.before, sequence: edit.first },
++				after: native && native.after.sequence > edit.sequence && native.after.content !== unavailable
++					? native.after : { content: edit.after, sequence: edit.sequence },
++			});
++		}
++	}
+ 	const previous = new Map<string, IEndpoint>();
+ 	for (const [turnId, host] of [...hosts].sort((a, b) => a[1].start - b[1].start)) {
+ 		for (const [path, endpoints] of host.files) {
+--- a/lib/vscode/src/vs/platform/agentHost/node/codex/codexTurnDiffTracker.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/codex/codexTurnDiffTracker.ts
+@@ -5,6 +5,8 @@
+ 
+ import { DeferredPromise } from '../../../../base/common/async.js';
+ import type { IDisposable } from '../../../../base/common/lifecycle.js';
++import type { CodexShellEdits, ICodexShellEdit } from './codexShellEdits.js';
++import type { ThreadItem } from './protocol/generated/v2/ThreadItem.js';
+ import type { ICodexTurnDiffCapture, ICodexTurnDiffSnapshot } from './codexTurnDiff.js';
+ import type { TurnDiffUpdatedNotification } from './protocol/generated/v2/TurnDiffUpdatedNotification.js';
+ 
+@@ -40,12 +42,13 @@
+ 	private readonly _nativeTurns = new Map<string, INativeTurn>();
+ 	private readonly _pendingChildren = new Map<string, INativeTurn>();
+ 	private readonly _hostTurns = new Map<string, Set<INativeTurn>>();
++	private readonly _shell = new Map<string, CodexShellEdits>();
+ 	private _sequence = 0;
+ 	/** While events are replayed into a reserved slot, the last sequence taken from it. */
+ 	private _replaySequence: number | undefined;
+ 
+ 	constructor(
+-		private readonly _store: (captures: readonly ICodexTurnDiffCapture[], relatedDiffs: readonly string[], discardedTurnIds: ReadonlySet<string>) => Promise<void>,
++		private readonly _store: (captures: readonly ICodexTurnDiffCapture[], relatedDiffs: readonly string[], discardedTurnIds: ReadonlySet<string>, shellEdits: readonly ICodexShellEdit[]) => Promise<void>,
+ 		private readonly _readEditedFile?: (path: string) => Promise<string | undefined>,
+ 	) { }
+ 
+@@ -149,6 +152,28 @@
+ 		}
+ 	}
+ 
++	setShellCapture(hostTurnId: string, capture: CodexShellEdits | undefined): void {
++		this._shell.get(hostTurnId)?.dispose();
++		if (capture) {
++			this._shell.set(hostTurnId, capture);
++		} else {
++			this._shell.delete(hostTurnId);
++		}
++	}
++
++	getShellCapture(nativeTurnId: string): CodexShellEdits | undefined {
++		const turn = this._nativeTurns.get(nativeTurnId);
++		return turn && (this._shell.get(turn.hostTurnId) ?? this._shell.get(turn.snapshots[0]?.turnId));
++	}
++
++	recordCommand(nativeTurnId: string, item: Extract<ThreadItem, { type: 'commandExecution' }>, time: number): void {
++		const turn = this._nativeTurns.get(nativeTurnId);
++		if (turn?.status === 'active') {
++			// 引导消息拆分宿主轮次时, 沿用原生轮次发送前的基线.
++			this.getShellCapture(nativeTurnId)?.record(turn.hostTurnId, item, time, this._nextSequence());
++		}
++	}
++
+ 	split(nativeTurnId: string, hostTurnId: string): void {
+ 		const turn = this._nativeTurns.get(nativeTurnId);
+ 		if (turn) {
+@@ -240,7 +265,15 @@
+ 			member.status = 'storing';
+ 		}
+ 		try {
+-			await this._store(captures, relatedDiffs, this._discardedTurnIds);
++			const shellEdits: ICodexShellEdit[] = [];
++			for (const id of new Set(captures.flatMap(capture => capture.snapshots.map(snapshot => snapshot.turnId)))) {
++				const shell = this._shell.get(id);
++				if (shell) {
++					this._shell.delete(id);
++					shellEdits.push(...await shell.finish());
++				}
++			}
++			await this._store(captures, relatedDiffs, this._discardedTurnIds, shellEdits);
+ 			for (const member of group) {
+ 				this._nativeTurns.delete(member.notification.turnId);
+ 				for (const [id, pending] of this._hostTurns) {
+@@ -324,6 +357,10 @@
+ 	}
+ 
+ 	dispose(): void {
++		for (const shell of this._shell.values()) {
++			shell.dispose();
++		}
++		this._shell.clear();
+ 		for (const turns of this._hostTurns.values()) {
+ 			for (const turn of turns) {
+ 				// A store already running settles its turns when it finishes.
+--- a/lib/vscode/src/vs/platform/agentHost/node/workingSetSources.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/workingSetSources.ts
+@@ -6,7 +6,7 @@
+ import type { IDiffComputeService } from '../common/diffComputeService.js';
+ import type { IFileEditRecord, ISessionDatabase } from '../common/sessionDataService.js';
+ import { FileEditKind } from '../common/state/sessionState.js';
+-import { getFileEditAcceptedContent, isFileEditAcceptRecord } from './fileEditAccept.js';
++import { fileEditContentEquals, getFileEditAcceptedContent, isFileEditAcceptRecord } from './fileEditAccept.js';
+ import { isSameFileEditPath } from './fileEditPath.js';
+ import { computeWorkingSetFileContents, fileEditContentMatches, type IWorkingSetFileContents } from './workingSetFileContents.js';
+ 
+@@ -61,7 +61,8 @@
+ 		rows,
+ 		contents: await computeContents(databases[sourceIdx], rows, startsAtOwnBaseline, diffService),
+ 	})));
+-	const changed = (source: IWorkingSetSource) => toText(source.contents.baseline) !== toText(source.contents.current);
++	// 空文件和不存在的文件都显示为零行, 但创建和删除仍需用户确认.
++	const changed = (source: IWorkingSetSource) => !fileEditContentEquals(source.contents.baseline, source.contents.current);
+ 	return {
+ 		pending: sources.filter(changed),
+ 		unchanged: sources.filter(source => !changed(source) && (source.rows.length > 1 || !isFileEditAcceptRecord(source.rows[0]))),
+@@ -118,7 +119,7 @@
+ 	if (single && (!isOrdered || sources[lastIndex] === single)) {
+ 		return getWorkingSetEnds(single);
+ 	}
+-	if (toText(first.start) === toText(last.end)) {
++	if (fileEditContentEquals(first.start, last.end)) {
+ 		// Contents that recur across the databases leave no order to tell, so one database's own changes show the file.
+ 		return isOrdered ? undefined : getWorkingSetEnds(pending[pending.length - 1]);
+ 	}
+@@ -157,8 +158,3 @@
+ 		end: record.kind === FileEditKind.Delete ? undefined : content.afterContent ?? new Uint8Array(),
+ 	};
+ }
+-
+-/** The text that a Working Set diff compares, a missing file comparing as an empty one. */
+-function toText(content: Uint8Array | undefined): string {
+-	return content ? new TextDecoder().decode(content) : '';
+-}
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/agentHostDiscardChangesOperationHandler.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/agentHostDiscardChangesOperationHandler.test.ts
+@@ -1728,6 +1728,18 @@
+ 		});
+ 	});
+ 
++	test('Working Set Undo preserves later user edits to a created file and leaves the review pending', async () => {
++		const { trackedDb, discard, describe, diskFileService } = setupWorkingSet();
++		trackedDb.addEdit({
++			turnId: 'turn-1', toolCallId: 'create', filePath: target.fsPath, kind: FileEditKind.Create,
++			addedLines: undefined, removedLines: undefined,
++			beforeContent: undefined, afterContent: encodeString('new\n'),
++		});
++		await diskFileService.writeFile(target, VSBuffer.fromString('new\nuser\n'));
++		await assert.rejects(discard(), /outside of the session/);
++		assert.deepStrictEqual(await describe(), { content: 'new\nuser\n', workingSet: 1, session: 1, turns: [1, 0] });
++	});
++
+ 	test('deletes a file the session created unless its creation was accepted', async () => {
+ 		const results: Record<string, unknown> = {};
+ 		for (const [name, acceptCreation] of [['notAccepted', false], ['accepted', true]] as const) {
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/agentHostFileEditRevert.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/agentHostFileEditRevert.test.ts
+@@ -314,6 +314,15 @@
+ 		});
+ 	});
+ 
++	test('审阅后文件被换成链接, 不向链接目标写入相同长度的撤销内容', async () => {
++		const { fileService, write, read, revert } = setup(disposables);
++		await write('new\n');
++		const prepared = await revert.prepare(resource, [step('old\n', 'new\n')], CancellationToken.None, true);
++		fileService.realpath = async () => URI.file('/outside/file.ts');
++		await assert.rejects(prepared.apply(), FileEditRevertConflictError);
++		assert.strictEqual(await read(), 'new\n');
++	});
++
+ 	test('does not delete a created file that changed while the revert was prepared', async () => {
+ 		const { revert, write, read } = setup(disposables);
+ 		await write('new\n');
+@@ -325,6 +334,13 @@
+ 		assert.deepStrictEqual({ reason, content: await read() }, { reason: FileEditRevertConflictReason.ChangedDuringRevert, content: 'concurrent\n' });
+ 	});
+ 
++	test('工作集撤销空文件删除后要恢复文件本身', async () => {
++		const { revert, read } = setup(disposables);
++		const prepared = await revert.prepare(resource, [step('', undefined)], CancellationToken.None, true);
++		await prepared.apply();
++		assert.strictEqual(await read(), '');
++	});
++
+ 	test('recreates a file that the turn deleted', async () => {
+ 		const { read, run } = setup(disposables);
+ 
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexCreateChat.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexCreateChat.test.ts
+@@ -5,6 +5,7 @@
+ 
+ import type { CCAModel } from '@vscode/copilot-api';
+ import assert from 'assert';
++import { execFileSync } from 'child_process';
+ import * as fs from 'fs';
+ import * as os from 'os';
+ import { IAgentHostStartupPerformance, NullAgentHostStartupPerformance } from '../../../node/agentHostStartupPerformance.js';
+@@ -63,6 +64,7 @@
+ import { IAgentSdkDownloader } from '../../../node/agentSdkDownloader.js';
+ import { CodexAgent, toCodexModelSelectionId } from '../../../node/codex/codexAgent.js';
+ import { CodexAppServerClient, type ICodexAppServerTransport } from '../../../node/codex/codexAppServerClient.js';
++import { CodexShellEdits } from '../../../node/codex/codexShellEdits.js';
+ import { CodexTurnDiffTracker } from '../../../node/codex/codexTurnDiffTracker.js';
+ import { ICodexProxyService } from '../../../node/codex/codexProxyService.js';
+ import type { HookMetadata } from '../../../node/codex/protocol/generated/v2/HookMetadata.js';
+@@ -6459,7 +6461,7 @@
+  * Connects a fresh agent to a test peer and starts native turn `app-turn` on a new chat,
+  * routing the turn and item notifications that turn-level tests drive.
+  */
+-async function startNativeTurn(disposables: Pick<DisposableStore, 'add'>, id: string) {
++async function startNativeTurn(disposables: Pick<DisposableStore, 'add'>, id: string, prepare?: (cwd: string) => void) {
+ 	const stateManager = disposables.add(new AgentHostStateManager(new NullLogService()));
+ 	const agent = await createAgent(disposables, { stateManager });
+ 	const peer = disposables.add(createTestPeer());
+@@ -6473,7 +6475,12 @@
+ 	peer.disposables.add(connection.client.onNotification('item/completed', params => agent['_dispatchItemCompleted'](params)));
+ 	const session = AgentSession.uri('codex', id);
+ 	const chat = URI.parse(buildDefaultChatUri(session));
+-	const folder = URI.file(`/workspace/${id}`);
++	const folder = prepare ? URI.joinPath(agent['_environmentService'].userHome, 'workspace') : URI.file(`/workspace/${id}`);
++	if (prepare) {
++		Object.assign(agent['_productService'], { codeServerVersion: 'test' });
++		fs.mkdirSync(folder.fsPath);
++		prepare(folder.fsPath);
++	}
+ 	const threadId = `thread-${id}`;
+ 	const context = { ...hostChatContext(session, chat), owner: disposables.add(new TestChatOwnerRef(session)) };
+ 	stateManager.createSession({ resource: session.toString(), provider: 'codex', title: id, status: SessionStatus.Idle, createdAt: new Date(0).toISOString(), modifiedAt: new Date(0).toISOString(), defaultChat: chat.toString() });
+@@ -6487,12 +6494,128 @@
+ 		}
+ 	}
+ 	await sending;
+-	const notifyTurn = (status: 'inProgress' | 'completed') => peer.push({ method: status === 'inProgress' ? 'turn/started' : 'turn/completed', params: { threadId, turn: { id: 'app-turn', items: [], itemsView: 'full', status, error: null, startedAt: 1, completedAt: status === 'completed' ? 2 : null, durationMs: null } } });
++	const notifyTurn = (status: 'inProgress' | 'completed' | 'interrupted') => peer.push({ method: status === 'inProgress' ? 'turn/started' : 'turn/completed', params: { threadId, turn: { id: 'app-turn', items: [], itemsView: 'full', status, error: null, startedAt: 1, completedAt: status !== 'inProgress' ? 2 : null, durationMs: null } } });
+ 	notifyTurn('inProgress');
+ 	await timeout(0);
+ 	return { agent, peer, chat, context, folder, threadId, notifyTurn };
+ }
+ 
++suite('CodexAgent terminal review', () => {
++	const disposables = ensureNoDisposablesAreLeakedInTestSuite();
++
++	const command = {
++		type: 'commandExecution', id: 'batch', command: 'python3 batch.py', cwd: '/workspace', processId: null, source: 'unifiedExecStartup',
++		status: 'inProgress', aggregatedOutput: null, exitCode: null, durationMs: null, scriptPath: null, pluginId: null,
++	} as const;
++
++	test('轮次结束后重发的命令完成通知不会重新打开已完成的轮次', async () => {
++		const { agent, chat, threadId, notifyTurn } = await startNativeTurn(disposables, 'late-command');
++		const owner = [...agent['_sessions'].values()].find(session => session.threadId === threadId)!;
++		notifyTurn('completed');
++		await timeout(0);
++		await agent.waitForTurnEdits(chat, 'host-turn');
++		agent['_dispatchItemCompleted']({
++			threadId, turnId: 'app-turn', completedAtMs: Date.now(),
++			item: { ...command, commandActions: [], status: 'completed', durationMs: 1, exitCode: 0 },
++		});
++		assert.strictEqual(agent['_turnDiffs'].get(owner)?.hasPendingTurns(), false);
++	});
++
++	test('同仓并发的两个会话不能互相认领, 先结束的也不能漏掉冲突', async () => {
++		const agent = await createAgent(disposables);
++		const cwd = agent['_environmentService'].userHome.fsPath;
++		execFileSync('git', ['init', '-q'], { cwd, timeout: 5000 });
++		const active = new Set<CodexShellEdits>();
++		const first = new CodexShellEdits(active, new NullLogService());
++		const second = new CodexShellEdits(active, new NullLogService());
++		await Promise.all([first.begin([cwd]), second.begin([cwd])]);
++		const item = { ...command, cwd, commandActions: [] };
++		first.record('first', item, Date.now(), 1);
++		second.record('second', item, Date.now(), 1);
++		fs.writeFileSync(join(cwd, 'race'), 'unknown', { flag: 'wx' });
++		assert.deepStrictEqual(await first.finish(), []);
++		assert.deepStrictEqual(await second.finish(), []);
++		assert.strictEqual(active.size, 0);
++	});
++
++	test('拒绝、用户命令、只读工具和时间窗外的写入都不生成 Undo', async () => {
++		const agent = await createAgent(disposables);
++		const cwd = agent['_environmentService'].userHome.fsPath;
++		execFileSync('git', ['init', '-q'], { cwd, timeout: 5000 });
++		const shell = new CodexShellEdits(new Set(), new NullLogService());
++		await shell.begin([cwd]);
++		const item = { ...command, commandActions: [], cwd };
++		const time = Date.now();
++		shell.record('host', item, time, 1);
++		fs.writeFileSync(join(cwd, 'external'), 'user', { flag: 'wx' });
++		shell.record('host', { ...item, status: 'declined' }, time, 2);
++		shell.record('host', { ...item, id: 'user', source: 'userShell' }, time, 3);
++		shell.record('host', { ...item, id: 'read', commandActions: [{ type: 'listFiles', path: cwd, command: 'ls' }] }, time, 4);
++		shell.record('host', { ...item, id: 'old', status: 'completed', durationMs: 30 }, time - 1000, 5);
++		assert.deepStrictEqual(await shell.finish(), []);
++	});
++
++	for (const status of ['completed', 'failed', 'interrupted'] as const) {
++		test(`终端批量写入保留原有脏内容, 不纳入无关文件: ${status}`, async () => {
++			const { agent, chat, threadId, folder, peer, notifyTurn } = await startNativeTurn(disposables, 'shell-' + status, cwd => {
++				execFileSync('git', ['init', '-q'], { cwd, timeout: 5000 });
++				for (const name of ['clean file', 'dirty', 'untouched']) {
++					fs.writeFileSync(join(cwd, name), 'base\n', { flag: 'wx' });
++				}
++				fs.writeFileSync(join(cwd, '.gitignore'), 'ignored\n', { flag: 'wx' });
++				execFileSync('git', ['add', '.'], { cwd, timeout: 5000 });
++				fs.appendFileSync(join(cwd, 'dirty'), 'user\n');
++				fs.appendFileSync(join(cwd, 'untouched'), 'user\n');
++				fs.writeFileSync(join(cwd, 'untracked'), 'user\n', { flag: 'wx' });
++			});
++			const cwd = folder.fsPath;
++			const owner = [...agent['_sessions'].values()].find(session => session.threadId === threadId)!;
++			const db = agent['_sessionDataService'].openDatabase(owner.chatStorage!);
++			disposables.add(db);
++			const item = { ...command, cwd, commandActions: [] };
++			const warnings: string[] = [];
++			disposables.add(agent.onDidChatProgress(signal => {
++				if (signal.kind === 'action' && signal.action.type === ActionType.ChatResponsePart && signal.action.part.kind === ResponsePartKind.SystemNotification) {
++					warnings.push(String(signal.action.part.content));
++				}
++			}));
++			const startedAtMs = Date.now();
++			// 快命令可能在收到开始通知之前就已完成. 测试不靠命令字符串列举文件.
++			for (const name of ['dirty', 'clean file', 'untracked', 'new', 'ignored']) {
++				fs.appendFileSync(join(cwd, name), 'agent\n');
++			}
++			fs.writeFileSync(join(cwd, 'binary'), Buffer.from([0, 1]), { flag: 'wx' });
++			fs.writeFileSync(join(cwd, 'too-big'), Buffer.alloc(1024 * 1024 + 1, 65), { flag: 'wx' });
++			fs.writeFileSync(join(cwd, 'invalid'), Buffer.from([0xff, 0xfe]), { flag: 'wx' });
++			execFileSync('git', ['add', '--', 'clean file', 'new'], { cwd, timeout: 5000 });
++			if (!isWindows) {
++				fs.symlinkSync('untouched', join(cwd, 'link'));
++			}
++			const params = { threadId, turnId: 'app-turn', item, startedAtMs };
++			peer.push({ method: 'item/started', params });
++			if (status !== 'interrupted') {
++				peer.push({ method: 'item/completed', params: { ...params, completedAtMs: Date.now(), item: { ...item, status, exitCode: status === 'failed' ? 1 : 0 } } });
++			}
++			notifyTurn(status === 'interrupted' ? 'interrupted' : 'completed');
++			await timeout(0);
++			await agent.waitForTurnEdits(chat, 'host-turn');
++			const records = await db.object.getFileEditsByTurn('host-turn');
++			const texts = await Promise.all(records.map(async record => {
++				const content = await db.object.readFileEditContent(record.toolCallId, record.filePath);
++				return [record.filePath.slice(cwd.length + 1), content?.beforeContent && VSBuffer.wrap(content.beforeContent).toString(), content?.afterContent && VSBuffer.wrap(content.afterContent).toString()];
++			}));
++			assert.deepStrictEqual(texts.sort(), [
++				['clean file', 'base\n', 'base\nagent\n'],
++				['dirty', 'base\nuser\n', 'base\nuser\nagent\n'],
++				['new', undefined, 'agent\n'],
++				['untracked', 'user\n', 'user\nagent\n'],
++			]);
++			assert.strictEqual(agent['_shellCaptures'].size, 0);
++			assert.strictEqual(warnings.length, 1);
++		});
++	}
++});
++
+ suite('CodexAgent late steering', () => {
+ 	const disposables = ensureNoDisposablesAreLeakedInTestSuite();
+ 	const steering = { id: 'steering-message', message: { text: 'Keep going', origin: { kind: MessageKind.User } } };
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexTurnDiff.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexTurnDiff.test.ts
+@@ -89,6 +89,43 @@
+ 		}));
+ 	}
+ 
++	test('补录终端批量修改及原生创建后的二次修改, 每条路径只保存一次', async () => {
++		const turnId = 'host-turn';
++		await database.setTurnEventId(turnId, 'native');
++		const patch = diff(undefined, 'new\n', '@@ -0,0 +1 @@\n+new\n');
++		await write('final\n');
++		await storeCodexTurnDiffs([{
++			notification: { threadId: 'thread', turnId: 'native', diff: patch },
++			initialDiffs: [patch],
++			snapshots: [{ turnId, diff: patch, startSequence: 1, sequence: 2, fileSequences: fileSequences(['edit.txt'], 1, 2) }],
++		}], {
++			relatedDiffs: [], cwd, nativeCwd: cwd, storeFileEdit, fileService, logService,
++			shellEdits: [
++				{ turnId, first: 3, sequence: 3, path: join(cwd.fsPath, 'edit.txt'), before: 'new\n', after: 'final\n' },
++				{ turnId, first: 3, sequence: 3, path: join(cwd.fsPath, 'batch.txt'), before: 'dirty\n', after: 'changed\n' },
++			],
++		});
++		assert.deepStrictEqual(await snapshots(), [
++			{ path: expectedPath('edit.txt'), kind: FileEditKind.Create, before: undefined, after: 'final\n' },
++			{ path: expectedPath('batch.txt'), kind: FileEditKind.Edit, before: 'dirty\n', after: 'changed\n' },
++		]);
++	});
++
++	test('原生差异被截断时, 独立捕获的终端改动仍可审阅', async () => {
++		const turnId = 'host-turn';
++		await database.setTurnEventId(turnId, 'native');
++		const broken = 'diff --git a/unknown b/unknown\ninvalid';
++		await storeCodexTurnDiffs([{
++			notification: { threadId: 'thread', turnId: 'native', diff: broken },
++			initialDiffs: [broken],
++			snapshots: [{ turnId, diff: broken, startSequence: 1, sequence: 2, fileSequences: new Map() }],
++		}], {
++			relatedDiffs: [], cwd, nativeCwd: cwd, storeFileEdit, fileService, logService,
++			shellEdits: [{ turnId, first: 3, sequence: 3, path: join(cwd.fsPath, 'shell'), before: 'old', after: 'new' }],
++		});
++		assert.deepStrictEqual(await snapshots(), [{ path: expectedPath('shell'), kind: FileEditKind.Edit, before: 'old', after: 'new' }]);
++	});
++
+ 	test('reconstructs unchanged text outside multiple hunks', async () => {
+ 		const before = 'prefix0\nkeep1\nold2\nkeep3\nkeep4\nkeep5\nkeep6\nkeep7\nkeep8\nold9\nsuffix10\n';
+ 		const after = before.replace('old2', 'new2').replace('old9', 'new9');
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/fileEditAccept.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/fileEditAccept.test.ts
+@@ -68,6 +68,24 @@
+ 
+ 	const disposables = ensureNoDisposablesAreLeakedInTestSuite();
+ 
++	test('空文件的新建、删除与 BOM 变化在重新读取后仍待审, 显式保留只接受当时版本', async () => {
++		const db = disposables.add(await SessionDatabase.open(':memory:'));
++		const pending = async () => (await computeWorkingSetDiffs([{ sessionUri: SESSION, db }], new TestDiffComputeService())).length;
++		await storeEdit(db, 't1', 'create', FileEditKind.Create, undefined, '');
++		assert.strictEqual(await pending(), 1);
++		assert.strictEqual(await pending(), 1);
++		await accept(db);
++		assert.strictEqual(await pending(), 0);
++		await storeEdit(db, 't2', 'bom', FileEditKind.Edit, '', '\uFEFF');
++		assert.strictEqual(await pending(), 1);
++		await storeEdit(db, 't2', 'restore', FileEditKind.Edit, '\uFEFF', '');
++		assert.strictEqual(await pending(), 0);
++		await storeEdit(db, 't3', 'delete', FileEditKind.Delete, '', undefined);
++		assert.strictEqual(await pending(), 1);
++		await accept(db);
++		assert.strictEqual(await pending(), 0);
++	});
++
+ 	test('an accept row starts the working set at the accepted content, and the other changesets ignore it', async () => {
+ 		const db = disposables.add(await SessionDatabase.open(':memory:'));
+ 		const sources = [{ sessionUri: SESSION, db }];
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/chatEditing/chatEditingActions.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/chatEditing/chatEditingActions.ts
+@@ -31,6 +31,7 @@
+ import { IChatRequestVariableEntry, isImplicitVariableEntry, isPromptFileVariableEntry, isPromptTextVariableEntry, isStringVariableEntry, isWorkspaceVariableEntry } from '../../common/attachments/chatVariableEntries.js';
+ import { isChatViewTitleActionContext } from '../../common/actions/chatActions.js';
+ import { ChatContextKeyExprs, ChatContextKeys } from '../../common/actions/chatContextKeys.js';
++import { isAgentHostSessionResource } from '../../common/chatSessionsService.js';
+ import { applyingChatEditsFailedContextKey, CHAT_EDITING_MULTI_DIFF_SOURCE_RESOLVER_SCHEME, chatEditingResourceContextKey, chatEditingWidgetFileStateContextKey, decidedChatEditingResourceContextKey, hasAppliedChatEditsContextKey, hasUndecidedChatEditingResourceContextKey, IChatEditingService, IChatEditingSession, ModifiedFileEntryState } from '../../common/editing/chatEditingService.js';
+ import { IChatService } from '../../common/chatService/chatService.js';
+ import { isChatTreeItem, isRequestVM, isResponseVM } from '../../common/model/chatViewModel.js';
+@@ -914,9 +915,8 @@
+ registerAction2(ViewPreviousEditsAction);
+ 
+ /**
+- * Workbench command to explore accepting working set changes from an extension. Executing
+- * the command will accept the changes for the provided resources across all edit sessions,
+- * and keep them in the session working sets that chats show in place of their editing session's.
++ * 扩展通知的暂存或提交不是用户对 Agent Host 修改的审阅决定.
++ * 编辑器和聊天工作集都能写入接受记录, 两个入口都要跳过这些会话.
+  */
+ CommandsRegistry.registerCommand('_chat.editSessions.accept', async (accessor: ServicesAccessor, resources: UriComponents[]) => {
+ 	if (resources.length === 0) {
+@@ -927,7 +927,9 @@
+ 	const chatEditingService = accessor.get(IChatEditingService);
+ 	const chatWidgetService = accessor.get(IChatWidgetService);
+ 	for (const editingSession of chatEditingService.editingSessionsObs.get()) {
+-		await editingSession.accept(...uris);
++		if (!isAgentHostSessionResource(editingSession.chatSessionResource)) {
++			await editingSession.accept(...uris);
++		}
+ 	}
+ 
+ 	// Several chats can show the same session.
+@@ -935,7 +937,7 @@
+ 	const sessionWorkingSets = chatWidgetService.getAllWidgets().flatMap(widget => {
+ 		const sessionResource = widget.viewModel?.sessionResource;
+ 		const sessionWorkingSet = widget.input.sessionWorkingSet;
+-		if (!sessionResource || !sessionWorkingSet || sessions.has(sessionResource)) {
++		if (!sessionResource || !sessionWorkingSet || isAgentHostSessionResource(sessionResource) || sessions.has(sessionResource)) {
+ 			return [];
+ 		}
+ 		sessions.add(sessionResource);
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/chatWidget.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/chatWidget.ts
+@@ -2312,8 +2312,10 @@
+ 
+ 		this.logService.debug(`[Delegation] archiveLocalParentSession: archiving session ${sessionResource.toString()}`);
+ 
+-		// Implicitly keep parent session's changes as they've now been delegated to the new agent.
+-		await this.chatService.getSession(sessionResource)?.editingSession?.accept();
++		// 委派只改变任务归属, 不替用户确认父会话的 Agent Host 修改.
++		if (!isAgentHostTarget(getChatSessionType(sessionResource))) {
++			await this.chatService.getSession(sessionResource)?.editingSession?.accept();
++		}
+ 
+ 		const session = this.agentSessionsService.getSession(sessionResource);
+ 		if (session) {
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widget/input/chatSessionWorkingSet.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widget/input/chatSessionWorkingSet.test.ts
+@@ -761,7 +761,7 @@
+ 		assert.deepStrictEqual({ selected, undone, kept, editingSessionKept }, { selected: ['/second.ts'], undone: [['/second.ts']], kept: ['/first.ts'], editingSessionKept: ['/other.ts'] });
+ 	});
+ 
+-	test('keeps files staged or committed with Git in the session working set of each chat once, even while Keep is disabled', async () => {
++	test('Git staging does not decide Agent Host reviews, but still accepts other chats once', async () => {
+ 		// Keep is disabled while another Keep is in progress, for example; the session decides whether it can keep the staged files.
+ 		const { workingSet, instantiationService, kept } = createWorkingSet([
+ 			emptySessionEntryDiff(URI.file('/before/first.ts'), URI.file('/first.ts')),
+@@ -771,18 +771,25 @@
+ 			viewModel: upcastPartial<IChatViewModel>({ sessionResource }),
+ 			input: upcastPartial<ChatInputPart>({ sessionWorkingSet }),
+ 		});
+-		const session = URI.parse('agent-host-copilot:/session');
+-		// The session is shown twice, and a local chat has no session working set.
++		const session = URI.parse('vscode-chat-session:/local');
++		const codex = URI.parse('agent-host-codex:/session');
++		const remote = URI.parse('remote-example-copilotcli:/session');
++		const host = createWorkingSet([emptySessionEntryDiff(URI.file('/before/second.ts'), URI.file('/second.ts'))]);
++		const accepted: string[] = [];
+ 		instantiationService.stub(IChatWidgetService, upcastPartial<IChatWidgetService>({
+-			getAllWidgets: () => [widget(session, workingSet), widget(session, workingSet), widget(URI.parse('vscode-chat-session:/local'), undefined)],
++			getAllWidgets: () => [widget(session, workingSet), widget(session, workingSet), widget(codex, host.workingSet), widget(remote, host.workingSet)],
++		}));
++		instantiationService.stub(IChatEditingService, upcastPartial<IChatEditingService>({
++			editingSessionsObs: constObservable([session, codex, remote].map(chatSessionResource => upcastPartial<IChatEditingSession>({
++				chatSessionResource, accept: async () => { accepted.push(chatSessionResource.scheme); },
++			}))),
+ 		}));
+-		instantiationService.stub(IChatEditingService, upcastPartial<IChatEditingService>({ editingSessionsObs: constObservable([]) }));
+ 
+ 		await instantiationService.get(ICommandService).executeCommand('_chat.editSessions.accept', [URI.file('/second.ts'), URI.file('/other.ts')]);
+ 		// Keep run as a command isn't automatic, so it does nothing while Keep is disabled.
+ 		await instantiationService.get(ICommandService).executeCommand('chatEditing.acceptFile', URI.file('/first.ts'), workingSet);
+ 
+-		assert.deepStrictEqual(kept, ['/second.ts (automatic)']);
++		assert.deepStrictEqual({ kept, accepted, hostKept: host.kept }, { kept: ['/second.ts (automatic)'], accepted: [session.scheme], hostKept: [] });
+ 	});
+ 
+ 	test('returns focus to the heading when the focused file list collapses', () => {

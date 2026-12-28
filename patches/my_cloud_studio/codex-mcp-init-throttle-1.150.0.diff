@@ -1,0 +1,554 @@
+--- a/lib/vscode/src/vs/platform/agentHost/node/codex/codexAgent.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/codex/codexAgent.ts
+@@ -3123,6 +3123,41 @@
+ 		return injectCodexMcpAuthTokens({ ...builtInGitHub, ...enabledConfiguredServers }, this._mcpAuthTokens, this._mcpAuthTokensBySession.get(this._launchOwner(session)));
+ 	}
+ 
++	private async _routeMcpServers(conn: IConnectionReady, cwd: string | undefined, servers: Record<string, ICodexMcpServerConfigJson>): Promise<Record<string, ICodexMcpServerConfigJson>> {
++		const route = conn.proxyHandle?.routeMcpServer;
++		if (!route) {
++			return servers;
++		}
++		// 只在发给原生线程的副本上换地址. 签名、认证和配置面板仍使用真实 URL.
++		const routed = { ...servers };
++		for (const [name, server] of Object.entries(servers)) {
++			if (server.url) {
++				routed[name] = { ...server, url: route(server.url) };
++			}
++		}
++		// 系统、用户和项目配置由 Codex 按 cwd 合并. 只覆盖 URL, 不复制密钥或覆盖工作台同名项.
++		let native: JsonValue | undefined;
++		try {
++			const { config } = await conn.client.request<'config/read', ConfigReadResponse>('config/read', { includeLayers: false, cwd });
++			native = config.mcp_servers;
++		} catch (error) {
++			// 配置查询失败时, 原生条目仍由 Codex 自行加载, 不阻塞对话. 连接中断沿用上层恢复流程.
++			if (!(error instanceof JsonRpcError)) {
++				throw error;
++			}
++			this._logService.warn(`[Codex] 无法读取原生 MCP 配置, 只对工作台配置节流 (RPC ${error.code}).`);
++		}
++		if (native && typeof native === 'object' && !Array.isArray(native)) {
++			for (const [name, server] of Object.entries(native)) {
++				if (!Object.hasOwn(servers, name) && server && typeof server === 'object' && !Array.isArray(server)
++					&& server.enabled !== false && typeof server.url === 'string') {
++					routed[name] = { url: route(server.url) };
++				}
++			}
++		}
++		return routed;
++	}
++
+ 	private _builtInGitHubMcpServer(session: ICodexSession, configuredServers: Record<string, ICodexMcpServerConfigJson>): Record<string, ICodexMcpServerConfigJson> {
+ 		if (session.agentMergeTurn
+ 			|| !this._githubMcpServerEnabled
+@@ -5893,11 +5928,11 @@
+ 				...this._modelContextConfigOverrides(model),
+ 				[CODEX_DEFAULT_MODE_REQUEST_USER_INPUT_CONFIG_KEY]: true,
+ 			};
+-			if (Object.keys(mcpServers).length > 0) {
+-				threadConfig.mcp_servers = mcpServers as JsonValue;
+-			}
+-
+ 			const conn = await this._ensureConnection();
++			const routed = await this._routeMcpServers(conn, workingDirectory.fsPath, mcpServers);
++			if (Object.keys(routed).length > 0) {
++				threadConfig.mcp_servers = routed as JsonValue;
++			}
+ 			const resolvedModel = parseCodexModelSelection(model);
+ 			const sessionHookTrust = await this._buildSessionHookTrustState(conn.client, workingDirectory.fsPath);
+ 			const startResult = await this._threadCreations.run([workingDirectory.fsPath, ...(runtimeWorkspaceRoots ?? [])], () => {
+@@ -6299,6 +6334,10 @@
+ 				[CODEX_DEFAULT_MODE_REQUEST_USER_INPUT_CONFIG_KEY]: true,
+ 				'features.image_generation': this._imageGenerationEnabledForModelProvider(resolvedModel?.modelProvider ?? sourceRead.thread.modelProvider),
+ 			};
++			const routed = await this._routeMcpServers(forkConnection, forkCwd ?? sourceRead.thread.cwd, {});
++			if (Object.keys(routed).length > 0) {
++				forkConfig.mcp_servers = routed as JsonValue;
++			}
+ 			const forkModelProvider = resolvedModel?.modelProvider ?? sourceRead.thread.modelProvider;
+ 			const forkHookTrust = await this._buildSessionHookTrustState(forkConnection.client, forkCwd);
+ 			const connection = forkConnection;
+@@ -6522,11 +6561,6 @@
+ 			[CODEX_DEFAULT_MODE_REQUEST_USER_INPUT_CONFIG_KEY]: true,
+ 			'features.image_generation': this._imageGenerationEnabledForModelProvider(resolvedModel.modelProvider),
+ 		};
+-		const mcpServerNames = Object.keys(mcpServers);
+-		if (mcpServerNames.length > 0) {
+-			threadConfig.mcp_servers = mcpServers as JsonValue;
+-			this._logService.info(`[Codex] thread/start for session=${session.sessionUri.toString()} with ${mcpServerNames.length} MCP server(s): ${mcpServerNames.join(', ')}`);
+-		}
+ 		const multiRootActive = this._isMultiRootActive(session);
+ 		const runtimeWorkspaceRoots = this._permissionRuntimeWorkspaceRoots(this._runtimeWorkspaceRoots(session), config, sandboxMode);
+ 		const selectedCapabilityRoots = [
+@@ -6539,6 +6573,12 @@
+ 		// Resolve the process only after every filesystem/configuration await so a
+ 		// connection that died during preparation is never used for thread/start.
+ 		const conn = await this._ensureConnection();
++		const routed = await this._routeMcpServers(conn, session.workingDirectory.fsPath, mcpServers);
++		const mcpServerNames = Object.keys(routed);
++		if (mcpServerNames.length > 0) {
++			threadConfig.mcp_servers = routed as JsonValue;
++			this._logService.info(`[Codex] thread/start for session=${session.sessionUri.toString()} with ${mcpServerNames.length} MCP server(s): ${mcpServerNames.join(', ')}`);
++		}
+ 		const pendingHookTrustState = session.pendingHookTrustState;
+ 		const sessionHookTrust = pendingHookTrustState && this._isCurrentSessionHookTrustState(pendingHookTrustState, session.workingDirectory.fsPath)
+ 			? pendingHookTrustState
+@@ -8082,6 +8122,7 @@
+ 					throw new CancellationError();
+ 				}
+ 				const baseResumeConfig = { ...customizationLaunch.config, ...this._modelContextConfigOverrides(session.model) };
++				const routed = await this._routeMcpServers(conn, session.workingDirectory?.fsPath, mcpServers);
+ 				let sessionHookTrust = await this._buildSessionHookTrustState(conn.client, session.workingDirectory?.fsPath);
+ 				const requestResume = async () => {
+ 					if (!this._isCurrentSessionHookTrustState(sessionHookTrust, session.workingDirectory?.fsPath)) {
+@@ -8101,7 +8142,7 @@
+ 								...buildCodexResumeParams(
+ 									resolvedModel,
+ 									threadId,
+-									mcpServers,
++									routed,
+ 									runtimeWorkspaceRoots,
+ 									{ ...resumeConfig, ...this._portableHistoryConfig(session.hasNativeHistory) },
+ 									customizationLaunch.developerInstructions,
+@@ -9598,16 +9639,17 @@
+ 		}
+ 	}
+ 
+-	private _refreshMcpInventory(client: ICodexAppServerClient, threadId: string | null): Promise<void> {
+-		return this._mcpInventoryRefreshThrottler.queue(`${this._connectionGeneration}:${threadId ?? ''}`, () => this._doRefreshMcpInventory(client, threadId));
++	private _refreshMcpInventory(client: ICodexAppServerClient, threadId: string | null, serverName?: string): Promise<void> {
++		const key = JSON.stringify([this._connectionGeneration, threadId, serverName]);
++		return this._mcpInventoryRefreshThrottler.queue(key, () => this._doRefreshMcpInventory(client, threadId, serverName));
+ 	}
+ 
+-	private async _doRefreshMcpInventory(client: ICodexAppServerClient, threadId: string | null): Promise<void> {
++	private async _doRefreshMcpInventory(client: ICodexAppServerClient, threadId: string | null, serverName?: string): Promise<void> {
+ 		let data: ListMcpServerStatusResponse['data'] = [];
+ 		try {
+ 			let cursor: string | null | undefined = null;
+ 			do {
+-				const response: ListMcpServerStatusResponse = await client.request<'mcpServerStatus/list', ListMcpServerStatusResponse>('mcpServerStatus/list', { cursor, detail: 'full', threadId });
++				const response: ListMcpServerStatusResponse = await client.request<'mcpServerStatus/list', ListMcpServerStatusResponse>('mcpServerStatus/list', { cursor, detail: 'full', threadId, serverName });
+ 				data = data.concat(response.data ?? []);
+ 				cursor = response.nextCursor;
+ 			} while (cursor);
+@@ -9623,7 +9665,7 @@
+ 		if (threadId !== null && !session) {
+ 			return;
+ 		}
+-		const configuredNames = session ? new Set(Object.keys(this._buildSessionMcpServers(session))) : undefined;
++		const configuredNames = session && serverName === undefined ? new Set(Object.keys(this._buildSessionMcpServers(session))) : undefined;
+ 		const previous = this._mcpInventory.forScope(threadId);
+ 		const next = codexMcpListToInventory(data, previous);
+ 		const toolsChanged: string[] = [];
+@@ -9634,7 +9676,9 @@
+ 			}
+ 		}
+ 		for (const [name, entry] of previous) {
+-			if (!next.has(name) && entry.state.kind !== McpServerStatus.Ready && (!configuredNames || configuredNames.has(name))) {
++			// 单项查询不撤销其他服务的工具或启动状态.
++			const retain = serverName !== undefined ? name !== serverName : entry.state.kind !== McpServerStatus.Ready && (!configuredNames || configuredNames.has(name));
++			if (!next.has(name) && retain) {
+ 				next.set(name, entry);
+ 			}
+ 		}
+@@ -9652,7 +9696,7 @@
+ 
+ 	/**
+ 	 * Handles a `mcpServer/startupStatus/updated` notification. `ready`
+-	 * triggers a full inventory refresh (to pull the now-loaded tools);
++	 * queries just this server on the existing thread connection;
+ 	 * other transitions update the cached state in place so the UI sees the
+ 	 * server settle into starting/error/stopped promptly.
+ 	 */
+@@ -9678,7 +9722,8 @@
+ 		this._logService.info(`[Codex] MCP server '${name}' startup status for ${threadId ?? 'global config'}: ${status}${error ? ` (${error})` : ''}`);
+ 		if (status === 'ready') {
+ 			this._mcpInventory.setState(threadId, name, { kind: McpServerStatus.Ready });
+-			void this._refreshMcpInventory(client, threadId);
++			// 同时指定线程与服务, 让 Codex 复用刚连好的连接, 避免每个 ready 再触发一轮全量握手.
++			void this._refreshMcpInventory(client, threadId, threadId === null ? undefined : name);
+ 			return;
+ 		}
+ 		// An auth-gated http server whose sign-in we can drive: discover its
+--- /dev/null
++++ b/lib/vscode/src/vs/platform/agentHost/node/codex/codexMcpRelay.ts
+@@ -0,0 +1,132 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import { randomUUID } from 'crypto';
++import type * as http from 'http';
++import { promises as stream } from 'stream';
++import { SequencerByKey, timeout } from '../../../../base/common/async.js';
++import { CancellationToken } from '../../../../base/common/cancellation.js';
++import { DisposableStore } from '../../../../base/common/lifecycle.js';
++import { type IProxyInFlight, readProxyRequestBody } from '../shared/loopbackProxyServer.js';
++
++interface IEndpoint {
++	readonly target: URL;
++	nextStartMs: number;
++}
++
++// 429 优先采用服务端要求的等待时间. 未指定时给同一地址留出两秒冷却.
++function retryDelayMs(value: string | undefined): number {
++	if (value && /^\d+$/.test(value)) {
++		return Number(value) * 1000;
++	}
++	const date = value ? Date.parse(value) : NaN;
++	return Number.isFinite(date) ? Math.max(0, date - Date.now()) : 2000;
++}
++
++// 两段 HTTP 连接分别管理传输, 不向上游发送本机 Host 或逐跳头.
++function forwardHeaders(headers: http.IncomingHttpHeaders): http.OutgoingHttpHeaders {
++	const out = { ...headers };
++	const connection = headers.connection?.split(',') ?? [];
++	for (const key of ['host', 'connection', 'keep-alive', 'transfer-encoding', 'upgrade', 'proxy-authorization', 'te', 'trailer', ...connection]) {
++		delete out[key.trim().toLowerCase()];
++	}
++	return out;
++}
++
++/** 随 Codex 本机代理创建和释放. 只共享初始化时序, 不保存会话 ID、请求头或响应内容. */
++export class CodexMcpRelay {
++	private readonly routes = new Map<string, IEndpoint>();
++	private readonly starts = new SequencerByKey<IEndpoint>();
++
++	route(baseUrl: string, value: string): string {
++		if (!URL.canParse(value)) {
++			return value;
++		}
++		const target = new URL(value);
++		if ((target.protocol !== 'http:' && target.protocol !== 'https:') || target.origin === baseUrl) {
++			return value;
++		}
++		target.hash = '';
++		// 只接受宿主注册的目标. 本机路径不暴露源地址、查询参数或模型代理的凭据.
++		for (const [path, endpoint] of this.routes) {
++			if (endpoint.target.href === target.href) {
++				return baseUrl + path;
++			}
++		}
++		const path = '/mcp/' + randomUUID();
++		this.routes.set(path, { target, nextStartMs: 0 });
++		return baseUrl + path;
++	}
++
++	async handle(path: string, req: http.IncomingMessage, res: http.ServerResponse, inFlight: Set<IProxyInFlight>): Promise<void> {
++		const endpoint = this.routes.get(path);
++		if (!endpoint || (req.method !== 'POST' && req.method !== 'GET' && req.method !== 'DELETE')) {
++			res.writeHead(404).end();
++			return;
++		}
++
++		const entry: IProxyInFlight = { ac: new AbortController(), res, clientGone: false };
++		const { signal } = entry.ac;
++		inFlight.add(entry);
++		res.once('close', () => entry.ac.abort());
++		try {
++			// Streamable HTTP 的 POST 是单个 JSON-RPC 消息. GET 事件流和 DELETE 直接转发.
++			const body = req.method === 'POST' ? await readProxyRequestBody(req) : undefined;
++			const isInitialize = !!body && JSON.parse(body)?.method === 'initialize';
++			const forward = () => this.forward(endpoint, req, res, body, signal, isInitialize);
++			if (isInitialize) {
++				await this.starts.queue(endpoint, async () => {
++					await this.waitForStart(endpoint, signal);
++					signal.throwIfAborted();
++					await forward();
++				});
++			} else {
++				await forward();
++			}
++		} catch (error) {
++			if (!signal.aborted && !res.headersSent) {
++				res.writeHead(error instanceof SyntaxError ? 400 : 502).end();
++			}
++		} finally {
++			inFlight.delete(entry);
++		}
++	}
++
++	// 排队期间其他请求也可能收到 429. 唤醒后重读截止时间, 断开连接则取消计时.
++	private async waitForStart(endpoint: IEndpoint, signal: AbortSignal): Promise<void> {
++		const store = new DisposableStore();
++		try {
++			const token = CancellationToken.fromAbortSignal(signal, store);
++			while (endpoint.nextStartMs > performance.now()) {
++				const remaining = Math.ceil(endpoint.nextStartMs - performance.now());
++				await timeout(Math.min(remaining, 2_147_483_647), token);
++			}
++		} finally {
++			store.dispose();
++		}
++	}
++
++	private async forward(endpoint: IEndpoint, req: http.IncomingMessage, res: http.ServerResponse, body: string | undefined, signal: AbortSignal, isInitialize: boolean): Promise<void> {
++		const transport = endpoint.target.protocol === 'https:' ? await import('https') : await import('http');
++		const response = await new Promise<http.IncomingMessage>((resolve, reject) => {
++			const upstream = transport.request(endpoint.target, { method: req.method, headers: forwardHeaders(req.headers), signal }, resolve);
++			if (isInitialize) {
++				// 连接建立失败也要留出间隔. 正常发出后再校准, 不让首次 DNS/TLS 握手吃掉间隔.
++				const markStart = () => { endpoint.nextStartMs = Math.max(endpoint.nextStartMs, performance.now() + 500); };
++				markStart();
++				upstream.once('finish', markStart);
++			}
++			upstream.once('error', reject);
++			upstream.end(body);
++		});
++		// 冷却只影响后续初始化. 状态码和正文原样交给 Codex, 不重放工具调用.
++		if (response.statusCode === 429) {
++			endpoint.nextStartMs = Math.max(endpoint.nextStartMs, performance.now() + retryDelayMs(response.headers['retry-after']));
++		}
++		res.writeHead(response.statusCode!, forwardHeaders(response.headers));
++		res.flushHeaders();
++		await stream.pipeline(response, res, { signal });
++	}
++}
+--- a/lib/vscode/src/vs/platform/agentHost/node/codex/codexProxyService.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/codex/codexProxyService.ts
+@@ -12,6 +12,7 @@
+ import { CopilotApiError, ICopilotApiService } from '../shared/copilotApiService.js';
+ import { buildForwardedChatError, encodeForwardedChatError } from '../shared/proxyChatError.js';
+ import type { JsonValue } from './protocol/generated/serde_json/JsonValue.js';
++import { CodexMcpRelay } from './codexMcpRelay.js';
+ import {
+ 	ILoopbackProxyHandle,
+ 	ILoopbackProxyRuntime,
+@@ -46,6 +47,7 @@
+ 	 * codex process and its nonce are unchanged.
+ 	 */
+ 	setToken(githubToken: string): void;
++	routeMcpServer(url: string): string;
+ }
+ 
+ export interface ICodexProxyService {
+@@ -68,6 +70,7 @@
+ 
+ /** Subclass-owned per-bind mutable state: the active outbound CAPI token. */
+ interface ICodexProxyState {
++	readonly mcp: CodexMcpRelay;
+ 	/** Token cell — read fresh on each outbound request. */
+ 	githubToken: string;
+ 	/**
+@@ -175,7 +178,7 @@
+ 	}
+ 
+ 	protected createState(githubToken: string): ICodexProxyState {
+-		return { githubToken, lastPrimaryModel: undefined };
++		return { githubToken, lastPrimaryModel: undefined, mcp: new CodexMcpRelay() };
+ 	}
+ 
+ 	async start(githubToken: string): Promise<ICodexProxyHandle> {
+@@ -188,6 +191,7 @@
+ 		return {
+ 			baseUrl: runtime.baseUrl,
+ 			nonce: runtime.nonce,
++			routeMcpServer: url => runtime.state.mcp.route(runtime.baseUrl, url),
+ 			setToken: (newToken: string) => {
+ 				if (disposed) {
+ 					return;
+@@ -214,6 +218,10 @@
+ 	): Promise<void> {
+ 		const method = req.method ?? 'GET';
+ 		const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
++		// MCP 路径是独立的随机凭据, 不记录路径, 也不改写各会话自己的 Authorization.
++		if (pathname.startsWith('/mcp/')) {
++			return runtime.state.mcp.handle(pathname, req, res, runtime.inFlight);
++		}
+ 		const incomingHeaders = Object.keys(req.headers).join(', ');
+ 		this._logService.info(`[${PROXY_USER_FACING_NAME}] >>> ${method} ${pathname} (headers: ${incomingHeaders})`);
+ 
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexPrewarmEviction.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexPrewarmEviction.test.ts
+@@ -2709,6 +2709,62 @@
+ 		});
+ 	});
+ 
++	test('thread launch routes native and workspace HTTP MCP servers without changing their settings', async () => {
++		const agent = await createAgent(disposables);
++		const peer = disposables.add(createTestPeer());
++		const folder = URI.file('/repo');
++		await agent['_fileService'].writeFile(URI.joinPath(folder, '.mcp.json'), VSBuffer.fromString(JSON.stringify({
++			mcpServers: { shared: { type: 'http', url: 'https://workspace.test/mcp', headers: { 'X-Test': 'keep' } } },
++		})));
++		agent['_connection'] = {
++			kind: 'ready', client: new CodexAppServerClient(peer.transport), usageSource: 'github',
++			proxyHandle: { routeMcpServer: (url: string) => 'http://127.0.0.1/' + new URL(url).hostname, dispose() { } },
++			child: { kill: () => true },
++		} as never;
++		agent['_refreshSkillHookCustomizations'] = async () => { };
++		const { session } = await createSession(agent, { workingDirectories: [folder], model: { id: COPILOT_TEST_MODEL } });
++		const read = await readNextRequest(peer.outbound);
++		assert.strictEqual(read.method, 'config/read');
++		assert.strictEqual(read.params.cwd, folder.fsPath);
++		peer.push({ id: read.id, result: { config: { mcp_servers: {
++			shared: { url: 'https://other.test/mcp' }, native: { url: 'https://example.test/mcp', startup_timeout_sec: 8 },
++			local: { command: 'local' }, off: { enabled: false, url: 'https://disabled.test/' },
++		} } } });
++		const start = await readNextRequest(peer.outbound);
++		assert.strictEqual(start.method, 'thread/start');
++		assert.deepStrictEqual(start.params.config?.['mcp_servers'], {
++			shared: { url: 'http://127.0.0.1/workspace.test', http_headers: { 'X-Test': 'keep' } },
++			native: { url: 'http://127.0.0.1/example.test' },
++		});
++		peer.push({ id: start.id, result: { thread: { id: 'routed-thread' } } });
++		await agent['_sessions'].get(AgentSession.id(session))!.materializePromise;
++		peer.exit();
++	});
++
++	test('ready queries only that thread connection and keeps the other MCP tools', async () => {
++		const agent = await createAgent(disposables);
++		agent['_schedulePrewarm'] = () => { };
++		const requests: unknown[] = [];
++		const client = {
++			request: async (_method: string, params: { threadId: string; serverName?: string }) => {
++				requests.push([params.threadId, params.serverName]);
++				return { data: [{ name: 'design', runtimeStatus: 'connected', tools: { draw: { name: 'draw', inputSchema: {} } }, resources: [], resourceTemplates: [] }] };
++			},
++		} as never;
++		agent['_connection'] = { kind: 'ready', client, child: { kill: () => true } } as never;
++		const { session } = await createSession(agent, { workingDirectories: [URI.file('/repo')], model: { id: COPILOT_TEST_MODEL } });
++		const entry = agent['_sessions'].get(AgentSession.id(session))!;
++		entry.threadId = 'active';
++		agent['_sessionIdByThreadId'].set(entry.threadId, entry.sessionId);
++		agent['_mcpInventory'].setState(entry.threadId, 'other', { kind: McpServerStatus.Ready });
++		agent['_handleMcpStartupStatus'](client, entry.threadId, 'design', 'ready', null);
++		await new Promise(resolve => setImmediate(resolve));
++		const inventory = agent['_mcpInventory'].forThread(entry.threadId);
++		assert.deepStrictEqual(requests, [['active', 'design']]);
++		assert.strictEqual(inventory.get('other')?.state.kind, McpServerStatus.Ready);
++		assert.strictEqual(inventory.get('design')?.tools[0]?.name, 'draw');
++	});
++
+ 	test('MCP inventory refreshes coalesce per thread', async () => {
+ 		const agent = await createAgent(disposables);
+ 		const firstStarted = new DeferredPromise<void>();
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexProxyService.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexProxyService.test.ts
+@@ -14,7 +14,7 @@
+ 	type ICopilotApiService,
+ 	type ICopilotApiServiceRequestOptions,
+ } from '../../../node/shared/copilotApiService.js';
+-import { CodexProxyService, remapCodexReviewerModel } from '../../../node/codex/codexProxyService.js';
++import { CodexProxyService, type ICodexProxyHandle, remapCodexReviewerModel } from '../../../node/codex/codexProxyService.js';
+ import { extractForwardedErrorInfo } from '../../../node/shared/proxyChatError.js';
+ 
+ // #region Test fakes
+@@ -139,7 +139,7 @@
+ 
+ 	ensureNoDisposablesAreLeakedInTestSuite();
+ 
+-	async function withProxy(fn: (handle: { baseUrl: string; nonce: string }, fake: FakeCopilotApiService) => Promise<void>, now?: () => number): Promise<void> {
++	async function withProxy(fn: (handle: ICodexProxyHandle, fake: FakeCopilotApiService) => Promise<void>, now?: () => number): Promise<void> {
+ 		const fake = new FakeCopilotApiService();
+ 		const service = new CodexProxyService(now, new NullLogService(), fake);
+ 		const handle = await service.start(TOKEN);
+@@ -151,6 +151,105 @@
+ 		}
+ 	}
+ 
++	test('MCP serializes only initialize per endpoint, preserves sessions and observes Retry-After', async () => {
++		const http = await getHttp();
++		const starts: number[] = [];
++		const seen: string[] = [];
++		const first = Promise.withResolvers<http.ServerResponse>();
++		const upstream = http.createServer(async (req, res) => {
++			let body = '';
++			for await (const part of req) {
++				body += part;
++			}
++			const method = JSON.parse(body).method;
++			seen.push([req.url, method, req.headers['mcp-session-id'], req.headers.authorization].join(' '));
++			if (method === 'initialize' && req.url === '/a?test=1') {
++				starts.push(performance.now());
++				if (starts.length === 1) {
++					first.resolve(res);
++					return;
++				}
++				if (starts.length === 2) {
++					res.writeHead(429, { 'Retry-After': '1' }).end('busy');
++					return;
++				}
++			}
++			res.writeHead(200, { 'Mcp-Session-Id': 'reply', 'content-type': 'text/event-stream' }).end('data: ok\n\n');
++		});
++		await new Promise<void>(resolve => upstream.listen(0, '127.0.0.1', resolve));
++		try {
++			const address = upstream.address();
++			assert.ok(address && typeof address !== 'string');
++			const base = 'http://127.0.0.1:' + address.port;
++			await withProxy(async handle => {
++				const send = async (session: string, method = 'initialize', path = '/a?test=1') => {
++					const url = handle.routeMcpServer(base + path);
++					const response = await fetch(url, {
++						method: 'POST', body: JSON.stringify({ jsonrpc: '2.0', id: 1, method }),
++						headers: { 'Mcp-Session-Id': session, Authorization: 'Bearer ' + session },
++					});
++					return [response.status, response.headers.get('Mcp-Session-Id'), await response.text()];
++				};
++				const a = send('one');
++				const holding = await first.promise;
++				const b = send('two');
++				// 同地址的工具调用和另一地址的初始化, 均无需等待首个响应.
++				const ok = [200, 'reply', 'data: ok\n\n'];
++				assert.deepStrictEqual(await send('one', 'tools/call'), ok);
++				assert.deepStrictEqual(await send('four', 'initialize', '/b'), ok);
++				const c = send('three');
++				await new Promise(resolve => setTimeout(resolve, 550));
++				assert.strictEqual(starts.length, 1);
++				holding.end('first');
++				assert.deepStrictEqual(await a, [200, null, 'first']);
++				assert.deepStrictEqual(await b, [429, null, 'busy']);
++				assert.deepStrictEqual(await c, ok);
++				assert.ok(starts[2] - starts[1] >= 990);
++				assert.deepStrictEqual(seen, [
++					'/a?test=1 initialize one Bearer one', '/a?test=1 tools/call one Bearer one',
++					'/b initialize four Bearer four', '/a?test=1 initialize two Bearer two', '/a?test=1 initialize three Bearer three',
++				]);
++			});
++		} finally {
++			upstream.close();
++			upstream.closeAllConnections();
++		}
++	});
++
++	test('MCP spaces fast handshakes and does not dispatch a cancelled waiter', async () => {
++		const http = await getHttp();
++		const starts: number[] = [];
++		const upstream = http.createServer((req, res) => {
++			starts.push(performance.now());
++			req.resume();
++			res.end('ok');
++		});
++		await new Promise<void>(resolve => upstream.listen(0, '127.0.0.1', resolve));
++		try {
++			const address = upstream.address();
++			assert.ok(address && typeof address !== 'string');
++			await withProxy(async handle => {
++				const url = handle.routeMcpServer('http://127.0.0.1:' + address.port + '/mcp');
++				const init = async (signal?: AbortSignal) => {
++					const response = await fetch(url, { method: 'POST', body: '{"jsonrpc":"2.0","id":1,"method":"initialize"}', signal });
++					return response.text();
++				};
++				assert.strictEqual(await init(), 'ok');
++				const controller = new AbortController();
++				const cancelled = init(controller.signal);
++				await new Promise(resolve => setTimeout(resolve, 40));
++				controller.abort();
++				await assert.rejects(cancelled, { name: 'AbortError' });
++				assert.strictEqual(await init(), 'ok');
++				assert.strictEqual(starts.length, 2);
++				assert.ok(starts[1] - starts[0] >= 480);
++			});
++		} finally {
++			upstream.close();
++			upstream.closeAllConnections();
++		}
++	});
++
+ 	test('forwards transformed user-agent to CAPI responses', async () => {
+ 		await withProxy(async (handle, fake) => {
+ 			await postResponses(`${handle.baseUrl}/v1/responses`, {
