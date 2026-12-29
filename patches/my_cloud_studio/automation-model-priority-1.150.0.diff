@@ -1113,7 +1113,7 @@
  				return;
 --- /dev/null
 +++ b/lib/vscode/src/vs/sessions/contrib/automations/browser/automationModelPicker.ts
-@@ -0,0 +1,185 @@
+@@ -0,0 +1,209 @@
 +/*---------------------------------------------------------------------------------------------
 + *  Copyright (c) Microsoft Corporation. All rights reserved.
 + *  Licensed under the MIT License. See License.txt in the project root for license information.
@@ -1158,7 +1158,16 @@
 +		this.search.setAttribute('aria-label', this.search.placeholder);
 +		this.section.hidden = true;
 +		this._register(DOM.addDisposableListener(this.toggle, 'click', () => this.expand(!!this.section.hidden)));
-+		this._register(DOM.addDisposableListener(this.search, 'input', () => this.render()));
++		// 工作台会取消冒泡到根节点的滚轮事件. 仅保留列表的原生纵向滚动.
++		this._register(DOM.addDisposableListener(this.list, DOM.EventType.WHEEL, (event: WheelEvent) => {
++			if (!event.ctrlKey && !event.shiftKey && Math.abs(event.deltaY) > Math.abs(event.deltaX)) {
++				event.stopPropagation();
++			}
++		}, { passive: true }));
++		this._register(DOM.addDisposableListener(this.search, 'input', () => {
++			this.list.scrollTop = 0;
++			this.render();
++		}));
 +		this._register(DOM.addDisposableListener(this.reset, 'click', () => {
 +			this.search.value = '';
 +			this.change([]);
@@ -1199,10 +1208,13 @@
 +	private expand(open: boolean): void {
 +		this.section.hidden = !open;
 +		this.toggle.setAttribute('aria-expanded', String(open));
++		if (open) {
++			this.list.scrollTop = 0;
++		}
 +		(open ? this.search : this.toggle).focus();
 +	}
 +
-+	private change(order: AutomationModel[], focus?: string): void {
++	private change(order: AutomationModel[], focus?: string | number): void {
 +		this.selected = order;
 +		this.render(focus);
 +		this.onChange(order);
@@ -1252,19 +1264,22 @@
 +		}));
 +	}
 +
-+	private render(focus?: string): void {
++	private render(focus?: string | number): void {
 +		this.rows.clear();
 +		const top = this.list.scrollTop;
 +		DOM.clearNode(this.list);
 +		this.updateSummary();
 +		const query = this.search.value.trim().toLowerCase();
-+		// 保留失效的已选项供用户移除. 搜索和重排都不改变候选列表位置.
-+		for (const id of new Set([...this.labels.keys(), ...this.selected.map(automationModelId)])) {
++		// 已选项按优先级置顶, 包括已下架的模型. 其余项保留目录顺序.
++		const priorities = new Map(this.selected.map((item, index) => [automationModelId(item), index]));
++		let focusChoice: HTMLElement | undefined;
++		for (const id of new Set([...priorities.keys(), ...this.labels.keys()])) {
 +			const label = this.labels.get(id) ?? id;
 +			if (!(label + ' ' + id).toLowerCase().includes(query)) {
 +				continue;
 +			}
-+			const index = this.selected.findIndex(item => automationModelId(item) === id);
++			const index = priorities.get(id) ?? -1;
++			const position = this.list.childElementCount;
 +			const row = DOM.append(this.list, $('.order-row'));
 +			const choice = DOM.append(row, $('button.order-choice', { type: 'button', title: id === followSession ? label : id, 'aria-pressed': String(index >= 0) }));
 +			DOM.append(choice, $('span.order-number', undefined, index < 0 ? '' : String(index + 1)));
@@ -1272,9 +1287,16 @@
 +			if (!this.labels.has(id) || id === followSession && !this.hasSession) {
 +				DOM.append(choice, $('span.order-muted', undefined, id === followSession ? localize('automation.order.skip', "Skip without chat") : localize('automation.order.missing', "Unavailable")));
 +			}
-+			this.rows.add(DOM.addDisposableListener(choice, 'click', () => this.change(index < 0 ? [...this.selected, id] : this.selected.filter(item => automationModelId(item) !== id), id)));
-+			if (focus === id) {
-+				choice.focus({ preventScroll: true });
++			this.rows.add(DOM.addDisposableListener(choice, 'click', () => {
++				// 勾选和移动时焦点跟随模型. 取消时保留当前可见行, 不跳回目录深处.
++				if (index < 0) {
++					this.change([...this.selected, id], id);
++				} else {
++					this.change(this.selected.filter(item => automationModelId(item) !== id), position);
++				}
++			}));
++			if (focus === id || focus === position) {
++				focusChoice = choice;
 +			}
 +			if (index >= 0) {
 +				this.renderEffort(row, index, id, label);
@@ -1296,7 +1318,9 @@
 +		if (!this.list.childElementCount) {
 +			DOM.append(this.list, $('.order-muted', undefined, localize('automation.order.empty', "No matching models")));
 +		}
-+		this.list.scrollTop = top;
++		// 重绘完成后再聚焦, 让浏览器将重排后的目标行滚入可见区域.
++		this.list.scrollTop = typeof focus === 'string' ? 0 : top;
++		focusChoice?.focus();
 +	}
 +}
 --- a/lib/vscode/src/vs/sessions/contrib/automations/browser/automationRunHistory.ts
@@ -1572,7 +1596,7 @@
  		const inputToolbar = document.createElement('div');
 --- /dev/null
 +++ b/lib/vscode/src/vs/sessions/contrib/automations/test/browser/automationModelPicker.test.ts
-@@ -0,0 +1,87 @@
+@@ -0,0 +1,126 @@
 +/*---------------------------------------------------------------------------------------------
 + *  Copyright (c) Microsoft Corporation. All rights reserved.
 + *  Licensed under the MIT License. See License.txt in the project root for license information.
@@ -1593,6 +1617,40 @@
 +	const createSelect = (options: { text: string }[], selected: number, ariaLabel: string) =>
 +		new SelectBox(options, selected, new class extends mock<IContextViewProvider>() { }, defaultSelectBoxStyles, { ariaLabel });
 +
++	test('keeps native vertical wheel scrolling inside the list without intercepting zoom or horizontal gestures', () => {
++		const picker = disposables.add(new AutomationModelPicker(() => { }, createSelect));
++		picker.update([], [], true);
++		picker.element.querySelector<HTMLButtonElement>('.order-toggle')!.click();
++		// 模拟工作台根节点对冒泡滚轮事件的拦截.
++		picker.element.addEventListener('wheel', event => event.preventDefault());
++		const target = picker.element.querySelector('.order-name')!;
++		const wheel = (init: WheelEventInit) => target.dispatchEvent(new WheelEvent('wheel', { bubbles: true, cancelable: true, ...init }));
++		assert.ok(wheel({ deltaY: 60 }));
++		assert.ok(wheel({ deltaY: -4, deltaX: 1 }));
++		assert.ok(!wheel({ deltaX: 60 }));
++		assert.ok(!wheel({ deltaY: 60, ctrlKey: true }));
++		assert.ok(!wheel({ deltaY: 60, shiftKey: true }));
++	});
++
++	test('focus follows a promoted choice but stays in place when the choice returns to the catalog', () => {
++		const picker = disposables.add(new AutomationModelPicker(() => { }, createSelect));
++		const models = Array.from({ length: 40 }, (_, i) => ({ identifier: String(i), metadata: { name: String(i) } }));
++		picker.update(models, ['$followSession'], true);
++		const doc = picker.element.ownerDocument;
++		doc.body.appendChild(picker.element);
++		try {
++			picker.element.querySelector<HTMLButtonElement>('.order-toggle')!.click();
++			const last = () => picker.element.querySelector<HTMLButtonElement>('.order-choice[title="39"]')!;
++			last().click();
++			assert.strictEqual(doc.activeElement, last());
++			last().click();
++			assert.strictEqual(doc.activeElement, picker.element.querySelector('.order-choice[title="0"]'));
++			assert.strictEqual(picker.element.querySelector('.order-list')!.scrollTop, 0);
++		} finally {
++			picker.element.remove();
++		}
++	});
++
 +	test('effort follows the chosen model through search, moves, edits and reset', () => {
 +		let order: AutomationModel[] = [];
 +		const picker = disposables.add(new AutomationModelPicker(value => order = value, createSelect));
@@ -1607,8 +1665,8 @@
 +		picker.update(models, ['$followSession', 'c', 'd'], true);
 +		click('.order-toggle');
 +		assert.strictEqual(selects().length, 0);
-+		click('.order-choice', 1);
-+		click('.order-choice', 2);
++		click('.order-choice[title="a"]');
++		click('.order-choice[title="b"]');
 +		assert.strictEqual(selects().length, 2);
 +		const select = selects()[0];
 +		assert.deepStrictEqual(Array.from(select.options, option => option.text), ['Default', 'Low', 'High']);
@@ -1616,7 +1674,7 @@
 +		select.dispatchEvent(new Event('change'));
 +		const explicit = { id: 'a', reasoningEffort: 'high' };
 +		assert.deepStrictEqual(order, ['$followSession', 'c', 'd', explicit, 'b']);
-+		click('.order-move', 2);
++		click('.order-row:has([title="a"]) .order-move');
 +		assert.deepStrictEqual(order, ['$followSession', 'c', explicit, 'd', 'b']);
 +		const search = picker.element.querySelector('input')!;
 +		search.value = 'alpha';
@@ -1641,13 +1699,17 @@
 +		click('.order-toggle');
 +		click('.order-choice');
 +		assert.ok(picker.element.querySelector('.order-warning')!.textContent);
-+		click('.order-choice', 3);
-+		click('.order-choice', 1);
++		const names = () => Array.from(picker.element.querySelectorAll('.order-name'), name => name.textContent);
++		click('.order-choice[title="three"]');
++		assert.deepStrictEqual(names(), ['Follow session', 'three', 'one', 'two']);
++		click('.order-choice[title="one"]');
 +		assert.deepStrictEqual(order, ['$followSession', 'three', 'one']);
 +		click('.order-move', 1);
 +		assert.deepStrictEqual(order, ['three', '$followSession', 'one']);
-+		click('.order-choice', 0);
++		assert.deepStrictEqual(names(), ['three', 'Follow session', 'one', 'two']);
++		click('.order-choice', 1);
 +		assert.deepStrictEqual(order, ['three', 'one']);
++		assert.deepStrictEqual(names(), ['three', 'one', 'Follow session', 'two']);
 +		const search = picker.element.querySelector('input')!;
 +		search.value = 'ONE';
 +		search.dispatchEvent(new Event('input'));
@@ -1655,7 +1717,8 @@
 +		click('.order-reset');
 +		assert.deepStrictEqual(order, []);
 +		picker.update(models, ['$followSession', 'unknown'], true);
-+		click('.order-choice', 4);
++		assert.deepStrictEqual(names(), ['Follow session', 'unknown', 'one', 'two', 'three']);
++		click('.order-choice[title="unknown"]');
 +		assert.deepStrictEqual(order, ['$followSession']);
 +		assert.strictEqual(picker.element.querySelector('.order-warning')!.textContent, '');
 +	});

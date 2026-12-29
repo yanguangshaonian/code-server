@@ -1,0 +1,495 @@
+--- a/lib/vscode/src/vs/platform/agentHost/node/codex/codexAgent.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/codex/codexAgent.ts
+@@ -110,6 +110,7 @@
+ import { replayThreadToTurns, type ICodexReplayedCommand } from './codexReplayMapper.js';
+ import { codexRetainedCommandOutputContent, shouldRetainCodexCommandOutput } from './codexTerminalOutput.js';
+ import { CodexShellEdits } from './codexShellEdits.js';
++import { CodexToolLoop } from './codexToolLoop.js';
+ import { storeCodexTurnDiffs } from './codexTurnDiff.js';
+ import { CodexTurnDiffTracker } from './codexTurnDiffTracker.js';
+ import type { TurnDiffUpdatedNotification } from './protocol/generated/v2/TurnDiffUpdatedNotification.js';
+@@ -207,6 +208,10 @@
+ const CODEX_CHILD_REUSE_TOOLS: ReadonlySet<CollabAgentTool> = new Set(['sendInput', 'resumeAgent', 'sendMessage', 'followupTask']);
+ const CODEX_DESKTOP_WORKSPACE_DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
+ const CODEX_DESKTOP_SESSION_META_PATTERN = /"type"\s*:\s*"session_meta".*"payload"\s*:\s*\{[^}]*"originator"\s*:\s*"Codex Desktop"/s;
++// 派生和换模型后, 旧调用格式可能失效. 工具声明由原生运行时选择, 不按模型名称猜测.
++const CODEX_TOOL_PROTOCOL = '以本轮工具声明为准, 不照搬历史调用格式. 直接列出的工具直接调用, 只有本轮声明了 functions.exec 才使用该入口. '
++	+ '新建会话或对话用 create_session, 不能用 spawn_agent 代替, 也不等同于继承历史的 Fork. 给已有对话发消息用 send_message. '
++	+ 'MCP 资源列表不能查找工作台工具. 工具缺失或失败时如实说明, 不重复无进展调用. 只有收到创建成功的回执才能报告已创建, 创建成功不表示任务已完成.';
+ const CODEX_GUARDIAN_TURN_INTERRUPTION_PREFIX = 'Automatic approval review rejected too many approval requests for this turn';
+ /** Codex's id for running on the app-server's own machine (`codex_exec_server::LOCAL_ENVIRONMENT_ID`). */
+ const CODEX_LOCAL_ENVIRONMENT_ID = 'local';
+@@ -845,6 +850,7 @@
+ 	/** 待发送的输入与尚在收尾的原生轮次各自拥有取消状态. */
+ 	pendingStart?: { cancelled: boolean; readonly finished: DeferredPromise<void> };
+ 	stopping?: DeferredPromise<void>;
++	toolLoop?: CodexToolLoop;
+ 	truncation?: Promise<void>;
+ 	/** Workbench-facing turn id for the active turn. */
+ 	currentTurnId: string | undefined;
+@@ -3565,6 +3571,7 @@
+ 		const appTurnId = params.turn.id;
+ 		session.hostTurnIdByAppTurnId.set(appTurnId, session.currentTurnId ?? this._hostTurnId(session, appTurnId));
+ 		session.currentAppTurnId = appTurnId;
++		session.toolLoop = new CodexToolLoop();
+ 		if (session.pendingTurnPermissions) {
+ 			session.turnPermissions = { turnId: appTurnId, applied: session.pendingTurnPermissions, updates: new Sequencer() };
+ 			session.pendingTurnPermissions = undefined;
+@@ -3775,6 +3782,7 @@
+ 			session.launchOwner = undefined;
+ 		}
+ 		if (session.currentAppTurnId === appTurnId) {
++			session.toolLoop = undefined;
+ 			session.currentAppTurnId = undefined;
+ 		}
+ 		if (session.turnPermissions?.turnId === appTurnId) {
+@@ -3829,6 +3837,9 @@
+ 		}
+ 		this._bindReusedChildren(session, params);
+ 		if (params.item.type === 'userMessage') {
++			if (params.turnId === session.currentAppTurnId) {
++				session.toolLoop = new CodexToolLoop();
++			}
+ 			return this._handleSteeredUserMessage(session, params.item.content, params.item.clientId);
+ 		}
+ 		if (params.item.type === 'collabAgentToolCall' && params.item.tool === 'spawnAgent') {
+@@ -3873,6 +3884,7 @@
+ 
+ 	// 同一原生轮次下, 后续进度和文件差异归属新请求, 保留之前的检查点.
+ 	private _splitHostTurn(session: ICodexSession, appTurnId: string, newHostTurnId: string): void {
++		session.toolLoop = new CodexToolLoop();
+ 		this._turnDiffs.get(session)?.split(appTurnId, newHostTurnId);
+ 		session.hostTurnIdByAppTurnId.set(appTurnId, newHostTurnId);
+ 		session.codexTurnIdByHostTurnId.set(newHostTurnId, appTurnId);
+@@ -4354,6 +4366,7 @@
+ 		if (subagent) {
+ 			this._recordTurnFileChanges(subagent.session, params);
+ 			const actions = mapItemCompleted(subagent.session.mapState, this._withHostTurnId(subagent.session, params));
++			this._checkToolLoop(subagent.session, params, actions);
+ 			for (const action of actions) {
+ 				this._fireSubagent(subagent, action);
+ 			}
+@@ -4392,10 +4405,33 @@
+ 		}
+ 		const retainedOutputResource = this._retainCommandOutput(session, params.item);
+ 		const actions = mapItemCompleted(session.mapState, this._withHostTurnId(session, params), retainedOutputResource);
++		this._checkToolLoop(session, params, actions);
+ 		for (const action of actions) {
+ 			this._fire(session.sessionUri, action);
+ 		}
+ 		this._settleSpawnItem(params);
++	}
++
++	private _checkToolLoop(session: ICodexSession, params: ItemCompletedNotification, actions: (SessionAction | ChatAction)[]): void {
++		// 旧轮次的迟到通知不能中断接替它的请求. 子代理按自己的原生线程单独计数.
++		const turnId = this._hostTurnId(session, params.turnId);
++		if (session.stopping || session.currentAppTurnId !== params.turnId || session.threadId !== params.threadId
++			|| (session.currentTurnId !== undefined && session.currentTurnId !== turnId)) {
++			return;
++		}
++		const tool = session.toolLoop?.record(params);
++		if (!tool) {
++			return;
++		}
++		actions.push({
++			type: ActionType.ChatResponsePart, turnId,
++			part: {
++				kind: ResponsePartKind.SystemNotification,
++				content: localize('codex.toolLoop', "工具 {0} 在短时间内连续使用相同参数并返回相同结果. 已请求停止本轮, 请检查任务进度.", tool),
++				_meta: toAgentSystemNotificationMeta({ severity: AgentSystemNotificationSeverity.Warning }),
++			},
++		});
++		void this._stopTurn(session);
+ 	}
+ 
+ 	/** A completed `spawnAgent` call replays what its children sent before it named them. */
+@@ -7202,6 +7238,7 @@
+ 				permissions: currentCustomizationLaunch.skillPermissionProfile ? undefined : turnOptions.permissions,
+ 				additionalContext: {
+ 					...(hostInstructions?.length ? { 'vscode.agentHost': { kind: 'application' as const, value: hostInstructions.join('\n\n') } } : {}),
++					'vscode.toolProtocol': { kind: 'application', value: CODEX_TOOL_PROTOCOL },
+ 					// 扩展贡献的说明仅作为工具数据, 不提升为应用指令. Codex 对相同内容自动去重.
+ 					...(toolUpdates ? { 'vscode.clientTools': { kind: 'untrusted' as const, name: 'updated_workbench_tool_definitions', value: JSON.stringify(toolUpdates) } } : {}),
+ 					'vscode.clientSkills': { kind: 'application', value: currentCustomizationLaunch.clientSkillInstructions },
+@@ -7438,16 +7475,24 @@
+ 		if (!session.currentTurnId || session.stopping) {
+ 			return;
+ 		}
++		return this._stopTurn(session);
++	}
++
++	private _stopTurn(session: ICodexSession): Promise<void> {
+ 		// 已提交的输入必须等原生轮次退出. 没有原生编号时由 turn/started 补发中断.
+ 		session.stopping = new DeferredPromise<void>();
+ 		const interrupt = this._interruptTurn(session);
+ 		this._cancelTurnRequests(session);
++		// 子代理和父会话共享 sessionId. 单独停止子线程时不能取消兄弟线程的待处理请求.
++		if (session.threadId && this._subagentsByThreadId.has(session.threadId)) {
++			return interrupt;
++		}
+ 		for (const child of this._subagentsByThreadId.values()) {
+-			if (child.parentSessionId === sessionId) {
++			if (child.parentSessionId === session.sessionId) {
+ 				this._cancelTurnRequests(child.session);
+ 			}
+ 		}
+-		await interrupt;
++		return interrupt;
+ 	}
+ 
+ 	private _cancelTurnRequests(session: ICodexSession): void {
+@@ -7462,6 +7507,8 @@
+ 			return;
+ 		}
+ 		const threadId = session.threadId;
++		const stopping = session.stopping;
++		const turnId = session.currentAppTurnId;
+ 		const conn = this._connection;
+ 		if (conn.kind !== 'ready') {
+ 			return;
+@@ -7469,9 +7516,13 @@
+ 		try {
+ 			await conn.client.request<'turn/interrupt'>('turn/interrupt', {
+ 				threadId,
+-				turnId: session.currentAppTurnId,
++				turnId,
+ 			});
+ 		} catch (err) {
++			// 中断被拒绝时仍可手动停止. 已进入快照收尾的轮次必须继续等原来的完成通知.
++			if (stopping && session.stopping === stopping && session.currentAppTurnId === turnId) {
++				this._finishStop(session);
++			}
+ 			this._logService.warn(`[Codex:${session.sessionId}] turn/interrupt failed: ${err instanceof Error ? err.message : String(err)}`);
+ 		}
+ 	}
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexCreateChat.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexCreateChat.test.ts
+@@ -1769,6 +1769,26 @@
+ 		const turn = await readNextRequest(peer.outbound);
+ 		peer.push({ id: turn.id, result: {} });
+ 		await sending;
++		assert.strictEqual(turn.params.additionalContext?.['vscode.toolProtocol']?.kind, 'application');
++
++		// 同一派生线程换模型后, 仍按本轮声明选择调用方式, 不向用户输入拼接提示.
++		const native = { id: 'fork-turn', rootTurnId: null, items: [], itemsView: 'full' as const, error: null, startedAt: 1, durationMs: null };
++		const entry = agent['_sessions'].get('session-fork-target')!;
++		agent['_handleTurnStartedNotification'](entry, { threadId: newThreadId, turn: { ...native, status: 'inProgress', completedAt: null } });
++		agent['_dispatchTurnCompleted']({ threadId: newThreadId, turn: { ...native, status: 'completed', completedAt: 2 } });
++		const catalog = agent['_models'].get();
++		const id = toCodexModelSelectionId(CODEX_COPILOT_MODEL_PROVIDER, 'direct-test');
++		agent['_models'].set([...catalog, { ...catalog[0], id }], undefined);
++		await agent.chats.changeModel(forkChat, { id }, forkSessionUri);
++		const next = agent.chats.sendMessage(forkChat, 'new chat', undefined, undefined, 'turn-3');
++		const switched = await readNextRequest(peer.outbound);
++		peer.push({ id: switched.id, result: {} });
++		await next;
++		assert.strictEqual(switched.method, 'turn/start');
++		assert.strictEqual(switched.params.threadId, newThreadId);
++		assert.strictEqual(switched.params.model, 'direct-test');
++		assert.deepStrictEqual(switched.params.input, [{ type: 'text', text: 'new chat', text_elements: [] }]);
++		assert.ok(switched.params.additionalContext?.['vscode.toolProtocol']?.value.includes('create_session'));
+ 	});
+ 
+ 	test('fork: bounds paginated history in the fork request', async () => {
+@@ -4790,6 +4810,10 @@
+ 		const request = calls.find(r => r.method === 'turn/start')!;
+ 		assert.strictEqual(request.params.threadId, threadId);
+ 		assert.ok(!calls.some(r => r.method === 'thread/start'));
++		// 恢复时保留原生工具声明, 不沿用历史模型的调用方式.
++		const protocol = request.params.additionalContext?.['vscode.toolProtocol'];
++		assert.strictEqual(protocol?.kind, 'application');
++		assert.ok(protocol.value.includes('create_session') && protocol.value.includes('spawn_agent') && protocol.value.includes('functions.exec'));
+ 		const update = request.params.additionalContext?.['vscode.clientTools'];
+ 		assert.ok(update);
+ 		assert.strictEqual(update.kind, 'untrusted');
+@@ -6499,6 +6523,94 @@
+ 	await timeout(0);
+ 	return { agent, peer, chat, context, folder, threadId, notifyTurn };
+ }
++
++suite('CodexAgent tool loop', () => {
++	const disposables = ensureNoDisposablesAreLeakedInTestSuite();
++
++	async function setup(id: string) {
++		const harness = await startNativeTurn(disposables, id);
++		const { agent, peer, threadId } = harness;
++		const warnings: string[] = [];
++		const requests: ITestWireRequest[] = [];
++		disposables.add(agent.onDidChatProgress(signal => {
++			if (signal.kind === 'action' && signal.action.type === ActionType.ChatResponsePart && signal.action.part.kind === ResponsePartKind.SystemNotification) {
++				warnings.push(String(signal.action.part.content));
++			}
++		}));
++		peer.outbound.on('data', (chunk: Buffer) => requests.push(JSON.parse(chunk.toString())));
++		const complete = (index: number, turnId = 'app-turn') => {
++			const params = { threadId, turnId };
++			const startedAtMs = 1000 + index * 4000;
++			const item = {
++				type: 'mcpToolCall', id: 'query-' + index, server: 'context7', tool: 'list_mcp_resources',
++				arguments: { cursor: '', server: 'context7' }, appContext: null, mcpAppUi: null, pluginId: null, readOnlyHint: true, error: null, startedAtMs,
++			};
++			peer.push({ method: 'item/started', params: { ...params, startedAtMs, item: { ...item, status: 'inProgress', result: null, durationMs: null } } });
++			// 同一份资源清单, 每次 RPC 的耗时和跟踪信息不同.
++			const result = { content: [{ type: 'text', text: 'private-resource' }], structuredContent: null, _meta: { trace: index } };
++			peer.push({ method: 'item/completed', params: { ...params, completedAtMs: startedAtMs + index, item: { ...item, status: 'completed', result, durationMs: index } } });
++		};
++		return { ...harness, warnings, requests, complete };
++	}
++
++	test('interrupts only the looping native turn once and keeps its edit snapshots available', async () => {
++		const { complete, peer, chat, agent, notifyTurn, requests, warnings, threadId } = await setup('repeated-resources');
++		for (let i = 0; i < 5; i += 1) {
++			complete(i);
++		}
++		complete(4);
++		complete(5, 'previous-turn');
++		await timeout(0);
++		assert.deepStrictEqual(requests.map(r => r.method), []);
++		complete(5);
++		complete(6);
++		await timeout(0);
++		assert.deepStrictEqual(requests.map(r => [r.method, r.params]), [['turn/interrupt', { threadId, turnId: 'app-turn' }]]);
++		assert.strictEqual(warnings.length, 1);
++		assert.ok(warnings[0].includes('list_mcp_resources') && !warnings[0].includes('private-resource'));
++		peer.push({ id: requests[0].id, result: {} });
++		notifyTurn('interrupted');
++		await timeout(0);
++		await agent.waitForTurnEdits(chat, 'host-turn');
++		for (let i = 7; i < 14; i += 1) {
++			complete(i);
++		}
++		await timeout(0);
++		assert.strictEqual(requests.length, 1);
++	});
++
++	test('failed automatic interrupt allows a later manual stop', async () => {
++		const { complete, peer, chat, agent, notifyTurn, requests, context } = await setup('stop-rejected');
++		for (let i = 0; i < 6; i += 1) {
++			complete(i);
++		}
++		await timeout(0);
++		assert.strictEqual(requests[0]?.method, 'turn/interrupt');
++		peer.push({ id: requests[0].id, error: { code: -32603, message: 'interrupt failed' } });
++		await timeout(0);
++		const stop = agent.chats.abort(chat, context);
++		await timeout(0);
++		assert.strictEqual(requests[1]?.method, 'turn/interrupt');
++		peer.push({ id: requests[1].id, result: {} });
++		notifyTurn('interrupted');
++		await stop;
++		await agent.waitForTurnEdits(chat, 'host-turn');
++	});
++
++	test('a new user message breaks the streak without changing the native turn', async () => {
++		const { complete, peer, threadId, notifyTurn, requests, warnings } = await setup('steered-resources');
++		for (let i = 0; i < 5; i += 1) {
++			complete(i);
++		}
++		peer.push({ method: 'item/started', params: { threadId, turnId: 'app-turn', startedAtMs: 18000, item: { type: 'userMessage', id: 'next', clientId: null, content: [] } } });
++		for (let i = 5; i < 10; i += 1) {
++			complete(i);
++		}
++		notifyTurn('completed');
++		await timeout(0);
++		assert.deepStrictEqual([requests.length, warnings.length], [0, 0]);
++	});
++});
+ 
+ suite('CodexAgent terminal review', () => {
+ 	const disposables = ensureNoDisposablesAreLeakedInTestSuite();
+@@ -6676,6 +6788,27 @@
+ 		return { ...harness, spawn, edit };
+ 	}
+ 
++	test('tool loop in a child interrupts that thread only', async () => {
++		const { spawn, peer, notifyTurn } = await startParentTurn('loop-child');
++		const requests: ITestWireRequest[] = [];
++		peer.outbound.on('data', (chunk: Buffer) => requests.push(JSON.parse(chunk.toString())));
++		spawn('spawn', 'inProgress');
++		spawn('spawn', 'completed', 'child');
++		const threadId = 'child';
++		const turn = { id: 'child-turn', items: [], itemsView: 'full', status: 'inProgress', error: null, startedAt: 1, completedAt: null, durationMs: null };
++		peer.push({ method: 'turn/started', params: { threadId, turn } });
++		for (let n = 0; n < 6; n += 1) {
++			const item = { type: 'dynamicToolCall', id: 'call-' + n, tool: 'lookup', namespace: null, arguments: {}, status: 'completed', success: true, contentItems: [{ type: 'inputText', text: 'same' }], durationMs: 1 };
++			peer.push({ method: 'item/completed', params: { threadId, turnId: turn.id, item, completedAtMs: 1000 + n * 1000 } });
++		}
++		await timeout(0);
++		assert.deepStrictEqual(requests.map(r => [r.method, r.params]), [['turn/interrupt', { threadId, turnId: turn.id }]]);
++		peer.push({ id: requests[0].id, result: {} });
++		peer.push({ method: 'turn/completed', params: { threadId, turn: { ...turn, status: 'interrupted', completedAt: 8 } } });
++		notifyTurn('completed');
++		await timeout(0);
++	});
++
+ 	test('multi-agent V2 registers one child and routes buffered events without treating completion as a second spawn', async () => {
+ 		const harness = await startParentTurn('v2-child');
+ 		const agents: string[] = [];
+--- /dev/null
++++ b/lib/vscode/src/vs/platform/agentHost/node/codex/codexToolLoop.ts
+@@ -0,0 +1,88 @@
++import { createHash } from 'crypto';
++import { stableStringify } from '../../../../base/common/objects.js';
++import type { ItemCompletedNotification } from './protocol/generated/v2/ItemCompletedNotification.js';
++
++const repeatLimit = 6;
++const windowMs = 60_000;
++
++// 只比较执行输入和可见结果. 跟踪 ID, 耗时和 MCP 私有元数据会随请求改变.
++function fingerprint(item: ItemCompletedNotification['item']): { name: string; key: string } | undefined {
++	let name: string;
++	let payload: unknown[];
++	switch (item.type) {
++		case 'mcpToolCall':
++			if (!item.result && !item.error) {
++				return undefined;
++			}
++			name = item.tool;
++			payload = [item.server, item.arguments, item.result?.content, item.result?.structuredContent, item.error?.message];
++			break;
++		case 'dynamicToolCall':
++			if (!item.contentItems) {
++				return undefined;
++			}
++			name = item.tool;
++			payload = [item.namespace, item.arguments, item.success, item.contentItems];
++			break;
++		case 'commandExecution':
++			// 终端交互可能只是等待同一进程输出. 成功但静默的命令也可能在计时或写入.
++			if (item.source === 'unifiedExecInteraction' || item.source === 'userShell'
++				|| item.aggregatedOutput === null || (!item.aggregatedOutput && item.status === 'completed')) {
++				return undefined;
++			}
++			name = 'exec_command';
++			payload = [item.cwd, item.command, item.exitCode, item.aggregatedOutput];
++			break;
++		default:
++			return undefined;
++	}
++
++	// 等待和轮询本身允许连续得到相同结果. 大输出只保留摘要, 不记录参数或正文.
++	if (/(?:^|[_.-])(?:wait|poll|sleep)(?:[_.-]|$)/i.test(name)) {
++		return undefined;
++	}
++	const value = stableStringify([item.type, name, item.status, ...payload]);
++	return value ? { name, key: createHash('sha256').update(value).digest('hex') } : undefined;
++}
++
++/** 每个原生轮次独立持有, 只记录最近一段连续调用. */
++export class CodexToolLoop {
++	private key: string | undefined;
++	private readonly calls = new Map<string, number>();
++	private lastEnd = 0;
++
++	record({ item, completedAtMs }: ItemCompletedNotification): string | undefined {
++		// 推理项夹在两次工具调用之间. 同一完成通知重放时也不增加计数.
++		if (item.type === 'reasoning' || this.calls.has(item.id) || completedAtMs < this.lastEnd) {
++			return undefined;
++		}
++		const current = fingerprint(item);
++		if (!current || this.key !== current.key) {
++			this.calls.clear();
++			this.key = current?.key;
++		}
++		if (!current) {
++			return undefined;
++		}
++
++		// 只统计拿到上次结果后才发出的调用, 不把一次并行请求算作多轮重试.
++		const duration = 'durationMs' in item ? item.durationMs : undefined;
++		const start = item.startedAtMs ?? completedAtMs - (duration ?? 0);
++		if (start < this.lastEnd) {
++			return undefined;
++		}
++		this.lastEnd = completedAtMs;
++		for (const [id, time] of this.calls) {
++			if (completedAtMs - time > windowMs) {
++				this.calls.delete(id);
++			}
++		}
++		this.calls.set(item.id, completedAtMs);
++		if (this.calls.size < repeatLimit) {
++			return undefined;
++		}
++
++		this.calls.clear();
++		return current.name;
++	}
++}
+--- /dev/null
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/codex/codexToolLoop.test.ts
+@@ -0,0 +1,74 @@
++import assert from 'assert';
++import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../base/test/common/utils.js';
++import { CodexToolLoop } from '../../../node/codex/codexToolLoop.js';
++import type { ThreadItem } from '../../../node/codex/protocol/generated/v2/ThreadItem.js';
++
++suite('Codex tool loop detection', () => {
++	ensureNoDisposablesAreLeakedInTestSuite();
++
++	function dynamic(id: number, output = 'same'): Extract<ThreadItem, { type: 'dynamicToolCall' }> {
++		return {
++			type: 'dynamicToolCall', namespace: null, tool: 'lookup', id: String(id), status: 'completed', success: true,
++			arguments: id % 2 ? { path: 'file', limit: 5 } : { limit: 5, path: 'file' },
++			contentItems: [{ type: 'inputText', text: output }], durationMs: 50,
++		};
++	}
++
++	function record(loop: CodexToolLoop, item: ThreadItem, completedAtMs: number) {
++		return loop.record({ threadId: 'thread', turnId: 'turn', completedAtMs, item });
++	}
++
++	test('compares results and inputs structurally, not durations, key order or reasoning', () => {
++		const loop = new CodexToolLoop();
++		for (let n = 0; n < 5; n += 1) {
++			assert.strictEqual(record(loop, dynamic(n), 1000 + n * 2000), undefined);
++			record(loop, { type: 'reasoning', id: 'reasoning-' + n, content: [], summary: [] }, 1500 + n * 2000);
++		}
++		assert.strictEqual(record(loop, dynamic(5), 11000), 'lookup');
++	});
++
++	test('changes to tool, namespace, arguments, output and status break a streak', () => {
++		for (const changed of [
++			{ ...dynamic(5), tool: 'another' },
++			{ ...dynamic(5), namespace: 'another' },
++			{ ...dynamic(5), arguments: { path: 'other', limit: 5 } },
++			dynamic(5, 'changed'),
++			{ ...dynamic(5), status: 'failed' as const, success: false },
++			{ ...dynamic(5), contentItems: null },
++		]) {
++			const loop = new CodexToolLoop();
++			for (let n = 0; n < 11; n += 1) {
++				assert.strictEqual(record(loop, n === 5 ? changed : dynamic(n), 1000 + n * 2000), undefined);
++			}
++		}
++	});
++
++	test('parallel, slow, replayed and explicit wait calls do not trip', () => {
++		const parallel = new CodexToolLoop();
++		const slow = new CodexToolLoop();
++		const wait = new CodexToolLoop();
++		const replay = new CodexToolLoop();
++		for (let n = 0; n < 20; n += 1) {
++			assert.strictEqual(record(parallel, { ...dynamic(n), startedAtMs: 100 }, 1000 + n), undefined);
++			assert.strictEqual(record(slow, dynamic(n), 1000 + n * 13000), undefined);
++			assert.strictEqual(record(wait, { ...dynamic(n), tool: 'wait_for_task' }, 1000 + n * 1000), undefined);
++			assert.strictEqual(record(replay, dynamic(n % 3), 1000 + n * 1000), undefined);
++		}
++	});
++
++	test('checks repeated command output but not terminal interactions or silent waits', () => {
++		const terminal = new CodexToolLoop();
++		const command = new CodexToolLoop();
++		const wait = new CodexToolLoop();
++		for (let n = 0; n < 8; n += 1) {
++			const item: ThreadItem = {
++				type: 'commandExecution', id: String(n), source: 'unifiedExecStartup', command: 'ls', cwd: '/workspace',
++				status: 'completed', commandActions: [], processId: null, pluginId: null, scriptPath: null, aggregatedOutput: 'a', exitCode: 0, durationMs: 10,
++			};
++			const time = 1000 + n * 1000;
++			assert.strictEqual(record(terminal, { ...item, source: 'unifiedExecInteraction' }, time), undefined);
++			assert.strictEqual(record(wait, { ...item, command: 'sleep 1', aggregatedOutput: '' }, time), undefined);
++			assert.strictEqual(record(command, item, time), n === 5 ? 'exec_command' : undefined);
++		}
++	});
++});

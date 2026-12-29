@@ -1,0 +1,1228 @@
+--- a/lib/vscode/src/vs/sessions/contrib/automations/browser/automationRunHistory.ts
++++ b/lib/vscode/src/vs/sessions/contrib/automations/browser/automationRunHistory.ts
+@@ -22,7 +22,8 @@
+ import { Action2, MenuId, MenuRegistry, registerAction2 } from '../../../../platform/actions/common/actions.js';
+ import { ChatSessionArchiveActionWording, ChatSessionArchiveActionWordingSettingId, getChatSessionArchiveActionPresentation, getChatSessionArchiveActionWording } from '../../../../platform/chat/common/sessionArchiveActions.js';
+ import { IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
+-import { ContextKeyExpr, RawContextKey } from '../../../../platform/contextkey/common/contextkey.js';
++import { observableContextKey } from '../../../../platform/observable/common/platformObservableUtils.js';
++import { ContextKeyExpr, IContextKeyService, RawContextKey } from '../../../../platform/contextkey/common/contextkey.js';
+ import { IDialogService } from '../../../../platform/dialogs/common/dialogs.js';
+ import { IHoverService } from '../../../../platform/hover/browser/hover.js';
+ import { IInstantiationService, ServicesAccessor } from '../../../../platform/instantiation/common/instantiation.js';
+@@ -45,6 +46,7 @@
+ import { SessionsFlatList } from '../../../../workbench/contrib/sessions/browser/views/sessionsFlatList.js';
+ import { formatSessionListTime } from '../../../../workbench/contrib/sessions/browser/views/sessionsListRenderers.js';
+ import { SessionItemStatusContext } from '../../../../workbench/contrib/sessions/browser/views/sessionsListCommon.js';
++import { AutomationArchiveTargets, CanArchiveWithoutAutomation, isAutomationArchiveProtected } from '../../../../workbench/contrib/chat/common/automations/sessionAutomations.js';
+ import { SessionIsArchivedContext, SessionIsReadContext, SessionSupportsRenameContext } from '../../../../workbench/contrib/sessions/common/contextkeys.js';
+ import { ARCHIVE_SESSION_COMMAND_ID, MARK_SESSION_READ_COMMAND_ID, MARK_SESSION_UNREAD_COMMAND_ID, RENAME_SESSION_COMMAND_ID, UNARCHIVE_SESSION_COMMAND_ID } from '../../../../workbench/contrib/sessions/common/sessionCommands.js';
+ import { SESSIONS_SEND_LATER_ENABLED_SETTING } from '../../../../workbench/contrib/sessions/common/sessionConfig.js';
+@@ -274,6 +276,7 @@
+ 		@ISessionsManagementService private readonly sessionsManagementService: ISessionsManagementService,
+ 		@ILogService private readonly logService: ILogService,
+ 		@IDialogService private readonly dialogService: IDialogService,
++		@IContextKeyService private readonly contextKeyService: IContextKeyService,
+ 		@IInstantiationService private readonly instantiationService: IInstantiationService,
+ 		@IOpenerService private readonly openerService: IOpenerService,
+ 		@IHoverService private readonly hoverService: IHoverService,
+@@ -808,6 +811,9 @@
+ 						if (!session) {
+ 							throw new Error(localize('automationRunSessionUnavailable', "The cloud session is not available yet. Try again or open it on GitHub."));
+ 						}
++						if (isAutomationArchiveProtected(this.contextKeyService, session.resource)) {
++							return;
++						}
+ 						if (!canArchiveAutomationSession(session)) {
+ 							throw new Error(localize('automationRunArchiveActive', "Wait for the cloud run to finish before marking it as done. Use Stop to cancel it."));
+ 						}
+@@ -830,7 +836,8 @@
+ 				}
+ 				const canStop = this.automationService.canStopRun?.(currentRun) === true;
+ 				const canOpen = currentRun.sessionResource !== undefined;
+-				const canArchive = canOpen && (currentRun.status === 'completed' || currentRun.status === 'failed');
++				const canArchive = currentRun.sessionResource && (currentRun.status === 'completed' || currentRun.status === 'failed')
++					&& !isAutomationArchiveProtected(this.contextKeyService, currentRun.sessionResource);
+ 				stop.enabled = canStop && !this.stoppingRuns.get().has(currentRun.id);
+ 				const key = `${canOpen}:${canStop}:${canArchive}`;
+ 				if (actionsKey !== key) {
+@@ -842,7 +849,9 @@
+ 					}
+ 				}
+ 			};
++			const targets = observableContextKey(AutomationArchiveTargets.key, this.contextKeyService);
+ 			disposables.add(autorun(reader => {
++				targets.read(reader);
+ 				this.stoppingRuns.read(reader);
+ 				updateActions?.();
+ 			}));
+@@ -954,6 +963,9 @@
+ 				await this.stopRunSession(session, this.getAutomationName(run), action);
+ 				return true;
+ 			case ARCHIVE_SESSION_COMMAND_ID:
++				if (isAutomationArchiveProtected(this.contextKeyService, session.resource)) {
++					return true;
++				}
+ 				if (run.externalResource && !canArchiveAutomationSession(session)) {
+ 					await this.dialogService.info(localize('automationRunArchiveActive', "Wait for the cloud run to finish before marking it as done. Use Stop to cancel it."));
+ 					return true;
+@@ -1303,7 +1315,7 @@
+ 			},
+ 			group: menu === toolbarMenu ? 'navigation' : '1_state',
+ 			order: 2,
+-			when: SessionIsArchivedContext.negate(),
++			when: ContextKeyExpr.and(SessionIsArchivedContext.negate(), CanArchiveWithoutAutomation),
+ 		})),
+ 		MenuRegistry.appendMenuItem(contextMenu, {
+ 			command: {
+--- a/lib/vscode/src/vs/sessions/contrib/sessions/test/browser/sessionsActions.test.ts
++++ b/lib/vscode/src/vs/sessions/contrib/sessions/test/browser/sessionsActions.test.ts
+@@ -226,13 +226,13 @@
+ 		}, {
+ 			toolbar: [
+ 				{ id: 'sessions.chatCompositeBar.addChat', group: 'navigation', order: 1, when: 'sessionSupportsMultipleChats && sessionsListPromoteNewChatAction && !sessionIsArchived && !sessionItem.inExternalSection && !sessionItem.isCloud' },
+-				{ id: ARCHIVE_SESSION_COMMAND_ID, group: 'navigation', order: 2, when: 'chatIsEnabled && !sessionIsArchived' },
++				{ id: ARCHIVE_SESSION_COMMAND_ID, group: 'navigation', order: 2, when: 'chatIsEnabled && !sessionIsArchived && automationArchiveResource not in \'automationArchiveTargets\'' },
+ 				{ id: 'sessionsViewPane.pinSession', group: 'navigation', order: 1, when: '!sessionIsArchived && !sessionItem.isPinned && !sessionsListPromoteNewChatAction' },
+ 				{ id: 'sessionsViewPane.unpinSession', group: 'navigation', order: 1, when: 'sessionItem.isPinned && !sessionIsArchived && !sessionsListPromoteNewChatAction' },
+ 			],
+ 			contextMenu: [
+ 				{ id: 'sessions.chatCompositeBar.addChat', group: 'navigation', order: 2, when: 'sessionSupportsMultipleChats && !sessionIsArchived && !sessionItem.inExternalSection' },
+-				{ id: ARCHIVE_SESSION_COMMAND_ID, group: '1_state', order: 3, when: 'chatIsEnabled && !sessionIsArchived' },
++				{ id: ARCHIVE_SESSION_COMMAND_ID, group: '1_state', order: 3, when: 'chatIsEnabled && !sessionIsArchived && automationArchiveResource not in \'automationArchiveTargets\'' },
+ 				{ id: 'sessionsViewPane.pinSession', group: '2_organize', order: 1, when: '!sessionIsArchived && !sessionItem.isPinned' },
+ 				{ id: 'sessionsViewPane.unpinSession', group: '2_organize', order: 1, when: 'sessionItem.isPinned && !sessionIsArchived' },
+ 			],
+@@ -446,7 +446,14 @@
+ 		});
+ 		instantiationService.stub(ISessionsNavigationService, instantiationService.createInstance(SessionsServiceNavigationService));
+ 
+-		await instantiationService.invokeFunction(accessor => new ArchiveChatAction().run(accessor, { session: activeSession, chat: side }));
++		const keys = disposables.add(new ContextKeyService(new TestConfigurationService()));
++		instantiationService.stub(IContextKeyService, keys);
++		const targets = keys.createKey('automationArchiveTargets', { [side.resource.toString()]: true });
++		const archive = () => instantiationService.invokeFunction(accessor => new ArchiveChatAction().run(accessor, { session: activeSession, chat: side }));
++		await archive();
++		assert.deepStrictEqual(operations, []);
++		targets.set({ [peer.resource.toString()]: true });
++		await archive();
+ 
+ 		assert.deepStrictEqual({
+ 			operations,
+@@ -978,13 +985,13 @@
+ 				title: 'Archive',
+ 				group: 'secondary/1_state',
+ 				order: 20,
+-				when: 'sessionIsCreated && !sessionHeaderTargetsChat && !sessionIsArchived',
++				when: 'sessionIsCreated && !sessionHeaderTargetsChat && !sessionIsArchived && automationArchiveResource not in \'automationArchiveTargets\'',
+ 			}],
+ 			archiveNestedSession: [{
+ 				title: 'Archive',
+ 				group: 'secondary/1_state',
+ 				order: 20,
+-				when: 'sessionActiveChatCanArchive && sessionHeaderTargetsChat && !sessionActiveChatIsUntitled',
++				when: 'sessionActiveChatCanArchive && sessionHeaderTargetsChat && !sessionActiveChatIsUntitled && sessionActiveChatResource not in \'automationArchiveTargets\'',
+ 			}],
+ 			deleteChat: [{
+ 				title: 'Delete Chat',
+--- a/lib/vscode/src/vs/sessions/contrib/sessions/test/browser/sessionsArchiveActions.test.ts
++++ b/lib/vscode/src/vs/sessions/contrib/sessions/test/browser/sessionsArchiveActions.test.ts
+@@ -14,6 +14,8 @@
+ import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../base/test/common/utils.js';
+ import { ChatSessionArchiveActionWording } from '../../../../../platform/chat/common/sessionArchiveActions.js';
+ import { CommandsRegistry } from '../../../../../platform/commands/common/commands.js';
++import { ContextKeyService } from '../../../../../platform/contextkey/browser/contextKeyService.js';
++import { IContextKeyService } from '../../../../../platform/contextkey/common/contextkey.js';
+ import { IConfirmation, IDialogService } from '../../../../../platform/dialogs/common/dialogs.js';
+ import { TestInstantiationService } from '../../../../../platform/instantiation/test/common/instantiationServiceMock.js';
+ import { IConfigurationService } from '../../../../../platform/configuration/common/configuration.js';
+@@ -49,6 +51,7 @@
+ 
+ 	function setup(wording = ChatSessionArchiveActionWording.MarkAsDone, withComparison = false) {
+ 		const instantiationService = store.add(new TestInstantiationService());
++		instantiationService.stub(IContextKeyService, store.add(new ContextKeyService(new TestConfigurationService())));
+ 		const now = Date.now();
+ 		const sessions = ['first', 'second', 'alreadyDone'].map((resourceId, index) => {
+ 			const entry = createTestSession(resourceId);
+@@ -172,6 +175,38 @@
+ 		return { run, instantiationService, sessions, sessionsChanged, membership, groupsService, group, comparisonService, listModel, managementService, storageService, archived, restored, state };
+ 	}
+ 
++	test('linked automation is skipped by group and section archive and never included in Undo', async () => {
++		for (const kind of ['group', 'section'] as const) {
++			const test = setup();
++			const context = test.instantiationService.get(IContextKeyService);
++			context.createKey('automationArchiveTargets', { [test.sessions[0].session.resource.toString()]: true });
++			await test.run(kind);
++			assert.deepStrictEqual(test.archived, ['second']);
++			await test.state.undo();
++			assert.deepStrictEqual(test.restored, ['second']);
++		}
++	});
++
++	test('linked automation added during confirmation prevents archive and Undo', async () => {
++		const test = setup();
++		const context = test.instantiationService.get(IContextKeyService);
++		const first = test.sessions[0].session.resource.toString();
++		const second = test.sessions[1].session.resource.toString();
++		const targets = context.createKey('automationArchiveTargets', { [first]: true });
++		let message: string | undefined;
++		test.instantiationService.stub(IDialogService, new class extends mock<IDialogService>() {
++			override async confirm(confirmation: IConfirmation) {
++				message = confirmation.message;
++				targets.set({ [first]: true, [second]: true });
++				return { confirmed: true };
++			}
++		});
++		await test.run('section');
++		assert.strictEqual(message, "Are you sure you want to mark 1 session from 'Section' as done?");
++		assert.deepStrictEqual(test.state.started, []);
++		assert.strictEqual(test.state.notices, 0);
++	});
++
+ 	test('marking Pinned done covers the sessions of the groups and folders pinned in it', async () => {
+ 		const test = setup();
+ 		const action = getSessionsArchiveActionConstructors(ChatSessionArchiveActionWording.MarkAsDone).map(ctor => new ctor()).find(action => action.desc.id === 'sessionsView.sectionArchive')!;
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsActions.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsActions.ts
+@@ -13,6 +13,7 @@
+ import { IChatService } from '../../common/chatService/chatService.js';
+ import { IChatSessionsService } from '../../common/chatSessionsService.js';
+ import { CancellationToken } from '../../../../../base/common/cancellation.js';
++import { CanArchiveWithoutAutomation, isAutomationArchiveProtected } from '../../common/automations/sessionAutomations.js';
+ import { ChatContextKeyExprs, ChatContextKeys } from '../../common/actions/chatContextKeys.js';
+ import { getChatSessionType, LocalChatSessionUri } from '../../common/model/chatUri.js';
+ import { IChatEditorOptions } from '../widgetHosts/editor/chatEditor.js';
+@@ -21,7 +22,7 @@
+ import { IViewDescriptorService, ViewContainerLocation } from '../../../../common/views.js';
+ import { IWorkbenchLayoutService, Position } from '../../../../services/layout/browser/layoutService.js';
+ import { IAgentSessionsService } from './agentSessionsService.js';
+-import { ContextKeyExpr } from '../../../../../platform/contextkey/common/contextkey.js';
++import { ContextKeyExpr, IContextKeyService } from '../../../../../platform/contextkey/common/contextkey.js';
+ import { showClearEditingSessionConfirmation } from '../widgetHosts/editor/chatEditorInput.js';
+ import { IDialogService } from '../../../../../platform/dialogs/common/dialogs.js';
+ import { IConfigurationService } from '../../../../../platform/configuration/common/configuration.js';
+@@ -152,7 +153,8 @@
+ 		const agentSessionsService = accessor.get(IAgentSessionsService);
+ 		const dialogService = accessor.get(IDialogService);
+ 
+-		const sessionsToArchive = agentSessionsService.model.sessions.filter(session => !session.isArchived());
++		const keys = accessor.get(IContextKeyService);
++		const sessionsToArchive = agentSessionsService.model.sessions.filter(session => !session.isArchived() && !isAutomationArchiveProtected(keys, session.resource));
+ 		if (sessionsToArchive.length === 0) {
+ 			return;
+ 		}
+@@ -176,7 +178,9 @@
+ 		}
+ 
+ 		for (const session of sessionsToArchive) {
+-			session.setArchived(true);
++			if (!isAutomationArchiveProtected(keys, session.resource)) {
++				session.setArchived(true);
++			}
+ 		}
+ 	}
+ }
+@@ -268,16 +272,22 @@
+ 		const dialogService = accessor.get(IDialogService);
+ 		const storageService = accessor.get(IStorageService);
+ 
++		const keys = accessor.get(IContextKeyService);
++		const sessions = context.sessions.filter(session => !isAutomationArchiveProtected(keys, session.resource));
++		if (sessions.length === 0) {
++			return;
++		}
++
+ 		const skipConfirmation = storageService.getBoolean(ConfirmArchiveStorageKey, StorageScope.PROFILE, false);
+ 		if (!skipConfirmation) {
+ 			const confirmed = await dialogService.confirm({
+ 				message: this.wording === ChatSessionArchiveActionWording.MarkAsDone
+-					? context.sessions.length === 1
++					? sessions.length === 1
+ 						? localize('markSectionSessionsDone.confirmSingle', "Are you sure you want to mark 1 agent session from '{0}' as done?", context.label)
+-						: localize('markSectionSessionsDone.confirm', "Are you sure you want to mark {0} agent sessions from '{1}' as done?", context.sessions.length, context.label)
+-					: context.sessions.length === 1
++						: localize('markSectionSessionsDone.confirm', "Are you sure you want to mark {0} agent sessions from '{1}' as done?", sessions.length, context.label)
++					: sessions.length === 1
+ 						? localize('archiveSectionSessions.confirmSingle', "Are you sure you want to archive 1 agent session from '{0}'?", context.label)
+-						: localize('archiveSectionSessions.confirm', "Are you sure you want to archive {0} agent sessions from '{1}'?", context.sessions.length, context.label),
++						: localize('archiveSectionSessions.confirm', "Are you sure you want to archive {0} agent sessions from '{1}'?", sessions.length, context.label),
+ 				detail: this.wording === ChatSessionArchiveActionWording.MarkAsDone
+ 					? localize('markSectionSessionsDone.detail', "You can restore sessions later if needed from the sessions view.")
+ 					: localize('archiveSectionSessions.detail', "You can unarchive sessions later if needed from the sessions view."),
+@@ -296,8 +306,10 @@
+ 			}
+ 		}
+ 
+-		for (const session of context.sessions) {
+-			session.setArchived(true);
++		for (const session of sessions) {
++			if (!isAutomationArchiveProtected(keys, session.resource)) {
++				session.setArchived(true);
++			}
+ 		}
+ 	}
+ }
+@@ -626,29 +638,29 @@
+ 				id: MenuId.AgentSessionItemToolbar,
+ 				group: 'navigation',
+ 				order: 1,
+-				when: ChatContextKeys.isArchivedAgentSession.negate(),
++				when: ContextKeyExpr.and(ChatContextKeys.isArchivedAgentSession.negate(), CanArchiveWithoutAutomation),
+ 			}, {
+ 				id: MenuId.AgentSessionsContext,
+ 				group: '1_edit',
+ 				order: 2,
+-				when: ChatContextKeys.isArchivedAgentSession.negate()
++				when: ContextKeyExpr.and(ChatContextKeys.isArchivedAgentSession.negate(), CanArchiveWithoutAutomation)
+ 			}, ...[AgentSessionChatContextMenu, AgentSessionChatToolbar].map(id => ({
+ 				id,
+ 				group: id === AgentSessionChatToolbar ? 'navigation' : '1_state',
+ 				order: 2,
+-				when: ContextKeyExpr.and(ChatContextKeys.enabled, ChatContextKeys.agentSessionChildCanArchive, ChatContextKeys.isArchivedAgentSession.negate()),
++				when: ContextKeyExpr.and(ChatContextKeys.enabled, ChatContextKeys.agentSessionChildCanArchive, ChatContextKeys.isArchivedAgentSession.negate(), CanArchiveWithoutAutomation),
+ 			}))]
+ 		});
+ 	}
+ 
+ 	async runWithSessions(sessions: IAgentSession[], accessor: ServicesAccessor): Promise<void> {
+-		// Archive all sessions
++		const keys = accessor.get(IContextKeyService);
++		const chatService = accessor.get(IChatService);
++		const dialogService = accessor.get(IDialogService);
+ 		for (const session of sessions) {
+-			if (isAgentSessionChild(session) && session.canArchive !== true) {
++			if ((isAgentSessionChild(session) && session.canArchive !== true) || isAutomationArchiveProtected(keys, session.resource)) {
+ 				continue;
+ 			}
+-			const chatService = accessor.get(IChatService);
+-			const dialogService = accessor.get(IDialogService);
+ 			const chatModel = chatService.getSession(session.resource);
+ 			if (chatModel && !await showClearEditingSessionConfirmation(chatModel, dialogService, {
+ 				isArchiveAction: true,
+@@ -660,7 +672,9 @@
+ 				return;
+ 			}
+ 
+-			session.setArchived(true);
++			if (!isAutomationArchiveProtected(keys, session.resource)) {
++				session.setArchived(true);
++			}
+ 		}
+ 	}
+ }
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsControl.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsControl.ts
+@@ -4,6 +4,7 @@
+  *--------------------------------------------------------------------------------------------*/
+ 
+ import { IContextKey, IContextKeyService } from '../../../../../platform/contextkey/common/contextkey.js';
++import { AutomationArchiveResource } from '../../common/automations/sessionAutomations.js';
+ import { ChatContextKeys } from '../../common/actions/chatContextKeys.js';
+ import { IContextMenuService } from '../../../../../platform/contextview/browser/contextView.js';
+ import { IInstantiationService } from '../../../../../platform/instantiation/common/instantiation.js';
+@@ -894,6 +895,7 @@
+ 		this.chatSessionsService.activateChatSessionItemProvider(session.providerType);
+ 
+ 		const contextOverlay: Array<[string, boolean | string]> = [];
++		contextOverlay.push([AutomationArchiveResource.key, session.resource.toString()]);
+ 		contextOverlay.push([ChatContextKeys.isArchivedAgentSession.key, session.isArchived()]);
+ 		contextOverlay.push([ChatContextKeys.isPinnedAgentSession.key, session.isPinned()]);
+ 		contextOverlay.push([ChatContextKeys.isReadAgentSession.key, session.isRead()]);
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsPicker.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsPicker.ts
+@@ -10,9 +10,11 @@
+ import { localize } from '../../../../../nls.js';
+ import { ICommandService } from '../../../../../platform/commands/common/commands.js';
+ import { IConfigurationService } from '../../../../../platform/configuration/common/configuration.js';
++import { IContextKeyService } from '../../../../../platform/contextkey/common/contextkey.js';
+ import { IInstantiationService } from '../../../../../platform/instantiation/common/instantiation.js';
+ import { IQuickInputButton, IQuickInputService, IQuickPickItem, IQuickPickSeparator } from '../../../../../platform/quickinput/common/quickInput.js';
+ import { getChatSessionArchiveActionPresentation, getChatSessionArchiveActionWording } from '../../../../../platform/chat/common/sessionArchiveActions.js';
++import { AutomationArchiveTargets, isAutomationArchiveProtected } from '../../common/automations/sessionAutomations.js';
+ import { ISessionOpenOptions, openSession } from './agentSessionsOpener.js';
+ import { IAgentSession, isAgentHostAgentSessionItem, isLocalAgentSessionItem } from './agentSessionsModel.js';
+ import { IAgentSessionsService } from './agentSessionsService.js';
+@@ -61,7 +63,7 @@
+ 	return descriptionParts.join(' • ');
+ }
+ 
+-export function getSessionButtons(session: IAgentSession, archiveButtons: IAgentSessionArchiveButtons): IQuickInputButton[] {
++export function getSessionButtons(session: IAgentSession, archiveButtons: IAgentSessionArchiveButtons, context: IContextKeyService): IQuickInputButton[] {
+ 	const buttons: IQuickInputButton[] = [];
+ 
+ 	if (isLocalAgentSessionItem(session)) {
+@@ -70,7 +72,11 @@
+ 	} else if (isAgentHostAgentSessionItem(session)) {
+ 		buttons.push(renameButton);
+ 	}
+-	buttons.push(session.isArchived() ? archiveButtons.unarchive : archiveButtons.archive);
++	if (session.isArchived()) {
++		buttons.push(archiveButtons.unarchive);
++	} else if (!isAutomationArchiveProtected(context, session.resource)) {
++		buttons.push(archiveButtons.archive);
++	}
+ 
+ 	return buttons;
+ }
+@@ -94,6 +100,7 @@
+ 		@IQuickInputService private readonly quickInputService: IQuickInputService,
+ 		@IInstantiationService private readonly instantiationService: IInstantiationService,
+ 		@ICommandService private readonly commandService: ICommandService,
++		@IContextKeyService private readonly contextKeyService: IContextKeyService,
+ 		@IConfigurationService private readonly configurationService: IConfigurationService,
+ 	) { }
+ 
+@@ -104,6 +111,12 @@
+ 
+ 		picker.anchor = this.anchor;
+ 		picker.items = this.createPickerItems(filter);
++		const archiveKeys = new Set([AutomationArchiveTargets.key]);
++		disposables.add(this.contextKeyService.onDidChangeContext(event => {
++			if (event.affectsSome(archiveKeys)) {
++				picker.items = this.createPickerItems(filter);
++			}
++		}));
+ 		picker.canAcceptInBackground = true;
+ 		picker.placeholder = localize('chatAgentPickerPlaceholder', "Search agent sessions by name");
+ 
+@@ -142,7 +155,9 @@
+ 				await this.commandService.executeCommand(AGENT_SESSION_DELETE_ACTION_ID, session);
+ 			} else {
+ 				const newArchivedState = !session.isArchived();
+-				session.setArchived(newArchivedState);
++				if (!newArchivedState || !isAutomationArchiveProtected(this.contextKeyService, session.resource)) {
++					session.setArchived(newArchivedState);
++				}
+ 			}
+ 
+ 			if (reopenResolved) {
+@@ -176,7 +191,7 @@
+ 
+ 	private toPickItem(session: IAgentSession): ISessionPickItem {
+ 		const description = getSessionDescription(session);
+-		const buttons = getSessionButtons(session, createAgentSessionArchiveButtons(this.configurationService));
++		const buttons = getSessionButtons(session, createAgentSessionArchiveButtons(this.configurationService), this.contextKeyService);
+ 
+ 		return {
+ 			id: session.resource.toString(),
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsViewer.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsViewer.ts
+@@ -37,6 +37,7 @@
+ import { MenuWorkbenchToolBar } from '../../../../../platform/actions/browser/toolbar.js';
+ import { MenuId } from '../../../../../platform/actions/common/actions.js';
+ import { IContextKeyService } from '../../../../../platform/contextkey/common/contextkey.js';
++import { AutomationArchiveResource } from '../../common/automations/sessionAutomations.js';
+ import { ChatContextKeys } from '../../common/actions/chatContextKeys.js';
+ import { ServiceCollection } from '../../../../../platform/instantiation/common/serviceCollection.js';
+ import { Emitter, Event } from '../../../../../base/common/event.js';
+@@ -415,6 +416,7 @@
+ 		template.title.setLabel(renderAsPlaintext(markdownTitle), undefined, { matches: createMatches(session.filterData) });
+ 
+ 		// Title Actions - Update context keys
++		AutomationArchiveResource.bindTo(template.contextKeyService).set(session.element.resource.toString());
+ 		ChatContextKeys.isArchivedAgentSession.bindTo(template.contextKeyService).set(session.element.isArchived());
+ 		ChatContextKeys.isPinnedAgentSession.bindTo(template.contextKeyService).set(session.element.isPinned());
+ 		ChatContextKeys.isReadAgentSession.bindTo(template.contextKeyService).set(session.element.isRead());
+@@ -877,6 +879,7 @@
+ 
+ 		template.elementDisposable.clear();
+ 		ChatContextKeys.agentSessionChildCanArchive.bindTo(template.contextKeyService).set(session.element.canArchive === true);
++		AutomationArchiveResource.bindTo(template.contextKeyService).set(session.element.resource.toString());
+ 		ChatContextKeys.isArchivedAgentSession.bindTo(template.contextKeyService).set(session.element.isArchived());
+ 		template.titleToolbar.context = session.element;
+ 		template.element.classList.toggle('archived', session.element.isArchived());
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/chat/common/automations/sessionAutomations.ts
+@@ -0,0 +1,105 @@
++import { disposableTimeout } from '../../../../../base/common/async.js';
++import { Disposable } from '../../../../../base/common/lifecycle.js';
++import { equals } from '../../../../../base/common/objects.js';
++import { autorun, observableSignal } from '../../../../../base/common/observable.js';
++import { URI } from '../../../../../base/common/uri.js';
++import { getAutomationAfterDate } from '../../../../../platform/agentHost/common/automationDisableConditions.js';
++import { ContextKeyExpr, IContextKeyService, RawContextKey } from '../../../../../platform/contextkey/common/contextkey.js';
++import { IAutomationDescriptor, IAutomationRun } from './automation.js';
++import { IAutomationService } from './automationService.js';
++
++export const AutomationArchiveResource = new RawContextKey<string>('automationArchiveResource', '');
++export const AutomationArchiveTargets = new RawContextKey<Record<string, boolean>>('automationArchiveTargets', {});
++export const CanArchiveWithoutAutomation = ContextKeyExpr.notIn(AutomationArchiveResource.key, AutomationArchiveTargets.key);
++
++export function isAutomationArchiveProtected(context: IContextKeyService, resource: URI): boolean {
++	return AutomationArchiveTargets.getValue(context)?.[resource.toString()] === true;
++}
++
++// 一次性请求可能延迟投递, 不能用计划时间判断是否已执行.
++export function isPendingOneTimeAutomation(automation: IAutomationDescriptor): boolean {
++	return automation.schedule.interval === 'once' && automation.enabled && !automation.oneTimeRunId && !automation.oneTimeDispatchedAt;
++}
++
++// 日历和归档共用会话关联规则. 指定对话的任务跟随目标, 独立任务通过运行记录关联生成的会话.
++export function forEachSessionAutomation(automations: readonly IAutomationDescriptor[], runs: readonly IAutomationRun[], add: (resource: URI, automation: IAutomationDescriptor) => void): void {
++	const standalone = new Map<string, IAutomationDescriptor>();
++	for (const automation of automations) {
++		if (automation.conversation) {
++			add(automation.conversation.sessionResource, automation);
++		} else if (automation.schedule.interval !== 'once') {
++			standalone.set(automation.id, automation);
++		}
++	}
++	for (const run of runs) {
++		const automation = standalone.get(run.automationId);
++		if (automation && run.sessionResource) {
++			add(run.sessionResource, automation);
++		}
++	}
++}
++
++export class SessionAutomationArchiveGuard extends Disposable {
++	static readonly ID = 'workbench.contrib.sessionAutomationArchiveGuard';
++
++	constructor(
++		@IAutomationService service: IAutomationService,
++		@IContextKeyService context: IContextKeyService,
++	) {
++		super();
++		const protectedResources = AutomationArchiveTargets.bindTo(context);
++		const deadline = observableSignal(this);
++		this._register(autorun(reader => {
++			deadline.read(reader);
++			const automations = service.automations.read(reader);
++			const runs = service.runs.read(reader);
++			const targets: Record<string, boolean> = {};
++			const active = new Set<string>();
++			// 到期或一次性任务已被接收后, 仍要等排队和运行中的请求结束.
++			for (const run of runs) {
++				if (run.status === 'pending' || run.status === 'running') {
++					active.add(run.automationId);
++					if (run.sessionResource) {
++						targets[run.sessionResource.toString()] = true;
++					}
++				}
++			}
++
++			const now = Date.now();
++			let nextEnd = Infinity;
++			const linked = automations.filter(automation => {
++				if (automation.conversation && active.has(automation.id)) {
++					return true;
++				}
++				if (automation.schedule.interval === 'once') {
++					return isPendingOneTimeAutomation(automation);
++				}
++				// 暂停的周期任务可以恢复, 手动任务可以再次运行, 仅排除确实到期的任务.
++				const end = getAutomationAfterDate(automation.disableConditions);
++				if (end === undefined) {
++					return true;
++				}
++				const endTime = Date.parse(end);
++				if (endTime <= now) {
++					return false;
++				}
++				nextEnd = Math.min(nextEnd, endTime);
++				return true;
++			});
++			forEachSessionAutomation(linked, runs, (resource, automation) => {
++				targets[resource.toString()] = true;
++				// 子对话和所属会话都要保护, 但不影响同级的其他对话.
++				if (automation.conversation) {
++					targets[automation.conversation.chatResource.toString()] = true;
++				}
++			});
++			if (!equals(protectedResources.get(), targets)) {
++				protectedResources.set(targets);
++			}
++			// 只等最近一个截止时间, 任务更新时自动撤销旧定时器.
++			if (nextEnd < Infinity) {
++				disposableTimeout(() => deadline.trigger(undefined), Math.min(nextEnd - now, 0x7fffffff), reader.store);
++			}
++		}));
++	}
++}
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentSessionsActions.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentSessionsActions.test.ts
+@@ -17,7 +17,7 @@
+ import { ICommandService } from '../../../../../../platform/commands/common/commands.js';
+ import { TestConfigurationService } from '../../../../../../platform/configuration/test/common/testConfigurationService.js';
+ import { ContextKeyService } from '../../../../../../platform/contextkey/browser/contextKeyService.js';
+-import { ContextKeyValue, IContext } from '../../../../../../platform/contextkey/common/contextkey.js';
++import { ContextKeyValue, IContext, IContextKeyService } from '../../../../../../platform/contextkey/common/contextkey.js';
+ import { InputFocusedContext } from '../../../../../../platform/contextkey/common/contextkeys.js';
+ import { RawWorkbenchListFocusContextKey } from '../../../../../../platform/list/browser/listService.js';
+ import { TestInstantiationService } from '../../../../../../platform/instantiation/test/common/instantiationServiceMock.js';
+@@ -61,6 +61,32 @@
+ 
+ 	suiteSetup(() => actionRegistration = registerAction2(RenameAgentSessionAction));
+ 	suiteTeardown(() => actionRegistration.dispose());
++
++	test('linked automation hides Mark as Done and protects only its targets in a mixed selection', async () => {
++		disposables.add(registerAction2(MarkAgentSessionDoneAction));
++		const context = disposables.add(new ContextKeyService(new TestConfigurationService()));
++		const calls: string[] = [];
++		const sessions = ['scheduled', 'free'].map(name => upcastPartial<IAgentSession>({
++			resource: URI.parse('test:/' + name),
++			setArchived: () => calls.push(name),
++		}));
++		const resource = sessions[0].resource.toString();
++		const targets = context.createKey<Record<string, boolean>>('automationArchiveTargets', {});
++		context.createKey('automationArchiveResource', resource);
++		const visible = (menu: MenuId) => MenuRegistry.getMenuItems(menu).filter(isIMenuItem)
++			.some(item => item.command.id === 'agentSession.archive' && context.contextMatchesRules(item.when));
++		targets.set({ [resource]: true });
++		assert.strictEqual(visible(MenuId.AgentSessionItemToolbar), false);
++		assert.strictEqual(visible(MenuId.AgentSessionsContext), false);
++		const services = disposables.add(new TestInstantiationService());
++		services.stub(IContextKeyService, context);
++		services.stub(IChatService, upcastPartial<IChatService>({ getSession: () => undefined }));
++		services.stub(IDialogService, upcastPartial<IDialogService>({}));
++		await services.invokeFunction(accessor => new MarkAgentSessionDoneAction().runWithSessions(sessions, accessor));
++		assert.deepStrictEqual(calls, ['free']);
++		targets.reset();
++		assert.ok(visible(MenuId.AgentSessionItemToolbar) && visible(MenuId.AgentSessionsContext));
++	});
+ 
+ 	test('hides Mark All as Done only on system group toolbars', () => {
+ 		disposables.add(registerAction2(MarkAgentSessionSectionDoneAction));
+@@ -368,6 +394,7 @@
+ 
+ 	test('completes and restores focused or selected side chats without changing their parent', async () => {
+ 		const instantiationService = disposables.add(new TestInstantiationService());
++		instantiationService.stub(IContextKeyService, disposables.add(new ContextKeyService(new TestConfigurationService())));
+ 		const calls: { session: string; archived: boolean }[] = [];
+ 		const parent = upcastPartial<IAgentSession>({
+ 			resource: URI.parse('test:/parent'),
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/automationArchive.test.ts
+@@ -0,0 +1,97 @@
++import assert from 'assert';
++import { timeout } from '../../../../../../base/common/async.js';
++import { observableValue } from '../../../../../../base/common/observable.js';
++import { URI } from '../../../../../../base/common/uri.js';
++import { upcastPartial } from '../../../../../../base/test/common/mock.js';
++import { runWithFakedTimers } from '../../../../../../base/test/common/timeTravelScheduler.js';
++import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../../base/test/common/utils.js';
++import { AutomationDisableConditionKind } from '../../../../../../platform/agentHost/common/state/protocol/channels-automation/state.js';
++import { TestConfigurationService } from '../../../../../../platform/configuration/test/common/testConfigurationService.js';
++import { ContextKeyService } from '../../../../../../platform/contextkey/browser/contextKeyService.js';
++import { IAutomationDescriptor, IAutomationRun } from '../../../common/automations/automation.js';
++import { IAutomationService } from '../../../common/automations/automationService.js';
++import { AutomationArchiveResource, CanArchiveWithoutAutomation, isAutomationArchiveProtected, SessionAutomationArchiveGuard } from '../../../common/automations/sessionAutomations.js';
++
++suite('Automation archive', () => {
++	const store = ensureNoDisposablesAreLeakedInTestSuite();
++	const session = URI.parse('test:/session');
++	const child = session.with({ fragment: 'child' });
++	const peer = session.with({ fragment: 'peer' });
++	const conversation = { sessionResource: session, chatResource: child };
++	const schedule = { interval: 'daily', scheduleHour: 9, scheduleMinute: 0, scheduleDay: 1 } as const;
++	const daily = upcastPartial<IAutomationDescriptor>({ id: 'daily', enabled: true, conversation, schedule });
++	const once = { ...daily, id: 'once', schedule: { ...schedule, interval: 'once' as const, runAt: new Date(0).toISOString() } };
++	const endsAt = (time: number) => [{ kind: AutomationDisableConditionKind.AfterDate, date: new Date(time).toISOString() }] as const;
++
++	function setup() {
++		const context = store.add(new ContextKeyService(new TestConfigurationService()));
++		const automations = observableValue<readonly IAutomationDescriptor[]>('automations', []);
++		const runs = observableValue<readonly IAutomationRun[]>('runs', []);
++		store.add(new SessionAutomationArchiveGuard(upcastPartial<IAutomationService>({ automations, runs }), context));
++		const row = store.add(context.createScoped(document.createElement('div')));
++		const key = AutomationArchiveResource.bindTo(row);
++		const protectedRows = () => [session, child, peer].map(resource => {
++			key.set(resource.toString());
++			const protectedByMenu = !row.contextMatchesRules(CanArchiveWithoutAutomation);
++			assert.strictEqual(protectedByMenu, isAutomationArchiveProtected(context, resource));
++			return protectedByMenu;
++		});
++		return { automations, runs, protectedRows };
++	}
++
++	test('pending one-time requests survive missed deadlines, then release after the run ends', () => {
++		const { automations, runs, protectedRows } = setup();
++		automations.set([once], undefined);
++		assert.deepStrictEqual(protectedRows(), [true, true, false]);
++		automations.set([{ ...once, enabled: false }], undefined);
++		assert.deepStrictEqual(protectedRows(), [false, false, false]);
++		const run = upcastPartial<IAutomationRun>({ automationId: once.id, id: 'request', status: 'pending' });
++		runs.set([run], undefined);
++		automations.set([{ ...once, enabled: false, oneTimeRunId: run.id }], undefined);
++		assert.deepStrictEqual(protectedRows(), [true, true, false]);
++		runs.set([{ ...run, status: 'running', sessionResource: session }], undefined);
++		assert.deepStrictEqual(protectedRows(), [true, true, false]);
++		runs.set([{ ...run, status: 'completed', sessionResource: session }], undefined);
++		assert.deepStrictEqual(protectedRows(), [false, false, false]);
++	});
++
++	test('paused and manual definitions keep the association until the last one ends or is removed', () => {
++		const { automations, protectedRows } = setup();
++		const expired = { ...daily, disableConditions: endsAt(0) };
++		automations.set([{ ...daily, enabled: false }], undefined);
++		assert.deepStrictEqual(protectedRows(), [true, true, false]);
++		automations.set([expired, { ...daily, id: 'manual', schedule: { ...schedule, interval: 'manual' } }], undefined);
++		assert.deepStrictEqual(protectedRows(), [true, true, false]);
++		automations.set([expired], undefined);
++		assert.deepStrictEqual(protectedRows(), [false, false, false]);
++		automations.set([daily], undefined);
++		automations.set([], undefined);
++		assert.deepStrictEqual(protectedRows(), [false, false, false]);
++	});
++
++	test('standalone history alone does not lock a session after expiration or deletion', () => {
++		const { automations, runs, protectedRows } = setup();
++		const standalone = { ...daily, conversation: undefined };
++		const run = upcastPartial<IAutomationRun>({ automationId: daily.id, status: 'completed', sessionResource: session });
++		runs.set([run], undefined);
++		automations.set([standalone], undefined);
++		assert.deepStrictEqual(protectedRows(), [true, false, false]);
++		runs.set([run, { ...run, sessionResource: peer, status: 'running' }], undefined);
++		automations.set([{ ...standalone, disableConditions: endsAt(0) }], undefined);
++		assert.deepStrictEqual(protectedRows(), [false, false, true]);
++		automations.set([], undefined);
++		runs.set([run, { ...run, sessionResource: peer, status: 'failed' }], undefined);
++		assert.deepStrictEqual(protectedRows(), [false, false, false]);
++	});
++
++	test('replaces the deadline and refreshes menus without another provider update', () => runWithFakedTimers({ useFakeTimers: true }, async () => {
++		const { automations, protectedRows } = setup();
++		const now = Date.now();
++		automations.set([{ ...daily, disableConditions: endsAt(now + 10) }], undefined);
++		automations.set([{ ...daily, disableConditions: endsAt(now + 30) }], undefined);
++		await timeout(15);
++		assert.deepStrictEqual(protectedRows(), [true, true, false]);
++		await timeout(20);
++		assert.deepStrictEqual(protectedRows(), [false, false, false]);
++	}));
++});
+--- a/lib/vscode/src/vs/workbench/contrib/sessions/browser/automations/automations.contribution.ts
++++ b/lib/vscode/src/vs/workbench/contrib/sessions/browser/automations/automations.contribution.ts
+@@ -11,10 +11,11 @@
+ import { InstantiationType, registerSingleton } from '../../../../../platform/instantiation/common/extensions.js';
+ import product from '../../../../../platform/product/common/product.js';
+ import { Registry } from '../../../../../platform/registry/common/platform.js';
+-import { Extensions as WorkbenchExtensions, IWorkbenchContributionsRegistry } from '../../../../common/contributions.js';
++import { Extensions as WorkbenchExtensions, IWorkbenchContributionsRegistry, registerWorkbenchContribution2, WorkbenchPhase } from '../../../../common/contributions.js';
+ import { IAutomationRunner } from '../../../chat/common/automations/automationRunner.js';
+ import { IAutomationService } from '../../../chat/common/automations/automationService.js';
+ import { CHAT_AUTOMATIONS_ENABLED_SETTING, CHAT_CLOUD_AUTOMATIONS_CORE_HISTORY_SETTING, CHAT_CLOUD_AUTOMATIONS_ENABLED_SETTING } from '../../../chat/common/automations/automationsEnabled.js';
++import { SessionAutomationArchiveGuard } from '../../../chat/common/automations/sessionAutomations.js';
+ import { SESSIONS_SEND_LATER_ENABLED_SETTING } from '../../common/sessionConfig.js';
+ import { AutomationRunner } from './automationRunner.js';
+ import { ProviderAutomationService } from './providerAutomationService.js';
+@@ -25,6 +26,7 @@
+ 
+ registerSingleton(IAutomationService, new SyncDescriptor(ProviderAutomationService, [initialProvidersSettled], true));
+ registerSingleton(IAutomationRunner, AutomationRunner, InstantiationType.Delayed);
++registerWorkbenchContribution2(SessionAutomationArchiveGuard.ID, SessionAutomationArchiveGuard, WorkbenchPhase.BlockRestore);
+ 
+ Registry.as<IConfigurationRegistry>(ConfigurationExtensions.Configuration).registerConfigurations([{
+ 	id: 'chat',
+--- a/lib/vscode/src/vs/workbench/contrib/sessions/browser/automations/sessionAutomationIndicator.ts
++++ b/lib/vscode/src/vs/workbench/contrib/sessions/browser/automations/sessionAutomationIndicator.ts
+@@ -16,6 +16,7 @@
+ import { IAutomationDescriptor, IAutomationRun } from '../../../chat/common/automations/automation.js';
+ import { IAutomationService } from '../../../chat/common/automations/automationService.js';
+ import { CHAT_AUTOMATIONS_ENABLED_SETTING } from '../../../chat/common/automations/automationsEnabled.js';
++import { forEachSessionAutomation, isPendingOneTimeAutomation } from '../../../chat/common/automations/sessionAutomations.js';
+ import { IAgentsViewProvidersService } from '../agentsView/agentsViewProviders.js';
+ 
+ export const manageWorkbenchAutomations = 'workbench.action.chat.manageAutomations';
+@@ -23,30 +24,14 @@
+ // 按任务 ID 去重. 独立任务生成的会话可管理来源任务, 但不是下次投递的目标.
+ export function getSessionAutomations(automations: readonly IAutomationDescriptor[], runs: readonly IAutomationRun[], hasScheduledClock = false) {
+ 	const result = new Map<string, Map<string, boolean>>();
+-	const standalone = new Map<string, IAutomationDescriptor>();
+-	const add = (resource: URI, automation: IAutomationDescriptor) => {
++	const visible = automations.filter(automation => automation.schedule.interval !== 'once'
++		|| (!hasScheduledClock && isPendingOneTimeAutomation(automation)));
++	forEachSessionAutomation(visible, runs, (resource, automation) => {
+ 		const key = resource.toString();
+ 		const tasks = result.get(key) ?? new Map<string, boolean>();
+ 		tasks.set(automation.id, automation.enabled);
+ 		result.set(key, tasks);
+-	};
+-	for (const automation of automations) {
+-		const once = automation.schedule.interval === 'once';
+-		if (once && (hasScheduledClock || !automation.enabled || automation.oneTimeRunId || automation.oneTimeDispatchedAt)) {
+-			continue;
+-		}
+-		if (automation.conversation) {
+-			add(automation.conversation.sessionResource, automation);
+-		} else if (!once) {
+-			standalone.set(automation.id, automation);
+-		}
+-	}
+-	for (const run of runs) {
+-		const automation = standalone.get(run.automationId);
+-		if (automation && run.sessionResource) {
+-			add(run.sessionResource, automation);
+-		}
+-	}
++	});
+ 	return result;
+ }
+ 
+--- a/lib/vscode/src/vs/workbench/contrib/sessions/browser/chat/sessionArchiveNudge.ts
++++ b/lib/vscode/src/vs/workbench/contrib/sessions/browser/chat/sessionArchiveNudge.ts
+@@ -11,10 +11,12 @@
+ import { localize } from '../../../../../nls.js';
+ import { getChatSessionArchiveActionWording } from '../../../../../platform/chat/common/sessionArchiveActions.js';
+ import { ICommandService } from '../../../../../platform/commands/common/commands.js';
++import { AutomationArchiveTargets, isAutomationArchiveProtected } from '../../../chat/common/automations/sessionAutomations.js';
+ import { IConfigurationService } from '../../../../../platform/configuration/common/configuration.js';
+ import { parseGitHubPullRequestUrl } from '../../../../../platform/github/common/githubUrls.js';
+ import { createDecorator } from '../../../../../platform/instantiation/common/instantiation.js';
+-import { observableConfigValue } from '../../../../../platform/observable/common/platformObservableUtils.js';
++import { IContextKeyService } from '../../../../../platform/contextkey/common/contextkey.js';
++import { observableConfigValue, observableContextKey } from '../../../../../platform/observable/common/platformObservableUtils.js';
+ import { IStorageService, StorageScope, StorageTarget } from '../../../../../platform/storage/common/storage.js';
+ import { ITelemetryService } from '../../../../../platform/telemetry/common/telemetry.js';
+ import { logSettingExperimentTrigger } from '../../../../../platform/telemetry/common/experimentTrigger.js';
+@@ -411,10 +413,12 @@
+ 		@ISessionArchiveNudgeService private readonly _nudgeService: ISessionArchiveNudgeService,
+ 		@ICommandService commandService: ICommandService,
+ 		@ISessionsService private readonly _sessionsService: ISessionsService,
++		@IContextKeyService contextKeyService: IContextKeyService,
+ 	) {
+ 		super();
+ 
+ 		const enabled = observableConfigValue<boolean>(SESSION_ARCHIVE_NUDGE_SETTING, false, configurationService);
++		const targets = observableContextKey(AutomationArchiveTargets.key, contextKeyService);
+ 		const eligibleTarget = derived(this, reader => {
+ 			if (chatEntitlementService.sentimentObs.read(reader).hidden) {
+ 				return undefined;
+@@ -424,8 +428,12 @@
+ 				return undefined;
+ 			}
+ 			// Another chat cannot fall back to archiving the whole session.
+-			if (!isEqual(current.chat.resource, current.session.mainChat.read(reader).resource)
+-				&& (current.chat.isArchived.read(reader) || !getChatCapabilities(current.chat, current.session, reader).canArchive)) {
++			const main = isEqual(current.chat.resource, current.session.mainChat.read(reader).resource);
++			targets.read(reader);
++			if (isAutomationArchiveProtected(contextKeyService, main ? current.session.resource : current.chat.resource)) {
++				return undefined;
++			}
++			if (!main && (current.chat.isArchived.read(reader) || !getChatCapabilities(current.chat, current.session, reader).canArchive)) {
+ 				return undefined;
+ 			}
+ 			if (!this._nudgeService.experimentTriggerPending.read(reader) && (!enabled.read(reader) || this._nudgeService.isDismissed(current.session, reader))) {
+--- a/lib/vscode/src/vs/workbench/contrib/sessions/browser/parts/chatCompositeBar.ts
++++ b/lib/vscode/src/vs/workbench/contrib/sessions/browser/parts/chatCompositeBar.ts
+@@ -47,7 +47,9 @@
+ import { IKeybindingService } from '../../../../../platform/keybinding/common/keybinding.js';
+ import { clearConnectedTabClipping, updateConnectedTabClipping } from '../../../../browser/parts/editor/connectedTabClipping.js';
+ import { CONNECTED_EDITOR_TABS_SELECTOR } from '../../../../browser/parts/editor/editor.js';
++import { IContextKeyService } from '../../../../../platform/contextkey/common/contextkey.js';
+ import { IConfigurationService } from '../../../../../platform/configuration/common/configuration.js';
++import { isAutomationArchiveProtected } from '../../../chat/common/automations/sessionAutomations.js';
+ import { getChatSessionArchiveActionPresentation, getChatSessionArchiveActionWording } from '../../../../../platform/chat/common/sessionArchiveActions.js';
+ import { getSessionToolbarSecondaryActionsPosition, getSessionChatAncestors } from './sessionHeaderBar.js';
+ import { SessionStatusIcon } from '../sessionStatusIcon.js';
+@@ -175,6 +177,7 @@
+ 		@IContextMenuService private readonly _contextMenuService: IContextMenuService,
+ 		@IContextViewService private readonly _contextViewService: IContextViewService,
+ 		@IHoverService private readonly _hoverService: IHoverService,
++		@IContextKeyService private readonly _contextKeyService: IContextKeyService,
+ 		@IInstantiationService private readonly _instantiationService: IInstantiationService,
+ 		@ISessionsProvidersService private readonly _sessionsProvidersService: ISessionsProvidersService,
+ 		@ICommandService private readonly _commandService: ICommandService,
+@@ -713,6 +716,7 @@
+ 				getActions: () => {
+ 					const capabilities = getChatCapabilities(chat, session, undefined);
+ 					const provider = session && this._sessionsProvidersService.getProvider(session.providerId, session.sessionId);
++					const canArchive = capabilities.canArchive && (chat.isArchived.get() || !isAutomationArchiveProtected(this._contextKeyService, chat.resource));
+ 					const canRename = isMainChat ? !!session?.capabilities.get().supportsRename : capabilities.canRename;
+ 					const canSetReadState = !!session && !chat.isArchived.get() && (isMainChat || session.capabilities.get().supportsIndependentChatReadState === true);
+ 					return Separator.join(
+@@ -722,7 +726,7 @@
+ 						],
+ 						[
+ 							...(canSetReadState ? [chat.isRead.get() ? markUnreadAction : markReadAction] : []),
+-							...(capabilities.canArchive ? [chat.isArchived.get() ? unarchiveAction : archiveAction] : []),
++							...(canArchive ? [chat.isArchived.get() ? unarchiveAction : archiveAction] : []),
+ 						],
+ 						provider && isAgentHostProvider(provider) ? [copyLinkAction] : [],
+ 						[
+--- a/lib/vscode/src/vs/workbench/contrib/sessions/browser/views/sessionsFlatList.ts
++++ b/lib/vscode/src/vs/workbench/contrib/sessions/browser/views/sessionsFlatList.ts
+@@ -17,6 +17,7 @@
+ import { IObservable, IReader, autorun } from '../../../../../base/common/observable.js';
+ import { URI } from '../../../../../base/common/uri.js';
+ import { MenuId, IMenuService } from '../../../../../platform/actions/common/actions.js';
++import { AutomationArchiveResource } from '../../../chat/common/automations/sessionAutomations.js';
+ import { IContextKeyService } from '../../../../../platform/contextkey/common/contextkey.js';
+ import { SessionProviderIdContext, SessionSupportsDeleteContext, SessionSupportsMultipleChatsContext, SessionSupportsRenameContext, SessionTypeContext, IsQuickChatSessionContext, SessionIsArchivedContext, SessionIsReadContext } from '../../common/contextkeys.js';
+ import { ExternalSessionApplicationBadgeMode, SESSIONS_LIST_EXTERNAL_APPLICATION_BADGE_SETTING, SESSIONS_LIST_EXTERNAL_APPLICATION_BADGE_SHOW_FROM_SETTING } from '../../common/sessionConfig.js';
+@@ -248,6 +249,7 @@
+ 
+ 		const disposables = new DisposableStore();
+ 		const contextKeyService = this.contextKeyService.createOverlay([
++			[AutomationArchiveResource.key, session.resource.toString()],
+ 			[SessionIsArchivedContext.key, session.isArchived.get()],
+ 			[SessionIsReadContext.key, session.mainChat.get().isRead.get()],
+ 			[SessionTypeContext.key, session.sessionType],
+--- a/lib/vscode/src/vs/workbench/contrib/sessions/browser/views/sessionsList.ts
++++ b/lib/vscode/src/vs/workbench/contrib/sessions/browser/views/sessionsList.ts
+@@ -105,6 +105,7 @@
+ import { IChatScheduledRequest } from '../../../chat/common/model/chatViewModel.js';
+ import { ChatAutomationsEnabledContext } from '../../../chat/common/automations/automationsEnabled.js';
+ import { AICustomizationManagementEditorInput } from '../../../chat/browser/aiCustomization/aiCustomizationManagementEditorInput.js';
++import { AutomationArchiveResource } from '../../../chat/common/automations/sessionAutomations.js';
+ import { IAutomationService } from '../../../chat/common/automations/automationService.js';
+ import { IEditorService } from '../../../../services/editor/common/editorService.js';
+ import { ICustomViewService } from '../customView.js';
+@@ -4849,6 +4850,7 @@
+ 				!session.isArchived.get()
+ 				&& session.capabilities.get().supportsIndependentChatReadState === true
+ 				&& getSessionListChats(session, undefined, false, this._hideSideChats.get()).some(chat => !chat.isRead.get()))],
++			[AutomationArchiveResource.key, element.resource.toString()],
+ 			[SessionIsArchivedContext.key, element.isArchived.get()],
+ 			[SessionIsReadContext.key, element.mainChat.get().isRead.get()],
+ 			[SessionItemInGroupContext.key, inGroup],
+@@ -4943,6 +4945,7 @@
+ 			[SessionChatItemCanRenameContext.key, capabilities.canRename],
+ 			[SessionChatItemCanArchiveContext.key, capabilities.canArchive],
+ 			[SessionChatItemCanDeleteContext.key, capabilities.canDelete],
++			[AutomationArchiveResource.key, element.chat.resource.toString()],
+ 			[SessionChatItemIsArchivedContext.key, element.chat.isArchived.get()],
+ 			[SessionChatItemIsReadContext.key, element.chat.isRead.get()],
+ 			[SessionChatItemCanSetReadStateContext.key, isEqual(element.chat.resource, element.session.mainChat.get().resource) || element.session.capabilities.get().supportsIndependentChatReadState === true],
+--- a/lib/vscode/src/vs/workbench/contrib/sessions/browser/views/sessionsListActions.ts
++++ b/lib/vscode/src/vs/workbench/contrib/sessions/browser/views/sessionsListActions.ts
+@@ -38,7 +38,7 @@
+ import { SessionsCategories } from '../../common/categories.js';
+ import { AutomationSessionsListMode, SESSIONS_LIST_GROUP_EXTERNAL_SESSIONS_SETTING, SESSIONS_LIST_INBOX_ENABLED_SETTING, SESSIONS_LIST_INBOX_HIGH_PRIORITY_SETTING, SESSIONS_LIST_SHOW_AUTOMATION_SESSIONS_SETTING } from '../../common/sessionConfig.js';
+ import { ACKNOWLEDGE_INBOX_SESSION_COMMAND_ID, ARCHIVE_CHAT_COMMAND_ID, ARCHIVE_SESSION_COMMAND_ID, ARCHIVE_SESSION_GROUP_COMMAND_ID, ARCHIVE_SESSIONS_WITH_UNDO_COMMAND_ID, DELETE_SESSION_GROUP_WITH_UNDO_COMMAND_ID, HIDE_AUTOMATION_SESSION_FROM_LIST_COMMAND_ID, HIDE_CANVAS_SESSION_FROM_LIST_COMMAND_ID, HOLD_INBOX_SESSION_COMMAND_ID, MARK_SESSION_READ_COMMAND_ID, OPEN_SESSION_SECTION_FOLDER_IN_NEW_WINDOW_COMMAND_ID, MARK_SESSION_UNREAD_COMMAND_ID, RENAME_SESSION_COMMAND_ID, RESUME_INBOX_SESSION_COMMAND_ID, SHOW_AUTOMATION_SESSION_IN_LIST_COMMAND_ID, SHOW_SESSION_APPLICATION_FILTERS_COMMAND_ID, UNARCHIVE_CHAT_COMMAND_ID, UNARCHIVE_SESSION_COMMAND_ID } from '../../common/sessionCommands.js';
+-import { IsPhoneLayoutContext, SessionSupportsDeleteContext, SessionSupportsRenameContext, SessionActiveChatCanArchiveContext, SessionActiveChatIsUntitledContext, SessionHeaderTargetsChatContext, SessionIsArchivedContext, SessionIsCreatedContext, SessionIsReadContext, SessionItemIsHighPriorityContext, SessionItemIsMultiSelectionContext, SessionsListPromoteNewChatActionContext, SessionWorkspacesEnabledContext } from '../../common/contextkeys.js';
++import { IsPhoneLayoutContext, SessionSupportsDeleteContext, SessionSupportsRenameContext, SessionActiveChatCanArchiveContext, SessionActiveChatIsUntitledContext, SessionActiveChatResourceContext, SessionHeaderTargetsChatContext, SessionIsArchivedContext, SessionIsCreatedContext, SessionIsReadContext, SessionItemIsHighPriorityContext, SessionItemIsMultiSelectionContext, SessionsListPromoteNewChatActionContext, SessionWorkspacesEnabledContext } from '../../common/contextkeys.js';
+ import { canStartNewSessionLike, getNewSessionSources, getSessionListChats, getSessionSectionType, GROUPS_SECTION_ID, isAutomationSession, WORKSPACES_SECTION_ID } from './sessionsListHelpers.js';
+ import { SessionItemInboxStateContext, SessionItemCanAcknowledgeContext, SessionItemCanMergePullRequestContext, SessionItemCanImportContext, SessionItemContextMenuId, SessionItemHasPinnedCanvasContext, SessionItemIsAutomationContext, SessionItemIsInSessionsListContext, SessionItemOrganizeMenuGroup, SessionItemHasUnreadNestedSessionsContext, SessionSectionToolbarMenuId, SessionGroupToolbarMenuId, SessionSectionTypeContext, SessionSectionHasRootFolderContext, SessionSectionOpensLocallyContext, SessionSectionHasNonCloudRepositoryContext, SessionSectionHasSessionsContext, NEW_SESSION_FOR_WORKSPACE_ACTION_ID, NEW_SESSION_IN_ENVIRONMENT_ACTION_ID, SessionGroupHasVisibleSessionsContext, SessionGroupIsEmptyContext, SessionGroupIsComparisonContext, IsSessionPinnedContext, SessionsGrouping, SessionsSorting, ISessionSection, ISessionGroupItem, ISessionChatItem, SessionChatItemCanArchiveContext, SessionChatItemCanMoveDownContext, SessionChatItemCanMoveUpContext, SessionChatItemCanSetReadStateContext, SessionChatItemIsArchivedContext, SessionChatItemIsReadContext, SessionChatItemIsStandaloneContext, SessionChatItemIsUntitledContext, SessionsListFocusedChatItemContext, SessionsListSearchOpenContext, RENAME_FOCUSED_SESSION_GROUP_COMMAND_ID, SessionsListFocusedGroupContext } from './sessionsListCommon.js';
+ import { getChatCapabilities, IChat, ISession, ISessionWorkspaceConfig, SessionStatus } from '../../../../services/sessions/common/session.js';
+@@ -54,6 +54,7 @@
+ import { ISessionsNavigationService } from '../sessionsNavigationService.js';
+ import { ISessionsManagementService } from '../../common/sessionsManagement.js';
+ import { ISideChatPlacementService } from '../sideChatPlacement.js';
++import { AutomationArchiveTargets, CanArchiveWithoutAutomation, isAutomationArchiveProtected } from '../../../chat/common/automations/sessionAutomations.js';
+ import { ChatContextKeys } from '../../../chat/common/actions/chatContextKeys.js';
+ import { ChatSessionArchiveActionWording, ChatSessionArchiveActionWordingSettingId, getChatSessionArchiveActionPresentation, getChatSessionArchiveActionWording, SESSIONS_MARK_AS_DONE_CONFETTI_SETTING } from '../../../../../platform/chat/common/sessionArchiveActions.js';
+ import { resolveSessionCommandTarget } from '../sessionCommandTarget.js';
+@@ -85,8 +86,13 @@
+ 	}
+ }
+ 
++function getArchivableSessions(sessions: readonly ISession[], keys: IContextKeyService): ISession[] {
++	return sessions.filter(session => !session.isArchived.get() && !isAutomationArchiveProtected(keys, session.resource));
++}
++
+ async function archiveSessionsWithUndo(
+ 	sessions: readonly ISession[],
++	keys: IContextKeyService,
+ 	wording: ChatSessionArchiveActionWording,
+ 	sessionsManagementService: ISessionsManagementService,
+ 	groupsService: ISessionGroupsService,
+@@ -94,10 +100,14 @@
+ 	comparisonService: ISessionComparisonService,
+ ): Promise<void> {
+ 	const archived: { session: ISession; groupId: string | undefined }[] = [];
+-	const candidates = sessions.filter(session => !session.isArchived.get()).map(session => ({
++	// 确认框打开期间可能新增任务, 执行和撤销都只处理最终可归档的会话.
++	const candidates = getArchivableSessions(sessions, keys).map(session => ({
+ 		session,
+ 		groupId: groupsService.getGroupOfSession(session.sessionId),
+ 	}));
++	if (candidates.length === 0) {
++		return;
++	}
+ 	const comparisonGroups = new Map(comparisonService.comparisons.get()
+ 		.filter(comparison => comparison.archivedAt === undefined && candidates.some(entry => entry.groupId === comparison.groupId))
+ 		.map(comparison => [comparison.groupId, comparison.id]));
+@@ -260,8 +270,9 @@
+ 	}
+ 	async run(accessor: ServicesAccessor, context?: ISessionSection): Promise<void> {
+ 		// Pinned also covers the sessions of the groups and folders pinned in it, as its header counts them.
+-		const sessions = context?.summarySessions ?? context?.sessions;
+-		if (!context || !sessions || sessions.length === 0) {
++		const keys = accessor.get(IContextKeyService);
++		const sessions = getArchivableSessions(context?.summarySessions ?? context?.sessions ?? [], keys);
++		if (!context || sessions.length === 0) {
+ 			return;
+ 		}
+ 
+@@ -294,7 +305,7 @@
+ 			}
+ 		}
+ 
+-		await archiveSessionsWithUndo(sessions, this.wording, sessionsManagementService, groupsService, undoService, comparisonService);
++		await archiveSessionsWithUndo(sessions, keys, this.wording, sessionsManagementService, groupsService, undoService, comparisonService);
+ 	}
+ }
+ 
+@@ -352,12 +363,13 @@
+ 		const comparisonService = accessor.get(ISessionComparisonService);
+ 		const comparison = context.comparison ? comparisonService.getComparison(context.comparison.id) : undefined;
+ 		// A group's sessions include those of its subgroups.
+-		const sessions = comparison
++		const keys = accessor.get(IContextKeyService);
++		const sessions = getArchivableSessions(comparison
+ 			? comparison.participants.flatMap(participant => {
+ 				const session = participant.sessionResource ? sessionsManagementService.getSession(participant.sessionResource) : undefined;
+-				return session && !session.isArchived.get() ? [session] : [];
++				return session ? [session] : [];
+ 			})
+-			: context.subtreeSessions;
++			: context.subtreeSessions, keys);
+ 		if (sessions.length === 0) {
+ 			return;
+ 		}
+@@ -384,7 +396,7 @@
+ 			}
+ 		}
+ 
+-		await archiveSessionsWithUndo(sessions, this.wording, sessionsManagementService, groupsService, undoService, comparisonService);
++		await archiveSessionsWithUndo(sessions, keys, this.wording, sessionsManagementService, groupsService, undoService, comparisonService);
+ 	}
+ }
+ 
+@@ -453,17 +465,17 @@
+ 				id: Menus.SessionItemToolbar,
+ 				group: 'navigation',
+ 				order: 2,
+-				when: ContextKeyExpr.and(ChatContextKeys.enabled, SessionIsArchivedContext.negate()),
++				when: ContextKeyExpr.and(ChatContextKeys.enabled, SessionIsArchivedContext.negate(), CanArchiveWithoutAutomation),
+ 			}, {
+ 				id: SessionItemContextMenuId,
+ 				group: '1_state',
+ 				order: 3,
+-				when: ContextKeyExpr.and(ChatContextKeys.enabled, SessionIsArchivedContext.negate()),
++				when: ContextKeyExpr.and(ChatContextKeys.enabled, SessionIsArchivedContext.negate(), CanArchiveWithoutAutomation),
+ 			}, ...SessionHeaderMenus.map(id => ({
+ 				id,
+ 				group: 'secondary/1_state',
+ 				order: 20,
+-				when: ContextKeyExpr.and(SessionIsCreatedContext, ContextKeyExpr.equals(SessionIsArchivedContext.key, false), SessionHeaderTargetsChatContext.negate()),
++				when: ContextKeyExpr.and(SessionIsCreatedContext, ContextKeyExpr.equals(SessionIsArchivedContext.key, false), SessionHeaderTargetsChatContext.negate(), CanArchiveWithoutAutomation),
+ 			}))]
+ 		});
+ 	}
+@@ -471,7 +483,11 @@
+ 		const targets = context
+ 			? (Array.isArray(context) ? context : [context])
+ 			: getFocusedSessionListTargets(accessor) ?? [];
+-		const sessions = targets.filter(session => !session.isArchived.get());
++		const keys = accessor.get(IContextKeyService);
++		const sessions = getArchivableSessions(targets, keys);
++		if (sessions.length === 0) {
++			return;
++		}
+ 		const sessionsManagementService = accessor.get(ISessionsManagementService);
+ 		const configurationService = accessor.get(IConfigurationService);
+ 		const accessibilityService = accessor.get(IAccessibilityService);
+@@ -480,13 +496,12 @@
+ 		const comparisonService = accessor.get(ISessionComparisonService);
+ 		const undoService = accessor.get(ISessionsListUndoService);
+ 		if (
+-			sessions.length > 0
+-			&& configurationService.getValue<boolean>(SESSIONS_MARK_AS_DONE_CONFETTI_SETTING)
++			configurationService.getValue<boolean>(SESSIONS_MARK_AS_DONE_CONFETTI_SETTING)
+ 			&& !accessibilityService.isMotionReduced()
+ 		) {
+ 			void accessibilitySignalService.playSignal(AccessibilitySignal.confetti);
+ 		}
+-		await archiveSessionsWithUndo(sessions, this.wording, sessionsManagementService, groupsService, undoService, comparisonService);
++		await archiveSessionsWithUndo(sessions, keys, this.wording, sessionsManagementService, groupsService, undoService, comparisonService);
+ 	}
+ }
+ 
+@@ -558,7 +573,7 @@
+ abstract class BaseArchiveChatAction extends Action2 {
+ 	constructor(wording: ChatSessionArchiveActionWording) {
+ 		const action = getChatSessionArchiveActionPresentation(wording).archive;
+-		const when = ContextKeyExpr.and(ChatContextKeys.enabled, SessionChatItemCanArchiveContext, SessionChatItemIsArchivedContext.negate());
++		const when = ContextKeyExpr.and(ChatContextKeys.enabled, SessionChatItemCanArchiveContext, SessionChatItemIsArchivedContext.negate(), CanArchiveWithoutAutomation);
+ 		super({
+ 			id: ARCHIVE_CHAT_COMMAND_ID,
+ 			title: action.title,
+@@ -577,7 +592,8 @@
+ 				id,
+ 				group: 'secondary/1_state',
+ 				order: 20,
+-				when: ContextKeyExpr.and(SessionHeaderTargetsChatContext, SessionActiveChatCanArchiveContext, SessionActiveChatIsUntitledContext.negate()),
++				when: ContextKeyExpr.and(SessionHeaderTargetsChatContext, SessionActiveChatCanArchiveContext, SessionActiveChatIsUntitledContext.negate(),
++					ContextKeyExpr.notIn(SessionActiveChatResourceContext.key, AutomationArchiveTargets.key)),
+ 			}))],
+ 		});
+ 	}
+@@ -589,7 +605,8 @@
+ 		} else if (context && hasKey(context, { session: true, chat: true })) {
+ 			target = context;
+ 		}
+-		if (!target || target.chat.isArchived.get() || !getChatCapabilities(target.chat, target.session, undefined).canArchive) {
++		if (!target || target.chat.isArchived.get() || isAutomationArchiveProtected(accessor.get(IContextKeyService), target.chat.resource)
++			|| !getChatCapabilities(target.chat, target.session, undefined).canArchive) {
+ 			return;
+ 		}
+ 		const sessionsManagementService = accessor.get(ISessionsManagementService);
+@@ -1084,6 +1101,7 @@
+ 
+ 	store.add(CommandsRegistry.registerCommand(ARCHIVE_SESSIONS_WITH_UNDO_COMMAND_ID, (accessor, sessions: readonly ISession[]) => archiveSessionsWithUndo(
+ 		sessions,
++		accessor.get(IContextKeyService),
+ 		getChatSessionArchiveActionWording(accessor.get(IConfigurationService)),
+ 		accessor.get(ISessionsManagementService),
+ 		accessor.get(ISessionGroupsService),
+--- a/lib/vscode/src/vs/workbench/contrib/sessions/browser/views/sessionsListRenderers.ts
++++ b/lib/vscode/src/vs/workbench/contrib/sessions/browser/views/sessionsListRenderers.ts
+@@ -104,6 +104,7 @@
+ import { ScheduledRequestsIndicatorRenderer } from './sessionScheduledRequestsCard.js';
+ import { IChatScheduledRequest } from '../../../chat/common/model/chatViewModel.js';
+ import { SessionStatusIcon } from '../sessionStatusIcon.js';
++import { AutomationArchiveResource } from '../../../chat/common/automations/sessionAutomations.js';
+ import { IAutomationService } from '../../../chat/common/automations/automationService.js';
+ import { ICustomViewService } from '../customView.js';
+ import { AUTOMATIONS_CUSTOM_VIEW_ID } from '../automationsConstants.js';
+@@ -561,6 +562,7 @@
+ 	readonly canArchiveContext: IContextKey<boolean>;
+ 	readonly canDeleteContext: IContextKey<boolean>;
+ 	readonly isUntitledContext: IContextKey<boolean>;
++	readonly archiveResource: IContextKey<string>;
+ 	readonly isArchivedContext: IContextKey<boolean>;
+ 	readonly isStandaloneContext: IContextKey<boolean>;
+ 	readonly disposables: DisposableStore;
+@@ -676,6 +678,7 @@
+ 		const canArchiveContext = SessionChatItemCanArchiveContext.bindTo(contextKeyService);
+ 		const canDeleteContext = SessionChatItemCanDeleteContext.bindTo(contextKeyService);
+ 		const isUntitledContext = SessionChatItemIsUntitledContext.bindTo(contextKeyService);
++		const archiveResource = AutomationArchiveResource.bindTo(contextKeyService);
+ 		const isArchivedContext = SessionChatItemIsArchivedContext.bindTo(contextKeyService);
+ 		const isStandaloneContext = SessionChatItemIsStandaloneContext.bindTo(contextKeyService);
+ 		const scopedInstantiationService = disposables.add(this.instantiationService.createChild(new ServiceCollection([IContextKeyService, contextKeyService])));
+@@ -694,7 +697,7 @@
+ 		}
+ 		disposables.add(Gesture.ignoreTarget(approvalRow));
+ 
+-		return { container, statusIcon, title, titleContainer, titleSearchHint, titleInputContainer, compactHoverDescription, folderRow, titleToolbar, approvalRow, approvalLabel, approvalButtonContainer, canArchiveContext, canDeleteContext, isUntitledContext, isArchivedContext, isStandaloneContext, disposables, elementDisposables };
++		return { container, statusIcon, title, titleContainer, titleSearchHint, titleInputContainer, compactHoverDescription, folderRow, titleToolbar, approvalRow, approvalLabel, approvalButtonContainer, canArchiveContext, canDeleteContext, isUntitledContext, archiveResource, isArchivedContext, isStandaloneContext, disposables, elementDisposables };
+ 	}
+ 
+ 	renderTwistie(element: SessionListItem, twistie: HTMLElement): boolean {
+@@ -713,6 +716,7 @@
+ 		}
+ 
+ 		template.elementDisposables.clear();
++		template.archiveResource.set(element.chat.resource.toString());
+ 		this.options.scheduledIndicatorRenderer?.render(() => element.chat.resource, template, () => this.options.focusChat?.(element));
+ 		template.titleToolbar.context = element;
+ 		const groupDepth = this.options.getGroupDepth?.(element) ?? 0;
+@@ -1300,6 +1304,7 @@
+ 	readonly contextKeyService: IContextKeyService;
+ 	readonly statusContext: IContextKey<SessionStatus>;
+ 	readonly isReadContext: IContextKey<boolean>;
++	readonly archiveResource: IContextKey<string>;
+ 	readonly isArchivedContext: IContextKey<boolean>;
+ 	readonly isQuickChatContext: IContextKey<boolean>;
+ 	readonly supportsMultipleChatsContext: IContextKey<boolean>;
+@@ -1498,6 +1503,7 @@
+ 		const contextKeyService = disposables.add(this.contextKeyService.createScoped(container));
+ 		const statusContext = SessionItemStatusContext.bindTo(contextKeyService);
+ 		const isReadContext = SessionIsReadContext.bindTo(contextKeyService);
++		const archiveResource = AutomationArchiveResource.bindTo(contextKeyService);
+ 		const isArchivedContext = SessionIsArchivedContext.bindTo(contextKeyService);
+ 		const isQuickChatContext = IsQuickChatSessionContext.bindTo(contextKeyService);
+ 		const supportsMultipleChatsContext = SessionSupportsMultipleChatsContext.bindTo(contextKeyService);
+@@ -1543,7 +1549,7 @@
+ 			}));
+ 		}
+ 
+-		return { container, statusIcon, title, titleRow, hoverDelegate, externalApplicationBadge, externalApplicationBadgeLabel, titleSearchHint, titleInputContainer, compactHoverDescription, titleToolbar, renderedSession, pendingVoiceIndicator, comparisonAttemptStatus, comparisonAttemptStatusLabel, detailsRow, approvalRow, approvalLabel, approvalButtonContainer, inputNeededRow, inputNeededLabel, ciRow, ciLabel, ciButtonContainer, contextKeyService, statusContext, isReadContext, isArchivedContext, isQuickChatContext, supportsMultipleChatsContext, supportsDeleteContext, disposables, elementDisposables };
++		return { container, statusIcon, title, titleRow, hoverDelegate, externalApplicationBadge, externalApplicationBadgeLabel, titleSearchHint, titleInputContainer, compactHoverDescription, titleToolbar, renderedSession, pendingVoiceIndicator, comparisonAttemptStatus, comparisonAttemptStatusLabel, detailsRow, approvalRow, approvalLabel, approvalButtonContainer, inputNeededRow, inputNeededLabel, ciRow, ciLabel, ciButtonContainer, contextKeyService, statusContext, isReadContext, archiveResource, isArchivedContext, isQuickChatContext, supportsMultipleChatsContext, supportsDeleteContext, disposables, elementDisposables };
+ 	}
+ 
+ 	renderElement(node: ITreeNode<SessionListItem, FuzzyScore>, _index: number, template: ISessionItemTemplate): void {
+@@ -1564,6 +1570,7 @@
+ 
+ 	private renderSession(element: ISession, template: ISessionItemTemplate, matches?: IMatch[]): void {
+ 		template.elementDisposables.clear();
++		template.archiveResource.set(element.resource.toString());
+ 		if (this.rowConfig.scheduledRequests) {
+ 			this.automationIndicators.render(template.elementDisposables, template.externalApplicationBadge, element.resource);
+ 		}
+--- a/lib/vscode/src/vs/workbench/contrib/sessions/common/sessionContextKeys.ts
++++ b/lib/vscode/src/vs/workbench/contrib/sessions/common/sessionContextKeys.ts
+@@ -5,6 +5,7 @@
+ 
+ import { IReader } from '../../../../base/common/observable.js';
+ import { isEqual } from '../../../../base/common/resources.js';
++import { AutomationArchiveResource } from '../../chat/common/automations/sessionAutomations.js';
+ import { IContextKey, IContextKeyService } from '../../../../platform/contextkey/common/contextkey.js';
+ import {
+ 	SessionHasChangesContext,
+@@ -53,6 +54,7 @@
+ 	readonly sessionId: IContextKey<string>;
+ 	readonly providerId: IContextKey<string>;
+ 	readonly type: IContextKey<string>;
++	readonly archiveResource: IContextKey<string>;
+ 	readonly isArchived: IContextKey<boolean>;
+ 	readonly isActive: IContextKey<boolean>;
+ 	readonly isRead: IContextKey<boolean>;
+@@ -101,6 +103,7 @@
+ 			sessionId: SessionIdContext.bindTo(contextKeyService),
+ 			providerId: SessionProviderIdContext.bindTo(contextKeyService),
+ 			type: SessionTypeContext.bindTo(contextKeyService),
++			archiveResource: AutomationArchiveResource.bindTo(contextKeyService),
+ 			isArchived: SessionIsArchivedContext.bindTo(contextKeyService),
+ 			isActive: SessionIsActiveContext.bindTo(contextKeyService),
+ 			isRead: SessionIsReadContext.bindTo(contextKeyService),
+@@ -164,6 +167,7 @@
+ 	keys.sessionId.set(session?.sessionId ?? '');
+ 	keys.providerId.set(session?.providerId ?? '');
+ 	keys.type.set(session?.sessionType ?? '');
++	keys.archiveResource.set(session?.resource.toString() ?? '');
+ 	keys.isArchived.set(session?.isArchived.read(reader) ?? false);
+ 	keys.isActive.set(session ? isActiveSessionStatus(session.status.read(reader)) : false);
+ 	keys.isRead.set(session?.mainChat.read(reader).isRead.read(reader) ?? true);
+--- a/lib/vscode/src/vs/workbench/contrib/sessions/test/browser/chat/sessionArchiveNudge.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/sessions/test/browser/chat/sessionArchiveNudge.test.ts
+@@ -277,9 +277,10 @@
+ 				};
+ 			},
+ 		}));
++		const keys = store.add(new ContextKeyService(configuration));
+ 		const onboardingService = store.add(new OnboardingScenarioService(
+ 			storage,
+-			store.add(new ContextKeyService(configuration)),
++			keys,
+ 			configuration,
+ 			store.add(new TestLifecycleService()),
+ 			new NullWorkbenchAssignmentService(),
+@@ -295,12 +296,12 @@
+ 				const shownChat = chat ? chat.read(reader) : session?.mainChat.read(reader);
+ 				return session && shownChat ? { session, chat: shownChat } : undefined;
+ 			});
+-			const nudge = store.add(new SessionArchiveNudge(target, configuration, entitlement, github, service, commandService, sessionsService));
++			const nudge = store.add(new SessionArchiveNudge(target, configuration, entitlement, github, service, commandService, sessionsService, keys));
+ 			store.add(autorun(reader => nudge.options.read(reader)));
+ 			return nudge;
+ 		}
+ 		return {
+-			current, configuration, entitlement, storage, archived, unarchived, deleted, changed, events, requests, archiveTargets, chatArchiveTargets, closedChats, commands,
++			keys, current, configuration, entitlement, storage, archived, unarchived, deleted, changed, events, requests, archiveTargets, chatArchiveTargets, closedChats, commands,
+ 			triggers: triggerTelemetry.triggers,
+ 			get service() { return service; },
+ 			get counts() { return { references, polling, refreshes }; },
+@@ -344,6 +345,18 @@
+ 		};
+ 	}
+ 
++	test('linked automation withdraws an archive suggestion until the target is released', () => {
++		const context = setup();
++		context.setPullRequest(1, GitHubPullRequestState.Merged);
++		const nudge = context.createNudge();
++		assert.ok(nudge.options.get());
++		const targets = context.keys.createKey<Record<string, boolean>>('automationArchiveTargets', {});
++		targets.set({ [context.current.get()!.resource.toString()]: true });
++		assert.strictEqual(nudge.options.get(), undefined);
++		targets.reset();
++		assert.ok(nudge.options.get());
++	});
++
+ 	test('honors explicit enablement overrides and disabled AI features', async () => {
+ 		const context = setup(undefined, false);
+ 		context.setPullRequest(1, GitHubPullRequestState.Merged);
