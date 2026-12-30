@@ -1,0 +1,762 @@
+--- a/lib/vscode/src/vs/platform/agentHost/common/meta/agentHostAutomationsMeta.ts
++++ b/lib/vscode/src/vs/platform/agentHost/common/meta/agentHostAutomationsMeta.ts
+@@ -4,5 +4,5 @@
+  *--------------------------------------------------------------------------------------------*/
+ 
+ export { AgentHostAutomationHistoryCapabilityMetaKey, AgentHostAutomationHistoryDeletionStateCapabilityMetaKey, AgentHostAutomationHistoryReceiptsCapabilityMetaKey, AgentHostAutonomousAutomationsCapabilityMetaKey, getAgentHostAutomationHistoryState, getAgentHostAutomationScheduleKind, supportsAgentHostAutomationHistory, supportsAgentHostAutomationHistoryDeletionState, supportsAgentHostAutomationHistoryReceipts, supportsAgentHostAutonomousAutomations, withAgentHostAutomationHistoryState, withAgentHostAutomationScheduleKind, type AgentHostAutomationHistoryState } from './vscode/agentHostAutomationsMeta.js';
+-export { getAgentHostAutomationCreationId, withAgentHostAutomationCreationId } from './vscode/agentHostAutomationsMeta.js';
++export { readAutomationMessageTitle, withAutomationMessageTitle, getAgentHostAutomationCreationId, withAgentHostAutomationCreationId } from './vscode/agentHostAutomationsMeta.js';
+ export { agentHostAutomationSessionOrigin, AgentHostScheduledChatExistingConversationCapabilityMetaKey, getAgentHostOneTimeRun, getAgentHostScheduledChat, isAgentHostOneTimeChat, isAgentHostScheduledChatOrigin, supportsAgentHostScheduledChatExistingConversation, withAgentHostOneTimeRun, withAgentHostScheduledChat, type IAgentHostScheduledChat, type IAgentHostScheduledChatConversation } from './vscode/agentHostAutomationsMeta.js';
+--- a/lib/vscode/src/vs/platform/agentHost/common/meta/vscode/agentHostAutomationsMeta.ts
++++ b/lib/vscode/src/vs/platform/agentHost/common/meta/vscode/agentHostAutomationsMeta.ts
+@@ -16,6 +16,18 @@
+ export const AgentHostAutomationHistoryReceiptsCapabilityMetaKey = 'vscode.automationHistoryReceipts';
+ export const AgentHostAutomationHistoryDeletionStateCapabilityMetaKey = 'vscode.automationHistoryDeletionState';
+ 
++// 只保存投递当时的名称. 聊天可以由不同的自动化轮流使用, 不能按会话归属反推消息来源.
++const automationTitleKey = 'vscode.chat.automationTitle';
++
++export function withAutomationMessageTitle(meta: Record<string, unknown> | undefined, title: string): Record<string, unknown> {
++	return { ...meta, [automationTitleKey]: title };
++}
++
++export function readAutomationMessageTitle(meta: Record<string, unknown> | undefined): string | undefined {
++	const title = meta?.[automationTitleKey];
++	return typeof title === 'string' ? title.trim() || undefined : undefined;
++}
++
+ const AgentHostAutomationHistoryStateMetaKey = 'vscode.automationHistoryState';
+ const AgentHostAutomationScheduleKindMetaKey = 'vscode.automationScheduleKind';
+ const AgentHostAutomationCreationIdMetaKey = 'vscode.automationCreationId';
+--- a/lib/vscode/src/vs/platform/agentHost/common/meta/vscode/agentMessageDelegationMeta.ts
++++ b/lib/vscode/src/vs/platform/agentHost/common/meta/vscode/agentMessageDelegationMeta.ts
+@@ -24,6 +24,7 @@
+ 	readonly sourceTask?: TaskRef;
+ 	readonly targetTask?: TaskRef;
+ 	readonly reports?: TaskReports;
++	readonly isAssignment?: boolean;
+ }
+ 
+ export type IAgentMessageDelegationMeta = IAgentMessageThreadDelegationMeta | IAgentMessageSessionDelegationMeta;
+@@ -49,6 +50,7 @@
+ 	}
+ 	return {
+ 		sourceSession,
++		...(candidate.isAssignment === true && taskRef(candidate.targetTask) ? { isAssignment: true } : {}),
+ 		...(taskRef(candidate.sourceTask) ? { sourceTask: candidate.sourceTask } : {}),
+ 		...(taskRef(candidate.targetTask) ? { targetTask: candidate.targetTask } : {}),
+ 		...(Array.isArray(candidate.reports) && candidate.reports.every(row => taskStatuses.includes(row?.status) && taskRef(row)) ? { reports: candidate.reports } : {}),
+--- a/lib/vscode/src/vs/platform/agentHost/node/agentHostAutomationService.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/agentHostAutomationService.ts
+@@ -54,7 +54,7 @@
+ import { getMcpServerCustomizations } from './shared/mcpCustomizationController.js';
+ import { McpServerStatus, type AutomationSessionOrigin, type McpAuthRequirement } from '../common/state/protocol/channels-session/state.js';
+ import type { IAgentHostMcpAuthenticationRequest } from '../common/agentHostExtensionProtocol.js';
+-import { agentHostAutomationSessionOrigin, getAgentHostAutomationHistoryState, getAgentHostOneTimeRun, getAgentHostScheduledChat, isAgentHostOneTimeChat, withAgentHostAutomationHistoryState, withAgentHostOneTimeRun, withAgentHostScheduledChat, type IAgentHostScheduledChat, type IAgentHostScheduledChatConversation } from '../common/meta/agentHostAutomationsMeta.js';
++import { withAutomationMessageTitle, agentHostAutomationSessionOrigin, getAgentHostAutomationHistoryState, getAgentHostOneTimeRun, getAgentHostScheduledChat, isAgentHostOneTimeChat, withAgentHostAutomationHistoryState, withAgentHostOneTimeRun, withAgentHostScheduledChat, type IAgentHostScheduledChat, type IAgentHostScheduledChatConversation } from '../common/meta/agentHostAutomationsMeta.js';
+ import { readMcpServerConnectorName } from '../common/meta/mcpCustomizationMeta.js';
+ 
+ const STORAGE_KEY = 'automations';
+@@ -1596,6 +1596,10 @@
+ 				].filter(Boolean).join('\n\n');
+ 				definition = { ...definition, message: { ...definition.message, text } };
+ 			}
++			// 只标注本次投递, 不修改保存的任务定义或一次性延后发送的用户原文.
++			if (!isAgentHostOneTimeChat(definition)) {
++				definition = { ...definition, message: { ...definition.message, _meta: withAutomationMessageTitle(definition.message._meta, definition.title) } };
++			}
+ 			const conversation = getAgentHostScheduledChat(definition)?.conversation;
+ 			if (conversation) {
+ 				if (!this._execution.supportsExistingConversation || !this._execution.prepareConversation) {
+--- a/lib/vscode/src/vs/platform/agentHost/node/agentService.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/agentService.ts
+@@ -1392,10 +1392,11 @@
+ 					throw new Error('任务聊天已移动或属于其他凭据');
+ 				}
+ 			},
+-			start: (session, chat, text, sourceSession, sourceChat, messageId, sourceTurnId, reports) =>
++			start: (session, chat, text, sourceSession, sourceChat, messageId, sourceTurnId, delivery) =>
+ 				this._startSessionPrompt(URI.parse(session), URI.parse(chat), text, {
+ 					sourceSession, sourceChat, messageId, revision: 1, sourceTurnId,
+-					...this.sessionTasks.messageTasks(sourceChat, chat, sourceTurnId, reports),
++					...(delivery === 'assignment' ? { isAssignment: true } : {}),
++					...this.sessionTasks.messageTasks(sourceChat, chat, sourceTurnId, delivery === 'assignment' ? undefined : delivery),
+ 				}),
+ 			cancel: (session, chat, turnId) => this._cancelAutomationSession(URI.parse(session), turnId, chat),
+ 			resume: (session, chat, turnId) => this._resumeAutomationTurn(URI.parse(session), turnId, chat),
+--- a/lib/vscode/src/vs/platform/agentHost/node/sessionTasks.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/sessionTasks.ts
+@@ -57,7 +57,7 @@
+ 	canSteer?(session: string, chat: string): boolean;
+ 	send?(session: string, chat: string, turnId: string, text: string, delivery: 'steer' | 'queue'): void;
+ 	restore(session: string, chat: string): Promise<void>;
+-	start(session: string, chat: string, text: string, sourceSession: string, sourceChat: string, messageId: string, sourceTurn?: string, reports?: TaskReports): Promise<void>;
++	start(session: string, chat: string, text: string, sourceSession: string, sourceChat: string, messageId: string, sourceTurn?: string, delivery?: 'assignment' | TaskReports): Promise<void>;
+ 	cancel(session: string, chat: string, turn: string): Promise<boolean>;
+ 	resume?(session: string, chat: string, turn: string): Promise<boolean>;
+ 	files(session: string, chat: string, turn: string): Promise<{ paths: string[]; diffs?: SessionTask['diffs'] }>;
+@@ -1478,7 +1478,8 @@
+ 	private async dispatch(task: TaskRecord, text: string, from: string, source: string, receipt: string, turn?: string, reports?: TaskReports): Promise<void> {
+ 		this.dispatching.set(task.chat, receipt);
+ 		try {
+-			await this.host.start(task.session, task.chat, text, from, source, receipt, turn, reports);
++			// 普通传话也可能指向执行中的任务. 只有调度器启动的任务轮次才是委派.
++			await this.host.start(task.session, task.chat, text, from, source, receipt, turn, reports ?? 'assignment');
+ 			if (!this.disposed && this.dispatching.get(task.chat) === receipt) {
+ 				throw new Error('宿主未确认启动轮次');
+ 			}
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/agentHostAutomationService.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/agentHostAutomationService.test.ts
+@@ -617,7 +617,7 @@
+ 					activeClient: { clientId: AUTOMATION_ACTIVE_CLIENT_ID, displayName: 'Automation', tools: [], customizations: [{ ...ref, uri: toAgentHostFileUri(URI.parse(copy.uri)).toString(), clientId: AUTOMATION_ACTIVE_CLIENT_ID }] },
+ 					agent: agent.uri,
+ 				},
+-				message: { ...originalDefinition.message, agent },
++				message: { ...originalDefinition.message, _meta: { 'vscode.chat.automationTitle': originalDefinition.title }, agent },
+ 				definition: originalDefinition,
+ 				storedDefinition: originalDefinition,
+ 			});
+@@ -2032,7 +2032,7 @@
+ 					savedDefinition: stateManager.getAutomationCatalogState()?.entries[0].definition,
+ 				}, {
+ 					createdAgent: expectedAgent,
+-					recordedMessage: { ...originalDefinition.message, ...(expectedAgent ? { agent: expectedAgent } : {}) },
++					recordedMessage: { ...originalDefinition.message, _meta: { 'vscode.chat.automationTitle': originalDefinition.title }, ...(expectedAgent ? { agent: expectedAgent } : {}) },
+ 					savedDefinition: originalDefinition,
+ 				});
+ 			});
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/agentService.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/agentService.test.ts
+@@ -13273,6 +13273,7 @@
+ 			assert.ok(assignment && 'sourceSession' in assignment);
+ 			assert.deepStrictEqual(assignment.sourceTask, { id: b.id, attempt: b.attempt });
+ 			assert.deepStrictEqual(assignment.targetTask, { id: c.id, attempt: c.attempt });
++			assert.strictEqual(assignment.isAssignment, true);
+ 			assert.strictEqual((await call(a, 'list_session_tree', {})).tasks.length, 2);
+ 			await svc.sessionTaskCommand({ action: 'steer', id: c.id, turnId: c.turnId, revision: c.revision, attempt: c.attempt, operationId: 'verify', message: 'verify elapsed time' });
+ 			assert.ok(agent.setPendingMessagesCalls.some(call => call.chat.toString() === c.chat && call.steeringMessage?.message.text === 'verify elapsed time'));
+@@ -13291,6 +13292,7 @@
+ 			const feedback = readAgentMessageDelegationMeta(state.getChatState(a)!.activeTurn!.message);
+ 			assert.ok(feedback && 'sourceSession' in feedback);
+ 			assert.deepStrictEqual(feedback.reports, [{ id: b.id, attempt: b.attempt, status: 'completed' }]);
++			assert.strictEqual(feedback.isAssignment, undefined);
+ 			done(a, 'summary');
+ 			await timeout(5);
+ 			assert.strictEqual(agent.sendMessageCalls.length, 4);
+--- a/lib/vscode/src/vs/sessions/contrib/remoteSessions/test/browser/remoteSessionMessageRouter.test.ts
++++ b/lib/vscode/src/vs/sessions/contrib/remoteSessions/test/browser/remoteSessionMessageRouter.test.ts
+@@ -331,7 +331,7 @@
+ 			origin: delivered.action.message.origin,
+ 			delegation: readAgentMessageDelegationMeta(delivered.action.message),
+ 			result,
+-			link: messageToRequestOrigin(backendSession, delivered.action.message, 'copilot')?.sourceSessionResource.toString(),
++			link: messageToRequestOrigin(backendSession, delivered.action.message, 'copilot')?.sourceSessionResource?.toString(),
+ 		}, {
+ 			first: 0,
+ 			channel: buildChatUri(backendSession, 'other-chat'),
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSessionHandler.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSessionHandler.ts
+@@ -2921,6 +2921,7 @@
+ 			modelId: this._toLanguageModelId(sessionResource, pending.message.model?.id),
+ 			modelConfiguration: pending.message.model?.config,
+ 			agentHostMessageOrigin: pending.message.origin,
++			origin: messageToRequestOrigin(backendSession, pending.message, this._config.agentId, this._config.connectionAuthority),
+ 			metadata: pending.message._meta,
+ 			isSystemInitiated: pending.message.origin.kind === MessageKind.SystemNotification,
+ 			requestSource: messageToRequestSource(pending.message),
+@@ -2949,6 +2950,7 @@
+ 				modelConfiguration: pending.request.modelConfiguration ?? pending.sendOptions.userSelectedModelConfiguration,
+ 				metadata: pending.sendOptions.metadata,
+ 				agentHostMessageOrigin: pending.sendOptions.agentHostMessageOrigin,
++				origin: pending.request.origin,
+ 				isSystemInitiated: pending.request.isSystemInitiated ?? pending.sendOptions.isSystemInitiated,
+ 				systemInitiatedLabel: pending.request.systemInitiatedLabel ?? pending.sendOptions.systemInitiatedLabel,
+ 			});
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/stateToProgressAdapter.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/stateToProgressAdapter.ts
+@@ -48,6 +48,7 @@
+ 	isDebugSessionConsoleAttachment,
+ 	isDebugVariableAttachment,
+ } from '../../../../../../platform/agentHost/common/meta/debugAttachments.js';
++import { readAutomationMessageTitle } from '../../../../../../platform/agentHost/common/meta/agentHostAutomationsMeta.js';
+ import { readAgentMessageDelegationMeta } from '../../../../../../platform/agentHost/common/meta/agentMessageDelegationMeta.js';
+ import { isAgentMergeMessage } from '../../../../../../platform/agentHost/common/meta/agentMergeMessageMeta.js';
+ import { readArtifactIntegrationNotice, readArtifactIntegrationRequest } from '../../../../../../platform/agentHost/common/meta/agentHostArtifactIntegrationMeta.js';
+@@ -1691,11 +1692,25 @@
+ }
+ 
+ export function messageToRequestOrigin(backendSession: URI, message: Message, participantId: string, connectionAuthority?: string): IChatRequestOrigin | undefined {
++	// 旧宿主也会在 user 消息上携带创建来源. 保留该跳转, 不靠正文或任务 ID 判断委派.
++	if (message.origin.kind === MessageKind.Automation) {
++		const title = readAutomationMessageTitle(message._meta);
++		return title ? { kind: ChatRequestOriginKind.Automation, title } : { kind: ChatRequestOriginKind.Automation };
++	}
++	if (message.origin.kind === MessageKind.Tool) {
++		return { kind: ChatRequestOriginKind.Tool };
++	}
+ 	const delegation = readAgentMessageDelegationMeta(message);
+-	if (!delegation) {
+-		return undefined;
++	// 来源缺失或指向本线程时仍保留 Agent 身份, 不生成自跳转链接.
++	if (!delegation || ('sourceThreadId' in delegation && delegation.sourceThreadId === AgentSession.id(backendSession))) {
++		return message.origin.kind === MessageKind.Agent ? { kind: ChatRequestOriginKind.Agent } : undefined;
+ 	}
+ 	if (hasKey(delegation, { sourceSession: true })) {
++		// 批量回报只携带第一条来源地址, 不能把所有结果都归到这个聊天.
++		const count = delegation.reports?.length ?? 0;
++		if (count > 1) {
++			return { kind: ChatRequestOriginKind.Reports, count };
++		}
+ 		const sourceSession = URI.parse(delegation.sourceSession);
+ 		return {
+ 			kind: ChatRequestOriginKind.Delegation,
+@@ -1706,11 +1721,9 @@
+ 				connectionAuthority,
+ 			)),
+ 			delegationScope: isEqual(sourceSession, backendSession) ? 'chat' : 'session',
++			...(count ? { task: 'report' } : delegation.isAssignment ? { task: 'assignment' } : {}),
+ 		};
+ 	}
+-	if (delegation.sourceThreadId === AgentSession.id(backendSession)) {
+-		return undefined;
+-	}
+ 	return {
+ 		kind: ChatRequestOriginKind.Delegation,
+ 		sourceSessionResource: AgentSession.uri(participantId, delegation.sourceThreadId),
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/chatContentParts/chatRequestOriginPart.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/chatContentParts/chatRequestOriginPart.ts
+@@ -17,10 +17,12 @@
+ import { ThemeIcon } from '../../../../../../base/common/themables.js';
+ import { URI } from '../../../../../../base/common/uri.js';
+ import { localize } from '../../../../../../nls.js';
++import { CommandsRegistry, ICommandService } from '../../../../../../platform/commands/common/commands.js';
++import { ILinkPresentationService } from '../../../../../../platform/dataChannel/common/dataChannel.js';
+ import { IHoverService } from '../../../../../../platform/hover/browser/hover.js';
+ import { IChatWidgetService } from '../../chat.js';
+ import { ChatAgentLocation } from '../../../common/constants.js';
+-import { ChatRequestOriginKind, IChatRequestOrigin, IChatRequestOriginService } from '../../../common/chatRequestOrigin.js';
++import { ChatRequestOriginKind, IChatDelegationOrigin, IChatRequestOrigin, IChatRequestOriginService } from '../../../common/chatRequestOrigin.js';
+ import { IChatService } from '../../../common/chatService/chatService.js';
+ import { IChatSideChatOrigin, IChatSideChatService } from '../../../common/chatSideChatService.js';
+ import { IChatModel } from '../../../common/model/chatModel.js';
+@@ -42,20 +44,32 @@
+ 		@IChatRequestOriginService private readonly _requestOriginService: IChatRequestOriginService,
+ 		@IChatWidgetService private readonly _chatWidgetService: IChatWidgetService,
+ 		@IHoverService hoverService: IHoverService,
++		@ILinkPresentationService linkPresentationService: ILinkPresentationService,
++		@ICommandService commandService: ICommandService,
+ 	) {
+ 		super();
+ 
+ 		this._register(toDisposable(() => this._disposeCts.dispose(true)));
+ 		this.domNode = dom.$('.chat-request-origin.hidden');
++		// 只有真实可打开的来源才是按钮. 不让工具、批量回报等静态提示占用 Tab 顺序.
++		if (requestOrigin && requestOrigin.kind !== ChatRequestOriginKind.Delegation) {
++			this._renderLabel(requestOrigin);
++			if (requestOrigin.kind !== ChatRequestOriginKind.Automation || !CommandsRegistry.getCommand('sessionsView.manageAutomations')) {
++				return;
++			}
++			this._openSource = () => commandService.executeCommand('sessionsView.manageAutomations');
++		}
+ 		this.domNode.tabIndex = 0;
+ 		this.domNode.setAttribute('role', 'button');
+ 		this._register(Gesture.addTarget(this.domNode));
+ 		this._register(hoverService.setupManagedHover(
+ 			getDefaultHoverDelegate('element'),
+ 			this.domNode,
+-			requestOrigin?.delegationScope === 'session'
+-				? localize('chat.requestOrigin.openSourceSession', "Open source session")
+-				: localize('chat.requestOrigin.openSource', "Open source chat"),
++			requestOrigin?.kind === ChatRequestOriginKind.Automation
++				? localize('chat.requestOrigin.automations', "打开自动化面板")
++				: requestOrigin?.kind === ChatRequestOriginKind.Delegation && requestOrigin.delegationScope === 'session'
++					? localize('chat.requestOrigin.openSourceSession', "Open source session")
++					: localize('chat.requestOrigin.openSource', "Open source chat"),
+ 		));
+ 
+ 		for (const eventType of [dom.EventType.CLICK, TouchEventType.Tap]) {
+@@ -73,8 +87,20 @@
+ 		}));
+ 
+ 		if (requestOrigin) {
+-			this._openSource = () => this._openRequestOrigin(requestOrigin);
+-			this._renderRequestOrigin(requestOrigin);
++			if (requestOrigin.kind === ChatRequestOriginKind.Delegation) {
++				this._openSource = () => this._openRequestOrigin(requestOrigin);
++				// 复用会话链接的可见目录与重命名通知, 不额外打开来源会话或缓存标题.
++				const resource = requestOrigin.sourceSessionResource;
++				const rule = linkPresentationService.getLinkPresentationRule(resource);
++				const watcher = rule && (rule.kind === 'chat' || rule.kind === 'session') ? linkPresentationService.createLinkPresentationWatcher(rule.id, resource) : undefined;
++				if (watcher) {
++					this._register(watcher);
++					const title = watcher.presentation.map(value => value?.title?.trim());
++					this._register(autorun(reader => this._renderRequestOrigin(requestOrigin, title.read(reader))));
++				} else {
++					this._renderRequestOrigin(requestOrigin);
++				}
++			}
+ 			return;
+ 		}
+ 
+@@ -85,29 +111,50 @@
+ 		}));
+ 	}
+ 
+-	private _renderRequestOrigin(origin: IChatRequestOrigin): void {
++	private _renderLabel(origin: Exclude<IChatRequestOrigin, IChatDelegationOrigin>): void {
+ 		switch (origin.kind) {
+-			case ChatRequestOriginKind.Delegation: {
+-				const isFromAnotherChat = origin.delegationScope === 'chat';
+-				const isFromAnotherSession = origin.delegationScope === 'session';
+-				this._renderContent(
+-					isFromAnotherChat
+-						? localize('chat.requestOrigin.delegation.chat', "Sent from another chat")
+-						: isFromAnotherSession
+-							? localize('chat.requestOrigin.delegation.session', "Sent by another session")
+-							: localize('chat.requestOrigin.delegation', "Sent by Codex from another chat"),
+-					undefined,
+-					isFromAnotherChat
+-						? localize('chat.requestOrigin.delegationAriaLabel.chat', "Sent from another chat. Select to open the source.")
+-						: isFromAnotherSession
+-							? localize('chat.requestOrigin.delegationAriaLabel.session', "Sent by another session. Select to open the source.")
+-							: localize('chat.requestOrigin.delegationAriaLabel', "Sent by Codex from another chat. Select to open the source chat."),
+-				);
++			case ChatRequestOriginKind.Automation:
++				this._renderContent(origin.title ? localize('origin.automationTitle', "自动化 · {0}", origin.title) : localize('origin.automation', "自动化"), undefined, undefined, Codicon.clock);
++				break;
++			case ChatRequestOriginKind.Reports:
++				this._renderContent(localize('origin.reports', "任务回报 · {0} 项任务", origin.count), undefined, undefined, Codicon.report);
++				break;
++			case ChatRequestOriginKind.Tool:
++				this._renderContent(localize('origin.tool', "工具发起"), undefined, undefined, Codicon.tools);
++				break;
++			case ChatRequestOriginKind.Agent:
++				this._renderContent(localize('origin.agent', "Agent 消息"), undefined, undefined, Codicon.hubot);
+ 				break;
+-			}
+ 		}
+ 	}
+ 
++	private _renderRequestOrigin(origin: IChatDelegationOrigin, title?: string): void {
++		const isFromAnotherChat = origin.delegationScope === 'chat';
++		const isFromAnotherSession = origin.delegationScope === 'session';
++		if (origin.task || title) {
++			const label = origin.task === 'assignment' ? localize('origin.assignment', "任务委派")
++				: origin.task === 'report' ? localize('origin.report', "任务回报") : localize('origin.relay', "会话传话");
++			const text = title ? localize('origin.from', "{0} · {1}", label, title) : label;
++			const icon = origin.task === 'assignment' ? Codicon.send : origin.task === 'report' ? Codicon.report : Codicon.reply;
++			this._renderContent(text, undefined, localize('origin.open', "{0}。点击打开来源。", text), icon);
++			return;
++		}
++		// 旧宿主或目录尚未加载时保留原有跳转提示.
++		this._renderContent(
++			isFromAnotherChat
++				? localize('chat.requestOrigin.delegation.chat', "Sent from another chat")
++				: isFromAnotherSession
++					? localize('chat.requestOrigin.delegation.session', "Sent by another session")
++					: localize('chat.requestOrigin.delegation', "Sent by Codex from another chat"),
++			undefined,
++			isFromAnotherChat
++				? localize('chat.requestOrigin.delegationAriaLabel.chat', "Sent from another chat. Select to open the source.")
++				: isFromAnotherSession
++					? localize('chat.requestOrigin.delegationAriaLabel.session', "Sent by another session. Select to open the source.")
++					: localize('chat.requestOrigin.delegationAriaLabel', "Sent by Codex from another chat. Select to open the source chat."),
++		);
++	}
++
+ 	private _renderSideChatOrigin(origin: IChatSideChatOrigin | undefined): void {
+ 		const renderVersion = ++this._renderVersion;
+ 
+@@ -177,15 +224,15 @@
+ 		return quote || undefined;
+ 	}
+ 
+-	private _renderContent(title: string, quote: string | undefined, ariaLabel?: string): void {
++	private _renderContent(title: string, quote: string | undefined, ariaLabel?: string, sourceIcon?: ThemeIcon): void {
+ 		dom.clearNode(this.domNode);
+ 		this.domNode.classList.remove('hidden');
+ 		this.domNode.classList.toggle('has-no-quote', !quote);
+-		this.domNode.classList.toggle('delegation', ariaLabel !== undefined);
++		this.domNode.classList.toggle('delegation', ariaLabel !== undefined || !!sourceIcon);
+ 
+ 		const header = dom.$('.chat-request-origin-header');
+ 		const icon = dom.$('span.chat-request-origin-icon');
+-		icon.classList.add(...ThemeIcon.asClassNameArray(Codicon.reply));
++		icon.classList.add(...ThemeIcon.asClassNameArray(sourceIcon ?? Codicon.reply));
+ 		icon.setAttribute('aria-hidden', 'true');
+ 		const titleElement = dom.$('span.chat-request-origin-title');
+ 		titleElement.textContent = title;
+@@ -202,6 +249,8 @@
+ 				title,
+ 				quote,
+ 			));
++		} else if (sourceIcon && !ariaLabel) {
++			this.domNode.removeAttribute('aria-label');
+ 		} else if (ariaLabel) {
+ 			this.domNode.setAttribute('aria-label', ariaLabel);
+ 		} else {
+@@ -213,7 +262,7 @@
+ 		}
+ 	}
+ 
+-	private async _openRequestOrigin(origin: IChatRequestOrigin): Promise<void> {
++	private async _openRequestOrigin(origin: IChatDelegationOrigin): Promise<void> {
+ 		if (!await this._requestOriginService.open(origin)) {
+ 			await this._chatWidgetService.openSession(origin.sourceSessionResource);
+ 		}
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/chatContentParts/media/chatRequestOrigin.css
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widget/chatContentParts/media/chatRequestOrigin.css
+@@ -16,7 +16,7 @@
+ 	background-color: var(--vscode-chat-requestBubbleBackground);
+ 	border-radius: var(--vscode-cornerRadius-large);
+ 	color: var(--vscode-descriptionForeground);
+-	cursor: pointer;
++	cursor: default;
+ 	touch-action: manipulation;
+ }
+ 
+@@ -34,7 +34,15 @@
+ 	border-radius: var(--vscode-cornerRadius-small);
+ }
+ 
+-.chat-request-origin:hover {
++.chat-request-origin[role="button"] {
++	cursor: pointer;
++}
++
++.chat-request-origin.delegation[role="button"] .chat-request-origin-icon {
++	color: var(--vscode-textLink-foreground);
++}
++
++.chat-request-origin[role="button"]:hover {
+ 	background-color: var(--vscode-chat-requestBubbleHoverBackground);
+ }
+ 
+--- a/lib/vscode/src/vs/workbench/contrib/chat/common/chatRequestOrigin.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/common/chatRequestOrigin.ts
+@@ -4,47 +4,66 @@
+  *--------------------------------------------------------------------------------------------*/
+ 
+ import { Disposable, IDisposable, toDisposable } from '../../../../base/common/lifecycle.js';
++import { equals } from '../../../../base/common/objects.js';
++import { isEqual } from '../../../../base/common/resources.js';
+ import { URI, UriComponents } from '../../../../base/common/uri.js';
+ import { createDecorator } from '../../../../platform/instantiation/common/instantiation.js';
+ 
+ export const enum ChatRequestOriginKind {
+ 	Delegation = 'delegation',
++	Reports = 'reports',
++	Automation = 'automation',
++	Agent = 'agent',
++	Tool = 'tool',
+ }
+ 
+-export interface IChatRequestOrigin {
+-	readonly kind: ChatRequestOriginKind;
+-	readonly sourceSessionResource: URI;
++export interface IChatDelegationOrigin<T = URI> {
++	readonly kind: ChatRequestOriginKind.Delegation;
++	readonly sourceSessionResource: T;
+ 	readonly delegationScope?: 'chat' | 'session';
++	readonly task?: 'assignment' | 'report';
+ }
+ 
+-export interface ISerializableChatRequestOrigin {
+-	readonly kind: ChatRequestOriginKind;
+-	readonly sourceSessionResource: UriComponents;
+-	readonly delegationScope?: 'chat' | 'session';
++// 无单一来源的消息仅展示身份, 不构造跳转地址.
++type ChatSourceLabel = (
++	| { readonly kind: ChatRequestOriginKind.Reports; readonly count: number }
++	| { readonly kind: ChatRequestOriginKind.Automation; readonly title?: string }
++	| { readonly kind: ChatRequestOriginKind.Agent | ChatRequestOriginKind.Tool }
++) & { readonly sourceSessionResource?: never };
++
++export type IChatRequestOrigin = IChatDelegationOrigin | ChatSourceLabel;
++export type ISerializableChatRequestOrigin = IChatDelegationOrigin<UriComponents> | ChatSourceLabel;
++
++// URI 的格式化缓存会被点击和渲染改变, 同一来源的队列更新不应重建消息.
++export function equalsChatRequestOrigin(a: IChatRequestOrigin | undefined, b: IChatRequestOrigin | undefined): boolean {
++	if (a?.kind === ChatRequestOriginKind.Delegation && b?.kind === ChatRequestOriginKind.Delegation) {
++		return a.task === b.task && a.delegationScope === b.delegationScope && isEqual(a.sourceSessionResource, b.sourceSessionResource);
++	}
++	return equals(a, b);
+ }
+ 
+ export function serializeChatRequestOrigin(origin: IChatRequestOrigin): ISerializableChatRequestOrigin {
+-	return {
+-		kind: origin.kind,
+-		sourceSessionResource: origin.sourceSessionResource.toJSON(),
+-		...(origin.delegationScope ? { delegationScope: origin.delegationScope } : {}),
+-	};
++	return origin.kind === ChatRequestOriginKind.Delegation ? { ...origin, sourceSessionResource: origin.sourceSessionResource.toJSON() } : origin;
+ }
+ 
+ export function reviveChatRequestOrigin(origin: ISerializableChatRequestOrigin | undefined): IChatRequestOrigin | undefined {
+-	if (origin?.kind !== ChatRequestOriginKind.Delegation) {
+-		return undefined;
++	switch (origin?.kind) {
++		case ChatRequestOriginKind.Delegation: {
++			const sourceSessionResource = URI.revive(origin.sourceSessionResource);
++			return sourceSessionResource ? { ...origin, sourceSessionResource } : undefined;
++		}
++		case ChatRequestOriginKind.Agent:
++		case ChatRequestOriginKind.Tool:
++		case ChatRequestOriginKind.Automation:
++		case ChatRequestOriginKind.Reports:
++			return origin;
++		default:
++			return undefined;
+ 	}
+-	const sourceSessionResource = URI.revive(origin.sourceSessionResource);
+-	return sourceSessionResource ? {
+-		kind: origin.kind,
+-		sourceSessionResource,
+-		...(origin.delegationScope ? { delegationScope: origin.delegationScope } : {}),
+-	} : undefined;
+ }
+ 
+ export interface IChatRequestOriginOpener {
+-	open(origin: IChatRequestOrigin): Promise<boolean>;
++	open(origin: IChatDelegationOrigin): Promise<boolean>;
+ }
+ 
+ export const IChatRequestOriginService = createDecorator<IChatRequestOriginService>('chatRequestOriginService');
+@@ -52,7 +71,7 @@
+ export interface IChatRequestOriginService {
+ 	readonly _serviceBrand: undefined;
+ 	registerOpener(opener: IChatRequestOriginOpener): IDisposable;
+-	open(origin: IChatRequestOrigin): Promise<boolean>;
++	open(origin: IChatDelegationOrigin): Promise<boolean>;
+ }
+ 
+ export class ChatRequestOriginService extends Disposable implements IChatRequestOriginService {
+@@ -66,7 +85,7 @@
+ 		return toDisposable(() => this._openers.delete(opener));
+ 	}
+ 
+-	async open(origin: IChatRequestOrigin): Promise<boolean> {
++	async open(origin: IChatDelegationOrigin): Promise<boolean> {
+ 		for (const opener of this._openers) {
+ 			if (await opener.open(origin)) {
+ 				return true;
+--- a/lib/vscode/src/vs/workbench/contrib/chat/common/chatService/chatService.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/common/chatService/chatService.ts
+@@ -2087,7 +2087,8 @@
+ 	readonly modelId?: string;
+ 	readonly modelConfiguration?: IStringDictionary<unknown>;
+ 	readonly timestamp?: number;
+-	/** When supplied, metadata and systemInitiatedLabel replace local values, including when absent. */
++	readonly origin?: IChatRequestModel['origin'];
++	/** When supplied, origin, metadata and systemInitiatedLabel replace local values, including when absent. */
+ 	readonly agentHostMessageOrigin?: MessageOrigin;
+ 	readonly metadata?: Record<string, unknown>;
+ 	readonly isSystemInitiated?: boolean;
+--- a/lib/vscode/src/vs/workbench/contrib/chat/common/chatService/chatServiceImpl.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/common/chatService/chatServiceImpl.ts
+@@ -42,6 +42,7 @@
+ import { IChatDebugService } from '../chatDebugService.js';
+ import { IMcpService } from '../../../mcp/common/mcpTypes.js';
+ import { awaitStatsForSession } from '../chat.js';
++import { equalsChatRequestOrigin } from '../chatRequestOrigin.js';
+ import { IChatOpenDiagnosticsService } from '../chatOpenDiagnosticsService.js';
+ import { ChatPerfMark, clearChatMarks, markChat } from '../chatPerf.js';
+ import { CloudSandboxSessionTrace } from '../cloudSandboxSessionTrace.js';
+@@ -2925,6 +2926,7 @@
+ 			const local = existingById.get(remote.id);
+ 			const modelId = remote.modelId ?? local?.request.modelId;
+ 			const modelConfiguration = remote.modelId !== undefined ? remote.modelConfiguration : local?.request.modelConfiguration;
++			const origin = remote.agentHostMessageOrigin !== undefined ? remote.origin : remote.origin ?? local?.request.origin;
+ 			const agentHostMessageOrigin = remote.agentHostMessageOrigin ?? local?.sendOptions.agentHostMessageOrigin;
+ 			const metadata = remote.agentHostMessageOrigin !== undefined ? remote.metadata : remote.metadata ?? local?.sendOptions.metadata;
+ 			const isSystemInitiated = remote.isSystemInitiated ?? local?.request.isSystemInitiated;
+@@ -2935,6 +2937,7 @@
+ 				&& local.request.modelId === modelId && equals(local.request.modelConfiguration, modelConfiguration)
+ 				&& local.request.isSystemInitiated === isSystemInitiated && local.request.systemInitiatedLabel === systemInitiatedLabel
+ 				&& local.request.requestSource === requestSource && equals(local.request.artifactRequest, artifactRequest)
++				&& equalsChatRequestOrigin(local.request.origin, origin)
+ 				&& equals(local.sendOptions.agentHostMessageOrigin, agentHostMessageOrigin) && equals(local.sendOptions.metadata, metadata)) {
+ 				return local.kind === remote.kind ? local : { ...local, kind: remote.kind };
+ 			}
+@@ -2951,6 +2954,7 @@
+ 				// The list reuses a rendered row while its dataId (id and version) is unchanged, so a replacement
+ 				// for a request with the same id must have a higher version to show its new content.
+ 				version: local ? local.request.version + 1 : undefined,
++				origin,
+ 				modelId,
+ 				modelConfiguration,
+ 				isSystemInitiated,
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/stateToProgressAdapter.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/stateToProgressAdapter.test.ts
+@@ -40,7 +40,7 @@
+ import { parseWorkPresentation } from '../../../../../../platform/agentHost/common/workPresentation.js';
+ import { buildSubagentChatUri, ChatInputAnswerState, ChatInputAnswerValueKind, ChatInputQuestionKind, ChatInputResponseKind, createErrorResponsePart, MessageAttachmentKind, MessageKind, ToolCallContributorKind, ToolCallRiskAssessmentKind, ToolCallRiskAssessmentStatus, ToolCallStatus, ToolCallConfirmationReason, ToolResultContentType, TurnState, ResponsePartKind, readUsageInfoMeta, withMessageHiddenFromTranscript, withMessageRequestHiddenFromTranscript, withMessageSystemInitiatedLabel, type ActiveTurn, type ChatInputAnswer, type ICompletedToolCall, type ToolCallPendingConfirmationState, type ToolCallRunningState, type Turn, type ToolCallResponsePart, ToolCallCancellationReason, type Message, type ToolResultContent } from '../../../../../../platform/agentHost/common/state/sessionState.js';
+ import { ChatTranscriptContextAttachmentDisplayKind, IChatRequestTranscriptContextVariableEntry, toChatTranscriptContextAttachmentMeta } from '../../../common/attachments/chatVariableEntries.js';
+-import { ChatRequestOriginKind } from '../../../common/chatRequestOrigin.js';
++import { ChatRequestOriginKind, reviveChatRequestOrigin, serializeChatRequestOrigin } from '../../../common/chatRequestOrigin.js';
+ import { ElicitationState, IChatToolInvocation, IChatToolInvocationSerialized, ToolConfirmKind, type IChatMarkdownContent, type IChatPlanReviewResult, type IChatProgress, type IChatTerminalToolInvocationData, type IChatThinkingPart, type IChatToolInputInvocationData, type IChatUsage } from '../../../common/chatService/chatService.js';
+ import { isToolResultInputOutputDetails, type IToolResultInputOutputDetails, ToolDataSource, ToolInvocationPresentation } from '../../../common/tools/languageModelToolsService.js';
+ import { appendToolOutput, modelRouterDecisionToCommands, turnsToHistory as rawTurnsToHistory, activeTurnToProgress as rawActiveTurnToProgress, completedToolCallToEditParts, completedToolCallToSerialized, containsAutomaticReplyAnswer, createInputRequestCarousel, createShellAuthenticationCarousel, getAgentHostActivityProgressId, systemNotificationToChatPart, messageAttachmentsToVariableData, shouldObserveSubagentChat, toolCallStateToInvocation as rawToolCallStateToInvocation, toolCallStateToPreparedInvocation as rawToolCallStateToPreparedInvocation, toolCallStateToStreamingInvocation, finalizeToolInvocation as rawFinalizeToolInvocation, isModelRouterPickSettled, previousModelRouted, updateRunningToolSpecificData as rawUpdateRunningToolSpecificData, updateStreamingToolInvocation, usageInfoToAutoModeResolution, usageInfoToChatUsage, usageInfoToQuotas, formatTurnResponseDetails, rewriteAgentHostLinkTarget, rewriteMarkdownLinks, turnToResultMetadata, type TurnModelLookup } from '../../../browser/agentSessions/agentHost/stateToProgressAdapter.js';
+@@ -1279,6 +1279,35 @@
+ 			});
+ 		}
+ 
++		test('消息来源: 相同正文、相同任务的传话和派发不同, 回报优先, 多项汇总不冒充首个下级', () => {
++			const link = { sourceSession: 'ahp-session:/owner', sourceChat: 'ahp-chat:/a', targetTask: { id: 't', attempt: 1 } };
++			const reports = [{ id: 'x', attempt: 1, status: 'completed' as const }];
++			const project = (kind: MessageKind, meta?: Record<string, unknown>) => {
++				const turn = createTurn({ message: { text: 'Task updates from Agent Host', origin: { kind }, _meta: meta } });
++				const [row] = rawTurnsToHistory(URI.parse('ahp-session:/owner'), [turn], 'agent-host-codex', 'local');
++				assert.ok(row.type === 'request');
++				if (row.origin) {
++					assert.deepStrictEqual(reviveChatRequestOrigin(serializeChatRequestOrigin(row.origin)), row.origin);
++				}
++				return row.origin;
++			};
++			const agent = (extra: object) => project(MessageKind.Agent, { 'vscode.chat.delegation': { ...link, ...extra } });
++			const chat = agent({});
++			assert.ok(chat?.kind === ChatRequestOriginKind.Delegation);
++			assert.strictEqual(chat.task, undefined);
++			assert.deepStrictEqual(agent({ isAssignment: 'true' }), chat);
++			assert.deepStrictEqual(agent({ isAssignment: true }), { ...chat, task: 'assignment' });
++			assert.deepStrictEqual(agent({ reports }), { ...chat, task: 'report' });
++			assert.deepStrictEqual(agent({ reports: [...reports, { ...reports[0], id: 'y' }] }), { kind: ChatRequestOriginKind.Reports, count: 2 });
++			assert.deepStrictEqual(project(MessageKind.Agent), { kind: ChatRequestOriginKind.Agent });
++			assert.deepStrictEqual(project(MessageKind.Agent, toAgentMessageDelegationMeta({ sourceThreadId: 'owner' })), { kind: ChatRequestOriginKind.Agent });
++			assert.deepStrictEqual(project(MessageKind.Tool), { kind: ChatRequestOriginKind.Tool });
++			assert.deepStrictEqual(project(MessageKind.Automation, { 'vscode.chat.automationTitle': '巡检' }), { kind: ChatRequestOriginKind.Automation, title: '巡检' });
++			assert.deepStrictEqual(project(MessageKind.Automation, { 'vscode.chat.automationTitle': [] }), { kind: ChatRequestOriginKind.Automation });
++			assert.strictEqual(project(MessageKind.User, { 'vscode.chat.automationTitle': '巡检' }), undefined);
++			assert.strictEqual(project(MessageKind.SystemNotification), undefined);
++		});
++
+ 		test('delegation keeps opaque source session and chat resources on their owning connection', () => {
+ 			const source = URI.parse('session-store://tenant/root?revision=2');
+ 			const chat = URI.parse('conversation://tenant/peer?revision=1#part');
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widget/chatContentParts/chatRequestOriginPart.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/widget/chatContentParts/chatRequestOriginPart.test.ts
+@@ -7,10 +7,11 @@
+ import { IManagedHover, IManagedHoverContentOrFactory } from '../../../../../../../base/browser/ui/hover/hover.js';
+ import { DeferredPromise } from '../../../../../../../base/common/async.js';
+ import { DisposableStore } from '../../../../../../../base/common/lifecycle.js';
+-import { constObservable } from '../../../../../../../base/common/observable.js';
++import { constObservable, observableValue } from '../../../../../../../base/common/observable.js';
+ import { URI } from '../../../../../../../base/common/uri.js';
+ import { mock } from '../../../../../../../base/test/common/mock.js';
+ import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../../../base/test/common/utils.js';
++import { ILinkPresentation, ILinkPresentationService } from '../../../../../../../platform/dataChannel/common/dataChannel.js';
+ import { IHoverService } from '../../../../../../../platform/hover/browser/hover.js';
+ import { workbenchInstantiationService } from '../../../../../../test/browser/workbenchTestServices.js';
+ import { IChatWidgetService } from '../../../../browser/chat.js';
+@@ -22,9 +23,57 @@
+ suite('ChatRequestOriginPart', () => {
+ 	const store = ensureNoDisposablesAreLeakedInTestSuite();
+ 
++	test('消息来源: 更新可见标题, 失去标题时不残留旧名, 仅可定位的来源能跳转', async () => {
++		const disposables = store.add(new DisposableStore());
++		const instantiationService = workbenchInstantiationService(undefined, disposables);
++		const origins = disposables.add(new ChatRequestOriginService());
++		instantiationService.stub(IChatRequestOriginService, origins);
++		instantiationService.stub(IChatSideChatService, disposables.add(new ChatSideChatService()));
++		instantiationService.stub(IChatService, new class extends mock<IChatService>() { });
++		instantiationService.stub(IChatWidgetService, new class extends mock<IChatWidgetService>() { });
++		const presentation = observableValue<ILinkPresentation | undefined>('source', { kind: 'chat', title: '审查 <b>甲</b>' });
++		instantiationService.stub(ILinkPresentationService, {
++			getLinkPresentationRule: () => ({ id: 'chat', uriPattern: /^agent-host-session:/, kind: 'chat' }),
++			createLinkPresentationWatcher: () => ({ presentation, dispose() { } }),
++		});
++		const target = URI.parse('agent-host-codex:/child');
++		const sourceSessionResource = URI.parse('agent-host-session://codex/root?chat=source&turn=turn-1');
++		const opened: URI[] = [];
++		disposables.add(origins.registerOpener({ open: async origin => { opened.push(origin.sourceSessionResource); return true; } }));
++		const link = { kind: ChatRequestOriginKind.Delegation, sourceSessionResource, delegationScope: 'chat' } as const;
++		for (const [task, label] of [[undefined, '会话传话'], ['assignment', '任务委派'], ['report', '任务回报']] as const) {
++			const part = disposables.add(instantiationService.createInstance(ChatRequestOriginPart, target, { ...link, task }));
++			assert.strictEqual(part.domNode.textContent, label + ' · 审查 <b>甲</b>');
++			assert.strictEqual(part.domNode.querySelector('b'), null);
++			presentation.set({ kind: 'chat', title: '乙' }, undefined);
++			assert.ok(part.domNode.getAttribute('aria-label')?.includes(label + ' · 乙'));
++			presentation.set(undefined, undefined);
++			assert.ok(!part.domNode.textContent?.includes('乙'));
++			if (task === 'assignment') {
++				part.domNode.click();
++			}
++			presentation.set({ kind: 'chat', title: '审查 <b>甲</b>' }, undefined);
++		}
++		for (const [origin, label] of [
++			[{ kind: ChatRequestOriginKind.Tool }, '工具发起'],
++			[{ kind: ChatRequestOriginKind.Agent }, 'Agent 消息'],
++			[{ kind: ChatRequestOriginKind.Reports, count: 2 }, '任务回报 · 2 项任务'],
++		] as const) {
++			const part = disposables.add(instantiationService.createInstance(ChatRequestOriginPart, target, origin));
++			assert.strictEqual(part.domNode.textContent, label);
++			assert.strictEqual(part.domNode.tabIndex, -1);
++			assert.strictEqual(part.domNode.hasAttribute('role'), false);
++			part.domNode.click();
++		}
++		const automated = disposables.add(instantiationService.createInstance(ChatRequestOriginPart, target, { kind: ChatRequestOriginKind.Automation, title: '巡检' }));
++		assert.strictEqual(automated.domNode.textContent, '自动化 · 巡检');
++		assert.deepStrictEqual(opened, [sourceSessionResource]);
++	});
++
+ 	test('renders accessible delegation provenance and opens its source', async () => {
+ 		const disposables = store.add(new DisposableStore());
+ 		const instantiationService = workbenchInstantiationService(undefined, disposables);
++		instantiationService.stub(ILinkPresentationService, { getLinkPresentationRule: () => undefined });
+ 		const sourceSessionResource = URI.parse('agent-host-codex:/source-thread');
+ 		const opened = new DeferredPromise<URI>();
+ 		const originService = disposables.add(new ChatRequestOriginService());
+@@ -74,6 +123,7 @@
+ 		instantiationService.stub(IChatSideChatService, disposables.add(new ChatSideChatService()));
+ 		instantiationService.stub(IChatService, new class extends mock<IChatService>() { });
+ 		instantiationService.stub(IChatWidgetService, new class extends mock<IChatWidgetService>() { });
++		instantiationService.stub(ILinkPresentationService, { getLinkPresentationRule: () => undefined });
+ 		const hoverContents: IManagedHoverContentOrFactory[] = [];
+ 		instantiationService.stub(IHoverService, new class extends mock<IHoverService>() {
+ 			override setupManagedHover(...args: Parameters<IHoverService['setupManagedHover']>): IManagedHover {
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/common/chatRequestOrigin.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/common/chatRequestOrigin.test.ts
+@@ -14,14 +14,14 @@
+ 	const origin = {
+ 		kind: ChatRequestOriginKind.Delegation,
+ 		sourceSessionResource: URI.parse('agent-host-codex:/source-thread'),
+-	};
++	} as const;
+ 
+ 	test('serializes and revives source session resources', () => {
+ 		const scopedDelegation = {
+ 			kind: ChatRequestOriginKind.Delegation,
+ 			sourceSessionResource: URI.parse('agent-host-session://copilot/source?turn=turn-1'),
+-			delegationScope: 'session' as const,
+-		};
++			delegationScope: 'session',
++		} as const;
+ 		assert.deepStrictEqual([
+ 			reviveChatRequestOrigin(serializeChatRequestOrigin(origin)),
+ 			reviveChatRequestOrigin(serializeChatRequestOrigin(scopedDelegation)),
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/common/chatService/chatService.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/common/chatService/chatService.test.ts
+@@ -3069,6 +3069,23 @@
+ 		}
+ 	}
+ 
++	test('消息来源: 同一排队消息改回用户后不残留委派来源', () => {
++		const service = createChatService();
++		const model = testDisposables.add(startSessionModel(service)).object;
++		const remote = { id: 'queue', kind: ChatRequestQueueKind.Queued, message: 'hello' };
++		const origin = { kind: ChatRequestOriginKind.Delegation, sourceSessionResource: URI.parse('agent-host-session://ahp-session/owner'), task: 'assignment' } as const;
++		service.syncPendingRequestsFromRemote(model.sessionResource, [{ ...remote, agentHostMessageOrigin: { kind: MessageKind.Agent }, origin }]);
++		const queued = model.getPendingRequests()[0].request;
++		assert.deepStrictEqual(queued.origin, origin);
++		// 读取链接会填充 URI 缓存, 不能导致下一次相同快照重建气泡.
++		queued.origin?.sourceSessionResource?.toString();
++		const copy = { ...origin, sourceSessionResource: URI.parse('agent-host-session://ahp-session/owner') };
++		service.syncPendingRequestsFromRemote(model.sessionResource, [{ ...remote, agentHostMessageOrigin: { kind: MessageKind.Agent }, origin: copy }]);
++		assert.strictEqual(model.getPendingRequests()[0].request === queued, true);
++		service.syncPendingRequestsFromRemote(model.sessionResource, [{ ...remote, agentHostMessageOrigin: { kind: MessageKind.User } }]);
++		assert.strictEqual(model.getPendingRequests()[0].request.origin, undefined);
++	});
++
+ 	test('remote pending requests reconcile provenance-only changes and clear removed metadata', () => {
+ 		const service = createChatService();
+ 		const model = testDisposables.add(startSessionModel(service)).object;

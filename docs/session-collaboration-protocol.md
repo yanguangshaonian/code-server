@@ -172,6 +172,16 @@ Web 的乐观 dispatchAction 在宿主声明 v1 时通过 action 的 `_meta["vsc
 
 委派、代理传话和宿主回报的 `message.origin.kind` 为 MessageKind.Agent, 用户本人补充或排队的消息为 MessageKind.User. `message._meta["vscode.chat.delegation"]` 沿用 sourceSession、sourceChat、sourceTurnId、messageId 和消息 revision. 关联受管任务时有 sourceTask / targetTask `{id,attempt}`; 批量回报另有 reports `[{id,attempt,status}]`. 由 reports 关联任务行读取 report、result、files 和 conflicts, 不解析提示词. 消息 revision、任务 revision、AHP serverSeq 是不同的版本.
 
+### Web 消息来源
+
+气泡方向区分输入和回复, 不表示输入一定由用户发送. Web 对排队、运行中和历史消息使用同一套来源标识. 普通用户输入保持原样, 系统通知沿用专用样式. [消息来源补丁](../patches/my_cloud_studio/chat-message-origin-1.150.0.diff)
+
+- 委派元数据中有非空 `reports` 时显示“任务回报”. 单项可跳转到来源聊天, 多项只展示任务数量, 不把首项当作全部来源.
+- 只有调度器派发任务时才在 `vscode.chat.delegation` 中写入 `isAssignment: true`, 与有效 `targetTask` 一起表示“任务委派”. 普通传话也可能关联正在执行的任务, 不能仅凭任务 ID 推断委派. 旧消息缺少标记时保留普通来源提示.
+- 会话传话、委派和单项回报复用来源链接, 按客户端当前可见目录展示标题. 重命名和可见性变化时更新提示. 没有可用来源链接的 Agent 消息和工具发起的消息只显示类型.
+- `automation` 消息可带 `message._meta["vscode.chat.automationTitle"]`, 记录投递时的自动化名称, 不根据当前聊天反推. 一次性延后发送不附加名称. 入口可用时点击打开自动化面板.
+- 以上字段只用于展示, 不改变任务 v1、控制权限和消息正文. 客户端不从正文猜测来源.
+
 ## 错误与恢复
 
 | JSON-RPC code | 含义和处理 |
