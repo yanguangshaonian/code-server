@@ -13,6 +13,7 @@ import { authenticated, ensureAuthenticated, ensureOrigin, redirect, replaceTemp
 import { SocketProxyProvider } from "../socket"
 import { isFile } from "../util"
 import { type WebsocketRequest, Router as WsRouter } from "../wsRouter"
+import { bridgeMobile, mobileCallback, MobileConnection, requireMobileProxy } from "./mobile"
 
 export const router = express.Router()
 
@@ -25,6 +26,7 @@ export const wsRouter = WsRouter()
  * @see ../../../lib/vscode/src/vs/server/node/server.main.ts:72
  */
 export interface IVSCodeServerAPI {
+  createAgentHostConnection?(): MobileConnection
   handleRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void>
   handleUpgrade(req: http.IncomingMessage, socket: net.Socket): void
   handleServerError(err: Error): void
@@ -53,6 +55,9 @@ export type VSCodeModule = {
  * Load then create the VS Code server.
  */
 async function loadVSCode(args: DefaultedArgs): Promise<IVSCodeServerAPI> {
+  // 入口注册时已捕获凭据. 在启动 VS Code 前移除, 不让宿主、扩展和终端继承代理令牌.
+  delete process.env.CODE_SERVER_IOS_PROXY_TOKEN
+
   // Since server-main.js is an ES module, we have to use `import`.  However,
   // tsc will transpile this to `require` unless we change our module type,
   // which will also require that we switch to ESM, since a hybrid approach
@@ -262,6 +267,18 @@ router.post("/mint-key", ensureAuthenticated, async (req, res) => {
   const key = await mintKeyPromise
   res.end(key)
 })
+
+router.post("/api/ios/callback", mobileCallback)
+wsRouter.ws(
+  "/api/agent-host",
+  requireMobileProxy(process.env.CODE_SERVER_IOS_PROXY_TOKEN),
+  ensureOrigin,
+  ensureAuthenticated,
+  ensureVSCodeLoaded,
+  async (req) => {
+    await bridgeMobile(req, vscodeServer?.createAgentHostConnection?.())
+  },
+)
 
 router.all(/.*/, ensureAuthenticated, ensureVSCodeLoaded, async (req, res) => {
   vscodeServer!.handleRequest(req, res)
