@@ -6141,498 +6141,229 @@
  
  	test('definitions and confirmation', () => {
  		assert.deepStrictEqual(sessionServerToolDefinitions.map(d => d.name), [SessionServerToolName.ListSessions, SessionServerToolName.GetCurrentSession, SessionServerToolName.SetWorkspace, SessionServerToolName.CreateSession, SessionServerToolName.ListModels, SessionServerToolName.RenameChat, SessionServerToolName.ArchiveChat, SessionServerToolName.SendMessage, SessionServerToolName.GetSessionContext, SessionServerToolName.DeleteSession]);
---- a/lib/vscode/src/vs/sessions/contrib/automations/browser/codeServerWorkbenchAutomations.contribution.ts
-+++ b/lib/vscode/src/vs/sessions/contrib/automations/browser/codeServerWorkbenchAutomations.contribution.ts
-@@ -30,6 +30,7 @@
- // 桌面 Agents 的自动化界面: 弹窗目录, 对话框服务和它的命令. 侧栏的卡片视图在普通工作台不会显示.
- import './automations.desktop.contribution.js';
- import './usageDashboard.contribution.js';
-+import './sessionTaskTree.contribution.js';
- 
- // 弹窗目录的编辑器只在 chat.automations.modal 为真时渲染内容. 普通工作台没有侧栏的卡片视图, 所以在这里默认打开.
- // Agents 窗口的入口文件自己注册这个设置并默认关闭, 两个窗口互不影响.
 --- /dev/null
-+++ b/lib/vscode/src/vs/sessions/contrib/automations/browser/media/sessionTaskTree.css
-@@ -0,0 +1,51 @@
-+.session-tasks-editor { container-type: inline-size; overflow: hidden; }
-+.session-tasks, .session-tasks * { box-sizing: border-box; }
-+.session-tasks {
-+	--rule: var(--vscode-widget-border, color-mix(in srgb, currentColor 16%, transparent));
-+	height: 100%;
-+	overflow: auto;
-+	padding: 16px 26px 28px;
-+	color: var(--vscode-foreground);
-+	font-size: 13px;
-+	line-height: 1.5;
-+	font-variant-numeric: tabular-nums;
-+	user-select: text;
-+}
-+.session-tasks header, .session-tasks h3, .session-tasks .actions {
-+	display: flex;
-+	align-items: center;
-+	flex-wrap: wrap;
-+	gap: 6px;
-+}
-+.session-tasks header, .session-tasks h3 { justify-content: space-between; }
-+.session-tasks h2 { font-size: 19px; margin: 0; }
-+.session-tasks h3 { font-size: 14px; margin: 20px 0 0; padding-bottom: 7px; border-bottom: 1px solid var(--rule); }
-+.session-tasks h3 span, .session-tasks .task-name strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-+.session-tasks small, .session-tasks .notice { font-size: 12px; color: var(--vscode-descriptionForeground); font-weight: normal; }
-+.session-tasks .notice { margin: 4px 0; overflow-wrap: anywhere; }
-+.session-tasks details { margin-inline-start: calc(var(--depth) * 20px); border-bottom: 1px solid var(--rule); }
-+.session-tasks summary { display: flex; align-items: baseline; cursor: pointer; padding: 9px 6px; gap: 8px; list-style: none; }
-+.session-tasks summary::-webkit-details-marker { display: none; }
-+.session-tasks summary::before { content: ''; width: 6px; height: 6px; border: solid currentColor; border-width: 0 1px 1px 0; transform: translateY(-2px) rotate(-45deg); }
-+.session-tasks details[open] summary::before { transform: translateY(-3px) rotate(45deg); }
-+.session-tasks summary:hover { background: var(--vscode-list-hoverBackground); }
-+.session-tasks .task-name { display: grid; flex: 1; min-width: 0; grid-template-columns: minmax(0, 1fr) auto; column-gap: 12px; }
-+.session-tasks .task-name small { grid-column: 1 / -1; overflow-wrap: anywhere; }
-+.session-tasks .state { color: var(--vscode-descriptionForeground); font-size: 12px; }
-+.session-tasks .running { color: var(--vscode-textLink-foreground); }
-+.session-tasks .inputNeeded, .session-tasks .reason { color: var(--vscode-editorWarning-foreground); }
-+.session-tasks .failed, .session-tasks .error { color: var(--vscode-errorForeground); }
-+.session-tasks .task-detail { padding: 0 6px 12px 20px; overflow-wrap: anywhere; }
-+.session-tasks .task-detail p { margin: 8px 0; white-space: pre-wrap; }
-+.session-tasks .actions { margin-bottom: 8px; }
-+.session-tasks button { background: var(--vscode-button-secondaryBackground); color: var(--vscode-button-secondaryForeground); border-radius: 3px; border: 1px solid var(--vscode-contrastBorder, transparent); font: inherit; padding: 3px 10px; cursor: pointer; }
-+.session-tasks .task-detail > button { display: block; text-align: left; max-width: 100%; overflow-wrap: anywhere; margin-bottom: 6px; white-space: normal; }
-+.session-tasks details[open] .task-name strong { white-space: normal; overflow-wrap: anywhere; }
-+.session-tasks .task-name small span { white-space: nowrap; }
-+.session-tasks button:hover { background: var(--vscode-button-secondaryHoverBackground); }
-+.session-tasks button:focus-visible, .session-tasks summary:focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: -1px; }
-+@container (max-width: 490px) {
-+	.session-tasks { padding: 12px; }
-+	.session-tasks details { margin-inline-start: calc(var(--depth) * 12px); }
-+	.session-tasks button { min-height: 32px; }
-+}
---- /dev/null
-+++ b/lib/vscode/src/vs/sessions/contrib/automations/browser/sessionTaskTree.contribution.ts
-@@ -0,0 +1,137 @@
++++ b/lib/vscode/src/vs/platform/agentHost/common/meta/cloudStudioChatLinksMeta.ts
+@@ -0,0 +1,30 @@
 +/*---------------------------------------------------------------------------------------------
 + *  Copyright (c) Microsoft Corporation. All rights reserved.
 + *  Licensed under the MIT License. See License.txt in the project root for license information.
 + *--------------------------------------------------------------------------------------------*/
 +
-+import * as dom from '../../../../base/browser/dom.js';
-+import { CancellationToken } from '../../../../base/common/cancellation.js';
-+import { Codicon } from '../../../../base/common/codicons.js';
-+import { MutableDisposable } from '../../../../base/common/lifecycle.js';
-+import { localize2 } from '../../../../nls.js';
-+import { Action2, MenuId, registerAction2 } from '../../../../platform/actions/common/actions.js';
-+import { IAgentHostService } from '../../../../platform/agentHost/common/agentService.js';
-+import { ContextKeyExpr } from '../../../../platform/contextkey/common/contextkey.js';
-+import { IEditorOptions, IModalEditorOptions, IModalEditorOptionsProvider } from '../../../../platform/editor/common/editor.js';
-+import { SyncDescriptor } from '../../../../platform/instantiation/common/descriptors.js';
-+import { ServicesAccessor } from '../../../../platform/instantiation/common/instantiation.js';
-+import { Registry } from '../../../../platform/registry/common/platform.js';
-+import { URI } from '../../../../base/common/uri.js';
-+import { AGENT_HOST_SCHEME, LOCAL_AGENT_HOST_AUTHORITY, toAgentHostContentUri } from '../../../../platform/agentHost/common/agentHostUri.js';
-+import { IQuickInputService } from '../../../../platform/quickinput/common/quickInput.js';
-+import { IStorageService, StorageScope, StorageTarget } from '../../../../platform/storage/common/storage.js';
-+import { ITelemetryService } from '../../../../platform/telemetry/common/telemetry.js';
-+import { IThemeService } from '../../../../platform/theme/common/themeService.js';
-+import { EditorPaneDescriptor, IEditorPaneRegistry } from '../../../../workbench/browser/editor.js';
-+import { EditorPane } from '../../../../workbench/browser/parts/editor/editorPane.js';
-+import { EditorExtensions, EditorInputCapabilities, IEditorOpenContext, IUntypedEditorInput } from '../../../../workbench/common/editor.js';
-+import { EditorInput } from '../../../../workbench/common/editor/editorInput.js';
-+import { CHAT_CATEGORY } from '../../../../workbench/contrib/chat/browser/actions/chatActions.js';
-+import { ChatViewId } from '../../../../workbench/contrib/chat/browser/chat.js';
-+import { ChatContextKeys } from '../../../../workbench/contrib/chat/common/actions/chatContextKeys.js';
-+import { IOpenerService } from '../../../../platform/opener/common/opener.js';
-+import { IEditorGroup } from '../../../../workbench/services/editor/common/editorGroupsService.js';
-+import { IEditorService } from '../../../../workbench/services/editor/common/editorService.js';
-+import { SessionTaskTree } from './sessionTaskTree.js';
-+import './media/sessionTaskTree.css';
++import { isObject } from '../../../../base/common/types.js';
++import type { ChatLinks } from '../sessionTasks.js';
++import type { IAgentHostExtensionInitializeResult } from '../agentHostExtensionProtocol.js';
++import type { SessionMeta } from '../state/sessionState.js';
 +
-+const expansionKey = 'sessionTasks.expanded';
-+const title = localize2('sessionTasks', "协作任务");
-+
-+class TasksInput extends EditorInput implements IModalEditorOptionsProvider {
-+	readonly resource = undefined;
-+	override get typeId(): string { return 'workbench.input.sessionTasks'; }
-+	override get capabilities(): EditorInputCapabilities {
-+		return super.capabilities | EditorInputCapabilities.Singleton | EditorInputCapabilities.RequiresModal;
-+	}
-+	override getName(): string { return title.value; }
-+	override getIcon() { return Codicon.listTree; }
-+	override matches(other: EditorInput | IUntypedEditorInput): boolean { return other instanceof TasksInput; }
-+	getModalEditorOptions(): IModalEditorOptions {
-+		return { compactHeader: true, canMoveToEditorArea: false };
-+	}
++export function supportsChatLinks(result: IAgentHostExtensionInitializeResult | undefined): boolean {
++	const caps = result?._meta?.['vscode.sessionTasks'];
++	return caps?.version === 1 && Array.isArray(caps.features) && caps.features.includes('chatLinks');
 +}
 +
-+class TasksEditor extends EditorPane {
-+	static readonly ID = 'workbench.editor.sessionTasks';
-+	private container!: HTMLElement;
-+	private readonly widget = this._register(new MutableDisposable<SessionTaskTree>());
-+
-+	constructor(
-+		group: IEditorGroup,
-+		@ITelemetryService telemetry: ITelemetryService,
-+		@IThemeService theme: IThemeService,
-+		@IStorageService private readonly taskStorage: IStorageService,
-+		@IAgentHostService private readonly host: IAgentHostService,
-+		@IOpenerService private readonly opener: IOpenerService,
-+		@IEditorService private readonly editors: IEditorService,
-+		@IQuickInputService private readonly inputBox: IQuickInputService,
-+	) {
-+		super(TasksEditor.ID, group, telemetry, theme, taskStorage);
-+	}
-+
-+	protected override createEditor(parent: HTMLElement): void {
-+		this.container = dom.append(parent, dom.$('.session-tasks-editor'));
-+	}
-+
-+	override async setInput(input: TasksInput, options: IEditorOptions | undefined, context: IEditorOpenContext, token: CancellationToken): Promise<void> {
-+		await super.setInput(input, options, context, token);
-+		if (!token.isCancellationRequested) {
-+			this.widget.clear();
-+			this.widget.value = new SessionTaskTree(this.container, command => {
-+				if (!this.host.sessionTaskCommand) {
-+					throw new Error('当前宿主不支持协作任务');
-+				}
-+				return this.host.sessionTaskCommand(command);
-+			}, async params => {
-+				if (!this.host.sessionTaskSync) { throw new Error('当前宿主不支持协作任务同步'); }
-+				return this.host.sessionTaskSync(params);
-+			}, async id => this.host.sessionTaskOperation?.(id) ?? { operationId: id, status: 'unknown' },
-+			link => this.opener.open(link, { fromUserGesture: true }),
-+			(task, delivery) => this.inputBox.input(delivery === 'steer'
-+				? { title: '补充消息 · ' + task.title, prompt: '给正在执行的轮次补充指令, 不另开新一轮' }
-+				: { title: '排队发送 · ' + task.title, prompt: '在当前聊天排队, 下一轮处理, 不属于本次任务' }),
-+			async diff => {
-+				const root = this.host.resourceUris.fromAgentHost(URI.file('/'));
-+				const authority = root.scheme === AGENT_HOST_SCHEME ? root.authority : LOCAL_AGENT_HOST_AUTHORITY;
-+				const resource = (value: string) => toAgentHostContentUri(URI.parse(value), authority, URI.file(diff.file));
-+				if (diff.before && diff.after) {
-+					await this.editors.openEditor({ original: { resource: resource(diff.before) }, modified: { resource: resource(diff.after) }, options: { pinned: true } });
-+				} else if (diff.before || diff.after) {
-+					await this.editors.openEditor({ resource: resource((diff.before ?? diff.after)!), options: { pinned: true } });
-+				}
-+			},
-+			this.taskStorage.getObject<string[]>(expansionKey, StorageScope.WORKSPACE, []),
-+			ids => this.taskStorage.store(expansionKey, ids, StorageScope.WORKSPACE, StorageTarget.MACHINE));
-+		}
-+	}
-+
-+	override clearInput(): void {
-+		this.widget.clear();
-+		super.clearInput();
-+	}
-+
-+	override focus(): void { this.container.querySelector<HTMLElement>('.session-tasks')?.focus(); }
-+
-+	layout(size: dom.Dimension): void {
-+		dom.size(this.container, size.width, size.height);
-+	}
-+}
-+
-+Registry.as<IEditorPaneRegistry>(EditorExtensions.EditorPane).registerEditorPane(
-+	EditorPaneDescriptor.create(TasksEditor, TasksEditor.ID, title.value),
-+	[new SyncDescriptor(TasksInput)],
-+);
-+
-+registerAction2(class extends Action2 {
-+	constructor() {
-+		super({
-+			id: 'workbench.action.chat.sessionTasks', title, category: CHAT_CATEGORY, f1: true, icon: Codicon.listTree,
-+			precondition: ChatContextKeys.enabled,
-+			menu: { id: MenuId.ViewTitle, group: 'navigation', order: -1.7, when: ContextKeyExpr.equals('view', ChatViewId) },
-+		});
-+	}
-+
-+	override async run(accessor: ServicesAccessor): Promise<void> {
-+		await accessor.get(IEditorService).openEditor(new TasksInput(), { pinned: true });
-+	}
-+});
---- /dev/null
-+++ b/lib/vscode/src/vs/sessions/contrib/automations/browser/sessionTaskTree.ts
-@@ -0,0 +1,282 @@
-+/*---------------------------------------------------------------------------------------------
-+ *  Copyright (c) Microsoft Corporation. All rights reserved.
-+ *  Licensed under the MIT License. See License.txt in the project root for license information.
-+ *--------------------------------------------------------------------------------------------*/
-+
-+import { generateUuid } from '../../../../base/common/uuid.js';
-+import { Disposable, toDisposable } from '../../../../base/common/lifecycle.js';
-+import { isTaskFinished, taskProtocol, type TaskCommand, type TaskStatus, type SessionTask, type TaskSync, type TaskCursor, type TaskUpdate, type TaskOperation } from '../../../../platform/agentHost/common/sessionTasks.js';
-+
-+const labels: Record<TaskStatus, string> = {
-+	queued: '排队中', running: '运行中', inputNeeded: '需要输入', waiting: '等待汇总', completed: '已结束',
-+	failed: '失败', cancelled: '已取消', interrupted: '已中断', blocked: '被阻塞',
-+};
-+
-+function element<K extends keyof HTMLElementTagNameMap>(parent: HTMLElement, tag: K, text = '', cls = ''): HTMLElementTagNameMap[K] {
-+	const node = parent.ownerDocument.createElement(tag);
-+	node.className = cls;
-+	node.textContent = text;
-+	parent.appendChild(node);
-+	return node;
-+}
-+
-+function totals(items: SessionTask[]): string {
-+	const known = items.filter(t => t.input !== undefined && t.output !== undefined);
-+	const tokens = known.reduce((total, t) => total + t.input! + t.output!, 0);
-+	const billed = items.filter(t => t.nanoAiu !== undefined);
-+	const amount = billed.reduce((total, t) => total + t.nanoAiu!, 0);
-+	const cost = billed.length ? ' · ' + (amount / 1e9).toFixed(3) + ' AIU' + (billed.length < items.length ? ' (部分)' : '') : '';
-+	return (known.length ? tokens.toLocaleString() + ' Token' + (known.length < items.length || known.some(t => t.partialUsage) ? ' (部分)' : '') : 'Token —') + cost;
-+}
-+
-+/** 视图只读宿主快照. 关闭窗口会停止刷新, 不参与任务调度. */
-+export class SessionTaskTree extends Disposable {
-+	private readonly root: HTMLElement;
-+	private readonly status: HTMLElement;
-+	private readonly list: HTMLElement;
-+	private readonly expanded = new Set<string>();
-+	private previous?: string;
-+	private readonly items = new Map<string, SessionTask>();
-+	private cursor?: TaskCursor;
-+	private retry?: ReturnType<typeof setTimeout>;
-+	private busy = false;
-+	private readonly clocks = new Map<HTMLElement, number>();
-+	private disposed = false;
-+
-+	constructor(
-+		parent: HTMLElement,
-+		private readonly command: (command: TaskCommand) => Promise<SessionTask[]>,
-+		private readonly sync: (params: TaskSync) => Promise<TaskUpdate>,
-+		private readonly operation: (id: string) => Promise<TaskOperation>,
-+		private readonly open: (link: string) => Promise<boolean>,
-+		private readonly compose: (task: SessionTask, delivery: 'steer' | 'queue') => Promise<string | undefined>,
-+		private readonly openDiff: (diff: NonNullable<SessionTask['diffs']>[number]) => Promise<void>,
-+		expanded: readonly string[],
-+		private readonly saveExpanded: (ids: string[]) => void,
-+	) {
-+		super();
-+		for (const id of expanded) {
-+			this.expanded.add(id);
-+		}
-+		this.root = element(parent, 'section', '', 'session-tasks');
-+		this.root.tabIndex = 0;
-+		const header = element(this.root, 'header');
-+		element(header, 'h2', '协作任务');
-+		this.button(header, '刷新', 'refresh', () => this.refresh());
-+		this.status = element(this.root, 'p', '正在读取任务…', 'notice');
-+		this.status.setAttribute('role', 'status');
-+		this.list = element(this.root, 'div');
-+		void this.watch();
-+		const timer = setInterval(() => {
-+			if (this.root.isConnected && this.root.clientWidth && !this.root.ownerDocument.hidden) {
-+				this.updateClocks();
-+			}
-+		}, 1000);
-+		this._register(toDisposable(() => {
-+			this.disposed = true;
-+			clearInterval(timer);
-+			clearTimeout(this.retry);
-+			this.root.remove();
-+		}));
-+	}
-+
-+	private button(parent: HTMLElement, title: string, key: string, run: () => Promise<unknown>): void {
-+		const button = element(parent, 'button', title);
-+		button.type = 'button';
-+		button.dataset.key = key;
-+		button.onclick = () => void run().catch(error => this.error(error));
-+	}
-+
-+	private error(error: unknown): void {
-+		this.status.textContent = String(error);
-+		this.status.classList.add('error');
-+	}
-+
-+	private updateClocks(): void {
-+		for (const [node, start] of this.clocks) {
-+			node.textContent = ' · ' + Math.max(0, Math.round((Date.now() - start) / 1000)) + 's';
-+		}
-+	}
-+
-+	private async watch(delay = 1000): Promise<void> {
-+		try {
-+			while (!this.disposed) {
-+				await this.refresh(true);
-+				delay = 1000;
-+			}
-+		} catch (error) {
-+			if (!this.disposed) {
-+				this.error('任务连接失败, 当前为上次快照. ' + String(error));
-+				this.retry = setTimeout(() => void this.watch(Math.min(delay * 2, 15000)), delay);
-+			}
-+		}
-+	}
-+
-+	private async refresh(watch = false): Promise<void> {
-+		const cursor = this.cursor;
-+		const page = await this.sync(watch && cursor ? { cursor, waitMs: taskProtocol.maxWaitMs } : {});
-+		// 操作后或手动刷新可能抢先完成, 不能用旧请求覆盖较新的快照.
-+		if (this.disposed || cursor?.epoch !== this.cursor?.epoch || cursor?.seq !== this.cursor?.seq) { return; }
-+		this.cursor = page.cursor;
-+		if (page.kind === 'snapshot') { this.items.clear(); }
-+		for (const id of page.removed) { this.items.delete(id); }
-+		for (const task of page.upserts) { this.items.set(task.id, task); }
-+		const items = [...this.items.values()];
-+		this.status.classList.remove('error');
-+		const pending = items.reduce((count, t) => count + t.pendingInput.length, 0);
-+		this.status.textContent = items.length ? items.length + ' 项任务 · ' + items.filter(t => !isTaskFinished(t.status)).length + ' 项未结束' +
-+			(pending ? ' · ' + pending + ' 项待处理' : '') + ' · ' + totals(items) : '暂无协作任务. 委派新工作后, 可在这里查看进度.';
-+		const snapshot = JSON.stringify(items);
-+		if (snapshot !== this.previous) {
-+			this.render(items);
-+			this.previous = snapshot;
-+		}
-+	}
-+
-+	private async control(command: Exclude<TaskCommand, { action: 'list' }>): Promise<void> {
-+		if (this.busy) { throw new Error('上一项操作尚未完成'); }
-+		this.busy = true;
-+		try {
-+			await this.command(command);
-+		} catch (error) {
-+			// 请求超时可能发生在操作生效之后. 只查回执, 不自动重发.
-+			const receipt = await this.operation(command.operationId).catch(() => undefined);
-+			if (!this.disposed) { await this.refresh().catch(() => undefined); }
-+			if (receipt?.status !== 'applied') { throw error; }
-+		} finally {
-+			this.busy = false;
-+		}
-+	}
-+
-+	private render(items: SessionTask[]): void {
-+		const active = this.root.ownerDocument.activeElement as HTMLElement | null;
-+		const key = this.list.contains(active) ? active?.dataset.key : undefined;
-+		const scroll = this.root.scrollTop;
-+		this.clocks.clear();
-+		this.list.replaceChildren();
-+		const byId = new Map(items.map(t => [t.id, t]));
-+		const roots = new Map<string, SessionTask[]>();
-+		for (const task of items) {
-+			const group = roots.get(task.root) ?? [];
-+			group.push(task);
-+			roots.set(task.root, group);
-+		}
-+		for (const group of [...roots.values()].reverse()) {
-+			const head = element(this.list, 'h3');
-+			element(head, 'span', group[0].rootTitle || '主会话');
-+			element(head, 'small', totals(group));
-+			const draw = (task: SessionTask, depth: number) => {
-+				const children = group.filter(t => t.parentId === task.id);
-+				const row = element(this.list, 'details');
-+				row.style.setProperty('--depth', String(depth));
-+				row.open = this.expanded.has(task.id);
-+				row.ontoggle = () => {
-+					if (row.isConnected && row.open !== this.expanded.has(task.id)) {
-+						if (row.open) {
-+							this.expanded.add(task.id);
-+						} else {
-+							this.expanded.delete(task.id);
-+						}
-+						this.saveExpanded([...this.expanded]);
-+					}
-+				};
-+				const summary = element(row, 'summary');
-+				summary.dataset.key = task.id;
-+				const content = element(summary, 'span', '', 'task-name');
-+				element(content, 'strong', task.title).title = task.title;
-+				const state = element(content, 'span', labels[task.status], 'state ' + task.status);
-+				if (task.reason) {
-+					state.title = task.reason;
-+				}
-+				const role = task.role === 'verify' ? '验证' : task.role === 'review' ? '审查' : '执行';
-+				const line = element(content, 'small', [role, task.runtime, task.model || task.requestedModel || '模型 —', totals([task])].filter(Boolean).join(' · '));
-+				if (task.startedAt !== undefined && Number.isFinite(task.startedAt)) {
-+					const clock = element(line, 'span');
-+					if (task.finishedAt !== undefined) {
-+						clock.textContent = ' · ' + Math.max(0, Math.round((task.finishedAt - task.startedAt) / 1000)) + 's';
-+					} else {
-+						this.clocks.set(clock, task.startedAt);
-+					}
-+				}
-+				if (task.reason) {
-+					element(content, 'small', task.reason, 'reason');
-+				}
-+				const detail = element(row, 'div', '', 'task-detail');
-+				const actions = element(detail, 'div', '', 'actions');
-+				const target = () => ({ id: task.id, attempt: task.attempt, turnId: task.turnId, revision: task.revision, operationId: generateUuid() });
-+				this.button(actions, '打开对话', task.id + ':open', async () => {
-+					if (!await this.open(task.turnLink ?? task.openLink)) {
-+						throw new Error('无法打开对应聊天');
-+					}
-+				});
-+				for (const action of task.allowedActions) {
-+					if (action === 'steer' || action === 'queue') {
-+						this.button(actions, action === 'steer' ? '补充消息' : '排队发送', task.id + ':' + action, async () => {
-+							const message = await this.compose(task, action);
-+							if (message?.trim() && !this.disposed) {
-+								await this.control({ ...target(), action, message });
-+							}
-+						});
-+					} else if (action === 'interruptBranch') {
-+						this.button(actions, '停止整支', task.id + ':all', () => this.control({ ...target(), action: 'interrupt', cascade: true }));
-+					} else if (action === 'interrupt' || action === 'resume') {
-+						const title = action === 'interrupt' ? '停止' : '继续';
-+						this.button(actions, title, task.id + ':' + action, () => this.control({ ...target(), action }));
-+					}
-+				}
-+				if (task.pendingInput.length) {
-+					const kinds = { input: '回答问题', approval: '审批工具', result: '确认结果', auth: '授权' };
-+					element(detail, 'p', '待处理: ' + task.pendingInput.map(item => kinds[item.kind]).join(' · '), 'reason');
-+				}
-+				if (task.acceptance) {
-+					element(detail, 'p', '验收: ' + task.acceptance);
-+				}
-+				if (task.workingDirectories?.length) {
-+					element(detail, 'p', (task.isolation === 'worktree' ? '工作树: ' : '目录: ') + task.workingDirectories.join(', '));
-+				}
-+				if (task.attempt > 1) {
-+					element(detail, 'p', '第 ' + task.attempt + ' 次执行. 此前: ' + (task.history ?? []).map(h => labels[h.status]).join(', '));
-+				}
-+				if (task.conflicts?.length) {
-+					element(detail, 'p', '并行修改冲突: ' + task.conflicts.join(', '), 'error');
-+				}
-+				if (task.maxTokens !== undefined || children.length) {
-+					const branch = [task];
-+					for (const node of branch) {
-+						branch.push(...group.filter(child => child.parentId === node.id));
-+					}
-+					element(detail, 'p', '分支用量: ' + totals(branch) + (task.maxTokens === undefined ? '' : ' / 限额 ' + task.maxTokens.toLocaleString()));
-+				}
-+				if (task.dependsOn.length) {
-+					element(detail, 'p', '依赖: ' + task.dependsOn.map(id => byId.get(id)?.title ?? id).join(', '));
-+				}
-+				if (task.report) {
-+					const outcome = { passed: '通过', failed: '未通过', changesRequested: '需要修改' }[task.report.outcome];
-+					element(detail, 'p', '代理报告 · ' + outcome + ': ' + task.report.evidence);
-+				}
-+				if (task.result) {
-+					element(detail, 'p', task.result);
-+				}
-+				if (task.files.length) {
-+					element(detail, 'p', '已记录修改:\n' + task.files.join('\n'));
-+				}
-+				for (const [index, diff] of (task.diffs ?? []).entries()) {
-+					this.button(detail, '查看修改 ' + (index + 1) + ' · ' + diff.file, task.id + ':diff:' + index, () => this.openDiff(diff));
-+				}
-+				element(detail, 'small', '任务 ID: ' + task.id);
-+				for (const child of children) {
-+					draw(child, depth + 1);
-+				}
++// 只接受当前目录中的协议字段, 不把缺失或损坏的关联当成可操作的任务.
++export function readChatLinks(meta: SessionMeta | undefined): ChatLinks | undefined {
++	const value = meta?.['vscode.chatLinks'];
++	if (!isObject(value)) { return undefined; }
++	const links: ChatLinks = Object.create(null);
++	for (const [chat, link] of Object.entries(value)) {
++		if (isObject(link)) {
++			links[chat] = {
++				parentChat: typeof link.parentChat === 'string' ? link.parentChat : undefined,
++				taskId: typeof link.taskId === 'string' ? link.taskId : undefined,
 +			};
-+			for (const root of group.filter(t => !t.parentId || !byId.has(t.parentId))) {
-+				draw(root, 0);
-+			}
 +		}
-+		if (key) {
-+			const controls = Array.from(this.list.querySelectorAll<HTMLElement>('[data-key]'));
-+			(controls.find(node => node.dataset.key === key) ?? controls.find(node => node.dataset.key === key.split(':')[0]))?.focus({ preventScroll: true });
-+		}
-+		this.root.scrollTop = scroll;
-+		this.updateClocks();
 +	}
++	return links;
 +}
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsControl.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsControl.ts
+@@ -3,6 +3,7 @@
+  *  Licensed under the MIT License. See License.txt in the project root for license information.
+  *--------------------------------------------------------------------------------------------*/
+ 
++import { getSessionListTasks, type SessionListTasks } from './sessionListTasks.js';
+ import { IContextKey, IContextKeyService } from '../../../../../platform/contextkey/common/contextkey.js';
+ import { AutomationArchiveResource } from '../../common/automations/sessionAutomations.js';
+ import { ChatContextKeys } from '../../common/actions/chatContextKeys.js';
+@@ -97,6 +98,7 @@
+ 	private sessionsList: WorkbenchCompressibleAsyncDataTree<IAgentSessionsModel, AgentSessionListItem, FuzzyScore> | undefined;
+ 	private sessionsDataSource: AgentSessionsDataSource | undefined;
+ 	private sessionRenderer: AgentSessionRenderer | undefined;
++	private readonly tasks: SessionListTasks | undefined;
+ 	private readonly sessionReveal = this._register(new MutableDisposable());
+ 	private readonly _onDidOpenSession = this._register(new Emitter<URI>());
+ 	readonly onDidOpenSession = this._onDidOpenSession.event;
+@@ -143,6 +145,7 @@
+ 	) {
+ 		super();
+ 		this.visible = options.initiallyVisible ?? true;
++		this.tasks = getSessionListTasks(instantiationService);
+ 
+ 		this.focusedAgentSessionArchivedContextKey = ChatContextKeys.isArchivedAgentSession.bindTo(this.contextKeyService);
+ 		this.focusedAgentSessionPinnedContextKey = ChatContextKeys.isPinnedAgentSession.bindTo(this.contextKeyService);
+@@ -375,6 +378,7 @@
+ 			return { isLast, depth: chatDepth, inProject: !!project, groupDepth: project?.groupDepth ?? 0, continuationOffsets };
+ 		};
+ 		const sessionRenderer = this.sessionRenderer = this._register(this.instantiationService.createInstance(AgentSessionRenderer, {
++			tasks: this.tasks,
+ 			...this.options,
+ 			isGroupedByRepository: () => this.options.filter.groupResults?.() === AgentSessionsGrouping.Repository,
+ 			isSortedByUpdated: () => this.options.filter.sortResults?.() === AgentSessionsSorting.Updated,
+@@ -384,7 +388,7 @@
+ 		const chatRenderer = this.instantiationService.createInstance(AgentSessionChatRenderer, sessionRenderer, getChatPosition);
+ 		const compact = this.options.compactShowMore;
+ 		const groups = this.options.cloudStudioGroups;
+-		const sessionDataSource = this.sessionsDataSource = this._register(new AgentSessionsDataSource(this.options.filter, sorter, this.options.repositoryGroupLimit, () => this.chatSessionsService.archivedSessionItems.get().available, groups));
++		const sessionDataSource = this.sessionsDataSource = this._register(new AgentSessionsDataSource(this.options.filter, sorter, this.options.repositoryGroupLimit, () => this.chatSessionsService.archivedSessionItems.get().available, groups, this.tasks));
+ 		const listDelegate = new AgentSessionsListDelegate(
+ 			approvalModel,
+ 			this.options.compactShowMore,
+@@ -683,6 +687,11 @@
+ 				this.update();
+ 			}
+ 		}));
++		if (this.tasks) {
++			this._register(this.tasks.onDidChangeParents(() => {
++				if (this.visible) { void this.update().catch(onUnexpectedError); }
++			}));
++		}
+ 		if (groups) {
+ 			this._register(groups.onDidChange(() => {
+ 				if (this.visible) {
+@@ -918,7 +927,7 @@
+ 		const move = !session.isArchived() && id ? groups?.moveAction(() => this.sessionsDataSource?.organizedRows ?? [], id) : undefined;
+ 
+ 		this.contextMenuService.showContextMenu({
+-			getActions: () => Separator.join(...menu.getActions({ arg: marshalledContext, shouldForwardArgs: true }).map(([, actions]) => actions), move ? [move] : []),
++			getActions: () => Separator.join(...menu.getActions({ arg: marshalledContext, shouldForwardArgs: true }).map(([, actions]) => actions), move ? [move] : [], marshalledContext.sessions.length === 1 ? this.tasks?.actions(session.resource) ?? [] : []),
+ 			getAnchor: () => anchor,
+ 			getActionsContext: () => marshalledContext,
+ 		});
 --- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsViewer.ts
 +++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsViewer.ts
-@@ -2336,12 +2336,12 @@
+@@ -3,6 +3,7 @@
+  *  Licensed under the MIT License. See License.txt in the project root for license information.
+  *--------------------------------------------------------------------------------------------*/
+ 
++import type { SessionListTasks } from './sessionListTasks.js';
+ import './media/agentsessionsviewer.css';
+ import { addDisposableListener, clearNode, h, isHTMLElement } from '../../../../../base/browser/dom.js';
+ import { localize } from '../../../../../nls.js';
+@@ -226,6 +227,7 @@
+ type AgentSessionTreePosition = { isLast: boolean; depth: number; inProject: boolean; groupDepth: number; continuationOffsets: readonly number[] };
+ 
+ export interface IAgentSessionRendererOptions {
++	readonly tasks?: SessionListTasks;
+ 	readonly disableHover?: boolean;
+ 	readonly hideSessionBadge?: boolean;
+ 	getHoverPosition(): HoverPosition;
+@@ -367,10 +369,15 @@
+ 		};
+ 	}
+ 
++	decorateTask(session: IAgentSession, template: IAgentSessionItemTemplate | IAgentSessionChatItemTemplate): void {
++		this.options.tasks?.decorate(session.resource, template.title.element.parentElement!, template.elementDisposable);
++	}
++
+ 	renderElement(session: ITreeNode<IAgentSession, FuzzyScore>, index: number, template: IAgentSessionItemTemplate, details?: ITreeElementRenderDetails): void {
+ 
+ 		// Clear old state
+ 		template.elementDisposable.clear();
++		this.decorateTask(session.element, template);
+ 		const resource = session.element.resource.toString();
+ 		this.renderedElements.set(resource, template.element);
+ 		template.elementDisposable.add(toDisposable(() => {
+@@ -878,6 +885,7 @@
+ 		}
+ 
+ 		template.elementDisposable.clear();
++		this.sessionRenderer.decorateTask(session.element, template);
+ 		ChatContextKeys.agentSessionChildCanArchive.bindTo(template.contextKeyService).set(session.element.canArchive === true);
+ 		AutomationArchiveResource.bindTo(template.contextKeyService).set(session.element.resource.toString());
+ 		ChatContextKeys.isArchivedAgentSession.bindTo(template.contextKeyService).set(session.element.isArchived());
+@@ -1420,6 +1428,7 @@
+ 	private readonly expandedRepositoryGroups = new Set<string>();
+ 	private revealedSession: URI | undefined;
+ 	private organizedChildren = new Map<IAgentSession, readonly IAgentSession[]>();
++	private readonly linkedChildren = new Map<IAgentSession, IAgentSession[]>();
+ 	organizedRows: readonly ICloudStudioConversation<IAgentSession>[] = [];
+ 
+ 	/** Temporarily includes an explicitly revealed session without changing saved filters or caps. */
+@@ -1433,6 +1442,7 @@
+ 		private readonly repositoryGroupLimit?: number,
+ 		private readonly archivesAvailable?: () => boolean,
+ 		private readonly cloudStudioGroups?: CloudStudioSessionGroups,
++		private readonly tasks?: Pick<SessionListTasks, 'parent'>,
+ 	) {
+ 		super();
+ 
+@@ -1484,6 +1494,13 @@
+ 		// Sessions model
+ 		if (isAgentSessionsModel(element)) {
+ 			const sessions = element.sessionsIncludingAutomationRuns ?? element.sessions;
++			this.organizedChildren.clear();
++			this.linkedChildren.clear();
++			if (this.tasks) {
++				for (const session of sessions) {
++					if (session.children?.length) { this.linkChats(session, this.tasks); }
++				}
++			}
+ 
+ 			// Apply filter if configured
+ 			const revealed = sessions.find(session => session.resource.toString() === this.revealedSession?.toString());
+@@ -1548,12 +1565,42 @@
+ 		return [];
+ 	}
+ 
++	// 原列表已含 Fork 分支. 只移动宿主明确关联的行, 不把聊天复制到派发者下面.
++	private linkChats(root: IAgentSession, tasks: Pick<SessionListTasks, 'parent'>): void {
++		const catalog = new Map<string, IAgentSession>();
++		const parents = new Map<IAgentSession, IAgentSession>();
++		const collect = (item: IAgentSession) => {
++			catalog.set(item.resource.toString(), item);
++			for (const child of item.children ?? []) {
++				parents.set(child, item);
++				collect(child);
++			}
++		};
++		collect(root);
++		for (const [chat, previous] of parents) {
++			const resource = tasks.parent(chat.resource);
++			const parent = resource && catalog.get(resource.toString());
++			if (!parent || parent === previous || parent.isArchived() || chat.isArchived()) { continue; }
++			// 列表和目录可能来自不同时间点, 不能把一个节点挂到自己的后代下.
++			let ancestor: IAgentSession | undefined = parent;
++			while (ancestor && ancestor !== chat) { ancestor = parents.get(ancestor); }
++			if (ancestor) { continue; }
++			parents.set(chat, parent);
++			this.linkedChildren.set(previous, this.sourceChildren(previous).filter(item => item !== chat));
++			this.linkedChildren.set(parent, [...this.sourceChildren(parent), chat]);
++		}
++	}
++
++	private sourceChildren(session: IAgentSession): readonly IAgentSession[] {
++		return this.linkedChildren.get(session) ?? session.children ?? [];
++	}
++
+ 	private getSessionChildren(session: IAgentSession): readonly IAgentSession[] {
+ 		return this.organizedChildren.get(session) ?? this.getSourceChildren(session);
+ 	}
+ 
+ 	private getSourceChildren(session: IAgentSession): readonly IAgentSession[] {
+-		return session.children?.filter(child => !child.isArchived() || !this.filter?.getExcludes().archived || session.isArchived()) ?? [];
++		return this.sourceChildren(session).filter(child => !child.isArchived() || !this.filter?.getExcludes().archived || session.isArchived());
+ 	}
+ 
+ 	private groupSessionsIntoSections(sessions: IAgentSession[], inventory: readonly IAgentSession[]): AgentSessionListItem[] {
+@@ -1637,7 +1684,7 @@
+ 					const id = groups.conversationId(session.resource);
+ 					if (id) {
+ 						rows.push({ id, sourceParent, projectPath, label: session.label, value: session });
+-						for (const child of visible ? this.getSourceChildren(session) : session.children ?? []) {
++						for (const child of visible ? this.getSourceChildren(session) : this.sourceChildren(session)) {
+ 							add(child, projectPath, id);
+ 						}
+ 					}
+@@ -2336,12 +2383,12 @@
  				run: () => groups.run(groups.moveGroup(sourceId, drop)),
  			};
  		}
@@ -6648,6 +6379,396 @@
  				};
  			}
  		}
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/media/sessionListTasks.css
+@@ -0,0 +1,40 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++.session-task-mark {
++	display: inline-flex;
++	align-items: center;
++	gap: 3px;
++	margin-inline-start: 5px;
++	flex: 0 1 auto;
++	max-width: 38%;
++	min-width: 0;
++	white-space: nowrap;
++	font-size: 11px;
++	line-height: 16px;
++	font-variant-numeric: tabular-nums;
++	color: var(--vscode-descriptionForeground);
++}
++
++.session-task-mark > span:last-child {
++	overflow: hidden;
++	text-overflow: ellipsis;
++}
++
++.session-task-mark .codicon {
++	flex-shrink: 0;
++	font-size: 12px;
++}
++
++.session-task-mark.task-running { color: var(--vscode-progressBar-background); }
++.session-task-mark.task-inputNeeded,
++.session-task-mark.task-blocked { color: var(--vscode-editorWarning-foreground); }
++.session-task-mark.task-completed { color: var(--vscode-testing-iconPassed); }
++.session-task-mark.task-failed { color: var(--vscode-errorForeground); }
++.monaco-list-row.selected .session-task-mark { color: inherit; }
++
++.session-task-branch { display: none; }
++.monaco-list-row[aria-expanded="false"] .session-task-branch { display: inline-flex; }
++.monaco-list-row .renaming .session-task-mark { display: none; }
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/sessionListTasks.ts
+@@ -0,0 +1,317 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import { addDisposableListener, EventType } from '../../../../../base/browser/dom.js';
++import { IAction, toAction } from '../../../../../base/common/actions.js';
++import { timeout } from '../../../../../base/common/async.js';
++import { Codicon } from '../../../../../base/common/codicons.js';
++import { Emitter } from '../../../../../base/common/event.js';
++import { Disposable, DisposableStore, toDisposable } from '../../../../../base/common/lifecycle.js';
++import { autorun } from '../../../../../base/common/observable.js';
++import { isWeb } from '../../../../../base/common/platform.js';
++import { ThemeIcon } from '../../../../../base/common/themables.js';
++import { URI } from '../../../../../base/common/uri.js';
++import { generateUuid } from '../../../../../base/common/uuid.js';
++import { getAgentHostChatId } from '../../../../../platform/agentHost/common/agentHostChatIdentity.js';
++import { AMBIENT_AGENT_HOST_AUTHORITY, IAgentHostConnectionsService } from '../../../../../platform/agentHost/common/agentHostConnectionsService.js';
++import { readChatLinks, supportsChatLinks } from '../../../../../platform/agentHost/common/meta/cloudStudioChatLinksMeta.js';
++import { AGENT_HOST_SCHEME, LOCAL_AGENT_HOST_AUTHORITY, toAgentHostContentUri } from '../../../../../platform/agentHost/common/agentHostUri.js';
++import { IAgentHostService, type IAgentSessionMetadata } from '../../../../../platform/agentHost/common/agentService.js';
++import { buildOpenSessionLinkForChat } from '../../../../../platform/agentHost/common/openSessionLink.js';
++import { type SessionTask, type TaskAction, type TaskCursor, type TaskStatus, taskProtocol } from '../../../../../platform/agentHost/common/sessionTasks.js';
++import { ChatInteractivity, ChatOriginKind } from '../../../../../platform/agentHost/common/state/protocol/state.js';
++import { IHoverService } from '../../../../../platform/hover/browser/hover.js';
++import { InstantiationType, registerSingleton } from '../../../../../platform/instantiation/common/extensions.js';
++import { createDecorator, IInstantiationService } from '../../../../../platform/instantiation/common/instantiation.js';
++import { IOpenerService } from '../../../../../platform/opener/common/opener.js';
++import { IQuickInputService } from '../../../../../platform/quickinput/common/quickInput.js';
++import { IEditorService } from '../../../../services/editor/common/editorService.js';
++import './media/sessionListTasks.css';
++
++interface ChatRow {
++	readonly parent?: { fragment: string; link: string; title: string };
++	readonly task?: SessionTask;
++	readonly descendants: SessionTask[];
++}
++
++const states: Record<TaskStatus, [string, ThemeIcon]> = {
++	running: ['运行中', ThemeIcon.modify(Codicon.sync, 'spin')], inputNeeded: ['待处理', Codicon.bell],
++	waiting: ['等待汇总', Codicon.history], queued: ['排队中', Codicon.clock],
++	completed: ['已完成', Codicon.check], failed: ['失败', Codicon.error],
++	blocked: ['被阻塞', Codicon.warning], interrupted: ['已中断', Codicon.debugPause], cancelled: ['已取消', Codicon.circleSlash],
++};
++const pending = { approval: '待审批', auth: '待授权', input: '待回答', result: '待确认' };
++const controls: Record<TaskAction, string> = {
++	steer: '补充消息', queue: '排队发送', interrupt: '停止', interruptBranch: '停止整个任务分支', resume: '继续',
++};
++
++const priority: readonly TaskStatus[] = ['inputNeeded', 'failed', 'blocked', 'interrupted', 'running', 'waiting', 'queued', 'cancelled', 'completed'];
++
++function status(task: SessionTask): [string, ThemeIcon, TaskStatus] {
++	if (task.pendingInput.length) { return [pending[task.pendingInput[0].kind], Codicon.bell, 'inputNeeded']; }
++	if (task.conflicts?.length) { return ['文件冲突', Codicon.warning, 'failed']; }
++	return [...states[task.status], task.status];
++}
++
++function describe(task: SessionTask, parent?: string): string {
++	const seconds = task.startedAt === undefined ? undefined : Math.max(0, Math.round(((task.finishedAt ?? Date.now()) - task.startedAt) / 1000));
++	const tokens = task.input !== undefined && task.output !== undefined ? (task.input + task.output).toLocaleString() + ' Token' + (task.partialUsage ? ' (部分)' : '') : undefined;
++	const role = { work: '执行', verify: '验证', review: '审查' }[task.role];
++	return [
++		task.title + ' · ' + status(task)[0], parent && '父对话: ' + parent,
++		[role, task.runtime, task.model, seconds !== undefined && seconds + ' 秒', tokens].filter(Boolean).join(' · '),
++		task.reason, task.acceptance && '验收: ' + task.acceptance,
++		task.files.length && '修改: ' + task.files.length + ' 个文件', task.conflicts?.length && '冲突: ' + task.conflicts.join(', '),
++		task.report?.evidence ?? task.result,
++	].filter(Boolean).join('\n');
++}
++
++// 目录只提供当前关联. 用会话和聊天双重核对, 不能让旧任务、跨级派发者改变聊天树.
++function project(sessions: readonly IAgentSessionMetadata[], tasks: ReadonlyMap<string, SessionTask>): Map<string, ChatRow> {
++	const rows = new Map<string, ChatRow>();
++	for (const session of sessions) {
++		const links = readChatLinks(session._meta);
++		if (!links || !session.chats) { continue; }
++		const visible = session.chats.filter(c => !c.archived && c.interactivity !== ChatInteractivity.Hidden && c.origin?.kind !== ChatOriginKind.Tool);
++		const chats = new Map(visible.map(c => [c.chat.toString(), c]));
++		const main = visible.find(c => c.kind === 'default');
++		const fragment = (chat: string) => chat === main?.chat.toString() ? '' : getAgentHostChatId(chat);
++		const key = (fragment: string) => session.session.with({ fragment }).toString();
++		for (const [chat, entry] of chats) {
++			const link = links[chat];
++			const task = link?.taskId ? tasks.get(link.taskId) : undefined;
++			const source = entry !== main && link?.parentChat ? chats.get(link.parentChat) : undefined;
++			const url = source && buildOpenSessionLinkForChat(session.session, source.chat, main?.chat, undefined);
++			rows.set(key(fragment(chat)), {
++				descendants: [],
++				parent: source && url && source !== entry ? { fragment: fragment(source.chat.toString()), link: url, title: source.summary || session.summary || '父对话' } : undefined,
++				task: task && task.chat === chat && task.session === session.session.toString() ? task : undefined,
++			});
++		}
++		// 按真实父链汇总. 以行身份去重, 避免重复计入自己或同一上级.
++		for (const chat of chats.keys()) {
++			const row = rows.get(key(fragment(chat)))!;
++			if (!row.task) { continue; }
++			const seen = new Set([row]);
++			let parent = row.parent;
++			while (parent) {
++				const ancestor = rows.get(key(parent.fragment));
++				if (!ancestor || seen.has(ancestor)) { break; }
++				seen.add(ancestor);
++				ancestor.descendants.push(row.task);
++				parent = ancestor.parent;
++			}
++		}
++	}
++	return rows;
++}
++
++const ISessionListTasks = createDecorator<SessionListTasks>('sessionListTasks');
++export function getSessionListTasks(instantiation: IInstantiationService): SessionListTasks | undefined {
++	return isWeb ? instantiation.invokeFunction(accessor => accessor.get(ISessionListTasks)) : undefined;
++}
++
++export class SessionListTasks extends Disposable {
++	declare readonly _serviceBrand: undefined;
++	private rows = new Map<string, ChatRow>();
++	private readonly structure = this._register(new Emitter<void>());
++	readonly onDidChangeParents = this.structure.event;
++	private readonly badges = this._register(new Emitter<void>({ leakWarningThreshold: 0 }));
++	private readonly busy = new Set<string>();
++
++	constructor(
++		@IAgentHostService private readonly host: IAgentHostService,
++		@IAgentHostConnectionsService private readonly connections: IAgentHostConnectionsService,
++		@IHoverService private readonly hover: IHoverService,
++		@IQuickInputService private readonly input: IQuickInputService,
++		@IOpenerService private readonly opener: IOpenerService,
++		@IEditorService private readonly editors: IEditorService,
++	) {
++		super();
++		// 两套列表共用同一个等待请求. 连接变化时销毁上一代, 迟到的响应不能覆盖新目录.
++		this._register(autorun(reader => {
++			const ready = this.host.connectionAvailable?.read(reader) ?? true;
++			const hello = this.host.initializeResult.read(reader);
++			this.publish(new Map());
++			if (ready && this.host.sessionTaskSync && supportsChatLinks(hello)) {
++				void this.watch(reader.store);
++			}
++		}));
++	}
++
++	private async watch(lifetime: DisposableStore): Promise<void> {
++		const tasks = new Map<string, SessionTask>();
++		let sessions: IAgentSessionMetadata[] = [];
++		let cursor: TaskCursor | undefined;
++		let delay = 1000;
++		while (!lifetime.isDisposed) {
++			try {
++				const page = await this.host.sessionTaskSync!({ watchChatLinks: true, cursor, waitMs: cursor ? taskProtocol.maxWaitMs : 0 });
++				if (lifetime.isDisposed) { return; }
++				// 目录与任务分别推进. 关联独立变化时也要重读目录, 普通进度更新不做额外查询.
++				const reload = !cursor || page.kind === 'snapshot' || page.cursor.chatLinks !== cursor?.chatLinks;
++				if (reload) {
++					sessions = await this.host.listSessions();
++					if (lifetime.isDisposed) { return; }
++				}
++				if (page.kind === 'snapshot') { tasks.clear(); }
++				for (const id of page.removed) { tasks.delete(id); }
++				for (const task of page.upserts) { tasks.set(task.id, task); }
++				if (reload || page.upserts.length || page.removed.length) {
++					this.publish(project(sessions, tasks));
++				}
++				cursor = page.cursor;
++				delay = 1000;
++			} catch {
++				if (lifetime.isDisposed) { return; }
++				// 无法核实关联时撤下操作, 下次从完整快照恢复.
++				this.publish(new Map());
++				cursor = undefined;
++				await timeout(delay);
++				delay = Math.min(delay * 2, 15000);
++			}
++		}
++	}
++
++	private publish(rows: Map<string, ChatRow>): void {
++		const changed = (a: Map<string, ChatRow>, b: Map<string, ChatRow>) =>
++			[...a].some(([key, row]) => row.parent?.fragment !== b.get(key)?.parent?.fragment);
++		const structural = changed(this.rows, rows) || changed(rows, this.rows);
++		this.rows = rows;
++		if (structural) { this.structure.fire(); }
++		this.badges.fire();
++	}
++
++	private row(resource: URI): ChatRow | undefined {
++		if (!this.rows.size) { return undefined; }
++		const identity = this.connections.resolveSessionResourceIdentity(resource.with({ fragment: '' }));
++		return identity?.backendSessionIsAdvertised && identity.connectionAuthority === AMBIENT_AGENT_HOST_AUTHORITY
++			? this.rows.get(identity.backendSession.with({ fragment: resource.fragment }).toString()) : undefined;
++	}
++
++	parent(resource: URI): URI | undefined {
++		const parent = this.row(resource)?.parent;
++		return parent && resource.with({ fragment: parent.fragment });
++	}
++
++	// 标识跟随虚拟列表的行生命周期. 折叠状态由现有树的 aria-expanded 控制.
++	decorate(resource: URI, title: HTMLElement, store: DisposableStore): void {
++		const rendered = store.add(new DisposableStore());
++		let previous: ChatRow | undefined;
++		const draw = () => {
++			const row = this.row(resource);
++			if (previous?.task === row?.task && previous?.parent?.title === row?.parent?.title &&
++				!previous?.descendants.length && !row?.descendants.length) { return; }
++			previous = row;
++			rendered.clear();
++			if (!row) { return; }
++			const badge = (tasks: SessionTask[], branch: boolean) => {
++				const node = title.ownerDocument.createElement('span');
++				node.className = 'session-task-mark' + (branch ? ' session-task-branch' : '');
++				// 窄行只露出最需要处理的一类, 悬停再读全部状态及数量.
++				const counts = new Map<string, number>();
++				let primary = status(tasks[0]);
++				for (const task of tasks) {
++					const current = status(task);
++					counts.set(current[0], (counts.get(current[0]) ?? 0) + 1);
++					if (priority.indexOf(current[2]) < priority.indexOf(primary[2])) { primary = current; }
++				}
++				const [label, icon, kind] = primary;
++				node.classList.add('task-' + kind);
++				const glyph = node.appendChild(title.ownerDocument.createElement('span'));
++				glyph.className = ThemeIcon.asClassName(icon);
++				glyph.setAttribute('aria-hidden', 'true');
++				const summary = Array.from(counts, ([key, n]) => key + ' ' + n).join(' · ');
++				const extra = tasks.length - counts.get(label)!;
++				node.appendChild(title.ownerDocument.createElement('span')).textContent = branch
++					? label + ' ' + counts.get(label) + (extra ? ' +' + extra : '') : label;
++				node.setAttribute('aria-label', branch ? '下级: ' + summary : label);
++				title.after(node);
++				rendered.add(toDisposable(() => node.remove()));
++				// 行和标识都监听 mouseover, 只阻止行摘要覆盖任务详情, 点击和右键仍交给列表.
++				rendered.add(addDisposableListener(node, EventType.MOUSE_OVER, event => event.stopPropagation()));
++				rendered.add(this.hover.setupDelayedHover(node, () => ({ content: branch
++					? '下级: ' + summary + '\n' + tasks.map(t => t.title + ' · ' + status(t)[0]).join('\n')
++					: describe(tasks[0], row.parent?.title) })));
++			};
++			if (row.descendants.length) { badge(row.descendants, true); }
++			if (row.task) { badge([row.task], false); }
++		};
++		store.add(this.badges.event(draw));
++		draw();
++	}
++
++	actions(resource: URI): IAction[] {
++		const row = this.row(resource);
++		const actions: IAction[] = [];
++		const parent = row?.parent;
++		if (parent) {
++			actions.push(toAction({ id: 'sessionTasks.parent', label: '定位父对话', run: async () => {
++				if (this.row(resource)?.parent?.link !== parent.link || !await this.opener.open(parent.link, { fromUserGesture: true })) {
++					throw new Error('父对话已不可用');
++				}
++			} }));
++		}
++		const task = row?.task;
++		if (!task) { return actions; }
++		for (const action of task.allowedActions) {
++			if (Object.hasOwn(controls, action)) {
++				actions.push(toAction({ id: 'sessionTasks.' + action, label: controls[action], run: () => this.control(resource, task, action) }));
++			}
++		}
++		if (task.diffs?.length) {
++			actions.push(toAction({ id: 'sessionTasks.diff', label: '查看文件修改', run: () => this.openDiff(resource, task) }));
++		}
++		return actions;
++	}
++
++	private check(resource: URI, task: SessionTask): void {
++		const current = this.row(resource)?.task;
++		if (current?.id !== task.id || current.revision !== task.revision) { throw new Error('任务已变化, 请重新选择'); }
++	}
++
++	private async control(resource: URI, task: SessionTask, action: TaskAction): Promise<void> {
++		this.check(resource, task);
++		if (this.busy.has(task.id)) { throw new Error('上一项操作尚未完成'); }
++		this.busy.add(task.id);
++		try {
++			let message: string | undefined;
++			if (action === 'steer' || action === 'queue') {
++				message = await this.input.input({ title: controls[action] + ' · ' + task.title,
++					prompt: action === 'steer' ? '给当前轮次补充指令' : '在当前聊天排队, 下一轮处理, 不属于本次任务' });
++				if (!message?.trim()) { return; }
++				this.check(resource, task);
++			}
++			const operationId = generateUuid();
++			try {
++				await this.host.sessionTaskCommand!({ id: task.id, attempt: task.attempt, revision: task.revision, turnId: task.turnId, operationId,
++					...(action === 'interruptBranch' ? { action: 'interrupt', cascade: true } : { action }), ...(message ? { message } : {}) });
++			} catch (error) {
++				// 网络超时只查回执, 不自动重新发起有副作用的操作.
++				const receipt = await this.host.sessionTaskOperation?.(operationId).catch(() => undefined);
++				if (receipt?.status !== 'applied') { throw error; }
++			}
++		} finally {
++			this.busy.delete(task.id);
++		}
++	}
++
++	private async openDiff(resource: URI, task: SessionTask): Promise<void> {
++		const files = task.diffs!;
++		const diff = files.length === 1 ? files[0] : (await this.input.pick(files.map(item => ({ label: item.file, item })), { placeHolder: '选择要查看的修改' }))?.item;
++		if (!diff) { return; }
++		this.check(resource, task);
++		const root = this.host.resourceUris.fromAgentHost(URI.file('/'));
++		const authority = root.scheme === AGENT_HOST_SCHEME ? root.authority : LOCAL_AGENT_HOST_AUTHORITY;
++		const uri = (value: string) => toAgentHostContentUri(URI.parse(value), authority, URI.file(diff.file));
++		if (diff.before && diff.after) {
++			await this.editors.openEditor({ original: { resource: uri(diff.before) }, modified: { resource: uri(diff.after) }, options: { pinned: true } });
++		} else if (diff.before || diff.after) {
++			await this.editors.openEditor({ resource: uri((diff.before ?? diff.after)!), options: { pinned: true } });
++		}
++	}
++}
++
++registerSingleton(ISessionListTasks, SessionListTasks, InstantiationType.Delayed);
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentSessionsDataSource.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentSessionsDataSource.test.ts
+@@ -391,6 +391,24 @@
+ 			}
+ 		});
+ 
++		test('真实父节点变更后只展示一份子聊天, 清除关联后恢复原层级', () => {
++			const child = createMockSession({ id: 'child' });
++			const leaf = createMockSession({ id: 'leaf' });
++			const root = createMockSession({ id: 'main', children: [child, leaf] });
++			const model = createMockModel([root]);
++			let linked = true;
++			const source = disposables.add(new AgentSessionsDataSource(createMockFilter({ groupBy: undefined }), createMockSorter(), undefined, undefined, undefined, {
++				parent: resource => linked && resource === leaf.resource ? child.resource : undefined,
++			}));
++			source.getChildren(model);
++			assert.deepStrictEqual([...source.getChildren(root)], [child]);
++			assert.deepStrictEqual([...source.getChildren(child)], [leaf]);
++			linked = false;
++			source.getChildren(model);
++			assert.deepStrictEqual([...source.getChildren(root)], [child, leaf]);
++			assert.strictEqual(source.hasChildren(child), false);
++		});
++
+ 		test('returns a session chat hierarchy', () => {
+ 			const children = [
+ 				createMockSession({ id: 'default-chat' }),
 --- a/lib/vscode/src/vs/workbench/contrib/sessions/browser/cloudStudioSessionGroups.ts
 +++ b/lib/vscode/src/vs/workbench/contrib/sessions/browser/cloudStudioSessionGroups.ts
 @@ -22,7 +22,6 @@
@@ -6801,7 +6922,50 @@
  	run(work: Promise<void>): void {
 --- a/lib/vscode/src/vs/workbench/contrib/sessions/browser/views/sessionsList.ts
 +++ b/lib/vscode/src/vs/workbench/contrib/sessions/browser/views/sessionsList.ts
-@@ -1248,11 +1248,11 @@
+@@ -3,6 +3,7 @@
+  *  Licensed under the MIT License. See License.txt in the project root for license information.
+  *--------------------------------------------------------------------------------------------*/
+ 
++import { getSessionListTasks, type SessionListTasks } from '../../../chat/browser/agentSessions/sessionListTasks.js';
+ import { getPendingSessionActions, IPendingSessionItem, IPendingSessionSection, isPendingSessionItem, matchesPendingSession, PendingSessionRenderer } from './pendingSessions.js';
+ import '../media/sessionsList.css';
+ import '../media/disclosure.css';
+@@ -753,6 +754,7 @@
+ 	private readonly _workspacesEnabled: IObservable<boolean>;
+ 	private readonly _inboxMode = observableValue(this, false);
+ 	private readonly cloudStudioGroups: CloudStudioSessionGroups | undefined;
++	private readonly tasks: SessionListTasks | undefined;
+ 	private cloudStudioRows: readonly ICloudStudioConversation<{ session: ISession; chat?: IChat }>[] = [];
+ 	private readonly _inboxPrioritiesHint: IObservable<boolean>;
+ 	private readonly _inboxHighPriorityIds: IObservable<ReadonlySet<string> | undefined>;
+@@ -805,6 +807,10 @@
+ 		@IWorkbenchEnvironmentService private readonly environmentService: IWorkbenchEnvironmentService,
+ 	) {
+ 		super();
++		this.tasks = getSessionListTasks(instantiationService);
++		if (this.tasks) {
++			this._register(this.tasks.onDidChangeParents(() => this.scheduleListUpdate()));
++		}
+ 		const groupService = supportsCloudStudioSessionGroups(storageService) ? instantiationService.invokeFunction(accessor => accessor.get(ICloudStudioSessionGroups)) : undefined;
+ 		this.cloudStudioGroups = groupService?.enabled ? groupService : undefined;
+ 		const groups = this.cloudStudioGroups;
+@@ -971,6 +977,7 @@
+ 			scheduledRequests: this.options.scheduledRequests,
+ 		};
+ 		const sessionRenderer = instantiationService.createInstance(SessionItemRenderer, rowConfig, {
++			tasks: this.tasks,
+ 			getGroupConnectorPosition: s => this._renderSnapshot.comparisonParticipantConnectorPositions.get(s.sessionId),
+ 			shouldShowComparisonAttemptStatus: (s, reader) => this.shouldShowComparisonAttemptStatus(s, reader),
+ 			slotPanes: this._sessionsNavigationService.slotPanes,
+@@ -1023,6 +1030,7 @@
+ 			() => { if (this.tree.getHTMLElement().isConnected) { this.tree.domFocus(); } },
+ 		);
+ 		const chatRenderer = instantiationService.createInstance(SessionChatItemRenderer, rowConfig, {
++			tasks: this.tasks,
+ 			onDidDoubleClickRename: item => this.preservePendingOpenFocus(item.session, item.chat),
+ 			onDidFinishRename: () => this.tree.domFocus(),
+ 			getSummaryHoverOptions: item => withSessionsListHoverPresentation(createSessionSummaryHover(
+@@ -1248,11 +1256,11 @@
  						const id = this.getCloudStudioRowId(source);
  						return !!id && !!this.cloudStudioGroups?.canMove(this.cloudStudioRows, id, groupId);
  					},
@@ -6815,7 +6979,15 @@
  						}
  					},
  					getRowPlacement: session => this.getRowPlacement(session),
-@@ -2299,13 +2299,8 @@
+@@ -2028,6 +2036,7 @@
+ 		this.searchFilter.invalidate();
+ 
+ 		const modelInput: ISessionsListModelInput = {
++			chatParent: resource => this.tasks?.parent(resource),
+ 			now: Date.now(),
+ 			sessions: this.sessions,
+ 			previousSnapshot: this._renderSnapshot,
+@@ -2299,13 +2308,8 @@
  		return this.pendingSessionMoves.size > 0 ? this.withPendingMovedChats(session, chats) : chats;
  	}
  
@@ -6831,7 +7003,16 @@
  	}
  
  	private collectCloudStudioRows(sessions: readonly ISession[], inventory: boolean): ICloudStudioConversation<{ session: ISession; chat?: IChat }>[] {
-@@ -3257,7 +3252,7 @@
+@@ -2334,7 +2338,7 @@
+ 			}
+ 			const parents = session.forkListParents?.get();
+ 			for (const { id: chatId, chat } of byResource.values()) {
+-				const source = chat.origin?.kind === ChatOriginKind.Fork ? parents?.[chat.resource.toString()] ?? chat.origin.parentChat : undefined;
++				const source = this.tasks?.parent(chat.resource) ?? (chat.origin?.kind === ChatOriginKind.Fork ? parents?.[chat.resource.toString()] ?? chat.origin.parentChat : undefined);
+ 				const parent = source && byResource.get(source);
+ 				const sourceParent = parent && parent.id !== chatId && !parent.chat.isArchived.get() && !chat.isArchived.get() ? parent.id : id;
+ 				rows.push({ id: chatId, sourceParent, projectPath, label: getChatTitle(chat), value: { session, chat } });
+@@ -3257,7 +3261,7 @@
  
  	/** Whether moving chats by drag and drop is on: the setting, and AI features enabled. */
  	private isChatMoveDndEnabled(): boolean {
@@ -6840,7 +7021,7 @@
  	}
  
  	/** The chat of a dragged chat row, with its session, when chats can move by drag and drop and this one can move. */
-@@ -4845,7 +4840,7 @@
+@@ -4845,7 +4849,7 @@
  			[SessionItemCanMergePullRequestContext.key, this.canMergeInboxPullRequest(element)],
  			[IsSessionPinnedContext.key, this.isSessionPinned(element)],
  			[SessionItemIsMultiSelectionContext.key, selectedSessions.length > 1],
@@ -6849,7 +7030,17 @@
  			[SessionItemHasUnreadNestedSessionsContext.key, selectedSessions.some(session =>
  				!session.isArchived.get()
  				&& session.capabilities.get().supportsIndependentChatReadState === true
-@@ -4953,8 +4948,8 @@
+@@ -4908,7 +4912,8 @@
+ 
+ 		const menuGroups = menu.getActions({ arg: selectedSessions, shouldForwardArgs: true }).map(([group, actions]): [string, IAction[]] => [group, actions.map(wrapAction)]);
+ 		// Group membership actions depend on the list's groups, so they are built here and merged into the contributed Organize group.
+-		const actions = joinContextMenuGroups([...menuGroups, [SessionItemOrganizeMenuGroup, this.options.grouping() === SessionsGrouping.Inbox ? [] : this.getGroupSessionActions(selectedSessions)]]);
++		const actions = Separator.join(joinContextMenuGroups([...menuGroups, [SessionItemOrganizeMenuGroup, this.options.grouping() === SessionsGrouping.Inbox ? [] : this.getGroupSessionActions(selectedSessions)]]),
++			selectedSessions.length === 1 ? this.tasks?.actions(element.resource) ?? [] : []);
+ 		if (actions.length === 0) {
+ 			this._sessionContextMenuDisposables.clear();
+ 			return;
+@@ -4953,8 +4958,8 @@
  			[SessionChatItemIsStandaloneContext.key, !!element.standalone],
  			[SessionChatItemCanMoveUpContext.key, this.getAdjacentChatMove(element, 'up') !== undefined],
  			[SessionChatItemCanMoveDownContext.key, this.getAdjacentChatMove(element, 'down') !== undefined],
@@ -6860,18 +7051,18 @@
  			[SessionProviderIdContext.key, element.session.providerId],
  		]);
  		const menu = this.menuService.createMenu(Menus.SessionChatItemContext, contextKeyService);
-@@ -4969,9 +4964,7 @@
+@@ -4969,9 +4974,7 @@
  				run: () => this.beginRenameChat(element),
  			})
  			: action;
 -		const id = this.getCloudStudioRowId(element);
 -		const move = id ? this.cloudStudioGroups?.moveAction(() => this.cloudStudioRows, id) : undefined;
 -		const actions = Separator.join(...menu.getActions({ arg: element, shouldForwardArgs: true }).map(([, groupActions]) => groupActions.map(wrapAction)), move ? [move] : []);
-+		const actions = Separator.join(...menu.getActions({ arg: element, shouldForwardArgs: true }).map(([, groupActions]) => groupActions.map(wrapAction)));
++		const actions = Separator.join(...menu.getActions({ arg: element, shouldForwardArgs: true }).map(([, groupActions]) => groupActions.map(wrapAction)), this.tasks?.actions(element.chat.resource) ?? []);
  		if (actions.length === 0) {
  			menu.dispose();
  			return;
-@@ -4993,8 +4986,8 @@
+@@ -4993,8 +4996,8 @@
  	private getGroupSessionActions(selected: ISession[]): IAction[] {
  		const id = selected.length === 1 ? this.getCloudStudioRowId(selected[0]) : undefined;
  		const groups = this.cloudStudioGroups;
@@ -6882,6 +7073,305 @@
  			return action ? [action] : [];
  		}
  		const actions: IAction[] = [];
+--- a/lib/vscode/src/vs/workbench/contrib/sessions/browser/views/sessionsListModel.ts
++++ b/lib/vscode/src/vs/workbench/contrib/sessions/browser/views/sessionsListModel.ts
+@@ -244,6 +244,7 @@
+ }
+ 
+ export interface ISessionsListModelInput {
++	readonly chatParent?: (resource: URI) => URI | undefined;
+ 	readonly now: number;
+ 	readonly sessions: readonly ISession[];
+ 	readonly previousSnapshot: ISessionsListRenderSnapshot;
+@@ -972,9 +973,9 @@
+ 		const forkListParents = session.forkListParents?.get();
+ 		for (const chat of chats) {
+ 			const origin = chat.origin;
+-			const parentResource = origin?.kind === ChatOriginKind.Fork
++			const parentResource = input.chatParent?.(chat.resource) ?? (origin?.kind === ChatOriginKind.Fork
+ 				? forkListParents?.[chat.resource.toString()] ?? origin.parentChat
+-				: undefined;
++				: undefined);
+ 			const parent = parentResource && byResource.get(parentResource);
+ 			if (!parent || parent === chat || getPendingMoveSource(session, chat)) {
+ 				roots.push(chat);
+--- a/lib/vscode/src/vs/workbench/contrib/sessions/browser/views/sessionsListRenderers.ts
++++ b/lib/vscode/src/vs/workbench/contrib/sessions/browser/views/sessionsListRenderers.ts
+@@ -3,6 +3,7 @@
+  *  Licensed under the MIT License. See License.txt in the project root for license information.
+  *--------------------------------------------------------------------------------------------*/
+ 
++import type { SessionListTasks } from '../../../chat/browser/agentSessions/sessionListTasks.js';
+ import { getPendingSessionAriaLabel, isPendingSessionItem, PendingSessionRenderer } from './pendingSessions.js';
+ import '../media/sessionsList.css';
+ import '../media/disclosure.css';
+@@ -610,6 +611,7 @@
+ }
+ 
+ export interface ISessionChatItemRendererOptions {
++	readonly tasks?: SessionListTasks;
+ 	readonly onDidDoubleClickRename: (item: ISessionChatItem) => void;
+ 	readonly onDidFinishRename: () => void;
+ 	readonly getSummaryHoverOptions: (item: ISessionChatItem) => IDelayedHoverOptions;
+@@ -717,6 +719,7 @@
+ 
+ 		template.elementDisposables.clear();
+ 		template.archiveResource.set(element.chat.resource.toString());
++		this.options.tasks?.decorate(element.chat.resource, template.titleContainer, template.elementDisposables);
+ 		this.options.scheduledIndicatorRenderer?.render(() => element.chat.resource, template, () => this.options.focusChat?.(element));
+ 		template.titleToolbar.context = element;
+ 		const groupDepth = this.options.getGroupDepth?.(element) ?? 0;
+@@ -1348,6 +1351,7 @@
+ }
+ 
+ export interface ISessionItemRendererOptions {
++	readonly tasks?: SessionListTasks;
+ 	readonly slotPanes: IObservable<readonly ISessionGridPane[]>;
+ 	readonly getMultiSelectedSessions: (session: ISession) => ISession[];
+ 	readonly showHover: boolean;
+@@ -1559,6 +1563,7 @@
+ 		}
+ 		template.container.closest('.monaco-list-row')?.classList.toggle('sessions-disclosure-row', node.collapsible);
+ 		this.renderSession(element, template, node.filterData && createMatches(node.filterData));
++		this.options.tasks?.decorate(element.resource, template.title.element.parentElement!, template.elementDisposables);
+ 		this.options.onDidRenderElement?.(element, template.container, template.elementDisposables);
+ 	}
+ 
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/sessions/test/browser/sessionListTasks.test.ts
+@@ -0,0 +1,232 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import assert from 'assert';
++import { addDisposableListener } from '../../../../../base/browser/dom.js';
++import { DeferredPromise, timeout } from '../../../../../base/common/async.js';
++import { Disposable, DisposableStore } from '../../../../../base/common/lifecycle.js';
++import { constObservable, observableValue } from '../../../../../base/common/observable.js';
++import { URI } from '../../../../../base/common/uri.js';
++import { upcastPartial } from '../../../../../base/test/common/mock.js';
++import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../base/test/common/utils.js';
++import type { InitializeResult } from '../../../../../platform/agentHost/common/state/protocol/common/commands.js';
++import { IAgentHostService, IAgentSessionMetadata } from '../../../../../platform/agentHost/common/agentService.js';
++import { AMBIENT_AGENT_HOST_AUTHORITY, IAgentHostSessionIdentity } from '../../../../../platform/agentHost/common/agentHostConnectionsService.js';
++import { ChatLinks, SessionTask, TaskCommand, TaskUpdate, taskProtocol } from '../../../../../platform/agentHost/common/sessionTasks.js';
++import { SessionListTasks } from '../../../chat/browser/agentSessions/sessionListTasks.js';
++
++suite('会话列表协作', () => {
++	const store = ensureNoDisposablesAreLeakedInTestSuite();
++	const session = URI.parse('ahp-session:/s');
++	const a = URI.parse('agent-host-codex:/s');
++	const child = '00000000-0000-4000-8000-000000000002';
++	const leaf = '00000000-0000-4000-8000-000000000003';
++	const c = a.with({ fragment: child });
++	const d = a.with({ fragment: leaf });
++	const childURI = 'ahp-chat:/' + child;
++	const leafURI = 'ahp-chat:/' + leaf;
++	const job: SessionTask = {
++		id: 'new', title: '检查', role: 'review', key: 'job', session: session.toString(), chat: leafURI,
++		root: 'ahp-chat:/a', parentChat: 'ahp-chat:/a', openLink: '', attempt: 2, revision: 'v2', turnId: 'turn',
++		allowedActions: ['interrupt', 'interruptBranch', 'steer'], status: 'running', pendingInput: [],
++		claims: [], dependsOn: [], files: [], createdAt: 1, updatedAt: 2,
++	};
++
++	async function setupTasks(initial = job, features: readonly string[] = taskProtocol.features) {
++		const connected = observableValue('connected', true);
++		const messages: TaskCommand[] = [];
++		const input = new DeferredPromise<string>();
++		const next: DeferredPromise<TaskUpdate>[] = [];
++		const opened: string[] = [];
++		let links: ChatLinks = { [childURI]: { parentChat: 'ahp-chat:/a' }, [leafURI]: { parentChat: childURI, taskId: 'new' } };
++		let seq = 0;
++		let chatLinks = 0;
++		let reads = 0;
++		let unknown = false;
++		const host = upcastPartial<IAgentHostService>({
++			connectionAvailable: connected,
++			initializeResult: constObservable(upcastPartial<InitializeResult>({ _meta: { 'vscode.sessionTasks': { ...taskProtocol, features } } })),
++			sessionTaskSync: async params => {
++				assert.strictEqual(params.watchChatLinks, true);
++				if (!params.cursor) {
++					return { kind: 'snapshot', cursor: { seq, epoch: 'e', chatLinks }, upserts: [initial, { ...job, id: 'old', status: 'failed' }], removed: [] };
++				}
++				const pending = new DeferredPromise<TaskUpdate>();
++				next.push(pending);
++				return pending.p;
++			},
++			listSessions: async () => {
++				reads += 1;
++				return [upcastPartial<IAgentSessionMetadata>({
++					session, _meta: { 'vscode.chatLinks': links },
++					chats: ['a', child, leaf].map(id => ({ kind: id === 'a' ? 'default' : 'peer', chat: URI.parse('ahp-chat:/' + id), summary: id })),
++				})];
++			},
++			sessionTaskCommand: async command => {
++				messages.push(command);
++				if (unknown) { throw new Error('超时'); }
++				return [];
++			},
++			sessionTaskOperation: async operationId => ({ operationId, status: 'applied' }),
++		});
++		type Services = ConstructorParameters<typeof SessionListTasks>;
++		const tasks = store.add(new SessionListTasks(host, upcastPartial<Services[1]>({
++			resolveSessionResourceIdentity: resource => resource.path !== '/s' ? undefined : upcastPartial<IAgentHostSessionIdentity>({
++				connectionAuthority: AMBIENT_AGENT_HOST_AUTHORITY, backendSession: session, backendSessionIsAdvertised: true,
++			}),
++		}), upcastPartial<Services[2]>({ setupDelayedHover: () => Disposable.None }), upcastPartial<Services[3]>({ input: () => input.p }), upcastPartial<Services[4]>({ open: async link => { opened.push(link.toString()); return true; } }), upcastPartial<Services[5]>({})));
++		const rendered = store.add(new DisposableStore());
++		const row = document.createElement('div');
++		const title = row.appendChild(document.createElement('span'));
++		tasks.decorate(d, title, rendered);
++		await timeout(0);
++		const actions = () => tasks.actions(d).map(action => action.label);
++		return {
++			tasks, row, rendered, messages, actions, connected, opened, input, reads: () => reads, next,
++			loseReply: () => { unknown = true; },
++			async change(upserts: SessionTask[], changed?: ChatLinks, removed: string[] = []) {
++				if (changed) {
++					links = changed;
++					chatLinks += 1;
++				}
++				if (upserts.length || removed.length) { seq += 1; }
++				await next.shift()!.complete({ kind: 'delta', cursor: { epoch: 'e', seq, chatLinks }, upserts, removed });
++				await timeout(0);
++			}
++		};
++	}
++
++	test('跨级派发不改父节点, 普通上级汇总所有下级, 不认领旧任务', async () => {
++		const t = await setupTasks();
++		assert.strictEqual(t.tasks.parent(d)?.toString(), c.toString());
++		assert.strictEqual(t.tasks.parent(c)?.toString(), a.toString());
++		assert.deepStrictEqual(t.tasks.actions(c).map(i => i.label), ['定位父对话']);
++		await t.tasks.actions(d).find(action => action.label === '定位父对话')!.run();
++		assert.strictEqual(new URL(t.opened[0]).searchParams.get('chat'), child);
++		assert.ok(t.row.textContent?.includes('运行中'));
++		assert.ok(!t.row.textContent?.includes('失败'));
++		const parent = document.createElement('div');
++		t.tasks.decorate(a, parent.appendChild(document.createElement('span')), t.rendered);
++		await t.change([{ ...job, status: 'inputNeeded', pendingInput: [{ kind: 'approval', id: '1' }] }]);
++		assert.ok(parent.textContent?.includes('待审批'));
++		assert.strictEqual(t.reads(), 1);
++		assert.deepStrictEqual(t.tasks.actions(d.with({ path: '/another' })), []);
++	});
++
++	test('任务详情不被行悬停覆盖, 点击和右键仍由列表处理', async () => {
++		const { row } = await setupTasks();
++		const events: string[] = [];
++		for (const type of ['mouseover', 'click', 'contextmenu']) {
++			store.add(addDisposableListener(row, type, () => events.push(type)));
++		}
++		const label = row.querySelector('.session-task-mark > span:last-child')!;
++		for (const type of ['mouseover', 'click', 'contextmenu']) {
++			label.dispatchEvent(new MouseEvent(type, { bubbles: true }));
++		}
++		row.firstElementChild!.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
++		assert.deepStrictEqual(events, ['click', 'contextmenu', 'mouseover']);
++	});
++
++	test('同一聊天换任务再转普通轮次, 旧标记、旧菜单、复用行均不串台', async () => {
++		const t = await setupTasks();
++		const send = t.tasks.actions(d).find(a => a.label === '补充消息')!.run();
++		const links = { [childURI]: { parentChat: 'ahp-chat:/a' }, [leafURI]: { parentChat: childURI, taskId: 'other' } };
++		await t.change([{ ...job, id: 'other', status: 'completed', allowedActions: [] }], links);
++		await t.input.complete('补充');
++		await assert.rejects(async () => send);
++		assert.strictEqual(t.messages.length, 0);
++		assert.ok(t.row.textContent?.includes('已完成'));
++		await t.change([], { ...links, [leafURI]: { parentChat: childURI } });
++		assert.strictEqual(t.row.textContent, '');
++		assert.deepStrictEqual(t.actions(), ['定位父对话']);
++		t.rendered.clear();
++		await t.change([job], { ...links, [leafURI]: { parentChat: childURI, taskId: 'new' } });
++		assert.strictEqual(t.row.children.length, 1);
++	});
++
++	test('按宿主许可操作, 整支停止绑定版本, 回执已生效时不重发', async () => {
++		const t = await setupTasks();
++		assert.ok(!t.actions().includes('继续'));
++		t.loseReply();
++		await t.tasks.actions(d).find(a => a.label === '停止整个任务分支')!.run();
++		assert.strictEqual(t.messages.length, 1);
++		const command = t.messages[0];
++		assert.ok(command.action === 'interrupt' && command.operationId);
++		assert.deepStrictEqual(command, { id: job.id, revision: job.revision, attempt: 2, turnId: 'turn', operationId: command.operationId, action: 'interrupt', cascade: true });
++	});
++
++	test('旧连接迟到的增量和移除的任务都不能恢复旧操作', async () => {
++		const t = await setupTasks();
++		t.connected.set(false, undefined);
++		assert.deepStrictEqual(t.actions(), []);
++		t.connected.set(true, undefined);
++		await timeout(0);
++		await t.change([{ ...job, status: 'failed' }]);
++		assert.ok(t.row.textContent?.includes('运行中'));
++		await t.change([], undefined, [job.id]);
++		assert.strictEqual(t.row.textContent, '');
++	});
++
++	test('折叠才显示下级汇总, 行复用后不遗留状态', async () => {
++		const t = await setupTasks();
++		const parent = document.createElement('div');
++		parent.className = 'monaco-list-row';
++		const label = parent.appendChild(document.createElement('span'));
++		document.body.appendChild(parent);
++		try {
++			t.tasks.decorate(a, label, t.rendered);
++			const mark = parent.querySelector('.session-task-branch')!;
++			parent.setAttribute('aria-expanded', 'true');
++			assert.strictEqual(mark.ownerDocument.defaultView!.getComputedStyle(mark).display, 'none');
++			parent.setAttribute('aria-expanded', 'false');
++			assert.strictEqual(mark.ownerDocument.defaultView!.getComputedStyle(mark).display, 'inline-flex');
++			assert.ok(mark.textContent?.includes('运行中 1'));
++			t.rendered.clear();
++			assert.strictEqual(parent.children.length, 1);
++		} finally {
++			parent.remove();
++		}
++	});
++
++	test('相同聊天重试时旧菜单失效, 文件冲突与可执行动作同步', async () => {
++		const t = await setupTasks();
++		const old = t.tasks.actions(d).find(action => action.label === '停止')!;
++		await t.change([{ ...job, revision: 'v3', attempt: 3, allowedActions: ['resume'], conflicts: ['demo.ts'] }]);
++		await assert.rejects(async () => old.run());
++		assert.ok(t.row.textContent?.includes('文件冲突'));
++		assert.deepStrictEqual(t.actions(), ['定位父对话', '继续']);
++		assert.strictEqual(t.messages.length, 0);
++	});
++
++	test('只有父关系变化时重读目录, 不显示未列出的父聊天, 不跨聊天套用任务', async () => {
++		const t = await setupTasks({ ...job, chat: childURI });
++		assert.strictEqual(t.row.textContent, '');
++		await t.change([], { [leafURI]: { parentChat: 'ahp-chat:/hidden', taskId: 'new' } });
++		assert.strictEqual(t.tasks.parent(d), undefined);
++		assert.deepStrictEqual(t.actions(), []);
++		await t.change([], { [leafURI]: { parentChat: childURI } });
++		assert.strictEqual(t.tasks.parent(d)?.toString(), c.toString());
++		assert.strictEqual(t.reads(), 3);
++	});
++
++	test('打开菜单后不重复派发, 排队和补充指令使用不同的操作', async () => {
++		const t = await setupTasks({ ...job, allowedActions: ['queue', 'steer'] });
++		const enqueue = t.tasks.actions(d).find(action => action.label === '排队发送')!;
++		const send = enqueue.run();
++		await assert.rejects(async () => enqueue.run());
++		await t.input.complete('下一步');
++		await send;
++		await t.tasks.actions(d).find(action => action.label === '补充消息')!.run();
++		assert.deepStrictEqual(t.messages.map(m => m.action), ['queue', 'steer']);
++	});
++
++	test('错误归属和旧版宿主都不显示任务, 不发起不支持的同步', async () => {
++		const t = await setupTasks({ ...job, session: 'ahp-session:/other' });
++		assert.strictEqual(t.row.textContent, '');
++		const old = await setupTasks(job, []);
++		assert.strictEqual(old.reads(), 0);
++		assert.strictEqual(old.next.length, 0);
++	});
++});
 --- a/lib/vscode/src/vs/workbench/contrib/sessions/browser/views/sessionsListDragAndDrop.ts
 +++ b/lib/vscode/src/vs/workbench/contrib/sessions/browser/views/sessionsListDragAndDrop.ts
 @@ -130,8 +130,8 @@
