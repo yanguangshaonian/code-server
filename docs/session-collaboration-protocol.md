@@ -2,6 +2,23 @@
 
 本文是 Web 和原生客户端共用的 Agent Host 线协议. 任务由 Agent Host 创建、调度、持久化和恢复. 关闭网页或断开一条客户端连接不取消任务. 这里不定义另一套会话、审批或后台调度服务.
 
+## 协作范围
+
+- 分组只负责分类. 手动派生、同会话下由 Agent 创建的普通聊天、任务委派和受管 Fork 使用同一条规则: 父聊天及其祖先可以管理下级. 不根据分组、消息、列表缩进或聊天时间推断权限. 没有可核实来源的既有聊天不自动归属给同会话的其他聊天.
+- 聊天关系独立于任务. 普通创建、手动 Fork、用户聊天和普通传话不会创建任务或唤醒上级汇总. 只有明确委派才生成任务. 同一聊天可先后承接不同任务, 完成任务不解除父子关系. 上级跨层分配任务时不改变真实父聊天.
+- 兄弟聊天和独立会话之间可以查询基本信息、按用户要求读取上下文、传话和等回执, 只能替换或取消自己仍在排队的消息. 不能借传话获得管理权. 移动分组不影响授权. 宿主拒绝跨会话、跨凭据或成环的控制.
+- Agent 可以重命名当前聊天, 也可按用户要求重命名或归档下级聊天. 整理操作不覆盖正在执行的普通轮次. 用户本人仍通过客户端管理自己的聊天和任务.
+- 旧的接管、跨会话、已解除和父链失效记录不再恢复为受管任务, 不重发指令, 不停止原聊天或删除聊天历史. 老客户端应按 `allowedActions` 展示按钮, 不再发送 `release`; 该动作返回 -32602.
+
+### Agent 工具的目标选择
+
+以下是 Agent Host 提供给模型的工具, 不是新增的 AHP 方法. 用户客户端仍使用下面的任务协议和标准聊天控制.
+
+- `get_session_capabilities.parent` 是当前聊天的直接来源. `list_session_tree` 分别返回 `chats` 和 `tasks`. 前者列出真实下级, 包含 `session`、`chat`、`parentChat`、`openLink`、`status`、`revision` 和可选的 `title`、`turnId`、`taskId`. 遇到 `unloaded` 可用 `list_session_tree({chat})` 加载指定下级. 使用宿主返回的原始聊天 URI, 不从链接或标题拼接.
+- 普通轮次: 对 `wait_sessions`、`interrupt_session`、`resume_session` 传同一聊天行的 `chat` 和 `revision`. 等待只观察当前轮次, 返回 `reason` 和可用的 `chat`、`result`. 继续可恢复的错误轮次时, 未传 `prompt` 则使用原生恢复; 其他继续请求开启普通下一轮. 旧执行版本不能用于控制新轮次, 即使原生恢复沿用了轮次 ID.
+- 明确分配任务: `delegate_session` 提供 `key`、`title`、`prompt`. 另传 `chat` 和对应聊天的 `revision` 时使用空闲下级, 不能混入模型、工作区等创建参数. 不传二者则新建子聊天. `fork_session` 始终新建并核实分叉来源. 不接管已经在运行的普通轮次.
+- 任务轮次: 用任务 `id` 停止或继续, 用 `ids` 等待. 不与普通聊天参数混用. 只有任务支持整支停止. 自动汇报、预算和依赖沿任务关系计算, 不沿聊天关系扩散. 聊天版本和任务版本不可混用.
+
 ## 连接与发现
 
 先通过已有认证入口 `wss://<host>/api/agent-host` 建立 WebSocket, 正常完成微软 AHP 的 `initialize` 或 `reconnect`. 使用文本 JSON-RPC 2.0 帧, 每条连接使用不同的 AHP `clientId`. 手机入口的代理校验、Origin 检查和登录认证保持不变. 不要把内部宿主令牌、代理凭据或浏览器窗口 ID 放进扩展请求.
@@ -20,7 +37,7 @@
   "result":{
     "version":1,"epoch":"chat-host-A","maxWaitMs":20000,"receiptLimit":256,
     "methods":["vscode/sessionTaskCommand","vscode/sessionTaskSync","vscode/sessionTaskOperation","vscode/chatControl"],
-    "features":["delta","wait","pendingInput","guardedControl","operationReceipts"]
+    "features":["delta","wait","pendingInput","guardedControl","operationReceipts","chatLinks"]
   }
 }
 ```
@@ -41,7 +58,7 @@
     "chat":"ahp-chat:/B","openLink":"agent-host-session://ahp-session/S?chat=B",
     "turnId":"t2","attempt":2,"revision":"tasks-A:14","status":"inputNeeded",
     "runtime":"codex","model":"example-model",
-    "allowedActions":["interrupt","release","steer","queue"],
+    "allowedActions":["interrupt","steer","queue"],
     "pendingInput":[{"kind":"approval","id":"tool-1"},{"kind":"input","id":"q2"}],
     "dependsOn":[],"claims":[],"files":[],"createdAt":1700000000000,"updatedAt":1700000000200
   }],
@@ -61,15 +78,42 @@
 - 不提供游标、游标指向未来、任务实例重启或删除记录超过保留窗口时返回全量. 断线后先按 AHP 重连并重新发现能力, 用最后游标续读, 必要时发 `{}`. 不得将旧连接迟到的结果应用到新连接. 手动刷新与等待重叠时, 仅接收基于当前游标的增量.
 - Swift SDK 不需要转发未知 Notification. 用普通 JSON-RPC 请求等待更新, 不占用负责接收响应的读取循环. 仍通过标准 AHP `subscribe`、动作回放或快照读取具体聊天、问题内容、工具参数和原生审批界面.
 
+## 聊天树与当前任务关联
+
+能力列表包含 `chatLinks` 时, 用标准 AHP `listSessions` 读取 `result.items[]._meta["vscode.chatLinks"]`. 它是本次会话目录的完整投影, 类型为 `Record<chatURI, { parentChat?: string; taskId?: string }>`. 键和 parentChat 均为该会话 `chats[].resource` 的原始 URI, 不用会话 URI、显示标题、跳转链接或数组下标代替. 例如 A 创建 C, C 派生 D, A 跨层给 D 派发 job-2:
+
+```json
+{
+  "resource":"ahp-session:/S",
+  "_meta":{"vscode.chatLinks":{
+    "ahp-chat:/C":{"parentChat":"ahp-chat:/A"},
+    "ahp-chat:/D":{"parentChat":"ahp-chat:/C","taskId":"job-2"}
+  }}
+}
+```
+
+- **画聊天树**只用关联中的 `parentChat`. 普通 Agent 创建、手动 Fork、SideChat 均按宿主来源归位. 仅对已删除的 Fork 来源沿宿主记录回溯. 来源缺失、不可见或成环时不挂对应的父节点, 不猜成默认聊天. 例中任务行的 `SessionTask.parentChat` 仍是派发者 A, D 的直接父聊天仍是 C.
+- **关联任务**只用 `taskId` 匹配当前可见的 `SessionTask.id`, 并核对 session、chat. 按宿主与 `list_session_tree` 相同的规则, 仅考虑这个聊天最新接受的任务. 派发或重试尚未启动时, 聊天仍停在预期历史位置才关联. 已确认轮次后, 当前或最后一轮必须匹配任务的 turnId. 即使任务还在排队、核对文件或等待子任务, 开始普通轮次也清除原 taskId, 不回退到更早的任务. 接受下一项委派时切换 ID. 宿主实际启动汇总轮次后可重新关联同一任务.
+- **冷目录**只核实会话凭据归属, 不为列目录载入聊天历史. 归属未知或读取失败时暂不返回对应任务和关联, 后续同步或重新列出时可重试. 空闲卸载保留已核实的可见性和父聊天, 没有轮次证据时省略 taskId, 加载历史后重新判断. 不因标注消失取消任务或解除任务占用.
+- 两个字段独立可选. 仅返回本次可见的聊天和允许读取的任务关联. 两者皆无则省略该聊天, 整张表为空则省略扩展键. 每次成功的完整列表**整体替换**关联, 不合并旧值. 不可见、已移除、字段缺失都清除相应旧关联. 关联只用于展示和定位, 不增加控制权, 仍以任务行的 `allowedActions` 和执行版本为准.
+
+### 更新、重连与清除
+
+1. **首次**先调 `vscode/sessionTaskSync` 并传 `{"watchChatLinks":true}`, 保存响应的完整 `cursor`, 再取 `listSessions`. 先拿游标可避免两次请求之间漏掉变化. 只需要一次性目录时可直接取列表.
+2. **后续**每次同步都传 `watchChatLinks:true` 和上次成功应用的完整游标. 例如 `{"cursor":{"epoch":"tasks-A","seq":14,"chatLinks":8},"watchChatLinks":true,"waitMs":20000}`. 返回的 `cursor.chatLinks` 是同一 epoch 内的非负整数, 只做相等比较, 不是控制版本. 收到 snapshot 或观察到该值变化时重读 `listSessions`, **即使 seq 不变、upserts 和 removed 都为空**. 目录增删、来源补录、任务切换、轮次变化导致关联变化或凭据归属变化都可能唤醒等待. 多次变化可合并, 版本变了也可能读到相同结果. 不传此选项时保持原有任务等待及游标格式.
+3. **读取顺序**: 同一连接串行应用任务变更和必要的目录刷新, 成功后才推进游标. 列表读取失败时重试, 丢弃旧连接或过期请求的迟到响应. 两个请求不是事务, 新 ID 对应的任务行还没同步时不显示旧任务, 等下次同步补齐. 任务被移除时立即撤下其关联和操作.
+4. **重连**后重新发现能力, 用上次游标续读或重新取快照, 并无条件重取完整列表. 连接身份变化、扩展不再可用或切换宿主时先清空旧关联. 不支持此能力的宿主仍可使用标准 AHP 聊天和已有任务功能.
+5. 该键只在 `listSessions` 响应中生成, 不持久化到 AHP 原始摘要, 也不要求 SDK 转发自定义通知. 客户端应单独保存这张表, 不用 `root/sessionSummaryChanged` 的局部 `_meta` 覆盖它. 标准目录通知可以触发重读, 其中明确移除的聊天或会话应立即撤下. 不以通知中缺少该键作为清空依据.
+
 ## SessionTask 字段
 
 | 字段 | 类型和含义 |
 | --- | --- |
 | id, key, title, role | 稳定任务 ID, 委派幂等键, 标题, 角色 work / verify / review. taskId 是已有兼容别名, 不另建身份. |
-| root, rootTitle?, parentChat, parentId? | root 是根聊天 URI, 非根任务 ID. parentChat 是直接负责聊天 URI. 没有受管父任务时没有 parentId. |
-| session, chat, turnId? | 所属会话 URI, 真正执行的聊天 URI, 该聊天中已受理的轮次 ID. 一个会话可有多个聊天, 同一个聊天可先后有多个任务. |
+| root, rootTitle?, parentChat, parentId? | root 是根聊天 URI, 非根任务 ID. 任务的 parentChat 是派发任务的聊天 URI, 可能与聊天列表中的直接来源不同. 没有受管父任务时没有 parentId. |
+| session, chat, turnId? | 所属会话 URI, 真正执行的聊天 URI, 该聊天中已受理的轮次 ID. 同一任务的重试使用同一个聊天和任务 ID, 按 attempt 区分. |
 | openLink, turnLink? | 宿主生成的跳转地址. 订阅使用 chat, 不把链接或会话 URI 当作聊天 URI. |
-| adopted?, runtime?, requestedModel?, model? | 是否接管已有聊天, 实际运行时、请求模型、宿主已知的执行模型. 未确认时不要以请求值冒充实测. |
+| runtime?, requestedModel?, model? | 实际运行时、请求模型、宿主已知的执行模型. 未确认时不要以请求值冒充实测. |
 | attempt, revision | 非负整数执行次数, 初次排队可以为 0. revision 是不透明字符串, 只做相等比较. 原生恢复可能沿用 turnId 和 attempt, 但会换版. 后代变化也使祖先版本失效. |
 | status, reason?, allowedActions | 任务状态、说明和当前允许的用户操作字符串数组. 只展示认识且被允许的操作, 不按模型名或状态自行推算. |
 | pendingInput | 引用数组 `{kind,id}`. input 对应 requestId, approval / result / auth 对应 toolCallId, 依次是提问、参数确认、结果确认、认证. 按 chat、turnId、kind、id 定位, 每次以新数组为准. |
@@ -79,7 +123,7 @@
 | input?, output?, nanoAiu?, partialUsage?, maxTokens? | 累计输入、输出 Token、十亿分之一 AIU、统计不完整标记和分支预算. 缺值不是零. 单行不是整支总量, 汇总时每个任务只计一次. |
 | result?, report?, history? | 回复摘录, 结构化报告 `{outcome,evidence}` (passed / failed / changesRequested), 以及旧执行的 `{attempt,turnId?,status,reason?,report?,files}` 数组. |
 
-**状态转换**: queued 等待依赖、配额或启动确认, running 执行中, inputNeeded 与 running 可相互转换. 父轮次完成但仍需汇总时进入 waiting, 新汇总轮次受理后回到 running. completed 表示完成, failed 表示失败或验收不通过, cancelled 表示已取消, interrupted 表示恢复或核对未能确认继续, blocked 表示依赖或预算阻塞, released 表示已解除管理. 上游新版本可使原结果变为 blocked. 继续任务可重新排队, 新派发增加 attempt; 原生重接原轮次不是重新派发. 删除会话可能移除任务, 普通断线不会.
+**状态转换**: queued 等待依赖、配额或启动确认, running 执行中, inputNeeded 与 running 可相互转换. 父轮次完成但仍需汇总时进入 waiting, 新汇总轮次受理后回到 running. completed 表示完成, failed 表示失败或验收不通过, cancelled 表示已取消, interrupted 表示恢复或核对未能确认继续, blocked 表示依赖或预算阻塞. 上游新版本可使原结果变为 blocked. 继续任务可重新排队, 新派发增加 attempt; 原生重接原轮次不是重新派发. 删除会话可能移除任务, 普通断线不会.
 
 ## 任务控制与操作回执
 
@@ -96,7 +140,6 @@
 | interrupt | interrupt, cascade 省略或 false | 只停止此次任务. |
 | interruptBranch | interrupt, cascade true | 停止该任务及该版本下受管后代, 不是每个聊天的全局取消. |
 | resume | resume | 继续未完成任务, 按宿主依赖、文件和预算规则重新调度. |
-| release | release | 解除管理, 原轮次继续执行. |
 | steer | steer, message 非空字符串 | 用户补充给当前轮次, 不自动降级到排队. |
 | queue | queue, message 非空字符串 | 排入该聊天的普通下一轮, 不重试或延长当前受管任务. |
 
