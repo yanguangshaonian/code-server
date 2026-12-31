@@ -1,0 +1,145 @@
+--- a/lib/vscode/src/vs/platform/agentHost/node/agentService.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/agentService.ts
+@@ -2736,7 +2736,7 @@
+ 			startPrompt: (session, chat, prompt, delegation, credentials) => this._startSessionPrompt(session, chat, prompt, delegation, credentials),
+ 			getChatHarnesses: session => this._getServerToolChatHarnesses(session),
+ 			canCreateSessions: provider => this._canCreateServerToolSessions(provider),
+-			createChat: (session, chat, options, credentials) => this.createChat(session, chat, (options?.title !== undefined || options?.model !== undefined || options?.workingDirectories !== undefined || options?.provider !== undefined || options?.fork !== undefined)
++			createChat: (session, chat, options, credentials) => this._createSessionChat('tool', session, chat, (options?.title !== undefined || options?.model !== undefined || options?.workingDirectories !== undefined || options?.provider !== undefined || options?.fork !== undefined)
+ 				? {
+ 					...(options.provider !== undefined ? { provider: options.provider } : {}),
+ 					...(options.fork ? { fork: options.fork } : {}),
+@@ -7795,7 +7795,12 @@
+ 		await provider.setAgentExtensionEnabled(extensionId, enabled, session, chat);
+ 	}
+ 
+-	async createChat(session: URI, chat: URI, options?: IAgentCreateChatRequestOptions, credentials?: IAgentHostCredentialSource, initialMessageContext?: IAgentCreateChatInitialMessageContext): Promise<void> {
++	createChat(session: URI, chat: URI, options?: IAgentCreateChatRequestOptions, credentials?: IAgentHostCredentialSource, initialMessageContext?: IAgentCreateChatInitialMessageContext): Promise<void> {
++		return this._createSessionChat('client', session, chat, options, credentials, initialMessageContext);
++	}
++
++	// 创建入口由宿主决定, 不能从客户端请求中指定或更改父聊天.
++	private async _createSessionChat(source: 'client' | 'tool', session: URI, chat: URI, options?: IAgentCreateChatRequestOptions, credentials?: IAgentHostCredentialSource, initialMessageContext?: IAgentCreateChatInitialMessageContext): Promise<void> {
+ 		if (isModelRouterModelId(options?.model?.id)) {
+ 			options = { ...options, model: undefined };
+ 		}
+@@ -7814,7 +7819,7 @@
+ 				scratch = await this._allocateScratchFolder(session, chat, chatOptions, workspace?.kind === 'scratch');
+ 			}
+ 			const directory = prepared?.directory ?? scratch?.folder;
+-			await this._createChatWithReservations(session, chat, directory ? { ...chatOptions, workingDirectories: [directory] } : chatOptions, reservations, credentials, initialMessageContext);
++			await this._createChatWithReservations(source, session, chat, directory ? { ...chatOptions, workingDirectories: [directory] } : chatOptions, reservations, credentials, initialMessageContext);
+ 		} catch (error) {
+ 			// Reservations hold the folder attached to the session, so they end before the detach in abort() and release().
+ 			reservations.dispose();
+@@ -8335,7 +8340,7 @@
+ 	}
+ 
+ 	/** Creates a chat, reserving its folders in `reservations` from their validation until it is published. */
+-	private async _createChatWithReservations(session: URI, chat: URI, options: IAgentCreateChatRequestOptions | undefined, reservations: DisposableStore, credentials?: IAgentHostCredentialSource, initialMessageContext?: IAgentCreateChatInitialMessageContext): Promise<void> {
++	private async _createChatWithReservations(source: 'client' | 'tool', session: URI, chat: URI, options: IAgentCreateChatRequestOptions | undefined, reservations: DisposableStore, credentials?: IAgentHostCredentialSource, initialMessageContext?: IAgentCreateChatInitialMessageContext): Promise<void> {
+ 		const sessionKey = session.toString();
+ 		const initiallyArchived = isSessionStatusArchived(this._stateManager.getSessionSummary(sessionKey)?.status);
+ 		credentials = await this._resolveExecutionCredentials(sessionKey, credentials);
+@@ -8521,6 +8526,10 @@
+ 				|| this._stateManager.getSessionSummary(sessionKey)?.workingDirectories?.[0] !== initialPrimaryDirectory) {
+ 				throw new Error('The session workspace changed while preparing the new chat. Try creating the chat again.');
+ 			}
++			// 普通聊天需要单独保存来源. 存储读取失败时不能等到发布聊天后才发现无法登记.
++			if (!peerChatOrigin && this._storageService.loadError && !this._stateManager.getChatOwner(chat.toString())) {
++				throw this._storageService.loadError;
++			}
+ 			// The seed makes a new chat's own config values visible to the provider while it creates the chat.
+ 			const ownConfigSchema = provider === sessionProvider ? undefined : sourceOwnSchema ?? ownAgentConfig?.schema;
+ 			const configSeed = ownConfigSchema === undefined
+@@ -8620,6 +8629,10 @@
+ 					configSeed.dispose();
+ 					this._consumePreparedChatWorkingDirectories(session, createOptions?.workingDirectories?.map(directory => directory.toString()) ?? []);
+ 					this._publishWorkingDirectoryIdentities(sessionKey);
++					// 仅为新建的普通嵌套聊天记录根来源. 工具用调用者, Fork 和 SideChat 用各自的原生来源.
++					if (source === 'client' && existingIndex < 0 && !peerChatOrigin) {
++						this.sessionTasks.recordCreation(sessionKey, defaultChat, chat.toString());
++					}
+ 				} catch (error) {
+ 					const rollbackErrors: Error[] = [];
+ 					if (existingIndex < 0) {
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/agentService.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/agentService.test.ts
+@@ -13396,6 +13396,57 @@
+ 			assert.deepStrictEqual(svc.withChatLinks([retry])[0]._meta?.['vscode.chatLinks'], { [retry.chats![1].resource]: { parentChat: retry.defaultChat } });
+ 		});
+ 
++		for (const legacyChatUris of [false, true]) {
++			test(`真实层级端到端: 手动嵌套只在新建成功时归属本会话根聊天 (legacyChatUris=${legacyChatUris})`, async () => {
++				const svc = disposables.add(createTestAgentService(new NullLogService(), fileService, createPerSessionDataService().service, { _serviceBrand: undefined } as IProductService, createNoopGitService()));
++				let fail = true;
++				const agent = disposables.add(new class extends MockAgent {
++					override async createChat(): Promise<void> {
++						if (fail) { throw new Error('未创建'); }
++					}
++				}('copilot', { multipleChats: { fork: true } }));
++				registerTestAgentProvider(svc, agent);
++				const session = await svc.createSession({ legacyChatUris, provider: agent.id });
++				const state = getStateManager(svc);
++				const key = session.toString();
++				const root = state.getDefaultChat(key)!;
++				const peer = mintPeerChatUri(legacyChatUris ? 'shaped' : 'opaque', key);
++				const links = () => svc.withChatLinks([state.getSessionSummary(key)!])[0]._meta?.['vscode.chatLinks'];
++				assert.strictEqual(links(), undefined);
++				await assert.rejects(svc.createChat(session, URI.parse(peer)), /未创建/);
++				assert.strictEqual(links(), undefined);
++
++				// 同一地址重试成功才有父级. 另一独立会话及后建的兄弟均不能接管它.
++				fail = false;
++				const other = await svc.createSession({ legacyChatUris, provider: agent.id });
++				const otherRoot = state.getDefaultChat(other.toString())!;
++				const before = await svc.sessionTaskSync({ watchChatLinks: true });
++				await svc.createChat(session, URI.parse(peer));
++				const after = await svc.sessionTaskSync({ cursor: before.cursor, watchChatLinks: true });
++				assert.notStrictEqual(after.cursor.chatLinks, before.cursor.chatLinks);
++				assert.deepStrictEqual(after.upserts, []);
++				assert.deepStrictEqual(links(), { [peer]: { parentChat: root } });
++				const sibling = mintPeerChatUri(legacyChatUris ? 'shaped' : 'opaque', key);
++				await svc.createChat(session, URI.parse(sibling));
++				assert.strictEqual(svc.sessionTasks.canOrganizeChat(root, key, peer), true);
++				assert.strictEqual(svc.sessionTasks.canOrganizeChat(otherRoot, key, peer), false);
++				assert.strictEqual(svc.sessionTasks.canOrganizeChat(sibling, key, peer), false);
++				assert.strictEqual(svc.sessionTasks.canOrganizeChat(peer, key, root), false);
++				await svc.disposeChat(session, URI.parse(peer));
++				assert.deepStrictEqual(links(), { [sibling]: { parentChat: root } });
++
++				// 即使存储损坏, 也不能先发布新聊天再报告创建失败, 留下仍能被管理的幽灵节点.
++				const storage = (svc as unknown as { _storageService: IAgentHostStorageService })._storageService;
++				const unavailable = new Error('关系存储不可读');
++				Object.defineProperty(storage, 'loadError', { value: unavailable });
++				storage.set = () => { throw unavailable; };
++				const rejected = mintPeerChatUri(legacyChatUris ? 'shaped' : 'opaque', key);
++				await assert.rejects(svc.createChat(session, URI.parse(rejected)), unavailable);
++				assert.strictEqual(state.getChatOwner(rejected), undefined);
++				assert.deepStrictEqual(links(), { [sibling]: { parentChat: root } });
++			});
++		}
++
+ 		test('真实层级端到端: 原生手动 Fork 不生成任务, 祖先可管理其普通子聊天并显式委派', async () => {
+ 			const svc = disposables.add(createTestAgentService(new NullLogService(), fileService, createPerSessionDataService().service, { _serviceBrand: undefined } as IProductService, createNoopGitService()));
+ 			const agent = disposables.add(new class extends MockAgent {
+@@ -45415,10 +45466,16 @@
+ 			const multiChatDefaultResult = await agent.serverToolHost!.executeTool(defaultChat, SessionServerToolName.RenameChat, {
+ 				title: 'Complete replacement default chat title',
+ 			});
+-			await assert.rejects(async () => agent.serverToolHost!.executeTool(defaultChat, SessionServerToolName.RenameChat, {
+-				chat: `agent-host-session://copilot/${AgentSession.id(session)}?chat=peer-rename`,
+-				title: 'Unrelated peer',
++			// 手动嵌套后, 下级不能反过来改根标题, 根可以重命名空闲下级.
++			await assert.rejects(async () => agent.serverToolHost!.executeTool(peerChat, SessionServerToolName.RenameChat, {
++				chat: `agent-host-session://copilot/${AgentSession.id(session)}`,
++				title: 'Parent title',
+ 			}), /只能重命名/);
++			await agent.serverToolHost!.executeTool(defaultChat, SessionServerToolName.RenameChat, {
++				chat: `agent-host-session://copilot/${AgentSession.id(session)}?chat=peer-rename`,
++				title: 'Nested title',
++			});
++			assert.strictEqual(getStateManager(localService).getChatState(peerChat)?.title, 'Nested title');
+ 			const chatResult = await agent.serverToolHost!.executeTool(peerChat, SessionServerToolName.RenameChat, {
+ 				chat: `agent-host-session://copilot/${AgentSession.id(session)}?chat=peer-rename`,
+ 				title: 'Complete replacement peer chat title',
