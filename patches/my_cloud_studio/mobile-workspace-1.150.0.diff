@@ -1,0 +1,3582 @@
+--- a/lib/vscode/src/vs/platform/agentHost/common/agentService.ts
++++ b/lib/vscode/src/vs/platform/agentHost/common/agentService.ts
+@@ -1410,6 +1410,15 @@
+ 	sessionWorktreeCleanup?(session: URI, retry: boolean, force?: boolean): Promise<IAgentHostWorktreeCleanupStatus | undefined>;
+ 	prepareSessionWorktreeCleanup?(session: URI): Promise<void>;
+ 	getTurnEditPrefix?(chat: URI, turnId: string): Promise<readonly string[]>;
++	workspaceProviders?(params: Record<string, unknown>, token: CancellationToken, access: {
++		readonly agents: RootState['agents'];
++		readonly session?: string;
++		readonly catalogManagement: boolean;
++		readonly pluginManagement: boolean;
++		readonly sessionFolders: boolean;
++	}): Promise<unknown>;
++	workspaceActivity?(params: Record<string, unknown>, token: CancellationToken, catalog: readonly SessionSummary[], epoch: string): Promise<unknown>;
++	workspaceArtifacts?(params: Record<string, unknown>, token: CancellationToken, catalog: readonly SessionSummary[]): Promise<{ items?: readonly unknown[]; partial?: boolean; cursor?: string; item?: unknown; removed?: ISessionArtifact }>;
+ 	sessionTaskCommand?(command: TaskCommand): Promise<SessionTask[]>;
+ 	sessionTaskSync?(params: TaskSync, token?: CancellationToken): Promise<TaskUpdate>;
+ 	sessionTaskOperation?(operationId: string): Promise<TaskOperation>;
+--- a/lib/vscode/src/vs/platform/agentHost/common/sessionArtifactCollection.ts
++++ b/lib/vscode/src/vs/platform/agentHost/common/sessionArtifactCollection.ts
+@@ -191,7 +191,14 @@
+ 		// The reference's request for how to show it stays unless the input replaces it.
+ 		const mode = input.mode ?? result.artifact.mode;
+ 		const created = this._create(mode !== undefined ? { ...input, mode } : input, () => result.artifact.id, result.artifact.origin);
+-		const artifact = result.artifact.modeRevision !== undefined ? { ...created, modeRevision: result.artifact.modeRevision } : created;
++		// 引用提升为产物时沿用同一条记录的收藏与版本关联.
++		const { modeRevision, favorite, versionGroup, version } = result.artifact;
++		const artifact = {
++			...created,
++			...(modeRevision !== undefined ? { modeRevision } : {}),
++			...(favorite ? { favorite } : {}),
++			...(versionGroup && version ? { versionGroup, version } : {}),
++		};
+ 		return {
+ 			artifacts: result.artifacts.map(candidate => candidate === result.artifact ? artifact : candidate),
+ 			artifact,
+--- a/lib/vscode/src/vs/platform/agentHost/common/sessionArtifacts.ts
++++ b/lib/vscode/src/vs/platform/agentHost/common/sessionArtifacts.ts
+@@ -53,6 +53,10 @@
+ 	 * reference, something it only points the user at.
+ 	 */
+ 	readonly isArtifact: boolean;
++	// 用户设置跟随登记记录移动, 版本组是独立 UUID, 不引用其他会话或产物 ID.
++	readonly favorite?: boolean;
++	readonly versionGroup?: string;
++	readonly version?: number;
+ 	/** Link for pull request, issue, commit and website entries. */
+ 	readonly link?: string;
+ 	/** Resource URI for file and resource entries. */
+@@ -99,6 +103,9 @@
+ 		type: SessionArtifactType;
+ 		label: string;
+ 		isArtifact: boolean;
++		favorite?: boolean;
++		versionGroup?: string;
++		version?: number;
+ 		link?: string;
+ 		uri?: string;
+ 		commitHash?: string;
+@@ -114,6 +121,11 @@
+ 		isArtifact: isArtifact ?? true,
+ 	};
+ 
++	if (raw['favorite'] === true) { artifact.favorite = true; }
++	if (typeof raw['versionGroup'] === 'string' && typeof raw['version'] === 'number' && Number.isSafeInteger(raw['version']) && raw['version'] > 0) {
++		artifact.versionGroup = raw['versionGroup'];
++		artifact.version = raw['version'];
++	}
+ 	if (typeof raw['link'] === 'string') { artifact.link = raw['link']; }
+ 	if (typeof raw['uri'] === 'string') { artifact.uri = raw['uri']; }
+ 	if (typeof raw['commitHash'] === 'string') { artifact.commitHash = raw['commitHash']; }
+--- a/lib/vscode/src/vs/platform/agentHost/node/agentHostCatalogProjection.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/agentHostCatalogProjection.ts
+@@ -334,6 +334,9 @@
+ 	type: vEnum('pullRequest', 'issue', 'commit', 'website', 'file', 'resource'),
+ 	label: boundedString(AGENT_HOST_CATALOG_TITLE_LENGTH_LIMIT),
+ 	isArtifact: vOptionalProp(vBoolean()),
++	favorite: vOptionalProp(vBoolean()),
++	versionGroup: vOptionalProp(boundedString(36)),
++	version: vOptionalProp(safeInteger()),
+ 	link: vOptionalProp(boundedString()),
+ 	uri: vOptionalProp(boundedString()),
+ 	commitHash: vOptionalProp(boundedString()),
+--- a/lib/vscode/src/vs/platform/agentHost/node/agentHostStateManager.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/agentHostStateManager.ts
+@@ -10,10 +10,11 @@
+ import { ILogService } from '../../log/common/log.js';
+ import { createDecorator } from '../../instantiation/common/instantiation.js';
+ import { TelemetryLevel } from '../../telemetry/common/telemetry.js';
++import { MobileChatTime } from './mobileChatTime.js';
+ import { ActionType, ActionEnvelope, ActionOrigin, INotification, IRootConfigChangedAction, SessionAction, ChatAction, RootAction, StateAction, TerminalAction, ChangesetAction, ClientChangesetAction, AnnotationsAction, ClientAnnotationsAction, isRootAction, isSessionAction, isChatAction, isChangesetAction, isAnnotationsAction, isAutomationAction, isAutomationRunAction, isPassiveSessionMetadataAction, type AuthRequiredParams, type ChatConfigChangedAction, type ClientAutomationAction, type ClientAutomationRunAction, type ClientModelSourceAction, type ProgressParams, type SessionSummaryChangedParams, type SessionSummaryChanges } from '../common/state/sessionActions.js';
+ import { ProtocolError, type IStateSnapshot } from '../common/state/sessionProtocol.js';
+ import { rootReducer, sessionReducer, chatReducer, changesetReducer, annotationsReducer, automationReducer, automationRunReducer } from '../common/state/sessionReducers.js';
+-import { createRootState, createSessionState, createChatState, createDefaultChatSummary, chatSummaryFromState, parseSubagentSessionUri, isAhpChatChannel, isAhpAutomationCatalogChannel, isAhpAutomationRunChannel, isChatInSessionReadAggregate, isSessionStatusArchived, isSessionStatusRead, mergeSessionWithDefaultChat, isAhpRootChannel, readSessionExternal, SessionLifecycle, withHostBuildInfo, withSessionStatusFlag, type AutomationState, type AutomationRunState, type Changeset, type ChangesetState, type AnnotationsState, type ChatConfigState, type ChatState, type ChatSummary, type Customization, type ISessionWithDefaultChat, type Message, type RootState, type SessionConfigState, type SessionMeta, type SessionState, type SessionSummary, type ToolCallState, type Turn, type URI, ROOT_STATE_URI, ChangesetStatus, ChatOriginKind, IHostBuildInfo, SessionStatus, ResponsePartKind, ToolCallStatus } from '../common/state/sessionState.js';
++import { createRootState, createSessionState, createChatState, createDefaultChatSummary, chatSummaryFromState, parseSubagentSessionUri, isAhpChatChannel, isAhpAutomationCatalogChannel, isAhpAutomationRunChannel, isChatInSessionReadAggregate, isSessionChatArchived, isSessionStatusArchived, isSessionStatusRead, mergeSessionWithDefaultChat, isAhpRootChannel, readSessionExternal, SessionLifecycle, withHostBuildInfo, withSessionStatusFlag, type AutomationState, type AutomationRunState, type Changeset, type ChangesetState, type AnnotationsState, type ChatConfigState, type ChatState, type ChatSummary, type Customization, type ISessionWithDefaultChat, type Message, type RootState, type SessionConfigState, type SessionMeta, type SessionState, type SessionSummary, type ToolCallState, type Turn, type URI, ROOT_STATE_URI, ChangesetStatus, ChatOriginKind, IHostBuildInfo, SessionStatus, ResponsePartKind, ToolCallStatus } from '../common/state/sessionState.js';
+ import { AgentHostTelemetryLevelConfigKey, IPermissionsValue, platformRootSchema, telemetryLevelToAgentHostConfigValue } from '../common/agentHostSchema.js';
+ import { SessionConfigKey } from '../common/sessionConfigKeys.js';
+ import { SESSION_META_DELETED_FORK_PARENTS_KEY } from '../common/meta/cloudStudioForkTreeMeta.js';
+@@ -234,6 +235,12 @@
+ 
+ 	/** Sessions whose summary changed since the last flush. */
+ 	private readonly _dirty = new Set<string>();
++	private readonly _chatTimesDirty = new Set<string>();
++
++	markChatTimeDirty(session: string): void {
++		this._chatTimesDirty.add(session);
++		this.markDirty(session);
++	}
+ 
+ 	private readonly _scheduler = this._register(new RunOnceScheduler(() => this._flushAll(), 100));
+ 
+@@ -300,12 +307,14 @@
+ 
+ 	/** Drops the pending dirty flag for `session` without flushing it. */
+ 	clearDirty(session: string): void {
++		this._chatTimesDirty.delete(session);
+ 		this._dirty.delete(session);
+ 	}
+ 
+ 	/** Drops all notification bookkeeping for `session`. */
+ 	remove(session: string): void {
+ 		this._lastNotified.delete(session);
++		this._chatTimesDirty.delete(session);
+ 		this._dirty.delete(session);
+ 	}
+ 
+@@ -329,6 +338,7 @@
+ 	 */
+ 	flush(session: string): void {
+ 		const current = this._getSummary(session);
++		const timeChanged = this._chatTimesDirty.delete(session);
+ 		const lastNotified = this._lastNotified.get(session);
+ 		if (!current || !lastNotified) {
+ 			return;
+@@ -344,7 +354,8 @@
+ 		if (current.changes !== lastNotified.changes) { changes.changes = current.changes; }
+ 		if (!structuralEquals(current.annotations, lastNotified.annotations)) { changes.annotations = current.annotations; }
+ 		if (current.workingDirectories !== lastNotified.workingDirectories) { changes.workingDirectories = current.workingDirectories; }
+-		if (!equals(current.chats, lastNotified.chats)) { changes.chats = current.chats; }
++		// 其他聊天可能已推高聚合时间. 仅时间发生变化时也唤醒目录投影.
++		if (!equals(current.chats, lastNotified.chats) || (timeChanged && changes.modifiedAt === undefined)) { changes.chats = current.chats; }
+ 		if (current.defaultChat !== lastNotified.defaultChat) {
+ 			changes.defaultChat = current.defaultChat;
+ 			changes.chats = current.chats;
+@@ -377,6 +388,11 @@
+ }
+ 
+ export class AgentHostStateManager extends Disposable {
++	readonly chatTimes = new MobileChatTime(session => {
++		if (this._sessionStates.has(session)) {
++			this._summaryNotifier.markChatTimeDirty(session);
++		}
++	});
+ 	declare readonly _serviceBrand: undefined;
+ 
+ 	private _serverSeq = 0;
+@@ -902,6 +918,7 @@
+ 			this._movedChatOrigins.delete(chat);
+ 		}
+ 		entry.session = owner;
++		this.chatTimes.move(chat, owner);
+ 		this._onDidChangeChatOwner.fire({ chat, previous, current: owner });
+ 	}
+ 
+@@ -1044,6 +1061,7 @@
+ 				entry.state = { ...createChatState(entry.summary), turns: restored.turns, draft: restored.draft ?? entry.draft, ...(entry.config ? { config: entry.config } : {}) };
+ 				entry.resolver = undefined;
+ 				if (restored.turns.length > 0) {
++					this.chatTimes.restore(entry.session, chat, restored.turns, entry.inheritedTurnId);
+ 					this.markSessionUsed(entry.session);
+ 				}
+ 				this._onDidResolveChatState.fire(chat);
+@@ -1363,6 +1381,7 @@
+ 		const state = createSessionState(summary);
+ 		const defaultChat = summary.defaultChat;
+ 		const entry = this._newEntry(state, defaultChat, summary, SessionUse.UnusedDraft);
++		this.chatTimes.create(key, defaultChat, Date.parse(summary.createdAt));
+ 		this._sessionStates.set(key, entry);
+ 		// A created session's default chat is brand new, so its storage follows the creation-time rule.
+ 		this._ensureDefaultChat(key, defaultChat, summary, creationTimeChatStorageResource(key, defaultChat, defaultChat));
+@@ -1544,6 +1563,14 @@
+ 	setSurfacedSessionStatusAndChats(session: string, status: SessionStatus, chats?: SessionSummary['chats'], archivedChanged = false): void {
+ 		const announced = this._summaryNotifier.getAnnounced(session);
+ 		if (!this._sessionStates.has(session) && announced) {
++			if (archivedChanged && chats) {
++				const previous = new Map(announced.chats?.map(chat => [chat.resource, isSessionChatArchived(chat)]));
++				for (const chat of chats) {
++					if (previous.has(chat.resource) && previous.get(chat.resource) !== isSessionChatArchived(chat)) {
++						this.chatTimes.advance(session, chat.resource, Date.now());
++					}
++				}
++			}
+ 			this._summaryNotifier.applyAnnouncedChanges(session, {
+ 				status,
+ 				...(chats ? { chats } : {}),
+@@ -1668,6 +1695,7 @@
+ 			return existing.state;
+ 		}
+ 		const restoredState = this._registerRestoredSession(summary, chatStorageResource, (key, defaultChat, storageResource) => this._ensureDefaultChat(key, defaultChat, summary, storageResource, turns, options?.draft, options?.defaultChatTitle, options?.defaultChatModifiedAt, options?.defaultChatWorkingDirectories, options?.defaultChatIsRead, options?.defaultChatConfig));
++		this.chatTimes.restore(summary.resource, summary.defaultChat, turns);
+ 		this._logService.trace(`[AgentHostStateManager] Restored session: ${summary.resource} (${turns.length} turns)`);
+ 		return restoredState;
+ 	}
+@@ -1688,6 +1716,9 @@
+ 		this._dataOnlySessions.add(summary.resource);
+ 		const restoredState = this._registerRestoredSession(summary, chatStorageResource, (key, chat, storageResource) => {
+ 			const chatSummary = this._defaultChatSummary(chat, summary, defaultChat.title, defaultChat.modifiedAt, defaultChat.workingDirectories, defaultChat.isRead);
++			if (defaultChat.modifiedAt !== undefined) {
++				this.chatTimes.advance(key, chat, Date.parse(defaultChat.modifiedAt));
++			}
+ 			// List the chat in state.chats before firing onDidRegisterChat: its listeners may dispatch session actions, which drop unlisted chats
+ 			this._setDefaultChatSummary(key, chat, chatSummary);
+ 			this._setChatEntry(chat, {
+@@ -1778,6 +1809,9 @@
+ 	 */
+ 	private _ensureDefaultChat(sessionKey: string, chatUri: URI, summary: SessionSummary, storageResource: string, turns?: Turn[], draft?: Message, defaultChatTitle?: string, modifiedAt?: string, workingDirectories?: readonly string[], isRead?: boolean, config?: ChatConfigState): void {
+ 		const chatSummary = this._defaultChatSummary(chatUri, summary, defaultChatTitle, modifiedAt, workingDirectories, isRead);
++		if (modifiedAt !== undefined) {
++			this.chatTimes.advance(sessionKey, chatUri, Date.parse(modifiedAt));
++		}
+ 		// List the chat in state.chats before firing onDidRegisterChat: its listeners may dispatch session actions, which drop unlisted chats
+ 		this._setDefaultChatSummary(sessionKey, chatUri, chatSummary);
+ 		this._setChatEntry(chatUri, {
+@@ -1881,6 +1915,9 @@
+ 			...(options?.workingDirectories !== undefined ? { workingDirectories: [...options.workingDirectories] } : {}),
+ 			...(provider !== undefined ? { provider } : {}),
+ 		};
++		if (!options?.shownOnly && options?.origin?.kind !== ChatOriginKind.Tool) {
++			this.chatTimes.create(session, chatUri, Date.now());
++		}
+ 		this._setChatEntry(chatUri, {
+ 			session,
+ 			storageResource,
+@@ -1911,6 +1948,9 @@
+ 			return undefined;
+ 		}
+ 		const sessionState = entry.state;
++		if (options.modifiedAt !== undefined) {
++			this.chatTimes.advance(session, chatUri, Date.parse(options.modifiedAt));
++		}
+ 		const existing = sessionState.chats.find(c => c.resource === chatUri);
+ 		if (existing) {
+ 			const existingEntry = this._chatEntries.get(chatUri);
+@@ -2020,6 +2060,7 @@
+ 		this._removeChatActiveTurn(session, chatUri);
+ 		this.disposeChangesets(chatUri);
+ 		this._invalidateChatEntry(chatUri);
++		this.chatTimes.remove(chatUri);
+ 		this.dispatchServerAction(session, { type: ActionType.SessionChatRemoved, chat: chatUri });
+ 	}
+ 
+@@ -2572,6 +2613,7 @@
+ 				session,
+ 			});
+ 		}
++		this.chatTimes.deleteSession(session);
+ 		this._onDidDeleteSession.fire(session);
+ 	}
+ 
+@@ -3483,6 +3525,11 @@
+ 		// at most a couple of times per turn, so this won't flood the channel.
+ 		const chatStatusChanged = prevEntry?.status !== nextEntry.status;
+ 		const chatModifiedAtChanged = prevEntry?.modifiedAt !== nextEntry.modifiedAt;
++		const archived = chatStatusChanged && isSessionStatusArchived(prevEntry?.status) !== isSessionStatusArchived(nextEntry.status);
++		if ((chatModifiedAtChanged || archived) && nextEntry.origin?.kind !== ChatOriginKind.Tool && !this.isShownOnlyChat(chatUri)) {
++			// 归档时原始摘要可能仍携带聚合时间, 独立索引只使用当前事件的时间.
++			this.chatTimes.advance(sessionKey, chatUri, archived ? Date.now() : Date.parse(nextEntry.modifiedAt));
++		}
+ 		if (chatStatusChanged || chatModifiedAtChanged) {
+ 			this.dispatchServerAction(sessionKey, {
+ 				type: ActionType.SessionChatUpdated,
+--- a/lib/vscode/src/vs/platform/agentHost/node/agentService.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/agentService.ts
+@@ -127,7 +127,10 @@
+ import { type IAddSessionWorkingDirectoryOptions, type IAgentServiceSessionServerToolAccessor, type IPreparedChatWorkingDirectory, type IChatContextSnapshot, type IRenameTitleResult, type ISessionCreationDefaults, type ISessionServerToolMove, type SessionServerToolMoveAnchor, validateRenameTitle } from './shared/sessionServerTools.js';
+ import { AGENT_HOST_TITLE_SOURCE_AGENT, AGENT_HOST_TITLE_SOURCE_AUTO, AGENT_HOST_TITLE_SOURCE_USER, customChatTitleMetadataKey, customChatTitleSourceMetadataKey, parseSessionWorkingDirectories, persistSessionMetadataValues, SESSION_ARTIFACTS_KEY, SESSION_CUSTOM_TITLE_KEY, SESSION_CUSTOM_TITLE_SOURCE_KEY, SESSION_WORKING_DIRECTORIES_KEY, SESSION_ORIGIN_KEY } from './shared/persistSessionMetadata.js';
+ import { type IArtifactServerToolAccessor } from './shared/artifactServerTools.js';
+-import { SessionArtifacts } from './shared/sessionArtifacts.js';
++import { generateArtifactId, SessionArtifacts } from './shared/sessionArtifacts.js';
++import { workspaceProviders } from './mobileProviders.js';
++import { MobileActivity } from './mobileActivity.js';
++import { MobileArtifacts } from './mobileArtifacts.js';
+ import { readSessionAdditionalWorktrees, writeSessionAdditionalWorktrees, type ISessionAdditionalWorktree } from './shared/sessionAdditionalWorktrees.js';
+ import { sessionWorktreeFolderRepositoryRoot, WORKTREE_FOLDERS_KEY, withSessionWorktreeFolders } from './shared/sessionWorktreeFolders.js';
+ import { AgentHostWorktreeCoOwnership, type ISessionWorktreeRecords, type IWorktreeMoveDecisions, type IWorktreeWithholding, planWorktreeMove, presentedWorktreeFolders } from './agentHostWorktreeCoOwnership.js';
+@@ -1065,6 +1068,8 @@
+ 	/** Authoritative state manager for the sessions process protocol. */
+ 	private readonly _stateManager: AgentHostStateManager;
+ 	readonly sessionTasks: SessionTasks;
++	private readonly mobileActivity: MobileActivity;
++	private readonly mobileArtifacts: MobileArtifacts;
+ 	private readonly _usageLedger: UsageLedger;
+ 
+ 	/**
+@@ -1337,6 +1342,19 @@
+ 		this._stateManager = core.stateManager;
+ 		// 首次列出大量冷会话时限制并发打开的数据库, 多端共享同一队列.
+ 		const credentialReads = new Limiter<boolean | undefined>(4);
++		const readColdLocal = (session: string) => credentialReads.queue(async () => {
++			// 冷目录只需要知道是否存在隔离归属, 不反序列化、绑定或转发凭据.
++			const ref = await this._sessionDataService.tryOpenDatabase(URI.parse(session));
++			if (!ref) { return undefined; }
++			try {
++				const metadata = await ref.object.getMetadataObject({ [SESSION_CREDENTIAL_PRINCIPAL_KEY]: true });
++				return metadata[SESSION_CREDENTIAL_PRINCIPAL_KEY] === undefined;
++			} finally {
++				ref.dispose();
++			}
++		});
++		const local = (session: string, chat: string) => !this._authService.getSessionCredentialPrincipal(session) && !this._authService.getSessionCredentialPrincipal(chat);
++		this._stateManager.chatTimes.connect(this._storageService);
+ 		this.sessionTasks = this._register(new SessionTasks(this._stateManager, this._storageService, {
+ 			ready: (session, provider, runtime) => !!(provider ? this._providerService.getProvider(provider) : this._providerService.getProviderForSession(session))
+ 				&& (!runtime || !!this._providerService.getProvider(runtime)),
+@@ -1351,18 +1369,7 @@
+ 				};
+ 			},
+ 			onDidChangePrincipal: this._authService.onDidChangeSessionPrincipal,
+-			readColdLocal: session => credentialReads.queue(async () => {
+-				// 冷目录只需要知道是否存在隔离归属, 不反序列化、绑定或转发凭据.
+-				const ref = await this._sessionDataService.tryOpenDatabase(URI.parse(session));
+-				if (!ref) { return undefined; }
+-				try {
+-					const metadata = await ref.object.getMetadataObject({ [SESSION_CREDENTIAL_PRINCIPAL_KEY]: true });
+-					return metadata[SESSION_CREDENTIAL_PRINCIPAL_KEY] === undefined;
+-				} finally {
+-					ref.dispose();
+-				}
+-			}),
+-			local: (session, chat) => !this._authService.getSessionCredentialPrincipal(session) && !this._authService.getSessionCredentialPrincipal(chat),
++			readColdLocal, local,
+ 			canSteer: (session, chat) => !!this._providerService.getProviderForChat(session, chat)?.sendSteeringMessage,
+ 			send: (session, chat, turnId, text, delivery) => {
+ 				if (delivery === 'steer' && !this._providerService.getProviderForChat(session, chat)?.sendSteeringMessage) {
+@@ -1456,6 +1463,22 @@
+ 		this._modelSourceRegistry = this._register(new AgentHostModelSourceRegistry(this._stateManager, provider => this._providerService.getProvider(provider), this._logService));
+ 		this._serverToolHost = collaborators.serverToolHost;
+ 		this._catalogSyncService = new AgentHostCatalogSyncService(this._sessionDataService, this._orchestratorDatabase, this._sessionStateStore, this._logService);
++
++		// 与协作工具共用同一凭据判定. 移动查询只在请求时装载可见目录.
++		this.mobileActivity = this._register(new MobileActivity(this._stateManager, {
++			local, readColdLocal,
++			history: chat => this._resolveChatAttachmentTurns(chat),
++			tasks: async token => (await this.sessionTasks.sync({}, token)).upserts,
++		}));
++		this.mobileArtifacts = new MobileArtifacts(this._stateManager, {
++			local: (session, chat) => local(session, chat) && !this._catalogSyncService.isSessionDeletionFenced(URI.parse(session)) && !this._sessionResidency.isBeingDisposed(session),
++			readColdLocal,
++			readCold: async session => (await this._sessionStateStore.readWithoutImport(URI.parse(session), [SESSION_ARTIFACTS_KEY])).get(SESSION_ARTIFACTS_KEY),
++			restore: session => this.restoreSession(URI.parse(session)),
++			persist: (session, entries) => this._persistSessionArtifacts(session, entries),
++			removePending: (session, chat, link) => this._gitStateService.removePendingRecordedPullRequest?.(session, chat, link) ?? Promise.resolve(),
++			warn: error => this._logService.warn('[MobileArtifacts]', error),
++		});
+ 		this._sessionPrewarmer = this._register(instantiationService.createInstance(AgentHostSessionPrewarmer, {
+ 			getDefaultChatContext: (session, defaultChat) => this._chatContext(session, defaultChat, this._knownDefaultChatStorageResource(session, defaultChat) ?? this._newDefaultChatStorageResource(session, defaultChat)),
+ 		}));
+@@ -11775,7 +11798,7 @@
+ 				label: pullRequestUrl,
+ 				isArtifact: true,
+ 				link: pullRequestUrl,
+-			}, generateUuid);
++			}, generateArtifactId);
+ 			_meta = withSessionArtifacts(_meta, artifacts.map(artifact => ({ ...artifact, chat: created.defaultChat.toString() })));
+ 		}
+ 		_meta = withSessionMultiRootMetadata(_meta, explicitMultiRoot);
+@@ -17560,8 +17583,35 @@
+ 		return this._worktreeCleanup.prepareSessionWorktreeCleanup(session);
+ 	}
+ 
+-	prepareChatLinks(summaries: readonly SessionSummary[]) {
+-		return this.sessionTasks.prepareAccess(summaries.filter(row => (row.chats?.length ?? 0) > 1).map(row => row.resource));
++	async prepareChatLinks(summaries: readonly SessionSummary[]) {
++		await this.sessionTasks.prepareAccess(summaries.map(row => row.resource));
++		await this._stateManager.chatTimes.prepare(summaries, summary => this.sessionTasks.visibleCatalogChats(summary), async (summary, row) => {
++			const session = URI.parse(summary.resource);
++			const chat = URI.parse(row.resource);
++			// 仅补录旧目录. 不请求激活, 不传会话级 registryFallback, 不读取消息历史.
++			const saved = await this._sessionStateStore.chatRows.getChatModifiedTime(session, chat).catch(() => undefined);
++			const agent = this._providerService.getProvider(row.provider ?? summary.provider);
++			if (!agent) {
++				return saved;
++			}
++			try {
++				const backing = row.resource === summary.defaultChat ? await this._readDefaultChatBacking(session) : undefined;
++				if (backing && backing.chat !== row.resource) {
++					return undefined;
++				}
++				const providerData = backing ? backing.providerData : (await this._orchestratorDatabase.getChatV2ProviderDetail(row.resource))?.providerData;
++				const storage = backing?.storage ?? (await this._readRecordedChatStorage(summary.resource)).get(row.resource) ?? row.resource;
++				// 无独立后端的 peer 不可回退到会话的默认线程.
++				if ((!providerData && storage === row.resource) || !this.sessionTasks.visibleCatalogChats(summary).has(row.resource)) {
++					return saved;
++				}
++				const metadata = await agent.getChatMetadata(chat, this._chatContext(session, chat, storage), providerData);
++				return metadata?.chat.toString() === row.resource && Number.isFinite(metadata.modifiedTime)
++					? Math.max(saved ?? -Infinity, metadata.modifiedTime) : saved;
++			} catch {
++				return saved;
++			}
++		});
+ 	}
+ 
+ 	withChatLinks(summaries: readonly SessionSummary[]) {
+@@ -17575,6 +17625,29 @@
+ 	async sessionTaskOperation(operationId: string) {
+ 		await this.sessionTasks.prepareAccess();
+ 		return this.sessionTasks.operation(operationId);
++	}
++
++	async workspaceProviders(params: Record<string, unknown>, token: CancellationToken, access: Parameters<NonNullable<IAgentService['workspaceProviders']>>[2]): Promise<unknown> {
++		return workspaceProviders(params, token, {
++			root: { ...this._stateManager.rootState, agents: access.agents },
++			userHome: this._environmentService.userHome,
++			catalogManagement: access.catalogManagement,
++			pluginManagement: access.pluginManagement,
++			sessionFolders: access.sessionFolders,
++			getProvider: id => this._providerService.getProvider(id),
++			canCreateSession: id => this._canCreateServerToolSessions(id),
++			getSnapshot: key => access.session === key ? this._stateManager.getSnapshot(key) : undefined,
++			local: (session, chat) => !this._authService.getSessionCredentialPrincipal(session) && !this._authService.getSessionCredentialPrincipal(chat)
++				&& !this._catalogSyncService.isSessionDeletionFenced(URI.parse(session)) && !this._sessionResidency.isBeingDisposed(session),
++		});
++	}
++
++	workspaceActivity(params: Record<string, unknown>, token: CancellationToken, catalog: readonly SessionSummary[], epoch: string) {
++		return this.mobileActivity.query(params, token, catalog, epoch);
++	}
++
++	workspaceArtifacts(params: Record<string, unknown>, token: CancellationToken, catalog: readonly SessionSummary[]) {
++		return this.mobileArtifacts.query(params, token, catalog);
+ 	}
+ 
+ 	sessionTaskCommand(command: import('../common/sessionTasks.js').TaskCommand) {
+--- /dev/null
++++ b/lib/vscode/src/vs/platform/agentHost/node/mobileActivity.ts
+@@ -0,0 +1,423 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import { createHash } from 'crypto';
++import type { CancellationToken } from '../../../base/common/cancellation.js';
++import { Disposable } from '../../../base/common/lifecycle.js';
++import { createRegExp } from '../../../base/common/strings.js';
++import { hasKey } from '../../../base/common/types.js';
++import { generateUuid } from '../../../base/common/uuid.js';
++import { readToolCallMeta } from '../common/meta/agentToolCallMeta.js';
++import { readSessionArtifacts } from '../common/sessionArtifacts.js';
++import type { SessionTask } from '../common/sessionTasks.js';
++import { ActionType } from '../common/state/sessionActions.js';
++import type { SessionChatSummary } from '../common/state/protocol/channels-session/state.js';
++import { JsonRpcErrorCodes, ProtocolError } from '../common/state/sessionProtocol.js';
++import { ChatInteractivity, ChatOriginKind, getTurnError, isChatReadOnly, isMessageHiddenFromTranscript, isMessageRequestHiddenFromTranscript, isSessionChatArchived, isSessionStatusArchived, isSessionStatusRead, ResponsePartKind, ToolCallStatus, TurnState, type ActiveTurn, type SessionSummary, type Turn } from '../common/state/sessionState.js';
++import { usageSamples } from '../common/usageDashboard.js';
++import type { AgentHostStateManager } from './agentHostStateManager.js';
++
++interface ActivityHost {
++	local(session: string, chat: string): boolean;
++	readColdLocal(session: string): Promise<boolean | undefined>;
++	history(chat: string): Promise<readonly Turn[]>;
++	tasks(token: CancellationToken): Promise<readonly SessionTask[]>;
++}
++
++type ActivityState = Pick<AgentHostStateManager, 'getChatOwner' | 'getChatState' | 'getSessionSummary' | 'getDefaultChat' | 'getChatControlSeq' | 'isShownOnlyChat' | 'onDidEmitEnvelope' | 'onDidEndChatTurn' | 'onDidDeleteSession'>;
++type Source = { session: SessionSummary; row: SessionChatSummary };
++type Feed = 'inbox' | 'events' | 'tasks';
++type Row = { id: string; session: string; chat: string; kind: string; at?: number; turnId?: string; [key: string]: unknown };
++type Page = { filter: string; chat: string; turn?: string };
++type Snapshot = { feed: Feed; hashes: Map<string, string> };
++
++function invalid(): never {
++	throw new ProtocolError(JsonRpcErrorCodes.InvalidParams, '活动查询参数或搜索游标无效');
++}
++
++function check(token: CancellationToken): void {
++	if (token.isCancellationRequested) { throw new ProtocolError(-32800, '活动查询已取消'); }
++}
++
++function stamp(value: string | undefined): number | undefined {
++	const at = value ? Date.parse(value) : NaN;
++	return Number.isFinite(at) ? at : undefined;
++}
++
++function identity(...parts: string[]): string {
++	return JSON.stringify(parts);
++}
++
++// 仅投影未处理的原生请求. 不返回工具参数、认证令牌、答案或推理内容.
++function requests(turn: ActiveTurn) {
++	const pending: SessionTask['pendingInput'] = [];
++	for (const part of turn.responseParts) {
++		if (part.kind === ResponsePartKind.InputRequest && part.response === undefined) {
++			pending.push({ kind: 'input', id: part.request.id });
++		} else if (part.kind === ResponsePartKind.ToolCall) {
++			const tool = part.toolCall;
++			if (tool.status === ToolCallStatus.PendingConfirmation && !readToolCallMeta(tool).autoApproveBySetting) {
++				pending.push({ kind: 'approval', id: tool.toolCallId });
++			} else if (tool.status === ToolCallStatus.PendingResultConfirmation || tool.status === ToolCallStatus.AuthRequired) {
++				pending.push({ kind: tool.status === ToolCallStatus.AuthRequired ? 'auth' : 'result', id: tool.toolCallId });
++			}
++		}
++	}
++	return pending;
++}
++
++function response(turn: Turn | ActiveTurn): string {
++	return turn.responseParts.map(part => part.kind === ResponsePartKind.Markdown ? part.content : '').join('');
++}
++
++function describe(turn: Turn | ActiveTurn) {
++	const ended = hasKey(turn, { state: true });
++	const startedAt = stamp(turn.startedAt);
++	const durationMs = ended ? turn.duration : undefined;
++	const status = ended ? (turn.state === TurnState.Complete ? 'completed' : turn.state === TurnState.Error ? 'failed' : 'cancelled')
++		: requests(turn).length ? 'inputNeeded' : 'running';
++	const samples = turn.usage && usageSamples(turn.usage);
++	return {
++		turnId: turn.id, status, startedAt, durationMs, at: startedAt === undefined ? undefined : startedAt + (durationMs ?? 0),
++		result: ended ? (getTurnError(turn)?.message ?? response(turn)).trim().slice(-512) : undefined,
++		input: samples?.length ? samples.reduce((sum, sample) => sum + sample.inputTokens, 0) : turn.usage?.inputTokens,
++		output: samples?.length ? samples.reduce((sum, sample) => sum + sample.outputTokens, 0) : turn.usage?.outputTokens,
++		partialUsage: samples?.some(sample => sample.incomplete) || undefined,
++	};
++}
++
++function remember<T>(map: Map<string, T>, key: string, value: T, limit: number): void {
++	map.delete(key);
++	map.set(key, value);
++	if (map.size > limit) { map.delete(map.keys().next().value!); }
++}
++
++// 搜索只接受字面子串. 时间范围使用毫秒, 不凭会话的修改时间排除其中较早的消息.
++function searchFilter(params: Record<string, unknown>) {
++	const text = (value: unknown) => value === undefined ? '' : typeof value === 'string' && value.trim() && value.length <= 512 ? value.trim() : invalid();
++	const time = (value: unknown, fallback: number) => value === undefined ? fallback : typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : invalid();
++	const query = text(params.query);
++	const project = text(params.project).toLowerCase();
++	const agent = text(params.agent).toLowerCase();
++	const from = time(params.from, 0);
++	const to = time(params.to, Number.MAX_SAFE_INTEGER);
++	const limit = time(params.limit, 40);
++	const field = params.field === undefined ? 'all' : params.field;
++	const dated = params.from !== undefined || params.to !== undefined;
++	if ((!query && !project && !agent && !dated) || from >= to || limit < 1 || limit > 100 || (field !== 'all' && field !== 'title' && field !== 'message')) {
++		invalid();
++	}
++	return { query, project, agent, from, to, dated, field, limit };
++}
++
++type Filter = ReturnType<typeof searchFilter>;
++
++/** 同一宿主共享只读快照. 每个轮询者提供自己的基线, 读取不会消费其他端的待办. */
++export class MobileActivity extends Disposable {
++	private readonly snapshots = new Map<string, Snapshot>();
++	private readonly pages = new Map<string, Page>();
++	private readonly nextCold = new Map<Feed, string>();
++	private readonly cold = new Map<string, { session: string; modified: string; info?: ReturnType<typeof describe> }>();
++	private readonly recent = new Map<string, Row>();
++
++	constructor(private readonly state: ActivityState, private readonly host: ActivityHost) {
++		super();
++		// 两次轮询之间短暂出现过的审批和已结束的普通轮次也要能看到. 历史事件没有操作权.
++		this._register(state.onDidEmitEnvelope(({ channel, action, rejectionReason }) => {
++			if (rejectionReason || !(action.type === ActionType.ChatInputRequested || action.type === ActionType.ChatToolCallReady ||
++				action.type === ActionType.ChatToolCallComplete || action.type === ActionType.ChatToolCallAuthRequired)) { return; }
++			const turn = state.getChatState(channel)?.activeTurn;
++			const session = state.getChatOwner(channel);
++			if (!turn || !session || !host.local(session, channel)) { return; }
++			for (const request of requests(turn)) {
++				const id = identity(session, channel, turn.id, request.kind, request.id);
++				if (!this.recent.has(id)) {
++					remember(this.recent, id, { id, session, chat: channel, turnId: turn.id, kind: request.kind, requestId: request.id, at: Date.now() }, 512);
++				}
++			}
++		}));
++		this._register(state.onDidEndChatTurn(({ chat, turn }) => {
++			const session = state.getChatOwner(chat);
++			if (!session || !host.local(session, chat) || isMessageHiddenFromTranscript(turn.message)) { return; }
++			const id = identity(session, chat, 'turn', turn.id);
++			const info = describe(turn);
++			remember(this.recent, id, { id, session, chat, kind: info.status, ...info, at: info.at ?? Date.now() }, 512);
++		}));
++		this._register(state.onDidDeleteSession(session => {
++			for (const [chat, cached] of this.cold) {
++				if (cached.session === session) { this.cold.delete(chat); }
++			}
++			for (const [id, event] of this.recent) {
++				if (event.session === session) { this.recent.delete(id); }
++			}
++		}));
++	}
++
++	private visible({ session, row }: Source): boolean {
++		const chat = row.resource;
++		const owner = this.state.getChatOwner(chat);
++		const live = this.state.getChatState(chat);
++		return (!owner || owner === session.resource) && this.host.local(session.resource, chat) && !this.state.isShownOnlyChat(chat) &&
++			row.interactivity !== ChatInteractivity.Hidden && live?.interactivity !== ChatInteractivity.Hidden &&
++			row.origin?.kind !== ChatOriginKind.Tool && live?.origin?.kind !== ChatOriginKind.Tool;
++	}
++
++	async query(params: Record<string, unknown>, token: CancellationToken, catalog: readonly SessionSummary[], epoch: string) {
++		check(token);
++		const { op, cursor } = params;
++		if (cursor !== undefined && (typeof cursor !== 'string' || !cursor || cursor.length > 128)) { invalid(); }
++		if (op !== 'metrics' && op !== 'search' && op !== 'inbox' && op !== 'tasks' && op !== 'events') { invalid(); }
++		const filter = op === 'search' ? searchFilter(params) : undefined;
++		const sources = new Map<string, Source>();
++		let partial = false;
++		// 目录由 listSessions 按连接过滤. 冷会话先核对持久化凭据归属, 不能仅看内存.
++		// 分批提交给宿主共享的凭据读取队列. 取消时不再为余下的会话排队.
++		for (let index = 0; index < catalog.length; index += 4) {
++			check(token);
++			const batch = catalog.slice(index, index + 4);
++			const access = await Promise.all(batch.map(session => this.state.getSessionSummary(session.resource)
++				? true : this.host.readColdLocal(session.resource).catch(() => undefined)));
++			for (const [i, session] of batch.entries()) {
++				if (access[i] === undefined) { partial = true; }
++				if (!access[i]) { continue; }
++				const main = session.defaultChat ?? this.state.getDefaultChat(session.resource);
++				const rows = session.chats ?? (main ? [{ resource: main, title: session.title, status: session.status }] : []);
++				for (const row of rows) {
++					const source = { session, row };
++					if (this.visible(source)) { sources.set(row.resource, source); }
++				}
++			}
++		}
++		check(token);
++		if (op === 'metrics') {
++			// 只统计此连接可见且确有活动轮次的聊天, 等审批时仍算活动. 不从历史推断.
++			let activeAgents = 0;
++			for (const [chat, source] of sources) {
++				if (this.visible(source) && this.state.getChatState(chat)?.activeTurn) {
++					activeAgents += 1;
++				}
++			}
++			return { agentHost: 'connected', activeAgents, partial };
++		}
++		if (op === 'search') { return this.search(sources, filter!, cursor, token, partial); }
++		// 每次最多补齐 12 个冷聊天. 仅缓存末轮摘要, 目录更新后作废, 不保存会话全文.
++		let reads = 0;
++		const chats = [...sources.keys()].sort();
++		const start = Math.max(0, chats.indexOf(this.nextCold.get(op) ?? ''));
++		// 冷恢复失败也推进位置, 防止不可用的提供方永久挡住后面的聊天.
++		for (let i = 0; i < chats.length; i += 1) {
++			const chat = chats[(start + i) % chats.length];
++			const source = sources.get(chat)!;
++			const { session, row } = source;
++			const cached = this.cold.get(chat);
++			if (cached && (cached.session !== session.resource || cached.modified !== session.modifiedAt)) { this.cold.delete(chat); }
++			if (this.state.getChatState(chat) || this.cold.has(chat) || !this.visible(source)) { continue; }
++			if (op === 'inbox' && (isSessionStatusArchived(session.status) || isSessionChatArchived(row) || isSessionStatusRead(row.status))) { continue; }
++			if (reads >= 12) {
++				this.nextCold.set(op, chat);
++				partial = true;
++				break;
++			}
++			reads += 1;
++			try {
++				const turns = await this.host.history(chat);
++				const last = turns.findLast(turn => !isMessageHiddenFromTranscript(turn.message));
++				if (this.visible(source)) {
++					this.cold.set(chat, { session: session.resource, modified: session.modifiedAt, info: last && describe(last) });
++				}
++			} catch {
++				partial = true;
++			}
++			check(token);
++		}
++		const tasks = await this.host.tasks(token);
++		check(token);
++		return this.sync(op, sources, tasks, cursor, epoch, partial);
++	}
++
++	private sync(feed: Feed, sources: Map<string, Source>, tasks: readonly SessionTask[], cursor: string | undefined, epoch: string, partial: boolean) {
++		const rows = new Map<string, Row>();
++		const managed = new Map<string, SessionTask>();
++		const artifacts = new Map<string, { id: string; label: string; type: string; turnId?: string }[]>();
++		const visited = new Set<string>();
++		for (const { session } of feed === 'inbox' ? [] : sources.values()) {
++			if (visited.has(session.resource)) { continue; }
++			visited.add(session.resource);
++			const main = session.defaultChat ?? this.state.getDefaultChat(session.resource);
++			const current = this.state.getSessionSummary(session.resource) ?? session;
++			for (const item of readSessionArtifacts(current._meta)) {
++				const chat = item.chat ?? main;
++				if (!item.isArtifact || !chat || sources.get(chat)?.session.resource !== session.resource) { continue; }
++				const list = artifacts.get(chat) ?? [];
++				list.push({ id: item.id, label: item.label.slice(0, 160), type: item.type, turnId: item.origin?.chat === chat ? item.origin.turnId : undefined });
++				artifacts.set(chat, list);
++			}
++		}
++
++		// 任务和聊天分开归属. 只有同一轮次才去重, 用户的新问题仍作为普通轮次.
++		for (const task of tasks) {
++			const source = sources.get(task.chat);
++			if (source?.session.resource !== task.session || !this.visible(source)) { continue; }
++			if (task.turnId) { managed.set(identity(task.chat, task.turnId), task); }
++			// 重试排队时 turnId 暂空. 上一次尝试的消耗已经计入任务, 不重复列成普通轮次.
++			for (const attempt of task.history ?? []) {
++				if (attempt.turnId) { managed.set(identity(task.chat, attempt.turnId), task); }
++			}
++			if (feed === 'inbox' || (feed === 'events' && !['completed', 'failed', 'blocked', 'interrupted'].includes(task.status))) { continue; }
++			const id = identity('task', task.id, String(task.attempt));
++			const { session, chat, turnId, attempt, updatedAt, status, startedAt, finishedAt, input, output, partialUsage, nanoAiu } = task;
++			rows.set(id, {
++				id, session, chat, turnId, kind: 'task', taskId: task.id, attempt, status, at: finishedAt ?? updatedAt, startedAt,
++				durationMs: finishedAt !== undefined && startedAt !== undefined ? Math.max(0, finishedAt - startedAt) : undefined,
++				title: task.title.slice(0, 256), agent: task.runtime ?? source.row.provider ?? source.session.provider,
++				result: (task.report?.evidence ?? task.reason ?? task.result)?.slice(-512), input, output, partialUsage, nanoAiu,
++				artifacts: artifacts.get(chat)?.filter(item => turnId && item.turnId === turnId),
++			});
++		}
++
++		for (const [chat, source] of sources) {
++			if (!this.visible(source)) { continue; }
++			const { row, session } = source;
++			const live = this.state.getChatState(chat);
++			const status = live?.status ?? row.status;
++			const archived = isSessionStatusArchived(session.status) || isSessionChatArchived(row) || isSessionStatusArchived(status);
++			if (feed === 'inbox' && archived) { continue; }
++			const base = { session: session.resource, chat, title: (live?.title || row.title || session.title).slice(0, 256), agent: live?.provider ?? row.provider ?? session.provider };
++			const active = live?.activeTurn;
++			if (feed === 'events') {
++				for (const item of artifacts.get(chat) ?? []) {
++					const id = identity(session.resource, chat, 'artifact', item.id);
++					rows.set(id, { ...base, id, kind: 'artifact', artifact: item, turnId: item.turnId });
++				}
++			}
++			if (active && feed !== 'tasks' && !isChatReadOnly(live?.interactivity ?? row.interactivity, archived)) {
++				for (const request of requests(active)) {
++					const id = identity(session.resource, chat, active.id, request.kind, request.id);
++					rows.set(id, {
++						...base, id, kind: request.kind, requestId: request.id, turnId: active.id, at: stamp(active.startedAt),
++						// 只附带现有 chatControl 使用的防过期信息. 无关流式文本不应使所有审批反复更新.
++						...(feed === 'inbox' ? { epoch, fromSeq: this.state.getChatControlSeq(chat, false) } : {}),
++					});
++				}
++			}
++			if (feed === 'inbox' && (status === undefined || isSessionStatusRead(status))) { continue; }
++			const last = live ? live.turns.findLast(turn => !isMessageHiddenFromTranscript(turn.message)) : undefined;
++			const cached = !live ? this.cold.get(chat) : undefined;
++			const latest = last ? describe(last) : cached?.modified === session.modifiedAt && cached.session === session.resource ? cached.info : undefined;
++			const info = active && feed === 'tasks' && !isMessageHiddenFromTranscript(active.message) ? describe(active) : latest;
++			if (!info) { continue; }
++			const task = managed.get(identity(chat, info.turnId));
++			if (task && feed === 'tasks') { continue; }
++			if (task && feed === 'inbox' && (task.turnId !== info.turnId || (task.status !== 'completed' && task.status !== 'failed'))) { continue; }
++			const id = identity(session.resource, chat, 'turn', info.turnId);
++			const kind = feed === 'inbox' && task ? task.status : info.status;
++			// 结果通知只取该聊天最近未读的终态. 已读和归档由 AHP 提供, 不维护第二套确认标志.
++			if (feed === 'inbox' && kind !== 'failed' && kind !== 'completed') { continue; }
++			rows.set(id, {
++				...base, id, kind: feed === 'tasks' ? 'turn' : kind, ...info, status: kind, taskId: task?.id,
++				result: feed === 'inbox' ? task?.report?.evidence?.slice(-512) ?? task?.reason?.slice(-512) ?? info.result : info.result,
++				artifacts: feed === 'tasks' ? artifacts.get(chat)?.filter(item => item.turnId === info.turnId) : undefined,
++			});
++		}
++		if (feed === 'events') {
++			for (const event of this.recent.values()) {
++				const source = sources.get(event.chat);
++				if (source?.session.resource === event.session && this.visible(source) && !rows.has(event.id)) {
++					rows.set(event.id, event);
++				}
++			}
++		}
++
++		// 保留摘要指纹而非响应正文. 基线被淘汰、跨视图或重启时重新发送快照.
++		const prior = cursor ? this.snapshots.get(cursor) : undefined;
++		const previous = prior?.feed === feed ? prior.hashes : undefined;
++		const hashes = new Map<string, string>();
++		const upserts: Row[] = [];
++		for (const row of rows.values()) {
++			const signature = createHash('sha256').update(JSON.stringify(row)).digest('base64');
++			hashes.set(row.id, signature);
++			if (previous?.get(row.id) !== signature) { upserts.push(row); }
++		}
++		const removed = previous ? [...previous.keys()].filter(id => !hashes.has(id)) : [];
++		const next = cursor && previous && !upserts.length && !removed.length ? cursor : generateUuid();
++		remember(this.snapshots, next, { feed, hashes }, 32);
++		return { kind: previous ? 'delta' as const : 'snapshot' as const, cursor: next, upserts, removed, partial };
++	}
++
++	private async search(sources: Map<string, Source>, filter: Filter, cursor: string | undefined, token: CancellationToken, partial: boolean) {
++		const key = createHash('sha256').update(JSON.stringify(filter)).digest('base64');
++		const page = cursor ? this.pages.get(cursor) : undefined;
++		if (cursor && page?.filter !== key) { invalid(); }
++		const chats = [...sources.keys()].sort();
++		const start = page ? chats.indexOf(page.chat) : 0;
++		if (start < 0) { invalid(); }
++		const items: Row[] = [];
++		const { query, project, agent, field, from, to, dated, limit } = filter;
++		// 在原文上做不区分大小写的字面匹配, 避免转换后的字符串长度改变定位偏移.
++		const pattern = query ? createRegExp(query, false, { unicode: true }) : undefined;
++		const inRange = (at: number | undefined) => !dated || (at !== undefined && at >= from && at < to);
++		const more = (chat: string, turn?: string) => {
++			const next = generateUuid();
++			remember(this.pages, next, { filter: key, chat, turn }, 128);
++			return finish(next);
++		};
++		// 异步读历史期间聊天可移动或变为受限. 返回前重新验证所有已命中的来源.
++		const finish = (next?: string) => ({
++			items: items.filter(item => this.visible(sources.get(item.chat)!)), cursor: next, partial,
++		});
++		let reads = 0;
++		for (let index = start; index < chats.length; index += 1) {
++			check(token);
++			const chat = chats[index];
++			const source = sources.get(chat)!;
++			const { row, session } = source;
++			const live = this.state.getChatState(chat);
++			const provider = live?.provider ?? row.provider ?? session.provider;
++			const folders = live?.workingDirectories ?? session.workingDirectories ?? [];
++			if (!this.visible(source) || (agent && provider.toLowerCase() !== agent) ||
++				(project && ![session.project?.uri, session.project?.displayName, ...folders].some(value => value?.toLowerCase().includes(project)))) { continue; }
++			// 命中稀疏时也限制一次请求内触发的冷恢复数量.
++			if (items.length >= limit || reads >= 12) { return more(chat); }
++			const base = { session: session.resource, chat, title: (live?.title || row.title || session.title).slice(0, 256), agent: provider, project: session.project?.uri };
++			const resume = index === start ? page?.turn : undefined;
++			const at = stamp(live?.modifiedAt ?? session.modifiedAt);
++			if (!resume && field !== 'message' && inRange(at)) {
++				const title = [live?.title ?? row.title, ...(chat === (session.defaultChat ?? this.state.getDefaultChat(session.resource)) ? [session.title] : [])]
++					.find(value => value && (!pattern || pattern.test(value)));
++				if (title) { items.push({ ...base, id: identity(chat, 'title'), kind: 'title', at, excerpt: title.slice(0, 320) }); }
++			}
++			if (field === 'title') { continue; }
++			if (!live) { reads += 1; }
++			let turns: readonly Turn[];
++			try { turns = live?.turns ?? await this.host.history(chat); }
++			catch { check(token); partial = true; continue; }
++			check(token);
++			if (!this.visible(source)) { continue; }
++			const current = this.state.getChatState(chat);
++			partial ||= !!current?.turnsNextCursor;
++			const all: readonly (Turn | ActiveTurn)[] = current?.activeTurn ? [...current.turns, current.activeTurn] : current?.turns ?? turns;
++			const first = resume ? all.findIndex(turn => turn.id === resume) : all.length - 1;
++			if (resume && first < 0) { invalid(); }
++			for (let i = first; i >= 0; i -= 1) {
++				const turn = all[i];
++				if (items.length >= limit) { return more(chat, turn.id); }
++				if (!inRange(stamp(turn.startedAt)) || isMessageHiddenFromTranscript(turn.message)) { continue; }
++				const matches = [];
++				const request = isMessageRequestHiddenFromTranscript(turn.message) ? '' : turn.message.text;
++				for (const [side, content] of [['request', request], ['response', response(turn)]] as const) {
++					if (!content) { continue; }
++					const offset = pattern ? content.search(pattern) : 0;
++					if (offset < 0) { continue; }
++					const begin = Math.max(0, offset - 80);
++					matches.push({ side, offset, excerpt: content.slice(begin, begin + 320) });
++				}
++				if (matches.length) {
++					items.push({ ...base, id: identity(chat, 'message', turn.id), kind: 'message', ...describe(turn), matches });
++				}
++			}
++		}
++		return finish();
++	}
++}
+--- /dev/null
++++ b/lib/vscode/src/vs/platform/agentHost/node/mobileArtifacts.ts
+@@ -0,0 +1,391 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import { createHash } from 'crypto';
++import { constants } from 'fs';
++import { lstat, open } from 'fs/promises';
++import type { CancellationToken } from '../../../base/common/cancellation.js';
++import { posix } from '../../../base/common/path.js';
++import { isUUID } from '../../../base/common/uuid.js';
++import { parseSessionArtifacts, readSessionArtifacts, SESSION_ARTIFACT_TYPES, SESSION_META_ARTIFACTS_KEY, SessionArtifactType, type ISessionArtifact } from '../common/sessionArtifacts.js';
++import { AhpErrorCodes, JsonRpcErrorCodes, ProtocolError } from '../common/state/sessionProtocol.js';
++import { ChatInteractivity, ChatOriginKind, isSessionChatArchived, isSessionStatusArchived, type SessionSummary } from '../common/state/sessionState.js';
++import type { AgentHostStateManager } from './agentHostStateManager.js';
++import { SessionArtifacts } from './shared/sessionArtifacts.js';
++
++interface ArtifactHost {
++	local(session: string, chat: string): boolean;
++	readColdLocal(session: string): Promise<boolean | undefined>;
++	readCold(session: string): Promise<string | undefined>;
++	restore(session: string): Promise<void>;
++	persist(session: string, entries: readonly ISessionArtifact[]): void | Promise<void>;
++	removePending(session: string, chat: string, link: string): Promise<void>;
++	warn(error: unknown): void;
++}
++
++interface FileInfo {
++	readonly exists: boolean | null;
++	readonly size?: number;
++	readonly mtimeMs?: number;
++}
++
++interface ArtifactItem {
++	readonly session: string;
++	readonly chat: string;
++	readonly turnId?: string;
++	readonly id: string;
++	readonly type: SessionArtifactType;
++	readonly isArtifact: boolean;
++	readonly label: string;
++	readonly recordedAt: number | null;
++	readonly favorite: boolean;
++	readonly versionGroup?: string;
++	readonly version?: number;
++	readonly uri?: string;
++	readonly link?: string;
++	readonly commitHash?: string;
++	readonly revision: string;
++	readonly file?: FileInfo;
++}
++
++interface ArtifactResult {
++	readonly items?: readonly ArtifactItem[];
++	readonly partial?: boolean;
++	readonly cursor?: string;
++	readonly item?: ArtifactItem;
++	// 仅供宿主记录用户移除事件, 协议层只发送 removed: true.
++	readonly removed?: ISessionArtifact;
++}
++
++// 只有缺少聊天目录的旧快照可沿用显式默认聊天. 空数组可能是连接过滤后的结果.
++function chatRow(summary: SessionSummary, chat: string) {
++	if (!summary.chats && summary.defaultChat === chat) {
++		return { resource: chat, title: summary.title, status: summary.status };
++	}
++	return summary.chats?.find(entry => entry.resource === chat);
++}
++
++class ArtifactError extends ProtocolError { }
++
++function invalid(): never {
++	throw new ProtocolError(JsonRpcErrorCodes.InvalidParams, '产物请求参数无效');
++}
++
++function unavailable(): never {
++	throw new ArtifactError(AhpErrorCodes.NotFound, '产物不存在或不可访问');
++}
++
++function conflict(): never {
++	throw new ArtifactError(AhpErrorCodes.Conflict, '产物已变化, 请重新查询');
++}
++
++function check(token: CancellationToken): void {
++	if (token.isCancellationRequested) {
++		throw new ArtifactError(-32800, '已取消产物请求');
++	}
++}
++
++function digest(value: unknown): string {
++	return createHash('sha256').update(JSON.stringify(value)).digest('hex');
++}
++
++function text(value: unknown): value is string {
++	return typeof value === 'string' && value.length <= 4096 && !!value.trim();
++}
++
++function timestamp(value: unknown): value is number {
++	return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
++}
++
++// 只接受本地绝对路径. 先检查解码后的每一段, 不通过真实路径探测越界目标.
++function filePath(uri: string): string | undefined {
++	if (!/^file:\/(?:\/{2})?[^/]/.test(uri) || /[?#]|%2f/i.test(uri)) {
++		return undefined;
++	}
++	try {
++		const path = decodeURIComponent(uri.slice(uri.startsWith('file:///') ? 7 : 5));
++		if (/[\0\\]/.test(path) ||
++			path.slice(1).split('/').some(segment => !segment || segment === '.' || segment === '..')) {
++			return undefined;
++		}
++		return path;
++	} catch {
++		return undefined;
++	}
++}
++
++async function fileInfo(path: string, root: string): Promise<FileInfo> {
++	// Linux 逐级绑定目录句柄, 不跟随中间链接. 最终仅 lstat, 不打开设备或读取文件内容.
++	const parts = path.slice(1).split('/');
++	const name = parts.pop()!;
++	const rootDepth = root.slice(1).split('/').length;
++	const flags = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
++	try {
++		let directory = await open('/', flags);
++		try {
++			let device: number | undefined;
++			for (const [index, part] of parts.entries()) {
++				const previous = directory;
++				directory = await open('/proc/self/fd/' + previous.fd + '/' + part, flags);
++				await previous.close();
++				// 与移动文件桥一致, 不进入授权根下的其他设备.
++				if (index + 1 >= rootDepth) {
++					const { dev } = await directory.stat();
++					device ??= dev;
++					if (dev !== device) {
++						return { exists: null };
++					}
++				}
++			}
++			const info = await lstat('/proc/self/fd/' + directory.fd + '/' + name);
++			return info.dev === device && info.isFile() ? { exists: true, size: info.size, mtimeMs: Math.trunc(info.mtimeMs) } : { exists: null };
++		} finally {
++			await directory.close();
++		}
++	} catch (error) {
++		return { exists: (error as NodeJS.ErrnoException).code === 'ENOENT' ? false : null };
++	}
++}
++
++function webLink(value: string | undefined): string | undefined {
++	if (!value || !URL.canParse(value)) {
++		return undefined;
++	}
++	const url = new URL(value);
++	return (url.protocol === 'https:' || url.protocol === 'http:') && !url.username && !url.password ? value : undefined;
++}
++
++function project(session: string, chat: string, artifact: ISessionArtifact, roots: readonly string[]): ArtifactItem {
++	const { id, type, label, isArtifact, origin, versionGroup, version, uri } = artifact;
++	// 旧 UUID 没有登记时刻. 不能拿会话修改时间或文件写入时间替代.
++	const recordedAt = isUUID(id) && id[14] === '7' ? Number.parseInt(id.slice(0, 8) + id.slice(9, 13), 16) : null;
++	const local = type === SessionArtifactType.File || type === SessionArtifactType.Resource;
++	const path = local && uri && filePath(uri);
++	// 只投影这一聊天自身的轮次. 不透传原始 origin, 内部 URI 或其他元数据.
++	const item = {
++		session, chat, id, type, label, isArtifact, recordedAt, favorite: artifact.favorite === true,
++		...(origin?.chat === chat && origin.turnId ? { turnId: origin.turnId } : {}),
++		...(versionGroup && isUUID(versionGroup) && version ? { versionGroup, version } : {}),
++		...(path && roots.some(root => path.startsWith(root + '/')) ? { uri } : {}),
++		...(type === SessionArtifactType.Commit && artifact.commitHash ? { commitHash: artifact.commitHash } : {}),
++		link: webLink(local ? uri : artifact.link),
++	};
++	return { ...item, revision: digest(item) };
++}
++
++function validate(params: Record<string, unknown>): void {
++	const { op = 'list', session, chat, id, revision, type, extension, favorite, isArtifact, from, to, cursor, limit, versionGroup, version } = params;
++	const allowed = (keys: string[]) => Object.keys(params).every(key => ['op', 'session', 'chat', ...keys].includes(key));
++	if ((session !== undefined && !text(session)) || (chat !== undefined && !text(chat)) ||
++		(favorite !== undefined && typeof favorite !== 'boolean')) {
++		invalid();
++	}
++	if (op === 'list') {
++		if (!allowed(['type', 'extension', 'favorite', 'isArtifact', 'from', 'to', 'cursor', 'limit', 'versionGroup']) ||
++			(type !== undefined && !SESSION_ARTIFACT_TYPES.some(candidate => candidate === type)) ||
++			(extension !== undefined && (typeof extension !== 'string' || !/^[a-zA-Z0-9_+-]{1,32}$/.test(extension))) ||
++			(isArtifact !== undefined && typeof isArtifact !== 'boolean') ||
++			(from !== undefined && !timestamp(from)) || (to !== undefined && !timestamp(to)) ||
++			(from !== undefined && to !== undefined && from >= to) ||
++			(limit !== undefined && (!timestamp(limit) || limit < 1 || limit > 100)) ||
++			(cursor !== undefined && (typeof cursor !== 'string' || !/^[1-9]\d{0,14}:[a-f0-9]{64}$/.test(cursor))) ||
++			(versionGroup !== undefined && (!text(versionGroup) || !isUUID(versionGroup)))) {
++			invalid();
++		}
++		return;
++	}
++	// 所有写入必须带可见的完整地址和读到的记录版本. 移除不接受文件路径或删除选项.
++	if (!text(session) || !text(chat) || !text(id) || !text(revision) || !/^[a-f0-9]{64}$/.test(revision)) {
++		invalid();
++	}
++	if (op === 'favorite' && typeof favorite === 'boolean' && allowed(['id', 'revision', 'favorite'])) {
++		return;
++	}
++	if (op === 'version' && allowed(['id', 'revision', 'versionGroup', 'version']) &&
++		((versionGroup === null && version === null) || (text(versionGroup) && isUUID(versionGroup) && timestamp(version) && version > 0))) {
++		return;
++	}
++	if (op !== 'remove' || !allowed(['id', 'revision'])) {
++		invalid();
++	}
++}
++
++export class MobileArtifacts {
++	private readonly roots: readonly string[];
++
++	constructor(
++		private readonly state: AgentHostStateManager,
++		private readonly host: ArtifactHost,
++		private readonly stat: (path: string, root: string) => Promise<FileInfo> = fileInfo,
++		configured = process.env['CODE_SERVER_IOS_ROOTS']?.split(posix.delimiter) ?? ['/root/workspace', '/root/files'],
++	) {
++		// 与移动文件桥读取同一部署配置. 请求体不能指定或扩展授权根.
++		this.roots = configured.filter(root => posix.isAbsolute(root) && posix.resolve(root) === root && posix.dirname(root) !== root);
++	}
++
++	private visible(summary: SessionSummary, chat: string, write = false): boolean {
++		const session = summary.resource;
++		const owner = this.state.getChatOwner(chat);
++		if ((owner !== undefined && owner !== session) || !this.host.local(session, chat) || this.state.isShownOnlyChat(chat)) {
++			return false;
++		}
++		// 热状态只可缩小连接目录, 不能用未过滤的实时目录补出被隐藏的聊天.
++		const current = this.state.getSessionSummary(session);
++		if (write && (owner !== session || !current)) {
++			return false;
++		}
++		for (const catalog of current ? [summary, current] : [summary]) {
++			const row = chatRow(catalog, chat);
++			if (!row || row.interactivity === ChatInteractivity.Hidden || row.origin?.kind === ChatOriginKind.Tool ||
++				(write && (isSessionStatusArchived(catalog.status) || isSessionChatArchived(row) || row.interactivity === ChatInteractivity.ReadOnly))) {
++				return false;
++			}
++		}
++		return true;
++	}
++
++	async query(params: Record<string, unknown>, token: CancellationToken, catalog: readonly SessionSummary[]): Promise<ArtifactResult> {
++		check(token);
++		validate(params);
++		const { op = 'list', session, chat, id, type, extension, favorite, isArtifact, from, to, versionGroup } = params;
++		const rows: ArtifactItem[] = [];
++		let partial = false;
++		const sources = new Map<string, SessionSummary>();
++		for (const summary of catalog) {
++			const key = summary.resource;
++			if ((session !== undefined && session !== key) || (typeof chat === 'string' && !chatRow(summary, chat))) {
++				continue;
++			}
++			check(token);
++			const live = this.state.getSessionSummary(key);
++			let artifacts = readSessionArtifacts((live ?? summary)._meta);
++			if (!live && summary._meta && Object.hasOwn(summary._meta, SESSION_META_ARTIFACTS_KEY)) {
++				// 冷目录可能只包含末尾 100 条. 核实本机归属后只读取已有产物键, 不还原聊天历史.
++				if (!this.host.local(key, key)) {
++					continue;
++				}
++				try {
++					const local = await this.host.readColdLocal(key);
++					if (!local) {
++						partial ||= local === undefined;
++						continue;
++					}
++					check(token);
++					const raw = await this.host.readCold(key);
++					const current = this.state.getSessionSummary(key);
++					if (current) {
++						artifacts = readSessionArtifacts(current._meta);
++					} else if (raw !== undefined) {
++						const parsed = parseSessionArtifacts(raw);
++						artifacts = parsed.artifacts;
++						partial ||= !!parsed.error || parsed.dropped > 0;
++					}
++				} catch {
++					check(token);
++					partial = true;
++					continue;
++				}
++			}
++			sources.set(key, summary);
++			// 相同毫秒保留原生登记的逆序. 不用隐藏记录参与游标和版本计算.
++			for (const artifact of [...artifacts].reverse()) {
++				const owner = artifact.chat ?? (live ?? summary).defaultChat;
++				if (!owner || (chat !== undefined && chat !== owner) || !this.visible(summary, owner) ||
++					(type !== undefined && artifact.type !== type) || (isArtifact !== undefined && artifact.isArtifact !== isArtifact)) {
++					continue;
++				}
++				const item = project(key, owner, artifact, this.roots);
++				if (op !== 'list') {
++					if (item.id === id) {
++						try {
++							return await this.change(summary, item, params, token);
++						} catch (error) {
++							// 原生队列可能跟随移动后的聊天. 不把新地址或底层存储错误回传给旧请求.
++							if (error instanceof ArtifactError) {
++								throw error;
++							}
++							throw new ProtocolError(JsonRpcErrorCodes.InternalError, '无法更新产物记录, 请重新查询');
++						}
++					}
++					continue;
++				}
++				if ((favorite !== undefined && item.favorite !== favorite) || (versionGroup !== undefined && versionGroup !== item.versionGroup) ||
++					(typeof from === 'number' && (item.recordedAt === null || item.recordedAt < from)) ||
++					(typeof to === 'number' && (item.recordedAt === null || item.recordedAt >= to)) ||
++					(typeof extension === 'string' && (!item.uri || posix.extname(filePath(item.uri)!).toLowerCase() !== '.' + extension.toLowerCase()))) {
++					continue;
++				}
++				rows.push(item);
++			}
++		}
++		check(token);
++		if (op !== 'list') {
++			unavailable();
++		}
++		rows.sort((a, b) => (b.recordedAt ?? -1) - (a.recordedAt ?? -1) || a.session.localeCompare(b.session));
++		const limit = typeof params.limit === 'number' ? params.limit : 30;
++		const cursor = typeof params.cursor === 'string' ? params.cursor : '';
++		const offset = Number(cursor.split(':')[0]);
++		const stamp = digest([session, chat, type, extension, favorite, isArtifact, from, to, versionGroup, rows.map(row => row.revision)]);
++		if (cursor && (cursor !== offset + ':' + stamp || offset >= rows.length)) {
++			conflict();
++		}
++		const items: ArtifactItem[] = [];
++		for (const row of rows.slice(offset, offset + limit)) {
++			check(token);
++			if (!this.visible(sources.get(row.session)!, row.chat)) {
++				conflict();
++			}
++			const path = row.uri && filePath(row.uri);
++			const root = path && this.roots.find(candidate => path.startsWith(candidate + '/'));
++			items.push(path && root ? { ...row, file: await this.stat(path, root) } : row);
++		}
++		check(token);
++		if (items.some(row => !this.visible(sources.get(row.session)!, row.chat))) {
++			conflict();
++		}
++		const next = offset + items.length;
++		return { items, partial, ...(next < rows.length ? { cursor: next + ':' + stamp } : {}) };
++	}
++
++	private async change(summary: SessionSummary, row: ArtifactItem, params: Record<string, unknown>, token: CancellationToken): Promise<ArtifactResult> {
++		const { session, chat, id } = row;
++		check(token);
++		await this.host.restore(session);
++		const records = new SessionArtifacts(this.state, session, chat, (key, entries) => this.host.persist(key, entries));
++		// 与原生登记、移除及移动共用串行队列. 排队期间聊天可能移动, 不追随旧请求到新会话.
++		const result = await records.mutate(collection => {
++			check(token);
++			if (!this.visible(summary, chat, true)) {
++				unavailable();
++			}
++			const entry = collection.artifacts.find(candidate => candidate.id === id);
++			if (!entry) {
++				unavailable();
++			}
++			if (project(session, chat, entry, this.roots).revision !== params.revision) {
++				conflict();
++			}
++			if (params.op === 'remove') {
++				return { artifacts: collection.remove(id).artifacts, removed: entry };
++			}
++			const updated = params.op === 'favorite' ? { ...entry, favorite: params.favorite === true || undefined }
++				: { ...entry, versionGroup: typeof params.versionGroup === 'string' ? params.versionGroup : undefined, version: typeof params.version === 'number' ? params.version : undefined };
++			const item = project(session, chat, updated, this.roots);
++			const artifacts = item.revision === params.revision ? collection.artifacts : collection.artifacts.map(candidate => candidate === entry ? updated : candidate);
++			return { artifacts, item };
++		}, async result => {
++			// 保持与已有用户移除入口相同的 PR 关联清理. 此时登记已持久化, 清理失败不能重放删除.
++			if (result.removed?.type === SessionArtifactType.PullRequest && result.removed.link) {
++				try {
++					await this.host.removePending(session, chat, result.removed.link);
++				} catch (error) {
++					this.host.warn(error);
++				}
++			}
++		});
++		return result.removed ? { removed: result.removed } : { item: result.item };
++	}
++}
+--- /dev/null
++++ b/lib/vscode/src/vs/platform/agentHost/node/mobileChatTime.ts
+@@ -0,0 +1,162 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import { Limiter } from '../../../base/common/async.js';
++import type { SessionChatSummary } from '../common/state/protocol/state.js';
++import type { SessionSummary, Turn } from '../common/state/sessionState.js';
++import type { IAgentHostStorageService } from './agentHostStorageService.js';
++
++const storageKey = 'agentHost.chatTimes.v1';
++const metaKey = 'vscode.chatModifiedAt';
++
++interface IChatTime {
++	readonly session: string;
++	readonly time: number;
++}
++
++// 用稳定的聊天 URI 索引, 不依赖聊天类型或当前默认聊天. 目录和会话状态仍沿用原来的聚合规则.
++export class MobileChatTime {
++	private readonly rows = new Map<string, IChatTime>();
++	private readonly pending = new Map<string, { session: string; done: Promise<void> }>();
++	private storage?: Pick<IAgentHostStorageService, 'get' | 'set'>;
++
++	constructor(private readonly changed: (session: string) => void) { }
++
++	connect(storage: Pick<IAgentHostStorageService, 'get' | 'set'> & Partial<Pick<IAgentHostStorageService, 'loadError'>>): void {
++		if (storage.loadError) {
++			return;
++		}
++		this.storage = storage;
++		const saved = storage.get<Record<string, IChatTime>>(storageKey);
++		for (const [chat, row] of Object.entries(saved ?? {})) {
++			if (typeof row?.session === 'string' && Number.isSafeInteger(row.time) && Number.isFinite(new Date(row.time).getTime())) {
++				this.rows.set(chat, row);
++			}
++		}
++	}
++
++	// 仅在升级后缺记录时被动补录, 并发列表共享读取. 读取期间发生的创建、迁移和删除优先.
++	async prepare(summaries: readonly SessionSummary[], visible: (summary: SessionSummary) => ReadonlySet<string>,
++		read: (summary: SessionSummary, chat: SessionChatSummary) => Promise<number | undefined>): Promise<void> {
++		const limiter = new Limiter<void>(4);
++		const requests: Promise<void>[] = [];
++		let dirty = false;
++		for (const summary of summaries) {
++			const session = summary.resource;
++			const allowed = visible(summary);
++			for (const chat of summary.chats ?? []) {
++				const key = chat.resource;
++				if (!allowed.has(key) || this.rows.has(key)) {
++					continue;
++				}
++				const active = this.pending.get(key);
++				if (active) {
++					requests.push(active.done);
++					continue;
++				}
++				// 先登记再开始读, 排队时被删除的聊天也不会重新出现.
++				const done: Promise<void> = limiter.queue(async () => {
++					await Promise.resolve();
++					if (this.pending.get(key)?.done !== done || this.rows.has(key)) {
++						return;
++					}
++					const time = await read(summary, chat).catch(() => undefined);
++					if (this.pending.get(key)?.done === done && !this.rows.has(key) && time !== undefined && Number.isFinite(new Date(time).getTime())) {
++						this.rows.set(key, { session, time });
++						dirty = true;
++					}
++				}).finally(() => {
++					if (this.pending.get(key)?.done === done) {
++						this.pending.delete(key);
++					}
++				});
++				this.pending.set(key, { session, done });
++				requests.push(done);
++			}
++		}
++		try {
++			await Promise.all(requests);
++		} finally {
++			limiter.dispose();
++		}
++		if (dirty) {
++			this.save();
++		}
++	}
++
++	private save(): void {
++		this.storage?.set(storageKey, Object.fromEntries(this.rows));
++	}
++
++	// 新建不能继承父会话或 Fork 锚点的时间. 新对象复用 URI 时也从自身创建时间开始.
++	create(session: string, chat: string, time: number): void {
++		if (!Number.isFinite(new Date(time).getTime())) {
++			return;
++		}
++		this.rows.set(chat, { session, time });
++		this.save();
++	}
++
++	advance(session: string, chat: string, time: number): void {
++		if (!Number.isFinite(new Date(time).getTime()) || (this.rows.get(chat)?.time ?? -Infinity) >= time) {
++			return;
++		}
++		this.create(session, chat, time);
++		this.changed(session);
++	}
++
++	// 旧记录只用本聊天的实际轮次补录. 继承的历史不代表 Fork 在当时已经存在.
++	restore(session: string, chat: string, turns: readonly Turn[], inheritedTurnId?: string): void {
++		const turn = turns.at(-1);
++		if (turn?.startedAt && (!inheritedTurnId || turns.slice(0, -1).some(item => item.id === inheritedTurnId))) {
++			this.advance(session, chat, Date.parse(turn.startedAt) + (turn.duration ?? 0));
++		}
++	}
++
++	move(chat: string, session: string): void {
++		this.pending.delete(chat);
++		const row = this.rows.get(chat);
++		if (row) {
++			this.create(session, chat, row.time);
++		}
++	}
++
++	remove(chat: string): void {
++		this.pending.delete(chat);
++		if (this.rows.delete(chat)) {
++			this.save();
++		}
++	}
++
++	deleteSession(session: string): void {
++		for (const [chat, request] of this.pending) {
++			if (request.session === session) {
++				this.pending.delete(chat);
++			}
++		}
++		let removed = false;
++		for (const [chat, row] of this.rows) {
++			if (row.session === session) {
++				this.rows.delete(chat);
++				removed = true;
++			}
++		}
++		if (removed) {
++			this.save();
++		}
++	}
++
++	// visible 由连接目录和本机凭据共同限定. 全量替换该键, 不合并旧快照中已不可见的聊天.
++	project(summary: SessionSummary, visible: ReadonlySet<string>): SessionSummary {
++		const times: Record<string, string> = {};
++		for (const chat of visible) {
++			const row = this.rows.get(chat);
++			if (row?.session === summary.resource) {
++				times[chat] = new Date(row.time).toISOString();
++			}
++		}
++		return { ...summary, _meta: { ...summary._meta, [metaKey]: times } };
++	}
++}
+--- /dev/null
++++ b/lib/vscode/src/vs/platform/agentHost/node/mobileProviders.ts
+@@ -0,0 +1,263 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import type { CancellationToken } from '../../../base/common/cancellation.js';
++import { hasKey } from '../../../base/common/types.js';
++import { URI } from '../../../base/common/uri.js';
++import { CLAUDE_AGENT_PROVIDER_ID, CODEX_AGENT_PROVIDER_ID, COPILOT_CLI_AGENT_PROVIDER_ID, type IAgent } from '../common/agent.js';
++import { getAgentCustomizationSettingsEntries } from '../common/agentCustomizationSettings.js';
++import { AddMcpServerConfigurationMethod, ApplyCustomizationInstallationMethod, ListCustomizationInstallationsMethod, PrepareCustomizationInstallationMethod, RecoverCustomizationInstallationsMethod, SearchCustomizationMarketplaceMethod } from '../common/agentHostCatalogManagement.js';
++import { InstallPluginExtensionMethod, ListPluginInstallationsExtensionMethod, SetPluginEnabledExtensionMethod, UninstallPluginExtensionMethod } from '../common/agentHostCustomizationManagement.js';
++import { CopilotCliConfigKey } from '../common/copilotCliConfig.js';
++import { isSkillContainerEnabled } from '../common/customizationEnablement.js';
++import { readRuntimePluginEnablement } from '../common/meta/pluginEnablementMeta.js';
++import { CustomizationType, type AgentInfo, type ChildCustomization, type Customization, type RootState, type SessionState } from '../common/state/protocol/state.js';
++import { ActionType } from '../common/state/sessionActions.js';
++import { JsonRpcErrorCodes, ProtocolError, type IStateSnapshot } from '../common/state/sessionProtocol.js';
++import { claudeMemoryFiles } from './claude/customizations/scan/claudeRuleScan.js';
++
++type Provider = Pick<IAgent, 'startMcpServer' | 'stopMcpServer' | 'installPlugin' | 'listPluginInstallations' | 'setPluginEnabled' | 'uninstallPlugin'
++	| 'searchCustomizationMarketplace' | 'listCustomizationInstallations' | 'prepareCustomizationInstallation' | 'applyCustomizationInstallation'
++	| 'recoverCustomizationInstallations' | 'addMcpServerConfiguration'>;
++
++export interface IMobileProviderSource {
++	readonly root: RootState;
++	readonly userHome: URI;
++	readonly catalogManagement: boolean;
++	readonly pluginManagement: boolean;
++	readonly sessionFolders: boolean;
++	getProvider(id: string): Provider | undefined;
++	canCreateSession(id: string): boolean;
++	// 仅返回当前连接已订阅且可见的快照, 不恢复冷会话.
++	getSnapshot(session: string): IStateSnapshot | undefined;
++	local(session: string, chat: string): boolean;
++}
++
++function invalid(): never {
++	throw new ProtocolError(JsonRpcErrorCodes.InvalidParams, '提供方查询参数无效');
++}
++
++function check(token: CancellationToken): void {
++	if (token.isCancellationRequested) {
++		throw new ProtocolError(-32800, '提供方查询已取消');
++	}
++}
++
++// 只显示短名称和标识符. 配置值、任意 URI、认证资源、描述、错误及 _meta 均不进入响应.
++function label(value: string): string | undefined {
++	return value.length <= 256 && /^[\p{L}\p{N}\p{M} ._+():/-]+$/u.test(value)
++		&& !/(:\/\/|^bearer |^(?:sk-|gh[pousr]_|github_pat_))/i.test(value) ? value : undefined;
++}
++
++function localFile(value: string): URI | undefined {
++	if (value.length > 4096 || !value.startsWith('file:///')) {
++		return undefined;
++	}
++	try {
++		const uri = URI.parse(value, true);
++		if (!uri.authority && !uri.query && !uri.fragment && !uri.path.startsWith('//') && !/[\p{Cc}]/u.test(uri.path)) {
++			return uri;
++		}
++	} catch {
++		// 不能把无法解析的目录当作本地资源.
++	}
++	return undefined;
++}
++
++function management(agent: AgentInfo, provider: Provider, source: IMobileProviderSource) {
++	const extensions: string[] = [];
++	// 连接开放某组接口, 不代表所有运行时都实现了它们.
++	if (source.catalogManagement) {
++		if (provider.searchCustomizationMarketplace) { extensions.push(SearchCustomizationMarketplaceMethod); }
++		if (provider.listCustomizationInstallations) { extensions.push(ListCustomizationInstallationsMethod); }
++		if (provider.prepareCustomizationInstallation) { extensions.push(PrepareCustomizationInstallationMethod); }
++		if (provider.applyCustomizationInstallation) { extensions.push(ApplyCustomizationInstallationMethod); }
++		if (provider.recoverCustomizationInstallations) { extensions.push(RecoverCustomizationInstallationsMethod); }
++		if (provider.addMcpServerConfiguration) { extensions.push(AddMcpServerConfigurationMethod); }
++	}
++	if (source.pluginManagement) {
++		if (provider.installPlugin) { extensions.push(InstallPluginExtensionMethod); }
++		if (provider.listPluginInstallations) { extensions.push(ListPluginInstallationsExtensionMethod); }
++		if (provider.setPluginEnabled) { extensions.push(SetPluginEnabledExtensionMethod); }
++		if (provider.uninstallPlugin) { extensions.push(UninstallPluginExtensionMethod); }
++	}
++	const folders = agent.capabilities?.multipleWorkingDirectories;
++	// Codex 的 start 实际重载配置, stop 是空实现. 宿主也明确拒绝替换主目录.
++	const codex = agent.provider === CODEX_AGENT_PROVIDER_ID;
++	return {
++		createSession: source.canCreateSession(agent.provider),
++		workingDirectories: {
++			multiple: !!folders, immutablePrimary: folders?.immutablePrimary === true,
++			sessionActions: folders && source.sessionFolders ? [ActionType.SessionWorkingDirectorySet, ActionType.SessionWorkingDirectoryRemoved] : [],
++			chatActions: folders ? [ActionType.ChatWorkingDirectorySet, ActionType.ChatWorkingDirectoryRemoved] : [],
++		},
++		mcp: {
++			start: provider.startMcpServer ? (codex ? 'reload' : 'start') : 'unavailable',
++			stop: !codex && provider.stopMcpServer ? 'stop' : 'unavailable',
++		},
++		extensions,
++	};
++}
++
++function customization(item: Customization | ChildCustomization, path: number[], parentEnabled: boolean, fromMcp: boolean) {
++	const container = item.type === CustomizationType.Plugin || item.type === CustomizationType.Directory || item.type === CustomizationType.McpServer;
++	const enabled = parentEnabled && (container ? isSkillContainerEnabled(item) : item.enabled !== false);
++	const runtime = item.type === CustomizationType.Plugin && readRuntimePluginEnablement(item);
++	return {
++		path, type: item.type, name: label(item.name), enabled,
++		...(item.type === CustomizationType.Directory ? { contents: item.contents, writable: item.writable } : {}),
++		...(item.type === CustomizationType.Agent || item.type === CustomizationType.Skill ? { userInvocable: enabled && !item.disableUserInvocation } : {}),
++		...(item.type === CustomizationType.Rule ? { alwaysApply: item.alwaysApply === true } : {}),
++		...(item.type === CustomizationType.McpServer ? { state: item.state.kind } : {}),
++		...(item.type === CustomizationType.Plugin || item.type === CustomizationType.Directory ? { load: item.load?.kind } : {}),
++		// 只标注宿主能持久化的目标. 运行时托管的插件必须走自己的管理入口.
++		toggle: runtime ? 'runtime' : item.type === CustomizationType.Plugin || item.type === CustomizationType.McpServer ? 'scoped'
++			: fromMcp && item.type === CustomizationType.Skill ? 'session' : undefined,
++	};
++}
++
++function inventory(items: readonly Customization[] | undefined) {
++	const rows: ReturnType<typeof customization>[] = [];
++	// 保留原快照下标, 不把可能含凭据的 customization.id 当作客户端展示标识.
++	function visit(item: Customization | ChildCustomization, path: number[], parentEnabled: boolean, fromMcp: boolean): boolean {
++		if (rows.length >= 512) {
++			return false;
++		}
++		const row = customization(item, path, parentEnabled, fromMcp);
++		rows.push(row);
++		if (item.type === CustomizationType.Plugin || item.type === CustomizationType.Directory || item.type === CustomizationType.McpServer) {
++			for (const [index, child] of (item.children ?? []).entries()) {
++				if (!visit(child, [...path, index], row.enabled, item.type === CustomizationType.McpServer)) {
++					return false;
++				}
++			}
++		}
++		return true;
++	}
++	const partial = items?.some((item, index) => !visit(item, [index], true, false)) ?? false;
++	return { rows, partial };
++}
++
++function memorySettings(provider: string, config: RootState['config']) {
++	if (provider !== COPILOT_CLI_AGENT_PROVIDER_ID || !config) {
++		return [];
++	}
++	const settings: { key: string; readOnly: boolean; value?: string | boolean }[] = [];
++	for (const key of [CopilotCliConfigKey.LocalMemory, CopilotCliConfigKey.MemoryMode]) {
++		const property = config.schema.properties[key];
++		const local = key === CopilotCliConfigKey.LocalMemory;
++		if (property?.type !== (local ? 'boolean' : 'string')) {
++			continue;
++		}
++		const raw = config.values[key] ?? property.default;
++		// 仅返回两种已知设置的合法值, 不是会话已启用记忆的证明.
++		const value = local ? (typeof raw === 'boolean' ? raw : undefined) : (raw === 'system-prompt' || raw === 'user-prompt' ? raw : undefined);
++		settings.push({ key, readOnly: property.readOnly === true, value });
++	}
++	return settings;
++}
++
++type Scope = 'global' | 'project';
++
++function memory(provider: string, source: IMobileProviderSource, session: SessionState | undefined, scope?: Scope) {
++	// AHP 与当前 IAgent 没有原生记忆条目的增删改查. 单独报告真实设置和 Claude 已发现的记忆文件.
++	const entries = { status: 'unavailable' as const };
++	const settings = memorySettings(provider, source.root.config);
++	if (provider !== CLAUDE_AGENT_PROVIDER_ID || !session?.customizations) {
++		return { entries, settings, files: { status: 'unavailable' as const } };
++	}
++	// scanClaudeRules 只扫描主工作目录和用户目录. 既不能按文件名猜测, 也不能把候选路径当作已存在的记忆.
++	const primary = session.workingDirectories?.[0];
++	const global = new Set(claudeMemoryFiles(undefined, source.userHome).map(uri => uri.toString()));
++	const known = new Set(claudeMemoryFiles(primary ? localFile(primary) : undefined, source.userHome).map(uri => uri.toString()));
++	const items: { scope: Scope; uri: string }[] = [];
++	let discovered = false;
++	for (const container of session.customizations) {
++		if (container.type !== CustomizationType.Directory || container.contents !== CustomizationType.Rule || container.clientId !== undefined || !container.children) {
++			continue;
++		}
++		discovered = true;
++		for (const rule of container.children) {
++			if (rule.type !== CustomizationType.Rule || !rule.alwaysApply || !known.delete(rule.uri)) {
++				continue;
++			}
++			const kind = global.has(rule.uri) ? 'global' : 'project';
++			if (!scope || scope === kind) {
++				items.push({ scope: kind, uri: rule.uri });
++			}
++		}
++	}
++	return { entries, settings, files: discovered ? { status: 'available' as const, items } : { status: 'unavailable' as const } };
++}
++
++function describe(agent: AgentInfo, provider: Provider, source: IMobileProviderSource, session: SessionState | undefined) {
++	const models = agent.models.slice(0, 512).map((model, index) => ({
++		index, id: label(model.id), name: label(model.name), policyState: model.policyState,
++		supportsVision: model.supportsVision, maxContextWindow: model.maxContextWindow,
++		configurable: !!model.configSchema,
++	}));
++	const rootSettings = getAgentCustomizationSettingsEntries(source.root).filter(entry => entry.provider === agent.provider)
++		.flatMap(entry => entry.settings).flatMap(({ key }) => {
++			const property = source.root.config?.schema.properties[key];
++			return property && label(key) ? [{ key, type: property.type, readOnly: property.readOnly === true }] : [];
++		});
++	return {
++		provider: agent.provider, name: label(agent.displayName), models, modelsPartial: models.length < agent.models.length,
++		management: management(agent, provider, source), rootSettings, customizations: inventory(agent.customizations),
++		memory: memory(agent.provider, source, session),
++		session: session && {
++			lifecycle: session.lifecycle,
++			workingDirectories: session.workingDirectories?.map(uri => localFile(uri)?.toString() ?? null),
++			customizations: inventory(session.customizations),
++			config: Object.entries(session.config?.schema.properties ?? {}).flatMap(([key, property]) => label(key) ? [{
++				key, type: property.type, sessionMutable: !property.readOnly && property.sessionMutable === true,
++				chatMutable: !property.readOnly && property.chatMutable === true, dynamic: property.enumDynamic === true,
++			}] : []),
++		},
++	};
++}
++
++// 每次从已投影的 AHP 目录与当前注册表求交集. 不持有凭据, 不启动运行时, 不代理写操作.
++export function workspaceProviders(params: Record<string, unknown>, token: CancellationToken, source: IMobileProviderSource) {
++	check(token);
++	const { op = 'list', provider, session, scope } = params;
++	if ((op !== 'list' && op !== 'memory')
++		|| (provider !== undefined && (typeof provider !== 'string' || !provider.trim() || provider.length > 256))
++		|| (session !== undefined && (typeof session !== 'string' || !session.trim() || session.length > 4096))
++		|| (scope !== undefined && (op !== 'memory' || (scope !== 'global' && scope !== 'project')))
++		|| (op === 'memory' && !session && !provider)
++		|| Object.keys(params).some(key => !['op', 'provider', 'session', 'scope'].includes(key))) {
++		invalid();
++	}
++	const unavailable = { status: 'unavailable' as const };
++	let state: SessionState | undefined;
++	if (session !== undefined) {
++		const snapshot = source.getSnapshot(session);
++		if (snapshot?.resource !== session || !hasKey(snapshot.state, { chats: true, activeClients: true })
++			|| !source.local(session, snapshot.state.defaultChat ?? session)) {
++			return unavailable;
++		}
++		state = snapshot.state;
++	}
++	const requested = provider ?? state?.provider;
++	const providers = [];
++	for (const agent of source.root.agents) {
++		check(token);
++		if ((requested !== undefined && agent.provider !== requested) || (state && agent.provider !== state.provider) || !label(agent.provider)) {
++			continue;
++		}
++		const runtime = source.getProvider(agent.provider);
++		if (!runtime) {
++			continue;
++		}
++		if (op === 'memory') {
++			const result = memory(agent.provider, source, state, scope);
++			const status = result.files.status === 'available' || result.settings.length ? 'available' : 'unavailable';
++			return { status, provider: agent.provider, memory: result } as const;
++		}
++		providers.push(describe(agent, runtime, source, state));
++	}
++	return requested !== undefined && !providers.length ? unavailable : { status: 'available' as const, providers };
++}
+--- /dev/null
++++ b/lib/vscode/src/vs/platform/agentHost/node/mobileTerminal.ts
+@@ -0,0 +1,128 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import type { CancellationToken } from '../../../base/common/cancellation.js';
++import { isUUID } from '../../../base/common/uuid.js';
++import { ActionType } from '../common/state/protocol/actions.js';
++import type { CreateTerminalParams } from '../common/state/protocol/commands.js';
++import { TerminalClaimKind, TerminalLifecycleStatus, type TerminalClaim, type TerminalState } from '../common/state/protocol/state.js';
++import type { TerminalAction } from '../common/state/sessionActions.js';
++import { AhpErrorCodes, JsonRpcErrorCodes, ProtocolError, type IStateSnapshot } from '../common/state/sessionProtocol.js';
++
++const mobilePrefix = 'agenthost-terminal://mobile/';
++
++interface IControl {
++	readonly channel: string;
++	readonly subscription: object;
++	readonly claim: TerminalClaim;
++}
++
++function validSize(value: number): boolean {
++	return Number.isInteger(value) && value >= 1 && value <= 1000;
++}
++
++function isTerminal(state: IStateSnapshot['state']): state is TerminalState {
++	return 'isPty' in state;
++}
++
++// 连接只持有当前输入目标, 不持有 PTY、输出缓存或销毁回调. 同名连接不共享控制权.
++export class MobileTerminalAccess<T extends { readonly clientId: string }> {
++	private readonly controls = new WeakMap<T, IControl | undefined>();
++
++	constructor(
++		private readonly snapshot: (channel: string) => IStateSnapshot | undefined,
++		private readonly supported: (client: T) => boolean,
++		private readonly subscription: (client: T, channel: string) => object | undefined,
++	) { }
++
++	request(client: T, params: Record<string, unknown>, token: CancellationToken) {
++		if (!this.supported(client)) {
++			throw new ProtocolError(JsonRpcErrorCodes.MethodNotFound, '此连接不支持终端控制');
++		}
++		if (token.isCancellationRequested) {
++			throw new ProtocolError(JsonRpcErrorCodes.InternalError, '终端控制请求已取消');
++		}
++		const { mode, channel } = params;
++		// 只读是连接级开关, 无需先打开终端. 切回观察不取消任何 AHP 订阅.
++		if (mode === 'observe') {
++			this.controls.set(client, undefined);
++			return { mode, canInput: false, canDispose: false };
++		}
++		if (mode !== 'control' || typeof channel !== 'string' || !channel) {
++			throw new ProtocolError(JsonRpcErrorCodes.InvalidParams, '需要观察模式或指定要控制的终端');
++		}
++		// 切换失败时也不能让下一次按键落在旧目标上.
++		this.controls.set(client, undefined);
++		const subscription = this.subscription(client, channel);
++		if (!subscription) {
++			throw new ProtocolError(AhpErrorCodes.PermissionDenied, '请先订阅终端');
++		}
++		const state = this.snapshot(channel)?.state;
++		if (!state || !isTerminal(state)) {
++			throw new ProtocolError(AhpErrorCodes.NotFound, '没有可控制的终端');
++		}
++		// 由既有入口鉴权. clientId 只用来进一步限制 AHP 归属, 不作为身份凭据.
++		if (!state.isPty || state.claim.kind !== TerminalClaimKind.Client || state.claim.clientId !== client.clientId) {
++			throw new ProtocolError(AhpErrorCodes.PermissionDenied, '只能控制本客户端的独立终端');
++		}
++		this.controls.set(client, { channel, subscription, claim: state.claim });
++		return { mode, channel, canInput: state.lifecycle.status === TerminalLifecycleStatus.Running, canDispose: true };
++	}
++
++	checkCreate(client: T, params: CreateTerminalParams): void {
++		const { channel, claim, cols, rows } = params;
++		if (typeof channel !== 'string') {
++			throw new ProtocolError(JsonRpcErrorCodes.InvalidParams, '需要终端 URI');
++		}
++		if (!this.guarded(client, channel)) {
++			return;
++		}
++		if (!this.controls.has(client) || !this.supported(client) || claim?.kind !== TerminalClaimKind.Client || claim.clientId !== client.clientId) {
++			throw new ProtocolError(AhpErrorCodes.PermissionDenied, '请先启用终端观察, 使用当前连接的客户端归属');
++		}
++		if (!channel.startsWith(mobilePrefix) || !isUUID(channel.slice(mobilePrefix.length))
++			|| (params.name !== undefined && typeof params.name !== 'string') || (params.cwd !== undefined && typeof params.cwd !== 'string')
++			|| (cols !== undefined && !validSize(cols)) || (rows !== undefined && !validSize(rows))) {
++			throw new ProtocolError(JsonRpcErrorCodes.InvalidParams, '移动终端创建参数无效');
++		}
++	}
++
++	checkDispose(client: T, channel: string): void {
++		if (this.guarded(client, channel) && !this.controlled(client, channel)) {
++			throw new ProtocolError(AhpErrorCodes.PermissionDenied, '请先接管要关闭的终端');
++		}
++	}
++
++	action(client: T, channel: string, action: TerminalAction): 'default' | 'accept' | 'reject' {
++		if (!this.guarded(client, channel)) {
++			return 'default';
++		}
++		if (this.controlled(client, channel)?.lifecycle.status !== TerminalLifecycleStatus.Running) {
++			return 'reject';
++		}
++		if (action.type === ActionType.TerminalInput && typeof action.data === 'string' && action.data.length > 0 && action.data.length <= 65536) {
++			return 'accept';
++		}
++		if (action.type === ActionType.TerminalResized && validSize(action.cols) && validSize(action.rows)) {
++			return 'accept';
++		}
++		return 'reject';
++	}
++
++	// 旧连接和普通 URI 沿用 AHP. 新移动终端在重连协商前也只读, relay 不能绕过控制检查.
++	private guarded(client: T, channel: string): boolean {
++		return this.controls.has(client) || channel.startsWith(mobilePrefix);
++	}
++
++	private controlled(client: T, channel: string): TerminalState | undefined {
++		const control = this.controls.get(client);
++		if (!control || control.channel !== channel || !this.supported(client) || control.subscription !== this.subscription(client, channel)) {
++			return undefined;
++		}
++		// 宿主同进程快照直接引用管理器持有的 claim. 转让或同 URI 重建会换对象, 旧授权随即失效.
++		const state = this.snapshot(channel)?.state;
++		return state && isTerminal(state) && state.isPty && state.claim === control.claim ? state : undefined;
++	}
++}
+--- a/lib/vscode/src/vs/platform/agentHost/node/protocolServerHandler.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/protocolServerHandler.ts
+@@ -85,6 +85,7 @@
+ import type { CommandMap } from '../common/state/protocol/messages.js';
+ import type { ChatConfigChangedAction, SessionConfigChangedAction } from '../common/state/protocol/actions.js';
+ import { MessageAttachmentKind, type AutomationEntry, type ChatState, type RootConfigState } from '../common/state/protocol/state.js';
++import { MobileTerminalAccess } from './mobileTerminal.js';
+ import { ActionEnvelope, ActionType, INotification, isAnnotationsAction, isAutomationAction, isAutomationRunAction, isChangesetAction, isChatAction, isClientModelSourceAction, isSessionAction, isTerminalAction } from '../common/state/sessionActions.js';
+ import { compareProtocolVersions, isActionKnownToVersion, PROTOCOL_VERSION } from '../common/state/protocol/version/registry.js';
+ import { AgentHostTcpBudget } from '../common/agentHostTcpConnection.js';
+@@ -153,7 +154,7 @@
+ import { IDevContainerAgentHostMainService } from '../common/devContainerAgentHost.js';
+ import { DevContainerAgentHostProtocol } from './devContainerAgentHostProtocol.js';
+ import { toErrorMessage } from '../../../base/common/errorMessage.js';
+-import { getErrorCode, isCancellationError } from '../../../base/common/errors.js';
++import { CancellationError, getErrorCode, isCancellationError } from '../../../base/common/errors.js';
+ import { toPolicyResolutionErrorData } from '../common/meta/errorMeta.js';
+ import type { AuthRequiredErrorData } from '../common/state/protocol/common/errors.js';
+ import { extUriBiasedIgnorePathCase } from '../../../base/common/resources.js';
+@@ -802,6 +803,15 @@
+ 	private readonly _byokModels = new WeakMap<IConnectedClient, Emitter<IByokLmModelInfo[]>>();
+ 	private readonly _relayRootConfigEnvelopes = new WeakMap<ActionEnvelope, ActionEnvelope>();
+ 	private readonly _telemetryReporter: AgentHostTelemetryReporter;
++	private readonly _mobileTerminals = new MobileTerminalAccess<IConnectedClient>(
++		channel => this._agentService.getSnapshot(channel),
++		client => !client.disposables.isDisposed && this._supportsSessionTasks(client.transport),
++		(client, channel) => {
++			const sub = client.subscriptions.get(channel);
++			return sub?.kind === ChannelKind.State && sub.active && this._isChannelVisible(client, channel) ? sub : undefined;
++		},
++	);
++
+ 	private readonly _taskEpoch = generateUuid();
+ 	private readonly _managedSettingsOwnerId = generateUuid();
+ 	private readonly _connectionDisposables = this._register(new DisposableMap<IProtocolTransport, DisposableStore>());
+@@ -2956,7 +2966,9 @@
+ 				&& (!this._config.relayRoots || (s.workingDirectories?.length && (await Promise.all(s.workingDirectories.map(directory => this._isGrantedRelayDirectory(directory.toString())))).every(Boolean)))));
+ 			const items = sessions.filter((_, index) => visible[index]).map(toListedSessionSummary);
+ 			if (this._supportsSessionTasks(client.transport)) {
+-				await this._agentService.prepareChatLinks?.(items);
++				await this._agentService.prepareChatLinks?.(items
++					.filter(summary => !this._config.sessionSummaryFilter || this._config.sessionSummaryFilter(summary))
++					.map(item => item.chats ? { ...item, chats: [...this._filterVisibleChats(client, item.resource, item.chats, chat => chat.resource)] } : item));
+ 			}
+ 			let prepared = this._stateManager.prepareSessionSummariesForListing(items)
+ 				.filter(item => this._isSessionVisible(client, item.resource, item.defaultChat))
+@@ -3105,11 +3117,14 @@
+ 			return {};
+ 		},
+ 		createTerminal: async (client, params) => {
++			this._mobileTerminals.checkCreate(client, params);
+ 			await this._agentService.createTerminal(params, client.telemetryContext.clientType);
+ 			return null;
+ 		},
+-		disposeTerminal: async (_client, params) => {
+-			await this._agentService.disposeTerminal(URI.parse(params.channel));
++		disposeTerminal: async (client, params) => {
++			const terminal = URI.parse(params.channel);
++			this._mobileTerminals.checkDispose(client, terminal.toString());
++			await this._agentService.disposeTerminal(terminal);
+ 			return null;
+ 		},
+ 		invokeChangesetOperation: async (_client, params) => {
+@@ -3506,6 +3521,20 @@
+ 				rejection = error.message;
+ 			}
+ 		}
++		if (!rejection && isTerminalAction(action)) {
++			const decision = this._mobileTerminals.action(client, params.channel, action);
++			if (decision === 'accept') {
++				this._stateManager.dispatchClientAction(params.channel, action, origin, client.telemetryContext);
++				return;
++			}
++			if (decision === 'reject') {
++				rejection = '当前终端只读、已失效或输入参数无效';
++				// 拒绝信封会被广播和重放, 不附带未获授权的输入.
++				if (action.type === ActionType.TerminalInput) {
++					action = { type: ActionType.TerminalInput, data: '' };
++				}
++			}
++		}
+ 		if (rejection) {
+ 			this._logService.warn(`[ProtocolServer] rejecting client action: ${rejection}`);
+ 			// Rejections are broadcast and replayed; Assisted permissions feedback must not be.
+@@ -4753,7 +4782,70 @@
+ 		throw new ProtocolError(JsonRpcErrorCodes.MethodNotFound, '协作扩展不可用');
+ 	}
+ 
++	private async _workspaceExtension(client: IConnectedClient, method: string, params: unknown): Promise<unknown> {
++		const service = this._agentService;
++		if (method === 'vscode/workspaceCapabilities') {
++			return {
++				version: 1, epoch: this._taskEpoch,
++				features: {
++					chatModifiedAt: true, artifacts: !!service.workspaceArtifacts, activity: !!service.workspaceActivity,
++					terminal: true, providers: !!service.workspaceProviders, sessionTasks: !!service.sessionTaskSync,
++				},
++			};
++		}
++		if (!isParamsObject(params)) {
++			throw new ProtocolError(JsonRpcErrorCodes.InvalidParams, '请提供工作台请求参数');
++		}
++		// 使用已过滤的会话目录, 不信任客户端提供的会话列表. 断线立即取消后续读取.
++		const source = new CancellationTokenSource();
++		const disconnect = client.disposables.add(toDisposable(() => source.cancel()));
++		try {
++			if (method === 'vscode/workspaceProviders' && service.workspaceProviders) {
++				const key = params.session;
++				const summary = typeof key === 'string' && this._hasActiveSubscription(client, key) && this._isChannelVisible(client, key)
++					? this._stateManager.getSessionSummary(key) : undefined;
++				return await service.workspaceProviders(params, source.token, {
++					agents: this._projectAgentModels(this._stateManager.rootState.agents),
++					session: summary && (!this._config.sessionSummaryFilter || this._config.sessionSummaryFilter(summary)) ? summary.resource : undefined,
++					catalogManagement: this._supportsCatalogManagement(client.transport),
++					pluginManagement: this._supportsPluginManagement(client.transport),
++					sessionFolders: getAgentHostClientType(client.clientInfo) !== AgentHostClientType.Unknown,
++				});
++			}
++			if (method === 'vscode/terminalAccess') {
++				return this._mobileTerminals.request(client, params, source.token);
++			}
++			const { items } = await this._requestHandlers.listSessions(client, { channel: 'ahp-root://' });
++			if (source.token.isCancellationRequested) {
++				throw new CancellationError();
++			}
++			if (method === 'vscode/workspaceActivity' && service.workspaceActivity) {
++				return await service.workspaceActivity(params, source.token, items, this._taskEpoch);
++			}
++			if (method === 'vscode/workspaceArtifacts' && service.workspaceArtifacts) {
++				const result = await service.workspaceArtifacts(params, source.token, items);
++				const removed = result.removed;
++				if (removed) {
++					this._telemetryReporter.artifactRemoved({
++						session: params.session as string, provider: items.find(s => s.resource === params.session)?.provider,
++						chat: undefined, turnId: undefined, toolCallId: undefined, initiator: 'user',
++						kind: removed.type, isArtifact: removed.isArtifact, isGitHub: removed.isGitHub === true,
++					});
++					return { removed: true };
++				}
++				return result;
++			}
++			throw new ProtocolError(JsonRpcErrorCodes.MethodNotFound, '宿主不支持该工作台方法');
++		} finally {
++			client.disposables.delete(disconnect);
++			source.dispose();
++		}
++	}
++
+ 	private _handleExtensionRequest(client: IConnectedClient, method: string, params: unknown): Promise<unknown> | undefined {
++		if (['vscode/workspaceCapabilities', 'vscode/workspaceActivity', 'vscode/workspaceArtifacts', 'vscode/terminalAccess', 'vscode/workspaceProviders'].includes(method) && this._supportsSessionTasks(client.transport)) {
++			return this._workspaceExtension(client, method, params);
++		}
+ 		if ((method.startsWith('vscode/sessionTask') || method === 'vscode/chatControl') && this._supportsSessionTasks(client.transport)) {
+ 			return this._taskExtension(client, method, params);
+ 		}
+@@ -5610,7 +5702,9 @@
+ 				if (this._config.sessionSummaryFilter) {
+ 					client.knownSessionSummaries.add(summary.resource);
+ 				}
+-				return summary.chats ? { ...notification, summary: { ...summary, chats: [...this._filterVisibleChats(client, summary.resource, summary.chats, chat => chat.resource)] } } : notification;
++				const filtered = summary.chats ? { ...summary, chats: [...this._filterVisibleChats(client, summary.resource, summary.chats, chat => chat.resource)] } : summary;
++				return { ...notification, summary: this._supportsSessionTasks(client.transport) && this._agentService.withChatLinks
++					? this._agentService.withChatLinks([filtered])[0] : filtered };
+ 			}
+ 			case 'root/sessionSummaryChanged': {
+ 				if (!this._isSessionVisible(client, notification.session)) {
+@@ -5625,8 +5719,17 @@
+ 						return this._projectNotificationForClient(client, { type: 'root/sessionAdded', channel: notification.channel, summary });
+ 					}
+ 				}
+-				const chats = notification.changes.chats;
+-				return chats ? { ...notification, changes: { ...notification.changes, chats: [...this._filterVisibleChats(client, notification.session, chats, chat => chat.resource)] } } : notification;
++				const changes = notification.changes;
++				// 时间或目录变化、原元数据被替换时, 才投影当前会话. 活动文本变化不重发时间表.
++				const project = summary && (changes.chats || changes.modifiedAt !== undefined || Object.hasOwn(changes, '_meta'))
++					&& this._supportsSessionTasks(client.transport);
++				const chats = changes.chats ?? (project ? summary?.chats : undefined);
++				const filtered = chats ? [...this._filterVisibleChats(client, notification.session, chats, chat => chat.resource)] : undefined;
++				if (summary && project && this._agentService.withChatLinks) {
++					const projected = this._agentService.withChatLinks([{ ...summary, chats: filtered }])[0];
++					return { ...notification, changes: { ...changes, ...(changes.chats ? { chats: filtered } : {}), _meta: projected._meta } };
++				}
++				return changes.chats ? { ...notification, changes: { ...changes, chats: filtered } } : notification;
+ 			}
+ 			case 'root/sessionRemoved':
+ 				client.knownSessionSummaries.delete(notification.session);
+--- a/lib/vscode/src/vs/platform/agentHost/node/sessionTasks.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/sessionTasks.ts
+@@ -1060,20 +1060,28 @@
+ 		this.invalidateChatLinks();
+ 	}
+ 
++	visibleCatalogChats(summary: SessionSummary): Set<string> {
++		const session = summary.resource;
++		const visible = new Set<string>();
++		const chats = this.canListSession(session) ? summary.chats ?? [] : [];
++		for (const row of chats) {
++			const owner = this.state.getChatOwner(row.resource);
++			if ((!owner || owner === session) && row.interactivity !== ChatInteractivity.Hidden &&
++				row.origin?.kind !== ChatOriginKind.Tool && !this.state.isShownOnlyChat(row.resource) && this.host.local?.(session, row.resource) !== false) {
++				visible.add(row.resource);
++			}
++		}
++		return visible;
++	}
++
+ 	// 只处理连接最终能看到的目录. 冷会话直接读目录中的来源, 不加载聊天历史.
+ 	withChatLinks(summaries: readonly SessionSummary[]): SessionSummary[] {
+ 		const hidden = this.hiddenTaskRoots();
+ 		return summaries.map(summary => {
+ 			const session = summary.resource;
+-			const visible = new Set<string>();
+-			const chats = this.canListSession(session) ? summary.chats ?? [] : [];
+-			for (const row of chats) {
+-				const owner = this.state.getChatOwner(row.resource);
+-				if ((!owner || owner === session) && row.interactivity !== ChatInteractivity.Hidden &&
+-					row.origin?.kind !== ChatOriginKind.Tool && !this.state.isShownOnlyChat(row.resource) && this.host.local?.(session, row.resource) !== false) {
+-					visible.add(row.resource);
+-				}
+-			}
++			const visible = this.visibleCatalogChats(summary);
++			const chats = summary.chats ?? [];
++			summary = this.state.chatTimes.project(summary, visible);
+ 			const links: ChatLinks = {};
+ 			const deleted = readSessionDeletedForkParents(summary._meta) ?? {};
+ 			for (const row of chats) {
+--- a/lib/vscode/src/vs/platform/agentHost/node/shared/artifactServerTools.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/shared/artifactServerTools.ts
+@@ -5,7 +5,6 @@
+ 
+ import { raceTimeout } from '../../../../base/common/async.js';
+ import { URI } from '../../../../base/common/uri.js';
+-import { generateUuid } from '../../../../base/common/uuid.js';
+ import type { IRecordedPullRequestAssociationResult } from '../../common/agentHostGitStateService.js';
+ import type { IAgentServerToolDefinition } from '../../common/agentServerTools.js';
+ import type { AgentHostStateManager } from '../agentHostStateManager.js';
+@@ -16,7 +15,7 @@
+ import { type ToolDefinition } from '../../common/state/sessionState.js';
+ import type { IServerToolDisplay, IServerToolGroup, IServerToolExecutionContext } from './agentServerToolHost.js';
+ import { assertArtifactChangesAllowed } from './artifactIntegrationServerTools.js';
+-import { getArtifactChangeOwner, SessionArtifacts } from './sessionArtifacts.js';
++import { generateArtifactId, getArtifactChangeOwner, SessionArtifacts } from './sessionArtifacts.js';
+ import type { IAgentHostArtifactRecordedReport, IAgentHostArtifactRemovedReport } from '../agentHostTelemetryReporter.js';
+ 
+ const artifactClassification = 'An issue or pull request you create or attempt to fix, change, or unblock is an artifact, including one you only comment on, label, assign, close, or reopen; inspection or review alone makes it a reference.';
+@@ -254,7 +253,7 @@
+ 						const pullRequestUrls = new Set<string>();
+ 						const recordings: { readonly input: ISessionArtifactInput; readonly artifact: ISessionArtifact; readonly outcome: SessionArtifactAddOutcome }[] = [];
+ 						for (const input of inputs) {
+-							const result = collection.addOrPromoteArtifact(input, generateUuid, { chat: context.chatUri, ...(context.turnId ? { turnId: context.turnId } : {}) });
++							const result = collection.addOrPromoteArtifact(input, generateArtifactId, { chat: context.chatUri, ...(context.turnId ? { turnId: context.turnId } : {}) });
+ 							messages.push(`${describeAddOutcome(result.outcome, result.artifact)}: ${result.artifact.id}`);
+ 							recordings.push({ input, artifact: result.artifact, outcome: result.outcome });
+ 							if (input.isArtifact && result.artifact.type === SessionArtifactType.PullRequest && result.artifact.isGitHub && result.artifact.link) {
+--- a/lib/vscode/src/vs/platform/agentHost/node/shared/sessionArtifacts.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/shared/sessionArtifacts.ts
+@@ -10,6 +10,12 @@
+ import { readSessionArtifacts, SessionArtifactType, withSessionArtifacts, type ISessionArtifact } from '../../common/sessionArtifacts.js';
+ import { AHP_SESSION_NOT_FOUND, ProtocolError } from '../../common/state/sessionProtocol.js';
+ import type { AgentHostStateManager } from '../agentHostStateManager.js';
++
++// RFC 9562 UUIDv7: 用登记毫秒和随机位生成新 ID. 原有 ID 和持久化格式保持不变.
++export function generateArtifactId(): string {
++	const time = Date.now().toString(16).padStart(12, '0');
++	return time.slice(0, 8) + '-' + time.slice(8) + '-7' + generateUuid().slice(15);
++}
+ 
+ /** Shared artifact mutations for server tools and direct user requests. */
+ export class SessionArtifacts {
+@@ -136,7 +142,7 @@
+ 	recordPullRequest(link: string, label: string): Promise<IAddSessionArtifactResult> {
+ 		const origin = { chat: this._chat };
+ 		return this.mutate(collection => {
+-			const result = collection.addOrPromoteArtifact({ type: SessionArtifactType.PullRequest, label, isArtifact: true, link }, generateUuid, origin);
++			const result = collection.addOrPromoteArtifact({ type: SessionArtifactType.PullRequest, label, isArtifact: true, link }, generateArtifactId, origin);
+ 			if (result.artifact.origin) {
+ 				return result;
+ 			}
+--- /dev/null
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/mobileActivity.test.ts
+@@ -0,0 +1,222 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import assert from 'assert';
++import { CancellationToken } from '../../../../base/common/cancellation.js';
++import { hasKey } from '../../../../base/common/types.js';
++import { Emitter, Event } from '../../../../base/common/event.js';
++import { upcastPartial } from '../../../../base/test/common/mock.js';
++import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../base/test/common/utils.js';
++import { toToolCallMeta } from '../../common/meta/agentToolCallMeta.js';
++import { SessionArtifactType, withSessionArtifacts } from '../../common/sessionArtifacts.js';
++import type { SessionTask } from '../../common/sessionTasks.js';
++import { ActionType, type ActionEnvelope } from '../../common/state/sessionActions.js';
++import { ChatInteractivity, createActiveTurn, createChatState, MessageKind, ResponsePartKind, SessionStatus, ToolCallStatus, TurnState, withMessageHiddenFromTranscript, type SessionSummary, type ToolCallState, type Turn } from '../../common/state/sessionState.js';
++import { MobileActivity } from '../../node/mobileActivity.js';
++
++suite('MobileActivity', () => {
++	const store = ensureNoDisposablesAreLeakedInTestSuite();
++	const chat = 'ahp-chat:/ordinary';
++	const session = 'ahp-session:/one';
++	const at = new Date(1000).toISOString();
++
++	function turn(id: string, text: string): Turn {
++		return {
++			id, startedAt: at, duration: 30, message: { text, origin: { kind: MessageKind.User } },
++			state: TurnState.Complete, usage: { inputTokens: 12, outputTokens: 8 },
++			responseParts: [{ kind: ResponsePartKind.Markdown, id: 'answer', content: '结果: ' + text }],
++		};
++	}
++
++	function setupActivity() {
++		const catalog: SessionSummary = {
++			resource: session, provider: 'sample', title: 'Example', status: SessionStatus.Idle, createdAt: at, modifiedAt: at,
++			project: { uri: 'file:///project', displayName: '演示项目' }, defaultChat: chat,
++			chats: [{ resource: chat, title: 'Example', status: SessionStatus.Idle }],
++		};
++		const live = createChatState({ resource: chat, title: 'Example', status: SessionStatus.Idle, modifiedAt: at });
++		const tasks: SessionTask[] = [];
++		const access = {
++			local: true, resident: true, verified: true, reads: 0, seq: 7,
++			history: async (_chat: string): Promise<readonly Turn[]> => live.turns,
++		};
++		const ended = store.add(new Emitter<{ chat: string; turn: Turn }>());
++		const actions = store.add(new Emitter<ActionEnvelope>());
++		const activity = store.add(new MobileActivity({
++			getSessionSummary: () => access.resident ? catalog : undefined,
++			getChatOwner: () => session, getDefaultChat: () => chat, getChatControlSeq: () => access.seq,
++			getChatState: id => access.resident && id === chat ? live : undefined,
++			isShownOnlyChat: () => false, onDidEmitEnvelope: actions.event, onDidEndChatTurn: ended.event, onDidDeleteSession: Event.None,
++		}, {
++			local: () => access.local, readColdLocal: async () => access.verified,
++			history: async id => { access.reads += 1; return access.history(id); }, tasks: async () => tasks,
++		}));
++		const query = (params: Record<string, unknown>, token = CancellationToken.None) => activity.query(params, token, [catalog], 'host');
++		const feed = async (op: string, cursor?: string) => {
++			const result = await query({ op, cursor });
++			assert.ok(hasKey(result, { upserts: true }));
++			return result;
++		};
++		const search = async (params: Record<string, unknown>) => {
++			const result = await query({ op: 'search', ...params });
++			assert.ok(hasKey(result, { items: true }));
++			return result;
++		};
++		return { access, catalog, live, query, feed, search, tasks, ended, actions };
++	}
++
++	test('普通聊天四类阻塞及跨端消费, 排除自动批准, 流式消息不会重复推送', async () => {
++		const { access, live, feed, actions } = setupActivity();
++		const active = live.activeTurn = createActiveTurn('t', turn('t', '问题').message, at);
++		active.responseParts.push({ kind: ResponsePartKind.InputRequest, request: { id: 'same', message: '选项' } });
++		for (const status of [ToolCallStatus.PendingConfirmation, ToolCallStatus.PendingResultConfirmation, ToolCallStatus.AuthRequired]) {
++			active.responseParts.push({ kind: ResponsePartKind.ToolCall, toolCall: upcastPartial<ToolCallState>({ status, toolCallId: status }) });
++		}
++		active.responseParts.push({ kind: ResponsePartKind.ToolCall, toolCall: upcastPartial<ToolCallState>({
++			status: ToolCallStatus.PendingConfirmation, toolCallId: 'automatic', _meta: toToolCallMeta({ autoApproveBySetting: true }),
++		}) });
++		actions.fire({ origin: undefined, channel: chat, serverSeq: 7, action: { type: ActionType.ChatInputRequested, request: { id: 'same' } } });
++		const first = await feed('inbox');
++		assert.deepStrictEqual(first.upserts.map(item => item.kind), ['input', 'approval', 'result', 'auth']);
++		assert.strictEqual(new Set(first.upserts.map(item => item.id)).size, 4);
++		assert.ok(first.upserts.every(item => item.epoch === 'host' && item.fromSeq === 7 && item.turnId === 't'));
++		active.responseParts.push({ kind: ResponsePartKind.Markdown, id: 'part', content: '继续' });
++		assert.deepStrictEqual((await feed('inbox', first.cursor)).upserts, []);
++		active.responseParts = [];
++		for (const cursor of [first.cursor, first.cursor]) {
++			const delta = await feed('inbox', cursor);
++			assert.strictEqual(delta.kind, 'delta');
++			assert.deepStrictEqual(delta.removed, first.upserts.map(item => item.id));
++		}
++		const events = await feed('events', first.cursor);
++		assert.strictEqual(events.kind, 'snapshot');
++		assert.ok(events.upserts.some(item => item.kind === 'approval' && item.epoch === undefined));
++		access.seq = 19;
++		live.activeTurn = createActiveTurn('next', active.message, at);
++		live.activeTurn.responseParts.push({ kind: ResponsePartKind.InputRequest, request: { id: 'same' } });
++		const next = await feed('inbox', first.cursor);
++		assert.notStrictEqual(next.upserts[0].id, first.upserts[0].id);
++		assert.strictEqual(next.upserts[0].fromSeq, 19);
++	});
++
++	test('成功和失败按聊天已读移出, 历史事件和真正产物仍可见', async () => {
++		const { live, feed, ended, catalog } = setupActivity();
++		const success = turn('first', '检查');
++		ended.fire({ chat, turn: success });
++		live.turns = [success];
++		const first = await feed('inbox', 'obsolete');
++		assert.strictEqual(first.kind, 'snapshot');
++		assert.strictEqual(first.upserts[0].kind, 'completed');
++		const failed = { ...turn('second', '重试'), state: TurnState.Error };
++		live.turns = [success, failed];
++		const second = await feed('inbox', first.cursor);
++		assert.strictEqual(second.upserts[0].kind, 'failed');
++		assert.deepStrictEqual(second.removed, [first.upserts[0].id]);
++		live.status |= SessionStatus.IsRead;
++		assert.deepStrictEqual((await feed('inbox', second.cursor)).removed, [second.upserts[0].id]);
++		catalog._meta = withSessionArtifacts({}, [true, false].map(isArtifact => ({
++			id: String(isArtifact), type: SessionArtifactType.File, label: '输出', isArtifact, origin: { chat, turnId: 'second' },
++		})));
++		const events = await feed('events');
++		assert.deepStrictEqual(events.upserts.map(item => item.kind).sort(), ['artifact', 'completed', 'failed']);
++	});
++
++	test('任务摘要不重复累计同轮, 后续普通聊天单独统计', async () => {
++		const { tasks, live, feed } = setupActivity();
++		live.turns = [turn('work', '检查')];
++		tasks.push(upcastPartial<SessionTask>({ session, chat, turnId: 'work', title: '验证', status: 'failed', id: 'a', attempt: 2, report: { outcome: 'failed', evidence: '未通过' }, startedAt: 10, finishedAt: 90, input: 80 }));
++		const initial = await feed('tasks');
++		assert.strictEqual(initial.upserts.length, 1);
++		assert.strictEqual(initial.upserts[0].durationMs, 80);
++		assert.strictEqual(initial.upserts[0].result, '未通过');
++		assert.strictEqual((await feed('inbox')).upserts[0].kind, 'failed');
++		tasks[0].history = [{ turnId: 'work', status: 'failed', files: [], attempt: 2 }];
++		tasks[0].status = 'queued';
++		tasks[0].turnId = undefined;
++		const queued = await feed('tasks');
++		assert.deepStrictEqual(queued.upserts.map(item => item.kind), ['task']);
++		live.turns.push(turn('manual', '用户追加'));
++		const update = await feed('tasks', queued.cursor);
++		assert.deepStrictEqual(update.upserts.map(item => [item.kind, item.input, item.output, item.durationMs]), [['turn', 12, 8, 30]]);
++	});
++
++	test('冷历史检索分页, 时间半开区间, 过滤隐藏消息, 不搜索工具和推理', async () => {
++		const { search, live, access } = setupActivity();
++		access.resident = false;
++		const hidden = turn('hidden', 'abc');
++		hidden.message = withMessageHiddenFromTranscript(hidden.message, true);
++		live.turns = [hidden, turn('a', 'ABC'), turn('b', 'abc')];
++		live.turns[2].responseParts.push({ kind: ResponsePartKind.Reasoning, id: 'private', content: '内部推理' });
++		const params = { query: 'abc', project: '演示', agent: 'Sample', from: 1000, to: 1001, limit: 1 };
++		const first = await search(params);
++		assert.strictEqual(first.items[0].turnId, 'b');
++		assert.deepStrictEqual(first.items[0].matches, [{ side: 'request', offset: 0, excerpt: 'abc' }, { side: 'response', offset: 4, excerpt: '结果: abc' }]);
++		assert.ok(first.cursor);
++		const next = await search({ ...params, cursor: first.cursor });
++		assert.deepStrictEqual(next.items.map(row => row.turnId), ['a']);
++		await assert.rejects(search({ ...params, cursor: first.cursor, query: 'other' }), { code: -32602 });
++		assert.deepStrictEqual((await search({ query: '内部推理' })).items, []);
++		assert.deepStrictEqual((await search({ query: 'abc', to: 1000 })).items, []);
++		const before = access.reads;
++		assert.strictEqual((await search({ query: 'example', field: 'title' })).items[0].chat, chat);
++		assert.strictEqual(access.reads, before);
++	});
++
++	test('拒绝无效参数及取消, 冷凭据或历史读取中途权限变化不泄露结果', async () => {
++		const { query, search, access, feed, live } = setupActivity();
++		for (const bad of [{ query: '' }, { limit: 101 }, { from: -1 }, { field: 'private' }, { cursor: '' }, { to: 2, from: 2 }]) {
++			await assert.rejects(query({ op: 'search', query: 'abc', ...bad }), { code: -32602 });
++		}
++		await assert.rejects(query({ op: 'tasks' }, CancellationToken.Cancelled), { code: -32800 });
++		live.interactivity = ChatInteractivity.Hidden;
++		assert.deepStrictEqual((await feed('inbox')).upserts, []);
++		access.resident = false;
++		access.verified = false;
++		assert.deepStrictEqual((await search({ query: 'abc' })).items, []);
++		assert.strictEqual(access.reads, 0);
++		access.verified = true;
++		access.history = async () => { access.local = false; return [turn('late', 'abc')]; };
++		assert.deepStrictEqual((await search({ query: 'abc' })).items, []);
++	});
++
++	test('等待下级汇总时不能把已结束的中间轮次当成完成待办', async () => {
++		const { live, tasks, feed } = setupActivity();
++		live.turns = [turn('partial', '等待')];
++		tasks.push(upcastPartial<SessionTask>({ session, chat, turnId: 'partial', title: '准备', status: 'waiting', id: 'parent', attempt: 1 }));
++		assert.deepStrictEqual((await feed('inbox')).upserts, []);
++	});
++
++	test('前十二个冷聊天读取失败不会永久挡住后续待办, 缓存随目录换版', async () => {
++		const { catalog, access, feed } = setupActivity();
++		access.resident = false;
++		catalog.chats = Array.from({ length: 13 }, (_, i) => ({ resource: 'ahp-chat:/' + String(i).padStart(2, '0'), title: '样例', status: SessionStatus.Idle }));
++		let id = 'original';
++		access.history = async resource => {
++			if (resource !== 'ahp-chat:/12') { throw new Error('历史不可用'); }
++			return [turn(id, '回答')];
++		};
++		const initial = await feed('inbox');
++		assert.ok(initial.partial);
++		assert.strictEqual(access.reads, 12);
++		const next = await feed('inbox', initial.cursor);
++		assert.strictEqual(next.upserts[0]?.turnId, id);
++		id = 'changed';
++		catalog.modifiedAt = new Date(2000).toISOString();
++		const update = await feed('inbox', next.cursor);
++		const following = await feed('inbox', update.cursor);
++		assert.ok([...update.upserts, ...following.upserts].some(item => item.turnId === id));
++	});
++
++	test('字面检索给出原文 UTF-16 偏移, 不因大小写转换扩展字符而偏移', async () => {
++		const { live, search } = setupActivity();
++		live.turns = [turn('unicode', 'İ😀a.b')];
++		const page = await search({ query: 'A.B' });
++		assert.deepStrictEqual(page.items[0].matches, [
++			{ side: 'request', offset: 3, excerpt: 'İ😀a.b' },
++			{ side: 'response', offset: 7, excerpt: '结果: İ😀a.b' },
++		]);
++		assert.deepStrictEqual((await search({ query: 'a.*' })).items, []);
++	});
++});
+--- /dev/null
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/mobileArtifacts.test.ts
+@@ -0,0 +1,183 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import assert from 'assert';
++import { CancellationToken } from '../../../../base/common/cancellation.js';
++import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../base/test/common/utils.js';
++import { NullLogService } from '../../../log/common/log.js';
++import { SessionArtifactCollection } from '../../common/sessionArtifactCollection.js';
++import { parseSessionArtifacts, SessionArtifactType, stringifySessionArtifacts, withSessionArtifacts, type ISessionArtifact } from '../../common/sessionArtifacts.js';
++import { AhpErrorCodes, JsonRpcErrorCodes, ProtocolError } from '../../common/state/sessionProtocol.js';
++import { buildChatUri, buildDefaultChatUri, ChatInteractivity, SessionStatus, type SessionSummary } from '../../common/state/sessionState.js';
++import { encodeAgentHostCatalogPayload } from '../../node/agentHostCatalogProjection.js';
++import { AgentHostStateManager, creationTimeChatStorageResource } from '../../node/agentHostStateManager.js';
++import { MobileArtifacts } from '../../node/mobileArtifacts.js';
++import { generateArtifactId, SessionArtifacts } from '../../node/shared/sessionArtifacts.js';
++
++suite('MobileArtifacts', () => {
++	const store = ensureNoDisposablesAreLeakedInTestSuite();
++	const session = 'copilot:/synthetic';
++	const chat = buildDefaultChatUri(session);
++	const peer = buildChatUri(session, 'peer');
++	const group = 'abcdefab-f012-4123-8123-abcdefabcdef';
++	const file = (uri: string, id = generateArtifactId()): ISessionArtifact => ({
++		id, type: SessionArtifactType.File, isArtifact: true, label: '报告', uri, chat, origin: { chat, turnId: 'turn-1' },
++	});
++	const error = (code: number) => (reason: unknown) => reason instanceof ProtocolError && reason.code === code;
++
++	function setup(entries: ISessionArtifact[]) {
++		const state = store.add(new AgentHostStateManager(new NullLogService()));
++		const now = new Date().toISOString();
++		state.createSession({ resource: session, defaultChat: chat, provider: 'copilot', title: '测试', createdAt: now, modifiedAt: now, status: SessionStatus.Idle });
++		state.addChat(session, peer, creationTimeChatStorageResource(session, peer, chat), { interactivity: ChatInteractivity.Hidden });
++		state.setSessionMeta(session, withSessionArtifacts(undefined, entries));
++		const stats: string[] = [];
++		const writes: string[] = [];
++		const hidden = new Set<string>();
++		const cold = new Map<string, string>();
++		const service = new MobileArtifacts(state, {
++			local: (session, chat) => !hidden.has(session) && !hidden.has(chat),
++			readColdLocal: async session => cold.has(session),
++			readCold: async session => cold.get(session),
++			restore: async () => { },
++			persist: (_, artifacts) => { writes.push(stringifySessionArtifacts(artifacts)); },
++			removePending: async () => { },
++			warn: err => assert.fail(String(err)),
++		}, async path => {
++			stats.push(path);
++			return path.endsWith('absent.txt') ? { exists: false } : { exists: true, size: 18, mtimeMs: 123 };
++		}, ['/root/workspace', '/root/files']);
++		const query = (params: Record<string, unknown>, catalog: SessionSummary[] = [state.getSessionSummary(session)!], token = CancellationToken.None) =>
++			service.query(params, token, catalog);
++		return { state, stats, writes, hidden, cold, query };
++	}
++
++	test('只读取可见记录, 过滤隐藏来源和越界路径, 不探测引用目标', async () => {
++		const allowed = file('file:///root/workspace/report%201.pdf');
++		const { query, stats, hidden } = setup([
++			allowed, { ...file('file:///root/files/hidden'), chat: peer, label: '隐藏记录' },
++			{ ...file('file:///root/files/absent.txt'), origin: { chat: peer, turnId: 'hidden-id' } },
++			file('file:///root/workspace2/x'), file('file:///root/files/a%2fb.pdf'), file('file:///root/files/%2e%2e/secret'), file('file://server/root/files/x'),
++			{ ...file('agent-host-session://hidden-id'), type: SessionArtifactType.Resource },
++		]);
++		const { items } = await query({});
++		assert.deepStrictEqual(stats.sort(), ['/root/files/absent.txt', '/root/workspace/report 1.pdf']);
++		assert.ok(!JSON.stringify(items).includes('hidden-id') && !JSON.stringify(items).includes('隐藏记录'));
++		const row = items!.find(item => item.id === allowed.id)!;
++		assert.deepStrictEqual(row.file, { exists: true, size: 18, mtimeMs: 123 });
++		assert.strictEqual(row.turnId, 'turn-1');
++		assert.strictEqual(items!.find(item => item.uri?.endsWith('absent.txt'))?.file?.exists, false);
++		hidden.add(chat);
++		assert.deepStrictEqual((await query({})).items, []);
++		assert.strictEqual(stats.length, 2);
++		await assert.rejects(query({ op: 'remove', session, chat, id: row.id, revision: row.revision }), error(AhpErrorCodes.NotFound));
++	});
++
++	test('跨冷会话按登记时间和文件类型分页, 旧记录不虚构时间, 过期游标回到快照', async () => {
++		const older = file('file:///root/files/a.PDF', '018bcfe5-6800-7000-8000-000000000001');
++		const { query, state, stats, cold } = setup([older, file('file:///root/files/old.pdf', 'legacy')]);
++		const other = 'copilot:/other';
++		const main = buildDefaultChatUri(other);
++		const summary = state.getSessionSummary(session)!;
++		const catalog = [summary, { ...summary, resource: other, defaultChat: main, chats: [{ resource: main, title: '' }] }];
++		const newer = { ...file('file:///root/files/b.pdf'), chat: undefined, origin: undefined, isArtifact: false };
++		cold.set(other, stringifySessionArtifacts([newer]));
++		const filter = { type: 'file', extension: 'pdf', from: 1700000000000, limit: 1 };
++		const first = await query(filter, catalog);
++		assert.strictEqual(first.items![0].session, other);
++		assert.strictEqual(first.items![0].chat, main);
++		assert.ok(first.cursor);
++		assert.strictEqual(stats.length, 1);
++		const second = await query({ ...filter, cursor: first.cursor }, catalog);
++		assert.strictEqual(second.items![0].id, older.id);
++		assert.strictEqual(second.cursor, undefined);
++		assert.strictEqual((await query({ session, chat, isArtifact: true, to: 1700000000001 })).items!.length, 1);
++		assert.strictEqual((await query({ session })).items!.at(-1)?.recordedAt, null);
++		cold.clear();
++		await assert.rejects(query({ ...filter, cursor: first.cursor }, catalog), error(AhpErrorCodes.Conflict));
++	});
++
++	test('旧目录只有默认聊天时可查, 明确过滤为空时不能补回. 冷目录归属读取失败时不返回内部错误', async () => {
++		const { state, query, cold, stats } = setup([file('file:///root/files/report.pdf')]);
++		const other = 'copilot:/cold';
++		const main = buildDefaultChatUri(other);
++		const summary = { ...state.getSessionSummary(session)!, resource: other, defaultChat: main, chats: undefined };
++		cold.set(other, stringifySessionArtifacts([{ ...file('file:///root/files/legacy.pdf'), chat: undefined, origin: undefined }]));
++		assert.strictEqual((await query({ chat: main }, [summary])).items![0]?.chat, main);
++		assert.deepStrictEqual((await query({}, [{ ...summary, chats: [] }])).items, []);
++		cold.has = () => { throw new Error('internal-id'); };
++		const result = await query({}, [summary]);
++		assert.strictEqual(result.partial, true);
++		assert.deepStrictEqual(result.items, []);
++		assert.strictEqual(stats.length, 1);
++	});
++
++	test('收藏及版本经原序列化往返, 提升引用保留关联, 旧版本不能删除或并发覆盖', async () => {
++		const input = { ...file('file:///root/files/report.pdf'), isArtifact: false };
++		const { query, writes, stats } = setup([input]);
++		const row = (await query({})).items![0];
++		const target = { session, chat, id: row.id, revision: row.revision };
++		const [first, stale] = await Promise.allSettled([
++			query({ ...target, op: 'favorite', favorite: true }),
++			query({ ...target, op: 'remove' }),
++		]);
++		assert.ok(first.status === 'fulfilled');
++		assert.ok(stale.status === 'rejected' && error(AhpErrorCodes.Conflict)(stale.reason));
++		const linked = await query({ ...target, revision: first.value.item!.revision, op: 'version', versionGroup: group, version: 2 });
++		const saved = parseSessionArtifacts(writes.at(-1)).artifacts;
++		const payload = encodeAgentHostCatalogPayload({
++			isRead: true, isArchived: false, modifiedTime: 1, workingDirectories: [], chats: [],
++			_meta: { 'agentHost/sessionArtifacts': [{ id: row.id, type: 'file', label: row.label, version: 2, versionGroup: group, favorite: true }] },
++		});
++		assert.ok(payload.ok);
++		assert.strictEqual(payload.value.data._meta?.['agentHost/sessionArtifacts']?.[0].versionGroup, group);
++		assert.strictEqual(payload.value.data._meta?.['agentHost/sessionArtifacts']?.[0].favorite, true);
++		const promoted = new SessionArtifactCollection(saved).addOrPromoteArtifact({ ...input, isArtifact: true }, generateArtifactId);
++		assert.strictEqual(promoted.artifact.favorite, true);
++		assert.strictEqual(promoted.artifact.versionGroup, group);
++		assert.strictEqual(promoted.artifact.version, 2);
++		const cleared = await query({ ...target, revision: linked.item!.revision, op: 'favorite', favorite: false });
++		assert.strictEqual(cleared.item!.favorite, false);
++		await query({ ...target, revision: cleared.item!.revision, op: 'remove' });
++		assert.strictEqual(writes.at(-1), '[]');
++		assert.strictEqual(stats.length, 1);
++		assert.deepStrictEqual((await query({})).items, []);
++	});
++
++	test('已归档聊天禁止修改. 版本可以跨可见会话分组, 取消关联不影响其他版本', async () => {
++		const one = { ...file('file:///root/files/v1.txt'), versionGroup: group, version: 1 };
++		const two = { ...file('file:///root/files/v2.txt'), versionGroup: group, version: 2 };
++		const { query, state, cold } = setup([one]);
++		const summary = state.getSessionSummary(session)!;
++		const other = 'copilot:/peer';
++		const main = buildDefaultChatUri(other);
++		cold.set(other, stringifySessionArtifacts([{ ...two, chat: main }]));
++		const catalog = [summary, { ...summary, resource: other, defaultChat: main, chats: [{ resource: main, title: '' }] }];
++		const versions = (await query({ versionGroup: group }, catalog)).items!;
++		assert.strictEqual(versions.length, 2);
++		const current = versions.find(item => item.session === session)!;
++		const unlink = { op: 'version', session, chat, id: current.id, revision: current.revision, versionGroup: null, version: null };
++		await assert.rejects(query(unlink, [{ ...summary, status: SessionStatus.IsArchived }]), error(AhpErrorCodes.NotFound));
++		await query(unlink);
++		assert.deepStrictEqual((await query({ versionGroup: group }, catalog)).items?.map(item => item.id), [two.id]);
++	});
++
++	test('排队期间撤销权限, 无写入. 拒绝未知操作, 非法分页和已取消请求', async () => {
++		const { query, state, hidden, writes, stats } = setup([file('file:///root/files/a.txt')]);
++		const row = (await query({})).items![0];
++		const hold = await SessionArtifacts.hold(state, [session]);
++		const removal = query({ op: 'remove', session, chat, id: row.id, revision: row.revision });
++		await new Promise<void>(resolve => setImmediate(resolve));
++		hidden.add(session);
++		hold.dispose();
++		await assert.rejects(removal, error(AhpErrorCodes.NotFound));
++		for (const args of [{ op: 'delete' }, { limit: 0 }, { limit: 101 }, { from: 4, to: 1 }, { op: 'remove', session, chat, id: row.id, revision: row.revision, deleteFile: true }]) {
++			await assert.rejects(query(args), error(JsonRpcErrorCodes.InvalidParams));
++		}
++		await assert.rejects(query({}, [], CancellationToken.Cancelled), error(-32800));
++		assert.strictEqual(writes.length, 0);
++		assert.strictEqual(stats.length, 1);
++	});
++});
+--- /dev/null
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/mobileChatTime.test.ts
+@@ -0,0 +1,155 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import assert from 'assert';
++import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../base/test/common/utils.js';
++import { NullLogService } from '../../../log/common/log.js';
++import { ActionType } from '../../common/state/sessionActions.js';
++import { buildChatUri, buildDefaultChatUri, ChatOriginKind, ResponsePartKind, SessionStatus } from '../../common/state/sessionState.js';
++import { AgentHostStateManager, creationTimeChatStorageResource } from '../../node/agentHostStateManager.js';
++import { chatTurnComplete, chatTurnStarted } from '../common/chatActionBuilders.js';
++
++suite('MobileChatTime', () => {
++	const store = ensureNoDisposablesAreLeakedInTestSuite();
++	const session = 'copilot:/synthetic';
++	const root = buildDefaultChatUri(session);
++	const peer = buildChatUri(session, 'peer');
++	const createdAt = '2025-01-01T00:00:00.000Z';
++	const summary = { resource: session, defaultChat: root, provider: 'copilot', title: 'test', status: SessionStatus.Idle, createdAt, modifiedAt: createdAt };
++	const key = 'vscode.chatModifiedAt';
++
++	function fixture() {
++		let disk: unknown;
++		let writes = 0;
++		function open() {
++			const state = store.add(new AgentHostStateManager(new NullLogService()));
++			state.chatTimes.connect({
++				get: <T>() => disk as T | undefined,
++				set: (_key, value) => { disk = structuredClone(value); writes += 1; },
++			});
++			return state;
++		}
++		return { open, writes: () => writes };
++	}
++
++	test('creation, filtered projection, cold reload, eviction and deletion', () => {
++		const { open } = fixture();
++		const state = open();
++		state.createSession(summary);
++		const before = Date.now();
++		state.addChat(session, peer, creationTimeChatStorageResource(session, peer, root));
++		const listed = state.getSessionSummary(session)!;
++		const times = state.chatTimes.project(listed, new Set([root, peer]))._meta?.[key] as Record<string, string>;
++		assert.strictEqual(times[root], createdAt);
++		assert.ok(Date.parse(times[peer]) >= before && Date.parse(times[peer]) <= Date.now());
++		assert.strictEqual(listed.modifiedAt, createdAt);
++		assert.strictEqual(listed._meta?.[key], undefined);
++		state.removeSession(session);
++		const cold = open();
++		assert.deepStrictEqual(cold.chatTimes.project(listed, new Set([root, peer]))._meta?.[key], times);
++		assert.deepStrictEqual(cold.chatTimes.project({ ...listed, _meta: { other: true, [key]: times } }, new Set([peer]))._meta, { other: true, [key]: { [peer]: times[peer] } });
++		cold.deleteSession(session);
++		assert.deepStrictEqual(open().chatTimes.project(listed, new Set([root, peer]))._meta?.[key], {});
++	});
++
++	test('legacy metadata is batched, skips missing dates and cannot resurrect a removed chat', async () => {
++		const { open, writes } = fixture();
++		const state = open();
++		const listed = { ...summary, chats: [root, peer, 'unknown', 'hidden'].map(resource => ({ resource, title: '' })) };
++		const visible = new Set([root, peer, 'unknown']);
++		await state.chatTimes.prepare([listed], () => visible, async (_, chat) => {
++			assert.notStrictEqual(chat.resource, 'hidden');
++			if (chat.resource === peer) {
++				state.chatTimes.remove(peer);
++			}
++			if (chat.resource === 'unknown') {
++				throw new Error('unavailable');
++			}
++			return Date.parse(createdAt);
++		});
++		assert.strictEqual(writes(), 1);
++		assert.deepStrictEqual(open().chatTimes.project(listed, visible)._meta?.[key], { [root]: createdAt });
++	});
++
++	test('aggregate ahead of peer, move and source deletion preserve peer time', () => {
++		const { open } = fixture();
++		const state = open();
++		state.createSession({ ...summary, modifiedAt: '2090-01-01T00:00:00.000Z' });
++		state.addChat(session, peer, creationTimeChatStorageResource(session, peer, root));
++		state.flushPendingSessionSummaries();
++		let updates = 0;
++		store.add(state.onDidEmitNotification(event => {
++			if (event.type === 'root/sessionSummaryChanged') {
++				updates += 1;
++			}
++		}));
++		const time = '2041-01-01T00:00:00.000Z';
++		state.chatTimes.advance(session, peer, Date.parse(time));
++		state.flushPendingSessionSummaries();
++		assert.strictEqual(updates, 1);
++		assert.strictEqual(state.getSessionSummary(session)?.modifiedAt, '2090-01-01T00:00:00.000Z');
++		const target = 'copilot:/target';
++		state.createSession({ ...summary, resource: target, defaultChat: buildDefaultChatUri(target) });
++		state.transferChats(session, target, [peer], undefined);
++		state.deleteSession(session);
++		assert.deepStrictEqual(open().chatTimes.project({ ...summary, resource: target }, new Set([peer]))._meta?.[key], { [peer]: time });
++	});
++
++	test('fork and side chat creation ignore inherited turns, cold archive updates only its own row', () => {
++		const { open } = fixture();
++		const state = open();
++		state.createSession(summary);
++		state.dispatchServerAction(root, chatTurnStarted('anchor', 'test', createdAt));
++		state.dispatchServerAction(root, chatTurnComplete('anchor', 1));
++		const side = buildChatUri(session, 'side');
++		const before = Date.now();
++		for (const [chat, kind] of [[peer, ChatOriginKind.Fork], [side, ChatOriginKind.SideChat]] as const) {
++			state.addChat(session, chat, creationTimeChatStorageResource(session, chat, root), {
++				origin: { kind, chat: root, turnId: 'anchor' }, turns: state.getChatState(root)!.turns,
++			});
++		}
++		state.flushPendingSessionSummaries();
++		const listed = state.getSessionSummary(session)!;
++		const visible = new Set([root, peer, side]);
++		const times = state.chatTimes.project(listed, visible)._meta?.[key] as Record<string, string>;
++		assert.ok(Date.parse(times[side]) >= before && Date.parse(times[peer]) >= before);
++		state.removeSession(session);
++		const chats = listed.chats!.map(row => row.resource === root ? { ...row, status: SessionStatus.IsArchived } : row);
++		state.setSurfacedSessionStatusAndChats(session, listed.status, chats, true);
++		const cold = open().chatTimes.project(listed, visible)._meta?.[key] as Record<string, string>;
++		assert.ok(Date.parse(cold[root]) >= before);
++		assert.strictEqual(cold[side], times[side]);
++		assert.strictEqual(cold[peer], times[peer]);
++	});
++
++	test('turn boundaries update the directory, streaming does not rewrite it', () => {
++		const { open, writes } = fixture();
++		const state = open();
++		state.createSession(summary);
++		state.addChat(session, peer, creationTimeChatStorageResource(session, peer, root));
++		const start = '2030-01-01T00:00:00.000Z';
++		state.dispatchServerAction(peer, chatTurnStarted('t', 'test', start));
++		state.flushPendingSessionSummaries();
++		const count = writes();
++		const updates: unknown[] = [];
++		store.add(state.onDidEmitNotification(event => {
++			if (event.type === 'root/sessionSummaryChanged') {
++				updates.push(state.chatTimes.project(state.getSessionSummary(session)!, new Set([root, peer]))._meta?.[key]);
++			}
++		}));
++		state.dispatchServerAction(peer, { type: ActionType.ChatResponsePart, turnId: 't', part: { kind: ResponsePartKind.Markdown, id: 'p', content: '' } });
++		for (let i = 0; i < 40; i += 1) {
++			state.dispatchServerAction(peer, { type: ActionType.ChatDelta, turnId: 't', partId: 'p', content: 'x' });
++			state.flushPendingSessionSummaries();
++		}
++		assert.strictEqual(writes(), count);
++		assert.strictEqual(updates.length, 0);
++		state.dispatchServerAction(peer, chatTurnComplete('t', 123));
++		state.flushPendingSessionSummaries();
++		assert.deepStrictEqual(updates, [{ [root]: createdAt, [peer]: '2030-01-01T00:00:00.123Z' }]);
++		state.removeChat(session, peer);
++		assert.deepStrictEqual(open().chatTimes.project(summary, new Set([peer]))._meta?.[key], {});
++	});
++});
+--- /dev/null
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/mobileProviders.test.ts
+@@ -0,0 +1,167 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import assert from 'assert';
++import { CancellationToken } from '../../../../base/common/cancellation.js';
++import { hasKey } from '../../../../base/common/types.js';
++import { URI } from '../../../../base/common/uri.js';
++import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../base/test/common/utils.js';
++import { withAgentCustomizationSettings } from '../../common/agentCustomizationSettings.js';
++import { withRuntimePluginEnablement } from '../../common/meta/pluginEnablementMeta.js';
++import { CustomizationEnablementKind, CustomizationType, McpServerStatus, SessionLifecycle, SessionStatus, type AgentInfo, type RootState, type SessionState } from '../../common/state/protocol/state.js';
++import { JsonRpcErrorCodes, ProtocolError } from '../../common/state/sessionProtocol.js';
++import { workspaceProviders, type IMobileProviderSource } from '../../node/mobileProviders.js';
++
++const session = 'ahp-session:/sample';
++const userHome = URI.file('/synthetic/home');
++const secret = 'https://user:private@example.invalid/?token=private';
++
++function agent(provider: string): AgentInfo {
++	return { provider, displayName: provider, description: secret, models: [] };
++}
++
++function host(root: RootState, state?: SessionState): IMobileProviderSource {
++	return {
++		root, userHome, catalogManagement: false, pluginManagement: false, sessionFolders: false,
++		getProvider: () => ({}), canCreateSession: () => true, local: () => true,
++		getSnapshot: key => key === session && state ? { resource: session, state, fromSeq: 3 } : undefined,
++	};
++}
++
++function sessionState(provider: string): SessionState {
++	return { provider, title: secret, status: SessionStatus.Idle, lifecycle: SessionLifecycle.Ready, activeClients: [], chats: [], defaultChat: 'ahp-chat:/sample' };
++}
++
++function list(source: IMobileProviderSource, params: Record<string, unknown> = {}) {
++	const result = workspaceProviders(params, CancellationToken.None, source);
++	assert.ok(hasKey(result, { providers: true }) && result.providers);
++	return result.providers;
++}
++
++suite('MobileProviders', () => {
++	ensureNoDisposablesAreLeakedInTestSuite();
++
++	test('按连接策略和当前注册表发现实际方法, 不运行提供方操作', () => {
++		const root = { agents: [agent('example'), agent('codex'), agent('removed')] };
++		root.agents[0].capabilities = { multipleWorkingDirectories: { immutablePrimary: true } };
++		const source = host(root);
++		const unexpected = async () => assert.fail('只读查询不得调用写方法');
++		source.getProvider = id => id === 'removed' ? undefined : { startMcpServer: unexpected, stopMcpServer: unexpected, addMcpServerConfiguration: unexpected, setPluginEnabled: unexpected };
++		source.canCreateSession = id => id !== 'codex';
++		const providers = list(source);
++		assert.deepStrictEqual(providers.map(item => item.provider), ['example', 'codex']);
++		assert.deepStrictEqual(providers[0].management.extensions, []);
++		assert.deepStrictEqual(providers[0].management.workingDirectories.sessionActions, []);
++		assert.strictEqual(providers[0].management.workingDirectories.immutablePrimary, true);
++		assert.deepStrictEqual(providers[0].management.mcp, { start: 'start', stop: 'stop' });
++		assert.strictEqual(providers[1].management.createSession, false);
++		assert.deepStrictEqual(providers[1].management.mcp, { start: 'reload', stop: 'unavailable' });
++		const [allowed] = list({ ...source, catalogManagement: true, pluginManagement: true, sessionFolders: true }, { provider: 'example' });
++		assert.deepStrictEqual(allowed.management.extensions, ['vscode/addMcpServerConfiguration', 'vscode/setPluginEnabled']);
++		assert.deepStrictEqual(allowed.management.workingDirectories.sessionActions, ['session/workingDirectorySet', 'session/workingDirectoryRemoved']);
++		source.getProvider = () => undefined;
++		assert.deepStrictEqual(workspaceProviders({ provider: 'example' }, CancellationToken.None, source), { status: 'unavailable' });
++	});
++
++	test('不回传认证信息、原始配置和 URI, 区分根目录、会话与嵌套 MCP 技能', () => {
++		const info = agent('example');
++		info.models = [{ id: 'vendor/model', provider: info.provider, name: '模型', _meta: { password: secret }, configSchema: { type: 'object', properties: { token: { type: 'string', title: secret, default: secret } } } }];
++		info.customizations = [{ type: CustomizationType.Plugin, name: secret, uri: secret, id: secret, _meta: withRuntimePluginEnablement(undefined, { plugin: secret, provider: info.provider, repositorySupported: true, globalEnabled: true }) }];
++		const root: RootState = {
++			agents: [info], _meta: withAgentCustomizationSettings(undefined, [{ provider: info.provider, title: secret, description: secret, settings: [{ key: 'example.style', group: secret }] }]),
++			config: { schema: { type: 'object', properties: { 'example.style': { type: 'string', title: secret } } }, values: { 'example.style': secret } },
++		};
++		const state = sessionState(info.provider);
++		state.workingDirectories = ['file:///project', secret, 'file:///project?token=private', 'file://user:private@host/share'];
++		state.config = { schema: { type: 'object', properties: { mode: { type: 'string', title: secret, sessionMutable: true, readOnly: true } } }, values: { mode: secret } };
++		state.customizations = [{
++			type: CustomizationType.Plugin, name: 'plugin', uri: secret, id: secret, enablement: [{ kind: CustomizationEnablementKind.Session, enabled: false }],
++			children: [{
++				type: CustomizationType.McpServer, id: secret, uri: secret, name: 'tools', state: { kind: McpServerStatus.Ready },
++				children: [{ type: CustomizationType.Skill, name: '查询', uri: secret, id: secret, description: secret }],
++			}, { type: CustomizationType.Agent, name: 'helper', uri: secret, id: secret }],
++		}];
++		const [item] = list(host(root, state), { session });
++		assert.ok(!JSON.stringify(item).includes('private'));
++		assert.strictEqual(item.models[0].id, 'vendor/model');
++		assert.strictEqual(item.rootSettings[0].key, 'example.style');
++		assert.strictEqual(item.customizations.rows[0].toggle, 'runtime');
++		assert.deepStrictEqual(item.session?.workingDirectories, ['file:///project', null, null, null]);
++		assert.strictEqual(item.session?.config[0].sessionMutable, false);
++		const rows = item.session?.customizations.rows;
++		assert.deepStrictEqual(rows?.map(row => row.type), ['plugin', 'mcpServer', 'skill', 'agent']);
++		assert.deepStrictEqual(rows?.[2].path, [0, 0, 0]);
++		assert.strictEqual(rows?.[2].enabled, false);
++		assert.strictEqual(rows?.[2].toggle, 'session');
++		assert.strictEqual(rows?.[3].toggle, undefined);
++	});
++
++	test('不可见、隔离、非会话快照和提供方不匹配都不降级到全局结果', () => {
++		const root = { agents: [agent('claude'), agent('codex')] };
++		const source = host(root, sessionState('claude'));
++		const denied = { status: 'unavailable' };
++		assert.deepStrictEqual(workspaceProviders({ session }, CancellationToken.None, host(root)), denied);
++		assert.deepStrictEqual(workspaceProviders({ session }, CancellationToken.None, { ...source, local: (_, chat) => chat !== 'ahp-chat:/sample' }), denied);
++		assert.deepStrictEqual(workspaceProviders({ session }, CancellationToken.None, { ...source, getSnapshot: () => ({ resource: session, state: root, fromSeq: 2 }) }), denied);
++		assert.deepStrictEqual(workspaceProviders({ session, provider: 'codex' }, CancellationToken.None, source), denied);
++	});
++
++	test('Claude 只列出扫描已上报的记忆文件, 多目录按范围去重, 不把同名普通规则当记忆', () => {
++		const state = sessionState('claude');
++		state.workingDirectories = ['file:///a', 'file:///b'];
++		const global = 'file:///synthetic/home/.claude/CLAUDE.md';
++		const project = 'file:///a/CLAUDE.local.md';
++		state.customizations = [{
++			type: CustomizationType.Directory, contents: CustomizationType.Rule, enabled: true, writable: true, name: 'rules', id: 'rules', uri: 'file:///a/.claude/rules',
++			children: [global, project, global, 'file:///b/CLAUDE.md', 'file:///other/CLAUDE.md', 'file:///a/AGENTS.md', 'file:///a/CLAUDE.md?token=private'].map(uri => ({
++				type: CustomizationType.Rule, name: 'CLAUDE.md', uri, id: uri, alwaysApply: true,
++			})),
++		}];
++		const source = host({ agents: [agent('claude')] }, state);
++		const [item] = list(source, { session });
++		assert.deepStrictEqual(item.memory.entries, { status: 'unavailable' });
++		assert.deepStrictEqual(item.memory.files, { status: 'available', items: [{ scope: 'global', uri: global }, { scope: 'project', uri: project }] });
++		const result = workspaceProviders({ op: 'memory', session, scope: 'project' }, CancellationToken.None, source);
++		assert.ok(hasKey(result, { memory: true }) && result.memory);
++		assert.deepStrictEqual(result.memory.files, { status: 'available', items: [{ scope: 'project', uri: project }] });
++		assert.deepStrictEqual(list(source)[0].memory.files, { status: 'unavailable' });
++	});
++
++	test('Copilot 只公开受支持的记忆策略, 不把配置当作记忆条目或其他提供方能力', () => {
++		const root: RootState = {
++			agents: [agent('copilotcli'), agent('codex')],
++			config: { schema: { type: 'object', properties: {
++				localMemory: { type: 'boolean', title: 'Local', default: false },
++				memoryMode: { type: 'string', title: 'Mode', readOnly: true },
++			} }, values: { memoryMode: 'user-prompt', token: secret } },
++		};
++		const [copilot, codex] = list(host(root));
++		assert.deepStrictEqual(copilot.memory.settings, [{ key: 'localMemory', value: false, readOnly: false }, { key: 'memoryMode', value: 'user-prompt', readOnly: true }]);
++		assert.deepStrictEqual(codex.memory.settings, []);
++		assert.strictEqual(copilot.memory.entries.status, 'unavailable');
++		assert.strictEqual(codex.memory.entries.status, 'unavailable');
++		assert.strictEqual(workspaceProviders({ op: 'memory', provider: 'codex' }, CancellationToken.None, host(root)).status, 'unavailable');
++		root.config!.values.memoryMode = secret;
++		assert.ok(!JSON.stringify(list(host(root))).includes('private'));
++	});
++
++	test('大目录明确标注截断, 不改变下标', () => {
++		const info = agent('example');
++		info.models = Array.from({ length: 513 }, (_, index) => ({ id: String(index), name: 'model', provider: info.provider }));
++		info.customizations = info.models.map(model => ({ type: CustomizationType.Plugin, name: 'plugin', uri: secret, id: model.id }));
++		const [item] = list(host({ agents: [info] }));
++		assert.ok(item.modelsPartial && item.customizations.partial);
++		assert.strictEqual(item.models.length, 512);
++		assert.deepStrictEqual(item.customizations.rows.at(-1)?.path, [511]);
++	});
++
++	test('拒绝非法参数、伪写入与已取消的请求', () => {
++		const source = host({ agents: [] });
++		for (const params of [{ op: 'delete' }, { session: '' }, { provider: 5 }, { scope: 'global' }, { op: 'memory' }, { op: 'memory', provider: 'codex', scope: 'all' }, { config: {} }]) {
++			assert.throws(() => workspaceProviders(params, CancellationToken.None, source), (e: unknown) => e instanceof ProtocolError && e.code === JsonRpcErrorCodes.InvalidParams);
++		}
++		assert.throws(() => workspaceProviders({}, CancellationToken.Cancelled, source), (e: unknown) => e instanceof ProtocolError && e.code === -32800);
++	});
++});
+--- /dev/null
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/mobileTerminal.test.ts
+@@ -0,0 +1,209 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import assert from 'assert';
++import type { IPty } from 'node-pty';
++import { CancellationToken } from '../../../../base/common/cancellation.js';
++import { Emitter, Event } from '../../../../base/common/event.js';
++import { upcastPartial } from '../../../../base/test/common/mock.js';
++import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../base/test/common/utils.js';
++import { NullLogService } from '../../../log/common/log.js';
++import type { IProductService } from '../../../product/common/productService.js';
++import { ActionType, type TerminalInputAction, type TerminalResizedAction } from '../../common/state/protocol/actions.js';
++import { TerminalClaimKind, TerminalLifecycleStatus, type TerminalState } from '../../common/state/protocol/state.js';
++import { AhpErrorCodes, JsonRpcErrorCodes, ProtocolError } from '../../common/state/sessionProtocol.js';
++import type { IAgentConfigurationService } from '../../node/agentConfigurationService.js';
++import { AgentHostStateManager } from '../../node/agentHostStateManager.js';
++import { AgentHostTerminalManager } from '../../node/agentHostTerminalManager.js';
++import { MobileTerminalAccess } from '../../node/mobileTerminal.js';
++
++const channel = 'agenthost-terminal://mobile/6ed280ad-b29a-4872-85c0-ea8e09aec867';
++const desktop = 'agenthost-terminal:/desktop';
++const clientId = 'device';
++const control = { mode: 'control', channel };
++const observe = { mode: 'observe' };
++const input: TerminalInputAction = { type: ActionType.TerminalInput, data: '合成数据\r\u0003' };
++const resize: TerminalResizedAction = { type: ActionType.TerminalResized, cols: 90, rows: 24 };
++const errorCode = (code: number) => (error: unknown) => error instanceof ProtocolError && error.code === code;
++
++function terminal(): TerminalState {
++	return {
++		claim: { kind: TerminalClaimKind.Client, clientId },
++		title: 'PTY', isPty: true, lifecycle: { status: TerminalLifecycleStatus.Running },
++		content: [{ type: 'unclassified', value: 'before' }],
++	};
++}
++
++function connection() {
++	return { clientId, trusted: true, subscriptions: new Map([[channel, {}], [desktop, {}]]) };
++}
++
++function setup() {
++	const state = terminal();
++	const client = connection();
++	const access = new MobileTerminalAccess<typeof client>(
++		resource => resource === channel ? { resource, state: { ...state }, fromSeq: 7 } : undefined,
++		c => c.trusted, (c, resource) => c.subscriptions.get(resource),
++	);
++	return { state, client, access };
++}
++
++suite('MobileTerminalAccess', () => {
++	const store = ensureNoDisposablesAreLeakedInTestSuite();
++
++	test('原生管理器在无订阅时继续缓存输出, 重新接管后才能输入和显式销毁', async () => {
++		const log = new NullLogService();
++		const states = store.add(new AgentHostStateManager(log));
++		const output = store.add(new Emitter<string>());
++		const writes: string[] = [];
++		let killed = false;
++		// 只替换进程边界. 根列表、历史缓冲、输入和关闭均走宿主实现, 不启动 shell.
++		const manager = store.add(new class extends AgentHostTerminalManager {
++			protected override async _spawnPty(): Promise<IPty> {
++				return upcastPartial<IPty>({
++					onData: listener => {
++						queueMicrotask(() => output.fire('before'));
++						return output.event(listener);
++					},
++					onExit: Event.None, process: 'test-pty',
++					write: value => writes.push(value.toString()),
++					resize: () => { },
++					kill: () => { killed = true; },
++				});
++			}
++		}(states, log, upcastPartial<IProductService>({}), upcastPartial<IAgentConfigurationService>({})));
++		const access = new MobileTerminalAccess<ReturnType<typeof connection>>(
++			resource => {
++				const state = manager.getTerminalState(resource);
++				return state && { resource, state, fromSeq: states.serverSeq };
++			}, client => client.trusted, (client, resource) => client.subscriptions.get(resource),
++		);
++		const first = connection();
++		access.request(first, observe, CancellationToken.None);
++		const params = { channel, claim: terminal().claim };
++		access.checkCreate(first, params);
++		await manager.createTerminal(params, { shell: 'test-pty' });
++		assert.deepStrictEqual(states.rootState.terminals?.map(item => item.resource), [channel]);
++		access.request(first, control, CancellationToken.None);
++		first.subscriptions.clear();
++		output.fire('during');
++		assert.strictEqual(killed, false);
++		assert.strictEqual(manager.getContent(channel), 'beforeduring');
++
++		const next = connection();
++		assert.strictEqual(access.action(next, channel, input), 'reject');
++		access.request(next, control, CancellationToken.None);
++		for (const [clientSeq, action] of [input, resize].entries()) {
++			assert.strictEqual(access.action(next, channel, action), 'accept');
++			states.dispatchClientAction(channel, action, { clientId, clientSeq });
++		}
++		assert.deepStrictEqual(writes, [input.data]);
++		assert.strictEqual(manager.getTerminalState(channel)?.cols, 90);
++		assert.strictEqual(killed, false);
++		access.checkDispose(next, channel);
++		manager.disposeTerminal(channel);
++		assert.strictEqual(killed, true);
++		assert.deepStrictEqual(states.rootState.terminals, []);
++	});
++
++	test('普通 AHP 连接保留原行为, 保留通道不会因重连或 relay 退回可写', () => {
++		const { access, client, state } = setup();
++		assert.strictEqual(access.action(client, desktop, input), 'default');
++		access.checkDispose(client, desktop);
++		access.checkCreate(client, { channel: desktop, claim: state.claim });
++		for (const trusted of [true, false]) {
++			client.trusted = trusted;
++			assert.strictEqual(access.action(client, channel, input), 'reject');
++			assert.throws(() => access.checkDispose(client, channel), errorCode(AhpErrorCodes.PermissionDenied));
++			assert.throws(() => access.checkCreate(client, { channel, claim: state.claim }), errorCode(AhpErrorCodes.PermissionDenied));
++		}
++		assert.throws(() => access.request(client, control, CancellationToken.None), errorCode(JsonRpcErrorCodes.MethodNotFound));
++	});
++
++	test('观察不改归属, 仅独立客户端终端可创建, 未接管时禁止写和关闭', () => {
++		const { access, client, state } = setup();
++		assert.deepStrictEqual(access.request(client, observe, CancellationToken.None), { mode: 'observe', canInput: false, canDispose: false });
++		access.checkCreate(client, { channel, claim: state.claim, cols: 80, rows: 24 });
++		assert.throws(() => access.checkCreate(client, { channel, claim: { kind: TerminalClaimKind.Client, clientId: 'other' } }), errorCode(AhpErrorCodes.PermissionDenied));
++		for (const params of [{ channel: desktop }, { channel: channel + '/bad' }, { channel, rows: 0 }, { channel, cols: 50000 }]) {
++			assert.throws(() => access.checkCreate(client, { ...params, claim: state.claim }), errorCode(JsonRpcErrorCodes.InvalidParams));
++		}
++		for (const uri of [desktop, channel]) {
++			assert.strictEqual(access.action(client, uri, input), 'reject');
++			assert.strictEqual(access.action(client, uri, resize), 'reject');
++			assert.throws(() => access.checkDispose(client, uri), errorCode(AhpErrorCodes.PermissionDenied));
++		}
++		assert.deepStrictEqual(state, terminal());
++	});
++
++	test('主动接管允许控制键和调整大小, 不转让归属、不清屏、不改名', () => {
++		const { access, client, state } = setup();
++		assert.deepStrictEqual(access.request(client, control, CancellationToken.None), { ...control, canInput: true, canDispose: true });
++		assert.strictEqual(access.action(client, channel, input), 'accept');
++		assert.strictEqual(access.action(client, channel, resize), 'accept');
++		assert.strictEqual(access.action(client, desktop, input), 'reject');
++		for (const rows of [0, 1.5, 1001]) {
++			assert.strictEqual(access.action(client, channel, { ...resize, rows }), 'reject');
++		}
++		assert.strictEqual(access.action(client, channel, { ...input, data: 'x'.repeat(65537) }), 'reject');
++		assert.strictEqual(access.action(client, channel, { type: ActionType.TerminalClaimed, claim: state.claim }), 'reject');
++		assert.strictEqual(access.action(client, channel, { type: ActionType.TerminalCleared }), 'reject');
++		assert.strictEqual(access.action(client, channel, { type: ActionType.TerminalTitleChanged, title: 'other' }), 'reject');
++		access.checkDispose(client, channel);
++		access.request(client, observe, CancellationToken.None);
++		assert.strictEqual(access.action(client, channel, input), 'reject');
++		assert.throws(() => access.checkDispose(client, channel), errorCode(AhpErrorCodes.PermissionDenied));
++	});
++
++	test('取消订阅、同名重连及同 URI 重建不继承控制权', () => {
++		const { access, client, state } = setup();
++		access.request(client, control, CancellationToken.None);
++		client.subscriptions.clear();
++		assert.strictEqual(access.action(client, channel, resize), 'reject');
++		client.subscriptions.set(channel, {});
++		assert.strictEqual(access.action(client, channel, input), 'reject');
++		const next = connection();
++		assert.strictEqual(access.action(next, channel, input), 'reject');
++		access.request(next, control, CancellationToken.None);
++		assert.strictEqual(access.action(next, channel, input), 'accept');
++		state.claim = terminal().claim;
++		assert.strictEqual(access.action(next, channel, input), 'reject');
++		assert.throws(() => access.checkDispose(next, channel), errorCode(AhpErrorCodes.PermissionDenied));
++	});
++
++	test('Agent、输出通道及其他客户端不可接管, 退出后不能输入但可显式清理自己的终端', () => {
++		const { access, client, state } = setup();
++		access.request(client, control, CancellationToken.None);
++		state.lifecycle = { status: TerminalLifecycleStatus.Exited, exitCode: 0 };
++		assert.strictEqual(access.action(client, channel, input), 'reject');
++		assert.deepStrictEqual(access.request(client, control, CancellationToken.None), { ...control, canInput: false, canDispose: true });
++		access.checkDispose(client, channel);
++		state.lifecycle = { status: TerminalLifecycleStatus.Running };
++		for (const other of [
++			{ ...terminal(), isPty: false },
++			{ ...terminal(), claim: { kind: TerminalClaimKind.Session, session: 's:/agent', chat: 's:/chat' } },
++			{ ...terminal(), claim: { kind: TerminalClaimKind.Client, clientId: 'other' } },
++		]) {
++			Object.assign(state, other);
++			assert.strictEqual(access.action(client, channel, input), 'reject');
++			assert.throws(() => access.request(client, control, CancellationToken.None), errorCode(AhpErrorCodes.PermissionDenied));
++			assert.throws(() => access.checkDispose(client, channel), errorCode(AhpErrorCodes.PermissionDenied));
++		}
++	});
++
++	test('无效、缺少订阅和已取消的接管都不能授予权限', () => {
++		const { access, client } = setup();
++		for (const params of [{}, { mode: 'control' }, { mode: 'bad' }, { ...control, channel: 1 }]) {
++			assert.throws(() => access.request(client, params, CancellationToken.None), errorCode(JsonRpcErrorCodes.InvalidParams));
++		}
++		access.request(client, control, CancellationToken.None);
++		assert.throws(() => access.request(client, { ...control, channel: desktop }, CancellationToken.None), errorCode(AhpErrorCodes.NotFound));
++		assert.strictEqual(access.action(client, channel, input), 'reject');
++		assert.throws(() => access.request(client, control, CancellationToken.Cancelled), errorCode(JsonRpcErrorCodes.InternalError));
++		assert.strictEqual(access.action(client, channel, input), 'reject');
++		client.subscriptions.clear();
++		assert.throws(() => access.request(client, control, CancellationToken.None), errorCode(AhpErrorCodes.PermissionDenied));
++	});
++});
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/protocolServerHandler.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/protocolServerHandler.test.ts
+@@ -13773,6 +13773,20 @@
+ 		};
+ 		// 未声明扩展的客户端正常开启聊天. 仅手机发现能力并订阅任务, 两端都不必订阅子聊天.
+ 		await rpc(desktop, 'dispatchAction', { channel: root, clientSeq: 1, action: chatTurnStarted('parent', 'delegate') });
++		const workspace = await rpc(phone, 'vscode/workspaceCapabilities', {}) as { version: number; features: Record<string, boolean> };
++		assert.strictEqual(workspace.version, 1);
++		assert.ok(workspace.features.activity && workspace.features.artifacts && workspace.features.chatModifiedAt);
++		assert.ok(workspace.features.providers);
++		await rpc(phone, 'vscode/workspaceProviders', { op: 'list' });
++		const metrics = await rpc(phone, 'vscode/workspaceActivity', { op: 'metrics' }) as { activeAgents: number; agentHost: string };
++		assert.strictEqual(metrics.agentHost, 'connected');
++		assert.strictEqual(metrics.activeAgents, 1);
++		const inbox = await rpc(phone, 'vscode/workspaceActivity', { op: 'inbox' }) as { kind: string; cursor: string };
++		assert.strictEqual(inbox.kind, 'snapshot');
++		assert.ok(inbox.cursor);
++		const artifacts = await rpc(phone, 'vscode/workspaceArtifacts', { op: 'list' }) as { items: unknown[] };
++		assert.deepStrictEqual(artifacts.items, []);
++		assert.deepStrictEqual(await rpc(phone, 'vscode/terminalAccess', { mode: 'observe' }), { mode: 'observe', canInput: false, canDispose: false });
+ 		const caps = await rpc(phone, 'vscode/sessionTaskCapabilities', {}) as { version: number; epoch: string; features: string[] };
+ 		assert.strictEqual(caps.version, 1);
+ 		const hello = findResponse(phone.sent, 1);
+@@ -13788,7 +13802,8 @@
+ 		relay.simulateMessage(request(1, 'initialize', { protocolVersions: [PROTOCOL_VERSION], clientId: 'relay-tasks' }));
+ 		const connected = await ready;
+ 		assert.ok('result' in connected && !(connected.result as InitializeResult)._meta?.['vscode.sessionTasks']);
+-		for (const method of ['vscode/sessionTaskCapabilities', 'vscode/sessionTaskSync', 'vscode/sessionTaskOperation', 'vscode/chatControl']) {
++		for (const method of ['vscode/sessionTaskCapabilities', 'vscode/sessionTaskSync', 'vscode/sessionTaskOperation', 'vscode/chatControl',
++			'vscode/workspaceCapabilities', 'vscode/workspaceActivity', 'vscode/workspaceArtifacts', 'vscode/terminalAccess', 'vscode/workspaceProviders']) {
+ 			await assert.rejects(rpc(relay, method, {}), { code: -32601 });
+ 		}
+ 		assert.ok(caps.features.includes('chatLinks'));
+--- /dev/null
++++ b/lib/vscode/src/vs/server/node/mobileState.ts
+@@ -0,0 +1,314 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import { createHash } from 'crypto';
++import { promises as fs } from 'fs';
++import { posix } from '../../base/common/path.js';
++import { compareIgnoreCase } from '../../base/common/strings.js';
++import { isObject, isStringArray } from '../../base/common/types.js';
++import { URI } from '../../base/common/uri.js';
++import { generateUuid } from '../../base/common/uuid.js';
++import type { IStorage } from '../../base/parts/storage/common/storage.js';
++import { getRepositoryRootFromWorktree } from '../../platform/agentHost/common/worktreePaths.js';
++
++// 分组与 Web 共用原始文档. 设备偏好单独分区, 不覆盖某台设备的本地编辑器或最近列表.
++const keys = {
++	groups: 'cloudStudio.sessionGroups.v1',
++	readSessions: 'cloudStudio.mobile.readSessions.v1',
++	favoriteProjects: 'cloudStudio.mobile.favoriteProjects.v1',
++	recentWorkspaces: 'cloudStudio.mobile.recentWorkspaces.v1',
++	recentFiles: 'cloudStudio.mobile.recentFiles.v1',
++};
++type Section = keyof typeof keys;
++type Params = Record<string, unknown>;
++const chats = 'cloud-studio:chats';
++const automations = 'cloud-studio:automations';
++
++interface Group {
++	id: string;
++	name: string;
++	createdAt: number;
++	projectPath: string;
++	parentId?: string;
++	order?: number;
++}
++
++interface Groups {
++	groups: Group[];
++	placements: Record<string, { groupId: string; parentId: string | null }>;
++	rootOrder?: string[];
++}
++
++interface Snapshot {
++	section: Section;
++	version: string;
++	value: Groups | string[];
++	createdId?: string;
++}
++
++class StateError extends Error {
++	constructor(readonly code: number, message: string, readonly data?: { version: string }) {
++		super(message);
++	}
++}
++
++function check(condition: unknown, message = '状态请求参数无效'): asserts condition {
++	if (!condition) {
++		throw new StateError(-32602, message);
++	}
++}
++
++function record(value: unknown): value is Params {
++	return isObject(value);
++}
++
++function text(value: unknown, limit = 4096): value is string {
++	return typeof value === 'string' && !!value.trim() && value.length <= limit && !/[\x00-\x1f\x7f]/.test(value);
++}
++
++function isSection(value: unknown): value is Section {
++	return typeof value === 'string' && Object.hasOwn(keys, value);
++}
++
++function isGroup(value: unknown): value is Group {
++	return record(value) && typeof value.id === 'string' && !!value.id && value.id !== chats && value.id !== automations
++		&& typeof value.name === 'string' && typeof value.projectPath === 'string' && typeof value.createdAt === 'number'
++		&& (value.parentId === undefined || typeof value.parentId === 'string')
++		&& (value.order === undefined || (typeof value.order === 'number' && Number.isSafeInteger(value.order) && value.order >= 0));
++}
++
++function isGroups(value: unknown): value is Groups {
++	if (!record(value) || !Array.isArray(value.groups) || !value.groups.every(isGroup) || !record(value.placements)
++		|| !Object.values(value.placements).every(p => record(p) && typeof p.groupId === 'string' && (p.parentId === null || typeof p.parentId === 'string'))) {
++		return false;
++	}
++
++	// 先验证已有层级. 不把损坏的文档当成空分组, 也不在排序时丢弃未知的根节点.
++	const byId = new Map(value.groups.map(group => [group.id, group]));
++	if (byId.size !== value.groups.length) {
++		return false;
++	}
++	const checked = new Set<string>();
++	for (const group of value.groups) {
++		const chain = new Set<string>();
++		let current = group;
++		while (current.parentId !== undefined && !checked.has(current.id)) {
++			const parent = byId.get(current.parentId);
++			if (!parent || chain.has(current.id)) {
++				return false;
++			}
++			chain.add(current.id);
++			current = parent;
++		}
++		chain.forEach(id => checked.add(id));
++	}
++	const order = value.rootOrder;
++	return order === undefined || (isStringArray(order) && new Set(order).size === order.length
++		&& order.every(id => id === chats || id === automations || (byId.has(id) && byId.get(id)?.parentId === undefined)));
++}
++
++function parse(raw: string | undefined, groups: boolean): Groups | string[] {
++	if (raw === undefined) {
++		return groups ? { groups: [], placements: {} } : [];
++	}
++	const value: unknown = JSON.parse(raw);
++	if ((groups && isGroups(value)) || (!groups && isStringArray(value))) {
++		return value;
++	}
++	throw new StateError(-32603, '已保存的工作台状态格式错误');
++}
++
++function version(section: Section, raw: string | undefined): string {
++	// 原始字符串包含 Web 新增字段、位置及排序. 不依赖进程内计数器或客户端时间.
++	return createHash('sha256').update(section).update('\0').update(raw ?? '').digest('hex');
++}
++
++function allowedRoot(path: string, roots: readonly string[]): string {
++	check(posix.isAbsolute(path) && posix.resolve(path) === path, '路径必须是规范的服务器绝对路径');
++	const root = roots.find(r => r !== '/' && posix.isAbsolute(r) && posix.resolve(r) === r && (path === r || path.startsWith(r + '/')));
++	if (!root) {
++		throw new StateError(-32001, '路径不在授权目录内');
++	}
++	return root;
++}
++
++async function projectDirectory(value: unknown, roots: readonly string[]): Promise<string> {
++	check(text(value));
++	const root = allowedRoot(value, roots);
++	// 与网页端相同, 工作树归入项目根. 项目目录会被网页用来启动会话, 不接受符号链接或跨设备路径.
++	const project = getRepositoryRootFromWorktree(URI.file(value))?.path ?? value;
++	allowedRoot(project, [root]);
++	try {
++		const base = await fs.lstat(root);
++		if (base.isDirectory() && await fs.realpath(root) === root) {
++			let current = root;
++			for (const part of posix.relative(root, project).split('/').filter(Boolean)) {
++				current = posix.join(current, part);
++				const stat = await fs.lstat(current);
++				if (!stat.isDirectory() || stat.dev !== base.dev) {
++					throw new StateError(-32001, '项目目录不可用');
++				}
++			}
++			if (await fs.realpath(project) === project) {
++				return project;
++			}
++		}
++	} catch (error) {
++		if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
++			throw new StateError(-32004, '项目目录不存在');
++		}
++	}
++	throw new StateError(-32001, '项目目录不可用');
++}
++
++function fields(params: Params, ...names: string[]): void {
++	const allowed = ['section', 'action', 'expectedVersion', ...names];
++	// operationId 由外层移动桥处理, 不把它作为存储键或版本.
++	if (params.action !== undefined && params.action !== 'get') {
++		allowed.push('operationId');
++		check(params.operationId === undefined || text(params.operationId, 256));
++	}
++	check(Object.keys(params).every(key => allowed.includes(key)), '请求包含不支持的字段');
++}
++
++function editGroups(state: Groups, params: Params, project: string | undefined): string | undefined {
++	const { action, id } = params;
++	const find = (key: unknown) => {
++		check(text(key) && key !== chats && key !== automations, '需要可编辑的项目分组');
++		const group = state.groups.find(item => item.id === key);
++		if (!group) {
++			throw new StateError(-32004, '分组不存在');
++		}
++		return group;
++	};
++	if (action === 'createGroup' || action === 'renameGroup') {
++		const target = action === 'renameGroup' ? find(id) : undefined;
++		const parent = action === 'createGroup' && params.parentId !== undefined ? find(params.parentId) : undefined;
++		fields(params, 'name', target ? 'id' : parent ? 'parentId' : 'projectPath');
++		check(text(params.name, 128), '分组名称无效');
++		const name = params.name.trim();
++		const parentId = target?.parentId ?? parent?.id;
++		check(!state.groups.some(item => item !== target && item.parentId === parentId && item.name.toLowerCase() === name.toLowerCase()), '同级已存在同名分组');
++		if (target) {
++			target.name = name;
++			return undefined;
++		}
++		const projectPath = parent?.projectPath ?? project;
++		check(projectPath, '缺少项目目录');
++		const createdId = generateUuid();
++		state.groups.push({ id: createdId, name, createdAt: Date.now(), projectPath, parentId });
++		return createdId;
++	}
++
++	check(action === 'pinGroup' || action === 'moveGroup');
++	fields(params, 'id', ...(action === 'moveGroup' ? ['beforeId'] : []));
++	const target = find(id);
++	const siblings = state.groups.filter(group => group.parentId === target.parentId)
++		.sort((a, b) => (a.order ?? Number.MAX_SAFE_INTEGER) - (b.order ?? Number.MAX_SAFE_INTEGER) || compareIgnoreCase(a.name, b.name));
++	const order = siblings.map(group => group.id);
++	if (target.parentId === undefined) {
++		// 与 Web 的 sortCloudStudioRoots 一致. 有手动排序时未排序项目排在已排序项之后.
++		order.push(chats, automations);
++		const roots = state.rootOrder?.length ? state.rootOrder : [automations, chats];
++		const ranks = new Map(roots.map((key, index) => [key, index]));
++		order.sort((a, b) => (ranks.get(a) ?? roots.length) - (ranks.get(b) ?? roots.length));
++	}
++	order.splice(order.indexOf(target.id), 1);
++	const before = params.beforeId;
++	check(action === 'pinGroup' || before === null || (typeof before === 'string' && order.includes(before)), '排序目标必须是另一个同级分组或 null');
++	const index = action === 'pinGroup' ? 0 : typeof before === 'string' ? order.indexOf(before) : order.length;
++	order.splice(index, 0, target.id);
++	if (target.parentId === undefined) {
++		state.rootOrder = order;
++	} else {
++		const ranks = new Map(order.map((key, rank) => [key, rank]));
++		for (const group of siblings) {
++			group.order = ranks.get(group.id);
++		}
++	}
++	return undefined;
++}
++
++function editList(section: Section, items: string[], params: Params, roots: readonly string[]): string[] {
++	fields(params, 'item');
++	const { action, item } = params;
++	check((action === 'add' || action === 'remove') && text(item));
++	if (section === 'readSessions') {
++		check(/^[a-zA-Z][a-zA-Z0-9+.\-]*:\/\S+$/u.test(item), '需要后端会话 URI');
++	} else if (action === 'add') {
++		// 这些路径只是同步的引用, 列表操作不访问文件. 目录失效后仍能移除旧记录.
++		allowedRoot(item, roots);
++	}
++	const rest = items.filter(value => value !== item);
++	if (action === 'remove') {
++		return rest;
++	}
++	if (section === 'recentWorkspaces' || section === 'recentFiles') {
++		return [item, ...rest].slice(0, 200);
++	}
++	if (items.includes(item)) {
++		return items;
++	}
++	check(items.length < (section === 'readSessions' ? 10000 : 500), '状态列表已达上限');
++	return [...items, item];
++}
++
++export function createMobileState(
++	shared: { init(): Promise<void>; readonly storage: IStorage },
++	roots: readonly string[] = process.env.CODE_SERVER_IOS_ROOTS?.split(':') ?? ['/root/workspace', '/root/files']
++) {
++	return {
++		async readSessionGroups(): Promise<string | undefined> {
++			await shared.init();
++			return shared.storage.get(keys.groups);
++		},
++
++		async workspaceState(params: Params): Promise<Snapshot> {
++			check(record(params) && isSection(params.section), '不支持的状态分区');
++			const { section, action = 'get', expectedVersion } = params;
++			if (action === 'get') {
++				fields(params);
++				check(expectedVersion === undefined);
++			} else {
++				check(typeof expectedVersion === 'string' && /^[0-9a-f]{64}$/.test(expectedVersion), '写入必须提供读取时的 expectedVersion');
++			}
++			const project = section === 'groups' && action === 'createGroup' && params.parentId === undefined
++				? await projectDirectory(params.projectPath, roots) : undefined;
++			try {
++				await shared.init();
++				// 与 Web 的 StorageDatabaseChannel.compareAndSwap 使用同一缓存. 从取值到 set 同步更新缓存之间不让出事件循环.
++				const storage = shared.storage;
++				const raw = storage.get(keys[section]);
++				const current = version(section, raw);
++				if (action !== 'get' && expectedVersion !== current) {
++					throw new StateError(-32009, '状态已变化, 请重新读取并合并后再提交', { version: current });
++				}
++				const value = parse(raw, section === 'groups');
++				if (action === 'get') {
++					return { section, version: current, value };
++				}
++				const next = Array.isArray(value) ? editList(section, value, params, roots) : value;
++				const createdId = Array.isArray(next) ? undefined : editGroups(next, params, project);
++				const serialized = JSON.stringify(next);
++				check(Buffer.byteLength(serialized) <= 2 * 1024 * 1024, '状态分区超过 2 MiB');
++				if (serialized !== raw) {
++					// 已关闭的 Storage.set 会直接返回. 同步核对缓存再等刷盘, 不把此后其他连接的更新误判为本次失败.
++					const pending = storage.set(keys[section], serialized);
++					const applied = storage.get(keys[section]) === serialized;
++					await pending;
++					if (!applied) {
++						throw new StateError(-32603, '共享存储未接受写入');
++					}
++				}
++				return { section, version: version(section, serialized), value: next, ...(createdId ? { createdId } : {}) };
++			} catch (error) {
++				if (error instanceof StateError) {
++					throw error;
++				}
++				throw new StateError(-32603, '工作台状态读取或写入失败');
++			}
++		}
++	};
++}
+--- a/lib/vscode/src/vs/server/node/serverServices.ts
++++ b/lib/vscode/src/vs/server/node/serverServices.ts
+@@ -92,6 +92,7 @@
+ import { readGithubEnvironmentOptions, ServerAgentHostManager } from './serverAgentHostManager.js';
+ import { ServerAgentHostEnvironment } from './serverAgentHostEnvironment.js';
+ import { AgentHostChannel, createNativeAgentConnection, IAgentHostUpstreamEndpoint, IUpstreamConnection, UnavailableAgentHostChannel } from './agentHostChannel.js';
++import { createMobileState } from './mobileState.js';
+ import { readCodexGateway, saveCodexGateway } from '../../platform/agentHost/node/codex/codexGateway.js';
+ import { AgentHostCodexAgentCodexHomeSettingId, AgentHostIpcChannels, IAgentHostIpcConnectionOptions } from '../../platform/agentHost/common/agentService.js';
+ import { IServerLifetimeService, ServerLifetimeService } from './serverLifetimeService.js';
+@@ -345,13 +346,9 @@
+ 	// Explicit endpoints are spawned; otherwise discover a shared host or lazily start a shareable TCP host.
+ 
+ 	let createAgentHostConnection: (() => IUpstreamConnection) | undefined;
+-	// 原生入口只读网页共享分组, 不向手机暴露存储服务或任意键查询.
+-	const nativeConnection = (resolve: () => Promise<IAgentHostUpstreamEndpoint>) => Object.assign(createNativeAgentConnection(resolve, logService), {
+-		async readSessionGroups() {
+-			await storageMainService.applicationSharedStorage.init();
+-			return storageMainService.applicationSharedStorage.get('cloudStudio.sessionGroups.v1');
+-		},
+-	});
++	// 原生连接与 Web 共用一个存储实例, 只暴露固定分区和旧版分组读取接口.
++	const mobileState = createMobileState(storageMainService.applicationSharedStorage);
++	const nativeConnection = (resolve: () => Promise<IAgentHostUpstreamEndpoint>) => Object.assign(createNativeAgentConnection(resolve, logService), mobileState);
+ 	const spawnPort = args['agent-host-port'];
+ 	const spawnPath = args['agent-host-path'];
+ 	const spawnAgentHost = !!(spawnPort || spawnPath);
+--- /dev/null
++++ b/lib/vscode/src/vs/server/test/node/mobileState.test.ts
+@@ -0,0 +1,157 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import assert from 'assert';
++import { promises as fs } from 'fs';
++import { InMemoryStorageDatabase, Storage, StorageHint } from '../../../base/parts/storage/common/storage.js';
++import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../base/test/common/utils.js';
++import { createMobileState } from '../../node/mobileState.js';
++
++suite('MobileWorkspaceState', () => {
++	const store = ensureNoDisposablesAreLeakedInTestSuite();
++	const groupKey = 'cloudStudio.sessionGroups.v1';
++	const initial = {
++		groups: [
++			{ id: 'a', name: 'A', projectPath: '/demo', createdAt: 1, icon: 'folder' },
++			{ id: 'b', name: 'B', projectPath: '/demo', createdAt: 2 }
++		],
++		placements: { 'ahp-session:/main': { groupId: 'a', parentId: null } },
++		rootOrder: ['cloud-studio:automations', 'a', 'cloud-studio:chats', 'b'],
++		future: { keep: true }
++	};
++	const groups = { section: 'groups' };
++
++	function setupState() {
++		const storage = store.add(new Storage(new InMemoryStorageDatabase(), { hint: StorageHint.STORAGE_IN_MEMORY }));
++		const ready = storage.init();
++		const shared = { init: () => ready, storage };
++		const connect = () => createMobileState(shared, ['/demo']);
++		return { storage, connect, ...connect() };
++	}
++
++	test('旧接口与 Web 同源, 创建和改名保留位置、外观、未知字段', async () => {
++		const { storage, readSessionGroups, workspaceState } = setupState();
++		assert.strictEqual(await readSessionGroups(), undefined);
++		assert.deepStrictEqual((await workspaceState(groups)).value, { groups: [], placements: {} });
++		await storage.set(groupKey, JSON.stringify(initial));
++		const start = await workspaceState(groups);
++		const created = await workspaceState({ ...groups, action: 'createGroup', expectedVersion: start.version, parentId: 'a', name: ' 子组 ' });
++		assert.ok(created.createdId);
++		const renamed = await workspaceState({ ...groups, action: 'renameGroup', expectedVersion: created.version, id: created.createdId, name: '新名称' });
++		const saved = JSON.parse((await readSessionGroups())!);
++		assert.deepStrictEqual(renamed.value, saved);
++		assert.deepStrictEqual(saved.groups.slice(0, 2), initial.groups);
++		assert.deepStrictEqual(saved.placements, initial.placements);
++		assert.deepStrictEqual(saved.future, initial.future);
++		assert.deepStrictEqual(saved.groups[2], { id: created.createdId, name: '新名称', projectPath: '/demo', parentId: 'a', createdAt: saved.groups[2].createdAt });
++		assert.ok(saved.groups[2].createdAt > 0);
++	});
++
++	test('根分组在授权目录创建, 只发一次共享变更且保留默认系统顺序', async () => {
++		const { storage } = setupState();
++		// 仅核对测试进程工作目录的类型, 数据和通知都在内存中.
++		const projectPath = await fs.realpath(process.cwd());
++		const { workspaceState } = createMobileState({ init: () => storage.init(), storage }, [projectPath]);
++		const events: string[] = [];
++		store.add(storage.onDidChangeStorage(event => events.push(event.key)));
++		const start = await workspaceState(groups);
++		const added = await workspaceState({ ...groups, action: 'createGroup', name: 'Demo', projectPath, operationId: 'synthetic-create', expectedVersion: start.version });
++		assert.deepStrictEqual(events, [groupKey]);
++		assert.ok(added.createdId && !Array.isArray(added.value));
++		assert.strictEqual(added.value.groups[0].projectPath, projectPath);
++		assert.strictEqual(added.value.rootOrder, undefined);
++		const pinned = await workspaceState({ ...groups, action: 'pinGroup', id: added.createdId, expectedVersion: added.version });
++		assert.ok(!Array.isArray(pinned.value));
++		assert.deepStrictEqual(pinned.value.rootOrder, [added.createdId, 'cloud-studio:automations', 'cloud-studio:chats']);
++	});
++
++	test('置顶和同级排序遵循 Web 的系统组、根顺序和子组 order', async () => {
++		const { storage, workspaceState, readSessionGroups } = setupState();
++		await storage.set(groupKey, JSON.stringify(initial));
++		let state = await workspaceState(groups);
++		const change = async (params: Record<string, unknown>) => {
++			state = await workspaceState({ ...groups, expectedVersion: state.version, ...params });
++			return JSON.parse((await readSessionGroups())!);
++		};
++		assert.deepStrictEqual((await change({ action: 'pinGroup', id: 'b' })).rootOrder, ['b', ...initial.rootOrder.slice(0, 3)]);
++		assert.deepStrictEqual((await change({ action: 'moveGroup', id: 'b', beforeId: null })).rootOrder, initial.rootOrder);
++		await change({ action: 'createGroup', name: 'one', parentId: 'a' });
++		const first = state.createdId;
++		await change({ action: 'createGroup', name: 'two', parentId: 'a' });
++		const second = state.createdId;
++		const saved = await change({ action: 'moveGroup', id: second, beforeId: first });
++		assert.deepStrictEqual(saved.rootOrder, initial.rootOrder);
++		assert.strictEqual(saved.groups[2].order, 1);
++		assert.strictEqual(saved.groups[3].order, 0);
++		await assert.rejects(change({ action: 'moveGroup', id: second, beforeId: 'b' }), { code: -32602 });
++	});
++
++	test('两个连接同版本只允许一个写入, Web 先写时旧请求被拒绝', async () => {
++		const { storage, connect, workspaceState, readSessionGroups } = setupState();
++		await storage.set(groupKey, JSON.stringify(initial));
++		const start = await workspaceState(groups);
++		const update = { ...groups, action: 'renameGroup', id: 'a', expectedVersion: start.version };
++		const results = await Promise.allSettled(['甲', '乙'].map(name => connect().workspaceState({ ...update, name })));
++		assert.strictEqual(results.filter(result => result.status === 'fulfilled').length, 1);
++		const conflict = results.find(r => r.status === 'rejected');
++		assert.strictEqual(conflict?.reason.code, -32009);
++		const current = await workspaceState(groups);
++		assert.strictEqual(conflict?.reason.data.version, current.version);
++		const web = JSON.stringify({ ...initial, placements: {} });
++		await storage.set(groupKey, web);
++		await assert.rejects(workspaceState({ ...update, expectedVersion: current.version, name: '丙' }), { code: -32009 });
++		assert.strictEqual(await readSessionGroups(), web);
++	});
++
++	test('拒绝未知键、缺失版本、越界路径、重复名及损坏的分组', async () => {
++		const { storage, workspaceState, readSessionGroups } = setupState();
++		const raw = JSON.stringify(initial);
++		await storage.set(groupKey, raw);
++		const expectedVersion = (await workspaceState(groups)).version;
++		for (const invalid of [
++			{ section: '__proto__' }, { key: 'other' }, { action: 'renameGroup', id: 'a', name: 'test' },
++			{ action: 'renameGroup', expectedVersion, id: 'a', name: ' b ' },
++			{ action: 'createGroup', expectedVersion, projectPath: '/demo/../secret', name: 'bad' },
++			{ action: 'pinGroup', expectedVersion, id: 'cloud-studio:chats' },
++			{ action: 'moveGroup', expectedVersion, id: 'a', beforeId: 'a' }
++		]) {
++			await assert.rejects(workspaceState({ ...groups, ...invalid }), { code: -32602 });
++		}
++		await assert.rejects(workspaceState({ ...groups, action: 'createGroup', expectedVersion, projectPath: '/demo2/x', name: 'bad' }), { code: -32001 });
++		assert.strictEqual(await readSessionGroups(), raw);
++		for (const damaged of ['{', '{"groups":[],"placements":[]}', JSON.stringify({ ...initial, groups: [{ ...initial.groups[0], parentId: 'a' }] })]) {
++			await storage.set(groupKey, damaged);
++			await assert.rejects(workspaceState(groups), { code: -32603 });
++			assert.strictEqual(await readSessionGroups(), damaged);
++		}
++	});
++
++	test('存储已关闭时不能报告写入成功, 不接受其他分区版本', async () => {
++		const { storage, workspaceState } = setupState();
++		const command = { section: 'favoriteProjects', action: 'add', item: '/demo/project' };
++		const start = await workspaceState({ section: command.section });
++		await assert.rejects(workspaceState({ ...command, expectedVersion: (await workspaceState(groups)).version }), { code: -32009 });
++		await storage.close();
++		await assert.rejects(workspaceState({ ...command, expectedVersion: start.version }), { code: -32603 });
++	});
++
++	test('设备状态分区隔离, 最近项去重前移, 旧版删除不会覆盖其他设备', async () => {
++		const { workspaceState, connect, readSessionGroups } = setupState();
++		for (const section of ['readSessions', 'favoriteProjects', 'recentWorkspaces', 'recentFiles']) {
++			const item = section === 'readSessions' ? 'ahp-session:/demo' : '/demo/one';
++			const start = await workspaceState({ section });
++			assert.deepStrictEqual(start.value, []);
++			const added = await workspaceState({ section, action: 'add', expectedVersion: start.version, item });
++			assert.deepStrictEqual((await connect().workspaceState({ section })).value, [item]);
++			await assert.rejects(workspaceState({ section, action: 'remove', expectedVersion: start.version, item }), { code: -32009 });
++			const other = await workspaceState({ section, action: 'add', expectedVersion: added.version, item: item + '2' });
++			const again = await workspaceState({ section, action: 'add', expectedVersion: other.version, item });
++			assert.deepStrictEqual(again.value, [item, item + '2']);
++			const removed = await workspaceState({ section, action: 'remove', expectedVersion: again.version, item });
++			assert.deepStrictEqual(removed.value, [item + '2']);
++		}
++		assert.strictEqual(await readSessionGroups(), undefined);
++	});
++});

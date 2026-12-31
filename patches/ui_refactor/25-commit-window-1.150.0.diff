@@ -1,0 +1,1052 @@
+--- a/lib/vscode/src/vs/workbench/contrib/scm/browser/scmViewPaneContainer.ts
++++ b/lib/vscode/src/vs/workbench/contrib/scm/browser/scmViewPaneContainer.ts
+@@ -4,8 +4,12 @@
+  *--------------------------------------------------------------------------------------------*/
+ 
+ import './media/scm.css';
++import { sharedMutationObserver } from '../../../../base/browser/dom.js';
++import { Event } from '../../../../base/common/event.js';
++import { MutableDisposable } from '../../../../base/common/lifecycle.js';
++import { commitTitle, IslandsCommit } from '../../islands/browser/islandsCommit.js';
+ import { ITelemetryService } from '../../../../platform/telemetry/common/telemetry.js';
+-import { VIEWLET_ID } from '../common/scm.js';
++import { ISCMResource, ISCMService, ISCMViewService, VIEWLET_ID, VIEW_PANE_ID } from '../common/scm.js';
+ import { IInstantiationService } from '../../../../platform/instantiation/common/instantiation.js';
+ import { IContextMenuService } from '../../../../platform/contextview/browser/contextView.js';
+ import { IThemeService } from '../../../../platform/theme/common/themeService.js';
+@@ -19,6 +23,8 @@
+ import { ILogService } from '../../../../platform/log/common/log.js';
+ 
+ export class SCMViewPaneContainer extends ViewPaneContainer {
++	private readonly commit = this._register(new MutableDisposable<IslandsCommit>());
++	private updateCommit?: () => void;
+ 
+ 	constructor(
+ 		@IWorkbenchLayoutService layoutService: IWorkbenchLayoutService,
+@@ -32,6 +38,8 @@
+ 		@IWorkspaceContextService contextService: IWorkspaceContextService,
+ 		@IViewDescriptorService viewDescriptorService: IViewDescriptorService,
+ 		@ILogService logService: ILogService,
++		@ISCMService private readonly scm: ISCMService,
++		@ISCMViewService private readonly scmViews: ISCMViewService,
+ 	) {
+ 		super(VIEWLET_ID, { mergeViewWithContainerWhenSingleView: true }, instantiationService, configurationService, layoutService, contextMenuService, telemetryService, extensionService, themeService, storageService, contextService, viewDescriptorService, logService);
+ 	}
+@@ -39,6 +47,55 @@
+ 	override create(parent: HTMLElement): void {
+ 		super.create(parent);
+ 		parent.classList.add('scm-viewlet');
++		// 所有入口共用同一个容器. 退出布局、隐藏或切到辅助窗口时释放额外的 Git 树.
++		const root = this.layoutService.mainContainer;
++		const update = () => {
++			// Git 入口不接管其他源控扩展的仓库或输入框.
++			const show = this.isVisible() && root.classList.contains('cloud-islands-layout') && parent.ownerDocument === root.ownerDocument
++				&& (!this.scm.repositoryCount || Array.from(this.scm.repositories).some(repo => repo.provider.providerId === 'git'))
++				&& (this.scmViews.focusedRepository?.provider.providerId ?? 'git') === 'git';
++			if (show !== !!this.commit.value) {
++				this.commit.value = show ? this.instantiationService.createInstance(IslandsCommit, parent) : undefined;
++				this.updateTitleArea();
++			}
++		};
++		this.updateCommit = update;
++		this._register(Event.any(this.onDidChangeVisibility, this.scm.onDidAddRepository, this.scm.onDidRemoveRepository, this.scmViews.onDidFocusRepository)(update));
++		this._register(sharedMutationObserver.observe(root, this._store, { attributes: true, attributeFilter: ['class'] })(update));
++		update();
++	}
++
++	override openView(id: string, focus?: boolean) {
++		// 扩展显式打开其他视图时, 不能让键盘焦点落入隐藏的树.
++		if (id !== VIEW_PANE_ID && this.commit.value) {
++			this.commit.clear();
++			this.updateTitleArea();
++		} else if (id === VIEW_PANE_ID) {
++			this.updateCommit?.();
++			if (this.commit.value) {
++				if (focus) {
++					this.commit.value.focus();
++				}
++				return this.getView(id);
++			}
++		}
++		return super.openView(id, focus);
++	}
++
++	revealCommitResource(change: ISCMResource): void {
++		this.commit.value?.reveal(change);
++	}
++
++	override getTitle(): string {
++		return this.commit?.value ? commitTitle : super.getTitle();
++	}
++
++	override focus(): void {
++		if (this.commit.value) {
++			this.commit.value.focus();
++		} else {
++			super.focus();
++		}
+ 	}
+ 
+ 	override getOptimalWidth(): number {
+--- a/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsSelectIn.ts
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsSelectIn.ts
+@@ -5,7 +5,6 @@
+ 
+ import { CancellationTokenSource } from '../../../../base/common/cancellation.js';
+ import { onUnexpectedError } from '../../../../base/common/errors.js';
+-import { Event } from '../../../../base/common/event.js';
+ import { KeyCode, KeyMod } from '../../../../base/common/keyCodes.js';
+ import { Disposable, toDisposable } from '../../../../base/common/lifecycle.js';
+ import { URI } from '../../../../base/common/uri.js';
+@@ -22,7 +21,7 @@
+ import { IFileService } from '../../../../platform/files/common/files.js';
+ import { KeybindingsRegistry, KeybindingWeight } from '../../../../platform/keybinding/common/keybindingsRegistry.js';
+ import { ILabelService } from '../../../../platform/label/common/label.js';
+-import { IListService, WorkbenchCompressibleAsyncDataTree, WorkbenchList } from '../../../../platform/list/browser/listService.js';
++import { IListService, WorkbenchList } from '../../../../platform/list/browser/listService.js';
+ import { InQuickInputContextKey } from '../../../../platform/quickinput/browser/quickInput.js';
+ import { IQuickInputService, IQuickPick, IQuickPickItem } from '../../../../platform/quickinput/common/quickInput.js';
+ import { IUriIdentityService } from '../../../../platform/uriIdentity/common/uriIdentity.js';
+@@ -37,8 +36,8 @@
+ import { REVEAL_IN_EXPLORER_COMMAND_ID } from '../../files/browser/fileConstants.js';
+ import { OpenEditorsView } from '../../files/browser/views/openEditorsView.js';
+ import { OpenEditor } from '../../files/common/files.js';
+-import type { SCMViewPane } from '../../scm/browser/scmViewPane.js';
+-import { ISCMViewService, VIEW_PANE_ID } from '../../scm/common/scm.js';
++import type { SCMViewPaneContainer } from '../../scm/browser/scmViewPaneContainer.js';
++import { ISCMViewService, VIEWLET_ID } from '../../scm/common/scm.js';
+ 
+ const chinese = getNLSLanguage() === 'zh-cn';
+ const selectIn = 'cloudStudio.selectIn';
+@@ -252,30 +251,11 @@
+ 	}
+ 
+ 	private async showChange(resource: URI): Promise<void> {
+-		const pane = await this.views.openView<SCMViewPane>(VIEW_PANE_ID, false);
+-		if (!pane || this._store.isDisposed) {
+-			return;
+-		}
+-		// SCM 默认聚焦提交输入框. 只使用当前视图的原生树, 不依赖 scm.autoReveal 或调用私有方法.
+-		// eslint-disable-next-line eslint-js/no-restricted-syntax
+-		const node = pane.element.querySelector<HTMLElement>('.scm-view > .monaco-list');
+-		node?.focus();
+-		const tree = this.lists.lastFocusedList;
+-		if (!(tree instanceof WorkbenchCompressibleAsyncDataTree) || tree.getHTMLElement() !== node || tree.getInput() !== this.scm) {
+-			return;
+-		}
+-		if (!tree.getNode().children.length) {
+-			await Event.toPromise(Event.any(tree.onDidChangeModel, tree.onDidDispose), this._store);
+-		}
++		await this.views.openViewContainer(VIEWLET_ID, false);
++		const pane = this.views.getActiveViewPaneContainerWithId(VIEWLET_ID) as SCMViewPaneContainer | null;
+ 		const change = this.findChange(resource);
+-		if (!change || this._store.isDisposed || !pane.isBodyVisible() || this.lists.lastFocusedList !== tree) {
+-			return;
+-		}
+-		await tree.expandTo(change);
+-		if (!this._store.isDisposed && tree.hasNode(change)) {
+-			tree.reveal(change);
+-			tree.setSelection([change]);
+-			tree.setFocus([change]);
++		if (change && !this._store.isDisposed) {
++			pane?.revealCommitResource(change);
+ 		}
+ 	}
+ }
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsCommit.ts
+@@ -0,0 +1,367 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import { $, addDisposableListener, append, DisposableResizeObserver, EventType, isHTMLElement, reset } from '../../../../base/browser/dom.js';
++import { IListRenderer } from '../../../../base/browser/ui/list/list.js';
++import { List } from '../../../../base/browser/ui/list/listWidget.js';
++import { Separator, SubmenuAction, toAction } from '../../../../base/common/actions.js';
++import { cancelOnDispose } from '../../../../base/common/cancellation.js';
++import { onUnexpectedError } from '../../../../base/common/errors.js';
++import { Event } from '../../../../base/common/event.js';
++import { Disposable, DisposableStore, toDisposable } from '../../../../base/common/lifecycle.js';
++import { autorun } from '../../../../base/common/observable.js';
++import { dirname } from '../../../../base/common/resources.js';
++import { ILanguageService } from '../../../../editor/common/languages/language.js';
++import { getIconClasses } from '../../../../editor/common/services/getIconClasses.js';
++import { IModelService } from '../../../../editor/common/services/model.js';
++import { getNLSLanguage, localize } from '../../../../nls.js';
++import { getFlatContextMenuActions } from '../../../../platform/actions/browser/menuEntryActionViewItem.js';
++import { ICommandService } from '../../../../platform/commands/common/commands.js';
++import { IContextMenuService } from '../../../../platform/contextview/browser/contextView.js';
++import { IHoverService } from '../../../../platform/hover/browser/hover.js';
++import { IInstantiationService } from '../../../../platform/instantiation/common/instantiation.js';
++import { ILabelService } from '../../../../platform/label/common/label.js';
++import { IQuickInputService } from '../../../../platform/quickinput/common/quickInput.js';
++import { API_OPEN_DIFF_EDITOR_COMMAND_ID, API_OPEN_EDITOR_COMMAND_ID } from '../../../browser/parts/editor/editorCommands.js';
++import { IEditorService } from '../../../services/editor/common/editorService.js';
++import { OpenScmGroupAction } from '../../multiDiffEditor/browser/scmMultiDiffSourceResolver.js';
++import { ISCMRepository, ISCMResource, ISCMResourceGroup, ISCMService, ISCMViewService } from '../../scm/common/scm.js';
++import { IslandsCommitMessage } from './islandsCommitMessage.js';
++import { toolTip } from './islandsControls.js';
++
++const zh = getNLSLanguage() === 'zh-cn';
++export const commitTitle = zh ? '提交' : localize('commit.title', "Commit");
++const changes = zh ? '本地更改' : localize('commit.local', "Local Changes");
++const stage = zh ? '暂存' : localize('commit.stage', "Stage");
++const unstage = zh ? '取消暂存' : localize('commit.unstage', "Unstage");
++
++interface Row {
++	readonly id: string;
++	readonly group: ISCMResourceGroup;
++	readonly label: string;
++	readonly resource?: ISCMResource;
++	readonly path?: string;
++	readonly count?: number;
++}
++
++/** 只在 Git 工具窗口可见时挂载. 列表、提交信息和暂存状态都来自同一 SCM 仓库. */
++export class IslandsCommit extends Disposable {
++	private readonly content = this._register(new DisposableStore());
++	private readonly root: HTMLElement;
++	private focusList: (() => void) | undefined;
++	private current: ISCMRepository | undefined;
++	private showResource: ((change: ISCMResource) => void) | undefined;
++
++	constructor(
++		parent: HTMLElement,
++		@ISCMService private readonly scm: ISCMService,
++		@ISCMViewService private readonly views: ISCMViewService,
++		@IInstantiationService private readonly instantiation: IInstantiationService,
++		@ICommandService private readonly commands: ICommandService,
++		@ILabelService private readonly labels: ILabelService,
++		@IContextMenuService private readonly menus: IContextMenuService,
++		@IEditorService private readonly editors: IEditorService,
++		@IQuickInputService private readonly quick: IQuickInputService,
++		@IHoverService private readonly hover: IHoverService,
++		@IModelService private readonly models: IModelService,
++		@ILanguageService private readonly languages: ILanguageService
++	) {
++		super();
++		this.root = append(parent, $('section.islands-commit', { 'aria-label': commitTitle }));
++		this._register(toDisposable(() => this.root.remove()));
++		this._register(addDisposableListener(this.root, EventType.CONTEXT_MENU, e => e.stopPropagation()));
++		this._register(Event.any(scm.onDidAddRepository, scm.onDidRemoveRepository)(() => this.update()));
++		this.update();
++	}
++
++	focus(): void {
++		this.focusList?.();
++	}
++
++	reveal(change: ISCMResource): void {
++		const repository = this.scm.getRepository(change.resourceGroup.provider.id);
++		if (repository && this.repositories().includes(repository)) {
++			this.update(repository);
++			this.showResource?.(change);
++		}
++	}
++
++	private button(parent: HTMLElement, icon: string, label: string, run: () => unknown, caption?: string) {
++		const button = append(parent, $<HTMLButtonElement>('button.commit-tool', { type: 'button', 'aria-label': label }));
++		append(button, $('span.codicon.codicon-' + icon, { 'aria-hidden': 'true' }));
++		if (caption) {
++			append(button, $('span', undefined, caption));
++		}
++		this.content.add(toolTip(button, this.hover));
++		this.content.add(addDisposableListener(button, EventType.CLICK, () => void Promise.resolve(run()).catch(onUnexpectedError)));
++		return button;
++	}
++
++	private repositories() {
++		return Array.from(this.scm.repositories).filter(r => r.provider.providerId === 'git' && r.provider.rootUri);
++	}
++
++	private update(preferred = this.current) {
++		const repositories = this.repositories();
++		const active = preferred ?? this.views.activeRepository.get()?.repository;
++		const repo = repositories.find(repository => repository.id === active?.id) ?? repositories[0];
++		if (repo && this.current === repo) {
++			return;
++		}
++		this.current = repo;
++		this.content.clear();
++		this.showResource = undefined;
++		reset(this.root);
++		if (!repo) {
++			const empty = append(this.root, $('.commit-empty'));
++			append(empty, $('strong', undefined, zh ? '未打开 Git 仓库' : localize('commit.empty', "No Git repository open")));
++			const existing = zh ? '打开仓库…' : localize('commit.open', "Open Repository…");
++			const open = this.button(empty, 'folder-opened', existing, () => this.commands.executeCommand('git.openRepository'), existing);
++			const clone = zh ? '克隆仓库…' : localize('commit.clone', "Clone Repository…");
++			this.button(empty, 'repo-clone', clone, () => this.commands.executeCommand('git.clone'), clone);
++			const init = zh ? '创建 Git 仓库…' : localize('commit.init', "Create Git Repository…");
++			this.button(empty, 'repo-create', init, () => this.commands.executeCommand('git.init'), init);
++			this.focusList = () => open.focus();
++			return;
++		}
++		this.mount(repo);
++	}
++
++	private mount(repo: ISCMRepository) {
++		const store = this.content;
++		const provider = repo.provider;
++		const uri = provider.rootUri!;
++		const valid = () => !this._store.isDisposed && this.current === repo && this.scm.getRepository(repo.id) === repo;
++		const bar = append(this.root, $('.commit-bar'));
++		const switchRepo = this.button(bar, 'repo', zh ? '选择仓库' : localize('commit.choose', "Select Repository"), async () => {
++			const choices = Array.from(this.scm.repositories).map(repository => ({
++				label: repository.provider.name, description: repository.provider.rootUri ? this.labels.getUriLabel(repository.provider.rootUri) : repository.provider.label, repository
++			}));
++			const picked = await this.quick.pick(choices, { placeHolder: zh ? '选择提交仓库' : localize('commit.repo', "Select a repository to commit to") }, cancelOnDispose(store));
++			if (picked && valid() && this.scm.getRepository(picked.repository.id) === picked.repository) {
++				this.views.toggleVisibility(picked.repository, true);
++				if (this.views.activeRepository.get()?.pinned) {
++					this.views.pinActiveRepository(picked.repository);
++				}
++				this.views.focus(picked.repository);
++				if (!this._store.isDisposed) {
++					this.update(picked.repository);
++				}
++			}
++		}, provider.name);
++		switchRepo.classList.add('commit-repository');
++		switchRepo.ariaLabel = this.labels.getUriLabel(uri);
++		const branch = this.button(bar, 'git-branch', zh ? '分支' : localize('commit.branch', "Branches"), () => this.commands.executeCommand('cloudStudio.gitBranches', uri));
++		branch.classList.add('commit-branch');
++		const name = append(branch, $('span'));
++		const log = zh ? '日志' : localize('commit.log', "Log");
++		this.button(bar, 'history', log, () => this.commands.executeCommand('cloudStudio.gitLog', uri), log);
++		store.add(autorun(reader => {
++			const history = provider.historyProvider.read(reader);
++			name.textContent = history?.historyItemRef.read(reader)?.name ?? 'HEAD';
++			branch.ariaLabel = name.textContent;
++			branch.disabled = provider.statusBarCommands.read(reader)?.[0]?.id === '';
++		}));
++
++		const tools = append(this.root, $('.commit-actions'));
++		const find = zh ? '按文件名或路径过滤' : localize('commit.find', "Filter by name or path");
++		const field = append(tools, $('.commit-filter'));
++		append(field, $('span.codicon.codicon-search'));
++		const filter = append(field, $<HTMLInputElement>('input', { type: 'search', placeholder: find, 'aria-label': find, spellcheck: 'false' }));
++		this.button(tools, 'refresh', zh ? '刷新' : localize('commit.refresh', "Refresh"), () => this.commands.executeCommand('git.refresh', uri));
++		const collapsed = new Set<string>();
++		const fold = this.button(tools, 'collapse-all', zh ? '折叠所有组' : localize('commit.collapse', "Collapse All"), () => {
++			const shouldCollapse = provider.groups.some(group => group.resources.length && !collapsed.has(group.id));
++			collapsed.clear();
++			if (shouldCollapse) {
++				provider.groups.forEach(group => collapsed.add(group.id));
++			}
++			fill();
++		});
++		const body = append(this.root, $('.commit-changes.show-file-icons'));
++		const empty = append(body, $('.commit-hint', { role: 'status' }));
++		const summary = append(this.root, $('.commit-summary', { 'aria-live': 'polite' }));
++		const renderer: IListRenderer<Row, HTMLElement> = {
++			templateId: 'change', renderTemplate: row => row,
++			renderElement: ({ group, resource, label, path, count }, _index, node) => {
++				reset(node);
++				const isIndex = group.id === 'index';
++				if (!resource) {
++					const header = append(node, $('.commit-group'));
++					append(header, $('span.codicon.codicon-chevron-' + (collapsed.has(group.id) ? 'right' : 'down')));
++					append(header, $('strong', undefined, label));
++					append(header, $('span.commit-count', undefined, String(count)));
++					return;
++				}
++				const row = append(node, $('.commit-file'));
++				const conflict = group.id === 'merge';
++				row.classList.toggle('conflict', conflict);
++				// 勾选代表真实 Git 索引, 非本地模拟选择. 冲突文件保留扩展的解决流程.
++				const marker = append(row, $('span.commit-mark.codicon.codicon-' + (conflict ? 'warning' : isIndex ? 'check' : 'blank')));
++				marker.title = conflict ? label : isIndex ? unstage : stage;
++				row.classList.toggle('staged', isIndex);
++				const icon = append(row, $('span.commit-icon'));
++				icon.classList.add(...getIconClasses(this.models, this.languages, resource.sourceUri));
++				const file = append(row, $('span.commit-name', undefined, label));
++				file.classList.toggle('deleted', !!resource.decorations.strikeThrough);
++				append(row, $('bdi', undefined, path ?? ''));
++				const status = resource.decorations.tooltip ?? '';
++				append(row, $('span.commit-state', undefined, status));
++				row.title = this.labels.getUriLabel(resource.sourceUri) + (status ? ' · ' + status : '');
++			},
++			disposeTemplate: () => {}
++		};
++		const list = store.add(new List<Row>('IslandsCommit', body, {
++			getHeight: row => row.resource ? 25 : 28, getTemplateId: () => renderer.templateId
++		}, [renderer], {
++			multipleSelectionSupport: false, accessibilityProvider: {
++				getWidgetRole: () => 'listbox', getRole: () => 'option', getWidgetAriaLabel: () => changes,
++				getAriaLabel: row => [row.label, row.path, row.resource?.decorations.tooltip ?? row.count, row.resource ? row.group.id === 'index' ? unstage : stage : ''].join(' ')
++			}
++		}));
++		this.focusList = () => list.length ? list.domFocus() : filter.focus();
++		const observer = store.add(new DisposableResizeObserver('IslandsCommit', () => list.layout(body.clientHeight, body.clientWidth)));
++		store.add(observer.observe(body));
++		let busy = false;
++		// 只信任当前仓库的资源对象. 同一路径可以同时存在于索引和工作树.
++		const live = (item: Row) => valid() && provider.groups.includes(item.group) && (!item.resource || item.group.resources.includes(item.resource));
++		const toggle = async (item: Row) => {
++			if (!live(item) || busy || !item.resource) {
++				return;
++			}
++			busy = true;
++			body.ariaBusy = 'true';
++			try {
++				await this.commands.executeCommand(item.group.id === 'index' ? 'git.unstage' : 'git.stage', item.resource);
++			} finally {
++				busy = false;
++				body.ariaBusy = 'false';
++			}
++		};
++		const open = (item: Row) => {
++			if (!live(item)) {
++				return;
++			}
++			if (item.resource) {
++				// 标准打开和差异操作由主线程持有. 扩展自己的命令才回到 SCM 提供方.
++				const command = item.resource.command;
++				if (command?.id === API_OPEN_EDITOR_COMMAND_ID || command?.id === API_OPEN_DIFF_EDITOR_COMMAND_ID) {
++					void this.commands.executeCommand(command.id, ...(command.arguments ?? []), { editorOptions: { preserveFocus: true }, sideBySide: false }).catch(onUnexpectedError);
++				} else {
++					void item.resource.open(true).catch(onUnexpectedError);
++				}
++			} else {
++				if (collapsed.has(item.group.id)) {
++					collapsed.delete(item.group.id);
++				} else {
++					collapsed.add(item.group.id);
++				}
++				fill();
++			}
++		};
++		const fill = () => {
++			const query = filter.value.trim().toLowerCase();
++			const current = list.getFocusedElements()[0];
++			const rows: Row[] = [];
++			let total = 0;
++			let shown = 0;
++			for (const group of provider.groups) {
++				total += group.resources.length;
++				const files: Row[] = [];
++				for (const resource of group.resources) {
++					const label = this.labels.getUriBasenameLabel(resource.sourceUri);
++					const path = this.labels.getUriLabel(dirname(resource.sourceUri), { relative: true });
++					if (!query || (path + '/' + label).toLowerCase().includes(query)) {
++						files.push({ id: group.id + ':' + resource.sourceUri.toString(), label, group, resource, path });
++					}
++				}
++				if (!files.length) {
++					continue;
++				}
++				shown += files.length;
++				rows.push({ id: group.id, group, label: group.label, count: files.length });
++				if (!collapsed.has(group.id)) {
++					for (const file of files) {
++						rows.push(file);
++					}
++				}
++			}
++			const allClosed = provider.groups.every(group => !group.resources.length || collapsed.has(group.id));
++			fold.ariaLabel = allClosed ? (zh ? '展开所有组' : localize('commit.expand', "Expand All")) : (zh ? '折叠所有组' : localize('commit.collapse', "Collapse All"));
++			fold.firstElementChild!.className = 'codicon codicon-' + (allClosed ? 'expand-all' : 'collapse-all');
++			list.splice(0, list.length, rows);
++			const selected = current && rows.findIndex(row => row.id === current.id);
++			list.setFocus(rows.length ? [Math.max(0, selected ?? 0)] : []);
++			empty.hidden = !!rows.length;
++			empty.textContent = total ? (zh ? '无匹配的更改' : localize('commit.noMatch', "No matching changes")) : (zh ? '工作树干净' : localize('commit.clean', "Working tree clean"));
++			summary.textContent = changes + '  ·  ' + (query ? shown + ' / ' : '') + total;
++		};
++		this.showResource = change => {
++			filter.value = '';
++			collapsed.delete(change.resourceGroup.id);
++			fill();
++			for (let i = 0; i < list.length; i += 1) {
++				if (list.element(i).resource === change) {
++					list.setFocus([i]);
++					list.setSelection([i]);
++					list.reveal(i);
++					list.domFocus();
++					break;
++				}
++			}
++		};
++		store.add(list.onMouseClick(e => {
++			if (e.element && e.browserEvent.button === 0) {
++				if (isHTMLElement(e.browserEvent.target) && e.browserEvent.target.closest('.commit-mark') && e.element.group.id !== 'merge') {
++					void toggle(e.element).catch(onUnexpectedError);
++				} else {
++					open(e.element);
++				}
++			}
++		}));
++		store.add(list.onContextMenu(({ element, anchor, browserEvent }) => {
++			browserEvent.preventDefault();
++			browserEvent.stopPropagation();
++			if (!element?.resource || !live(element)) {
++				return;
++			}
++			const resource = element.resource;
++			// 保留插件为当前变更提供的操作, 不把其他资源或未选择的文件传给命令.
++			const menu = this.views.menus.getRepositoryMenus(provider).getResourceMenu(resource);
++			const extra = getFlatContextMenuActions(menu.getActions({ arg: resource })).filter(a => !['git.stage', 'git.unstage', 'git.openChange'].includes(a.id));
++			this.menus.showContextMenu({ getAnchor: () => anchor, getActions: () => [
++				toAction({ id: 'git.openChange', label: zh ? '显示差异' : localize('commit.diff', "Show Diff"), run: () => open(element) }),
++				toAction({ id: 'islands.jumpFile', label: zh ? '跳到源文件' : localize('commit.source', "Jump to Source"), enabled: !resource.decorations.strikeThrough,
++					run: () => live(element) && this.editors.openEditor({ resource: resource.sourceUri }) }),
++				toAction({ id: 'islands.index', label: element.group.id === 'index' ? unstage : stage, run: () => toggle(element) }),
++				...element.group.multiDiffEditorEnableViewChanges ? [toAction({
++					id: 'islands.reviewGroup', label: zh ? '从此文件开始审阅' : localize('commit.review', "Review Changes from Here"),
++					run: () => live(element) && OpenScmGroupAction.openMultiFileDiffEditor(this.editors, element.group.label, uri, element.group.id,
++						{ viewState: { revealData: { resource: { original: resource.multiDiffEditorOriginalUri, modified: resource.multiDiffEditorModifiedUri } } } })
++				})] : [],
++				...extra.length ? [new Separator(), new SubmenuAction('islands.extra', zh ? '更多操作' : localize('commit.more', "More Actions"), extra)] : []
++			] });
++		}));
++		store.add(addDisposableListener(list.getHTMLElement(), EventType.KEY_DOWN, event => {
++			if (event.isComposing || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey || event.defaultPrevented) {
++				return;
++			}
++			const row = list.getFocusedElements()[0];
++			if (row && (event.key === 'Enter' || event.key === ' ')) {
++				event.preventDefault();
++				event.stopPropagation();
++				if (event.key === ' ' && row.resource) {
++					void toggle(row).catch(onUnexpectedError);
++				} else {
++					open(row);
++				}
++			}
++		}, true));
++		store.add(addDisposableListener(filter, EventType.INPUT, () => { collapsed.clear(); fill(); list.scrollTop = 0; }));
++		store.add(Event.any(provider.onDidChangeResourceGroups, provider.onDidChangeResources)(fill));
++		store.add(this.instantiation.createInstance(IslandsCommitMessage, this.root, repo, () => name.textContent ?? 'HEAD'));
++		fill();
++	}
++}
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/media/commit.css
+@@ -0,0 +1,119 @@
++/* Commit 占用真实 SCM 容器. 工作台继续负责拖放、分隔条、侧栏位置和快捷键. */
++.monaco-workbench.cloud-islands-layout .scm-viewlet:has(> .islands-commit) > .monaco-pane-view {
++	display: none;
++}
++.monaco-workbench.cloud-islands-layout .islands-commit {
++	&, & * { box-sizing: border-box; }
++	display: flex;
++	flex-direction: column;
++	height: 100%;
++	min-width: 0;
++	overflow: auto;
++	background: var(--islands-surface);
++	color: var(--islands-text);
++	font: var(--vscode-fontSize-body1)/20px var(--vscode-font-family);
++	& :is(.commit-bar, .commit-actions, .commit-filter, .commit-tool, .commit-file, .commit-group) {
++		display: flex;
++		align-items: center;
++		min-width: 0;
++		gap: 6px;
++	}
++	& .commit-bar, & .commit-actions {
++		padding: 3px 6px;
++		background: var(--islands-tool);
++		gap: 3px;
++		flex-shrink: 0;
++	}
++	& .commit-actions { padding-bottom: 7px; border-bottom: 1px solid var(--islands-border); }
++	& .commit-tool {
++		width: auto;
++		flex-shrink: 0;
++		padding: 0 5px;
++		height: 26px;
++		background: none;
++		border: 0;
++		border-radius: 4px;
++		font: inherit;
++		color: inherit;
++		cursor: pointer;
++	}
++	& .commit-tool:disabled { opacity: .55; cursor: default; }
++	& .commit-tool:enabled:hover { background: var(--islands-hover); }
++	& .commit-tool > .codicon { color: var(--islands-glyph); }
++	& .commit-repository { flex: 1 1 48%; font-weight: 600; }
++	& .commit-branch { flex: 1 1 52%; color: var(--islands-accent); }
++	& :is(.commit-repository, .commit-branch) > span:last-child, & :is(.commit-file, .commit-group) > :is(span, bdi, strong) {
++		overflow: hidden;
++		text-overflow: ellipsis;
++		white-space: nowrap;
++	}
++	& .commit-filter {
++		flex: 1;
++		background: var(--islands-surface);
++		border: 1px solid var(--islands-line);
++		border-radius: 5px;
++		padding: 0 6px;
++		color: var(--islands-muted);
++	}
++	& .commit-filter:focus-within { border-color: var(--islands-accent); }
++	& .commit-filter input {
++		height: 24px;
++		min-width: 0;
++		width: 100%;
++		padding: 0;
++		color: var(--islands-text);
++		background: none;
++		font: inherit;
++		outline: none !important;
++		border: none;
++	}
++	& .commit-changes {
++		position: relative;
++		flex: 1 1 0;
++		min-height: 60px;
++		overflow: hidden;
++	}
++	& .commit-hint:not([hidden]) {
++		position: absolute;
++		inset: 14px;
++		text-align: center;
++		color: var(--islands-muted);
++		pointer-events: none;
++		z-index: 1;
++	}
++	& .commit-file, & .commit-group {
++		margin: 0 4px;
++		border-radius: 4px;
++		cursor: pointer;
++	}
++	& .commit-group { height: 28px; padding: 0 5px; background: var(--islands-tool); }
++	& .commit-group strong { font-weight: 600; }
++	& .commit-file { height: 25px; padding: 0 7px 0 22px; }
++	& .commit-file:hover, & .commit-group:hover { background: var(--islands-hover); }
++	& .monaco-list:focus-within .monaco-list-row.focused > :is(.commit-file, .commit-group) { background: var(--islands-selected); }
++	& .commit-mark {
++		flex: 0 0 15px;
++		width: 15px;
++		height: 15px;
++		border: 1px solid var(--islands-muted);
++		border-radius: 3px;
++	}
++	& .commit-mark:hover { border-color: var(--islands-accent); }
++	& .commit-mark.codicon-check { background: var(--islands-focus); color: white; border-color: var(--islands-focus); }
++	& .commit-file.conflict :is(.commit-mark,.commit-name) { color: var(--vscode-errorForeground); border: 0; }
++	& .commit-icon { width: 16px; flex: 0 0 16px; }
++	& .commit-icon::before { display: block; width: 16px; height: 16px; background-size: 16px; background-repeat: no-repeat; }
++	& .commit-name { min-width: 32px; }
++	& .commit-file.staged .commit-name { color: var(--vscode-gitDecoration-addedResourceForeground, var(--islands-accent)); }
++	& .commit-file .commit-name.deleted { text-decoration: line-through; color: var(--vscode-gitDecoration-deletedResourceForeground); }
++	& .commit-file bdi, & .commit-count, & .commit-state, & .commit-summary {
++		color: var(--islands-muted);
++		font-size: var(--vscode-fontSize-label1);
++		font-variant-numeric: tabular-nums;
++	}
++	& .commit-file bdi { flex: 1 2 36px; }
++	& .commit-state { max-width: 34%; }
++	& .commit-summary { border-top: 1px solid var(--islands-border); padding: 2px 10px; }
++	& .commit-empty { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; padding: 14px; }
++	& .commit-empty .commit-tool { color: var(--islands-accent); }
++}
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsCommitMessage.ts
+@@ -0,0 +1,290 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import { $, addDisposableListener, append, EventType } from '../../../../base/browser/dom.js';
++import { RunOnceScheduler } from '../../../../base/common/async.js';
++import { cancelOnDispose, CancellationToken } from '../../../../base/common/cancellation.js';
++import { Disposable, toDisposable } from '../../../../base/common/lifecycle.js';
++import { Schemas } from '../../../../base/common/network.js';
++import { isEqualOrParent, relativePath } from '../../../../base/common/resources.js';
++import { URI } from '../../../../base/common/uri.js';
++import { getNLSLanguage, localize } from '../../../../nls.js';
++import { ICommandService } from '../../../../platform/commands/common/commands.js';
++import { IDialogService } from '../../../../platform/dialogs/common/dialogs.js';
++import { IHoverService } from '../../../../platform/hover/browser/hover.js';
++import { ILabelService } from '../../../../platform/label/common/label.js';
++import { INotificationService } from '../../../../platform/notification/common/notification.js';
++import { IWorkbenchLayoutService } from '../../../services/layout/browser/layoutService.js';
++import { IInputValidation, InputValidationType, ISCMRepository, ISCMResource, ISCMService } from '../../scm/common/scm.js';
++import { toolTip } from './islandsControls.js';
++
++const zh = getNLSLanguage() === 'zh-cn';
++const commitLabel = zh ? '仅提交暂存项' : localize('commit.staged', "Commit Staged");
++const messageLabel = zh ? '提交消息' : localize('commit.message', "Commit Message");
++const changed = zh ? '仓库或暂存范围已变更，请重新检查。' : localize('commit.changed', "The repository or staged file list changed. Review it again.");
++const unavailable = zh ? '无法核实暂存范围，未提交。' : localize('commit.unavailable', "Cannot verify the staged file list. Nothing was committed.");
++const scopeNote = zh ? '将提交执行时 Git 暂存区中的内容。' : localize('commit.scope', "Git will commit the contents of the staging area at the time of commit.");
++
++interface GitState {
++	readonly HEAD?: { readonly name?: string; readonly commit?: string };
++	readonly indexChanges: readonly { uri: string; originalUri: string; status: string }[];
++	readonly mergeChanges: readonly unknown[];
++	readonly rebaseCommit?: unknown;
++}
++
++export class IslandsCommitMessage extends Disposable {
++	private readonly area: HTMLElement;
++	private readonly editor: HTMLTextAreaElement;
++	private readonly button: HTMLButtonElement;
++	private readonly count: HTMLElement;
++	private readonly hint: HTMLElement;
++	private readonly history: HTMLButtonElement[] = [];
++	private readonly validation: RunOnceScheduler;
++	private readonly token: CancellationToken;
++	private issue: IInputValidation | undefined;
++	private revision = 0;
++	private busy = false;
++	private composing = false;
++
++	constructor(
++		parent: HTMLElement,
++		private readonly repository: ISCMRepository,
++		private readonly branch: () => string,
++		@ISCMService private readonly scm: ISCMService,
++		@ICommandService private readonly commands: ICommandService,
++		@IDialogService private readonly dialogs: IDialogService,
++		@ILabelService private readonly labels: ILabelService,
++		@INotificationService private readonly notifications: INotificationService,
++		@IWorkbenchLayoutService private readonly layout: IWorkbenchLayoutService,
++		@IHoverService hover: IHoverService
++	) {
++		super();
++		this.token = cancelOnDispose(this._store);
++		const { input, provider } = repository;
++		this.area = append(parent, $('section.islands-commit-message', { 'aria-label': messageLabel }));
++		this._register(toDisposable(() => this.area.remove()));
++		const bar = append(this.area, $('.commit-message-bar'));
++		append(bar, $('span.codicon.codicon-history', { 'aria-hidden': 'true' }));
++		for (const [icon, label, previous] of [
++			['arrow-up', zh ? '上一条提交消息' : localize('commit.previous', "Previous Commit Message"), true],
++			['arrow-down', zh ? '下一条提交消息' : localize('commit.next', "Next Commit Message"), false]
++		] as const) {
++			const button = append(bar, $<HTMLButtonElement>('button.codicon.codicon-' + icon, { type: 'button', 'aria-label': label }));
++			this.history.push(button);
++			this._register(toolTip(button, hover));
++			this._register(addDisposableListener(button, EventType.CLICK, () => {
++				if (button.disabled || !this.current()) {
++					return;
++				}
++				if (previous) {
++					input.showPreviousHistoryValue();
++				} else {
++					input.showNextHistoryValue();
++				}
++				this.editor.focus();
++			}));
++		}
++		this.count = append(bar, $('span.commit-message-count'));
++		this.editor = append(this.area, $<HTMLTextAreaElement>('textarea', { placeholder: messageLabel, 'aria-label': messageLabel, rows: 3 }));
++		this.editor.value = input.value;
++		const actions = append(this.area, $('.commit-message-actions'));
++		this.button = append(actions, $<HTMLButtonElement>('button.commit-message-submit', { type: 'button' }, commitLabel));
++		this.hint = append(actions, $('span.commit-message-hint', { role: 'status', 'aria-live': 'polite' }));
++
++		// 只让原生 SCM 输入维护消息及历史. 输入法组合和多行回车均留给文本框.
++		this.validation = this._register(new RunOnceScheduler(() => void this.validate(), 180));
++		const invalidate = () => {
++			this.revision += 1;
++			this.issue = undefined;
++			this.validation.schedule();
++			this.render();
++		};
++		this._register(addDisposableListener(this.editor, 'compositionstart', () => {
++			this.composing = true;
++			this.render();
++		}));
++		this._register(addDisposableListener(this.editor, 'compositionend', () => {
++			this.composing = false;
++			invalidate();
++		}));
++		this._register(addDisposableListener(this.editor, EventType.INPUT, () => {
++			if (!this.editor.readOnly) {
++				input.setValue(this.editor.value, true);
++			}
++		}));
++		this._register(input.onDidChange(({ value }) => {
++			if (this.editor.value !== value) {
++				this.editor.value = value;
++			}
++			invalidate();
++		}));
++		this._register(input.onDidChangeValidateInput(invalidate));
++		this._register(input.onDidChangeValidationMessage(issue => {
++			this.revision += 1;
++			this.validation.cancel();
++			this.issue = issue;
++			this.render();
++		}));
++		this._register(input.onDidClearValidation(invalidate));
++		this._register(input.onDidChangeEnablement(invalidate));
++		this._register(input.onDidChangeVisibility(invalidate));
++		this._register(provider.onDidChangeResources(invalidate));
++		this._register(provider.onDidChangeResourceGroups(invalidate));
++		this._register(addDisposableListener(this.button, EventType.CLICK, () => void this.commit()));
++		invalidate();
++	}
++
++	private get staged(): readonly ISCMResource[] {
++		return this.repository.provider.groups.find(group => group.id === 'index')?.resources ?? [];
++	}
++
++	private current(): boolean {
++		return !this._store.isDisposed && this.area.isConnected && this.layout.mainContainer.contains(this.area) &&
++			this.layout.mainContainer.matches('.monaco-workbench.cloud-islands-layout') && this.layout.activeContainer === this.layout.mainContainer &&
++			this.repository.provider.providerId === 'git' && this.scm.getRepository(this.repository.id) === this.repository;
++	}
++
++	private problem(): string | undefined {
++		const { input, provider } = this.repository;
++		if (!provider.rootUri || !input.enabled || !input.visible) {
++			return zh ? '提交输入不可用' : localize('commit.disabled', "Commit input unavailable");
++		}
++		if (provider.groups.some(group => group.id === 'merge' && group.resources.length)) {
++			return zh ? '请先解决冲突' : localize('commit.conflicts', "Resolve conflicts first");
++		}
++		if (!this.staged.length) {
++			return zh ? '请先暂存更改' : localize('commit.empty', "Stage changes first");
++		}
++		if (!input.value.trim()) {
++			return zh ? '请输入提交消息' : localize('commit.required', "Enter a message");
++		}
++		return undefined;
++	}
++
++	private render(): void {
++		const { input } = this.repository;
++		const size = this.staged.length;
++		this.count.textContent = zh ? `已暂存 ${size} 项` : localize('commit.count', "Staged: {0}", size);
++		const locked = this.busy || !input.enabled || !input.visible;
++		this.editor.readOnly = locked;
++		for (const button of this.history) {
++			button.disabled = locked || this.composing;
++		}
++		const problem = this.problem();
++		const warning = this.issue?.message;
++		const invalid = this.issue && this.issue.type !== InputValidationType.Information;
++		this.button.disabled = locked || this.composing || !!problem || !!invalid;
++		this.hint.textContent = this.busy ? (zh ? '正在检查…' : localize('commit.busy', "Checking…"))
++			: problem ?? (typeof warning === 'string' ? warning : warning?.value) ?? this.branch();
++		this.hint.title = this.hint.textContent;
++		this.editor.setAttribute('aria-invalid', String(this.issue?.type === InputValidationType.Error));
++		this.area.classList.toggle('has-warning', !!invalid);
++	}
++
++	private async validate(): Promise<void> {
++		const version = this.revision;
++		const { input } = this.repository;
++		try {
++			const issue = await input.validateInput(input.value, this.editor.selectionStart);
++			if (!this._store.isDisposed && version === this.revision) {
++				this.issue = issue;
++				this.render();
++			}
++		} catch {
++			if (!this._store.isDisposed && version === this.revision) {
++				this.issue = { type: InputValidationType.Error, message: unavailable };
++				this.render();
++			}
++		}
++	}
++
++	// Git API 返回扩展宿主的 file URI 字符串. 先精确匹配根目录, 不让命令回退到父仓库或选仓弹窗.
++	private async stagedState(root: URI, valid: () => boolean): Promise<string | undefined> {
++		const roots = await this.commands.executeCommand<string[]>('git.api.getRepositories');
++		const exact = roots?.find(value => {
++			const uri = URI.parse(value, true);
++			return uri.scheme === Schemas.file && uri.path === root.path && (root.scheme === Schemas.vscodeRemote || uri.authority === root.authority);
++		});
++		if (!exact || !valid()) {
++			return undefined;
++		}
++		await this.commands.executeCommand('git.refresh', root);
++		if (!valid()) {
++			return undefined;
++		}
++		const staged = this.staged;
++		// 在扩展宿主读取索引的路径与状态, 不将暂存文件内容传回浏览器.
++		const state = await this.commands.executeCommand<GitState | null>('git.api.getRepositoryState', exact);
++		if (!state || state.rebaseCommit || state.mergeChanges.length || state.indexChanges.length !== staged.length || !valid()) {
++			return undefined;
++		}
++		const paths = new Map(state.indexChanges.map(change => [URI.parse(change.uri).path, change]));
++		const entries = staged.map(item => {
++			const change = paths.get(item.sourceUri.path);
++			if (!change || !isEqualOrParent(item.sourceUri, root)) {
++				throw new Error(changed);
++			}
++			return [change.uri, change.originalUri, change.status];
++		});
++		return JSON.stringify([exact, state.HEAD?.name, state.HEAD?.commit, entries]);
++	}
++
++	private async commit(): Promise<void> {
++		const { input, provider } = this.repository;
++		const root = provider.rootUri;
++		if (!root || this.busy || this.composing || this.button.disabled || !this.current() || this.problem()) {
++			return;
++		}
++		this.busy = true;
++		this.render();
++		const message = input.value;
++		const branch = this.branch();
++		const paths = this.staged.map(item => item.sourceUri.toString());
++		const valid = () => this.current() && provider.rootUri === root && branch === this.branch() && message === input.value &&
++			!this.problem() && this.staged.length === paths.length && this.staged.every((item, i) => item.sourceUri.toString() === paths[i]);
++		try {
++			await this.validate();
++			if (!valid() || (this.issue && this.issue.type !== InputValidationType.Information)) {
++				return;
++			}
++			const before = await this.stagedState(root, valid);
++			if (!before || !valid()) {
++				if (this.current()) {
++					this.notifications.warn(changed);
++				}
++				return;
++			}
++			const files = this.staged.map(item => relativePath(root, item.sourceUri)).join('\n');
++			const result = await this.dialogs.confirm({
++				type: 'question', custom: true, token: this.token,
++				message: zh ? `仅提交 ${paths.length} 项暂存更改？` : localize('commit.confirm', "Commit only the {0} staged changes?", paths.length),
++				detail: [scopeNote, this.labels.getUriLabel(root), branch, message, files].join('\n\n'),
++				primaryButton: commitLabel
++			});
++			if (!result.confirmed || !valid()) {
++				return;
++			}
++			await this.validate();
++			const after = valid() ? await this.stagedState(root, valid) : undefined;
++			if (after !== before || !valid() || (this.issue && this.issue.type !== InputValidationType.Information)) {
++				if (this.current()) {
++					this.notifications.warn(changed);
++				}
++				return;
++			}
++			// 已核实索引非空. null 显式禁止提交后操作, 同时保留扩展的诊断、分支保护、签名和钩子.
++			await this.commands.executeCommand('git.commit', root, null);
++		} catch {
++			if (this.current()) {
++				this.notifications.error(unavailable);
++			}
++		} finally {
++			if (!this._store.isDisposed) {
++				this.busy = false;
++				this.render();
++			}
++		}
++	}
++}
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/media/commitMessage.css
+@@ -0,0 +1,109 @@
++/* 工具窗底部固定操作行, 长消息由编辑区自行滚动. */
++.monaco-workbench.cloud-islands-layout .islands-commit-message {
++	box-sizing: border-box;
++	flex: 0 1 136px;
++	display: grid;
++	grid-template-rows: 27px minmax(40px, 1fr) 39px;
++	width: 100%;
++	height: 136px;
++	min-width: 0;
++	min-height: 80px;
++	overflow: auto;
++	scrollbar-width: thin;
++	color: var(--islands-text);
++	background: var(--islands-tool, var(--islands-surface));
++	border-top: 1px solid var(--islands-line);
++	font-size: 13px;
++
++	.commit-message-bar,
++	.commit-message-actions {
++		display: flex;
++		align-items: center;
++		min-width: 0;
++		gap: 3px;
++		padding-inline: 9px;
++	}
++
++	.commit-message-bar > span.codicon {
++		color: var(--islands-muted);
++		margin-inline-end: 3px;
++	}
++
++	button {
++		box-sizing: border-box;
++		flex: none;
++		border: 0;
++		border-radius: 5px;
++		cursor: pointer;
++		font: inherit;
++		background: transparent;
++		color: inherit;
++		white-space: nowrap;
++
++		&.codicon {
++			width: 23px;
++			height: 22px;
++			padding: 0;
++			font: 15px codicon;
++		}
++
++		&:enabled:hover { background-color: var(--islands-hover); }
++		&:focus-visible { outline: 1px solid var(--islands-accent); outline-offset: 1px; }
++		&:disabled { color: var(--islands-muted); cursor: default; }
++	}
++
++	.commit-message-count,
++	.commit-message-hint {
++		min-width: 0;
++		color: var(--islands-muted);
++		font-size: 12px;
++		white-space: nowrap;
++		overflow: hidden;
++		text-overflow: ellipsis;
++	}
++
++	.commit-message-count { margin-inline-start: auto; font-variant-numeric: tabular-nums; }
++	.commit-message-hint { margin-inline-start: 5px; }
++
++	textarea {
++		box-sizing: border-box;
++		resize: none;
++		display: block;
++		width: 100%;
++		min-width: 0;
++		height: 100%;
++		padding: 6px 9px;
++		overflow: auto;
++		scrollbar-width: thin;
++		border: 1px solid var(--islands-line);
++		border-inline-color: transparent;
++		border-radius: 0;
++		background: var(--islands-surface);
++		color: var(--islands-text);
++		font: 13px/19px var(--vscode-editor-font-family, monospace);
++
++		&::placeholder { color: var(--islands-muted); }
++		&:focus { outline: 1px solid var(--islands-accent); outline-offset: -1px; }
++	}
++
++	&.has-warning .commit-message-hint { color: var(--vscode-editorWarning-foreground); }
++	&.has-warning textarea { border-color: var(--vscode-editorWarning-foreground); }
++
++	button.commit-message-submit {
++		min-height: 26px;
++		padding: 3px 12px;
++		background-color: var(--islands-focus, var(--islands-accent));
++		color: white;
++
++		&:enabled:hover { background-color: color-mix(in srgb, var(--islands-focus) 90%, white); }
++		&:disabled { background-color: var(--islands-inactive); color: var(--islands-muted); }
++	}
++}
++
++@media (max-height: 640px) {
++	.monaco-workbench.cloud-islands-layout .islands-commit-message {
++		height: 108px;
++		flex-basis: 108px;
++		grid-template-rows: 25px minmax(36px, 1fr) 34px;
++	}
++}

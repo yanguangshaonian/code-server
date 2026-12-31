@@ -1,0 +1,313 @@
+--- a/lib/vscode/src/vs/platform/agentHost/node/agentHostTerminalManager.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/agentHostTerminalManager.ts
+@@ -115,12 +115,14 @@
+ 	return data;
+ }
+ 
++type TerminalCreateOptions = { shell?: string; preventShellHistory?: boolean; nonInteractive?: boolean; vscodeTerminalIdentity?: boolean };
++
+ /**
+  * Service interface for terminal management in the agent host.
+  */
+ export interface IAgentHostTerminalManager {
+ 	readonly _serviceBrand: undefined;
+-	createTerminal(params: CreateTerminalParams, options?: { shell?: string; preventShellHistory?: boolean; nonInteractive?: boolean; vscodeTerminalIdentity?: boolean }): Promise<void>;
++	createTerminal(params: CreateTerminalParams, options?: TerminalCreateOptions): Promise<void>;
+ 	writeInput(uri: string, data: string): void;
+ 	sendText(uri: string, data: string, options: ISendTextOptions): Promise<void>;
+ 	onData(uri: string, cb: (data: string) => void): IDisposable;
+@@ -209,6 +211,7 @@
+ export class AgentHostTerminalManager extends Disposable implements IAgentHostTerminalManager {
+ 	declare readonly _serviceBrand: undefined;
+ 
++	private readonly _creatingTerminals = new Set<string>();
+ 	private readonly _terminals = new Map<string, IManagedTerminal>();
+ 	private readonly _outputTerminals = new Map<string, IOutputTerminal>();
+ 
+@@ -303,12 +306,26 @@
+ 	 * Create a new terminal backed by node-pty.
+ 	 * Spawns the user's default shell.
+ 	 */
+-	async createTerminal(params: CreateTerminalParams, options?: { shell?: string; preventShellHistory?: boolean; nonInteractive?: boolean; vscodeTerminalIdentity?: boolean }): Promise<void> {
++	async createTerminal(params: CreateTerminalParams, options?: TerminalCreateOptions): Promise<void> {
+ 		const uri = params.channel;
+-		if (this._terminals.has(uri)) {
++		// 解析工作目录前即预占 URI. 启动失败也释放, 避免重复请求产生失管的 PTY.
++		this._checkTerminalAvailable(uri);
++		this._creatingTerminals.add(uri);
++		try {
++			await this._createTerminal(params, options);
++		} finally {
++			this._creatingTerminals.delete(uri);
++		}
++	}
++
++	private _checkTerminalAvailable(uri: string): void {
++		if (this._creatingTerminals.has(uri) || this._terminals.has(uri) || this._outputTerminals.has(uri)) {
+ 			throw new Error(`Terminal already exists: ${uri}`);
+ 		}
+-
++	}
++
++	private async _createTerminal(params: CreateTerminalParams, options?: TerminalCreateOptions): Promise<void> {
++		const uri = params.channel;
+ 		const cwd = await this._resolveCwd(params.cwd, uri);
+ 		const cols = params.cols ?? 80;
+ 		const rows = params.rows ?? 24;
+@@ -861,9 +878,7 @@
+ 	 * terminal content block and subscribe to its URI.
+ 	 */
+ 	createOutputTerminal(uri: string, options: { title: string; claim: TerminalClaim }): void {
+-		if (this._terminals.has(uri) || this._outputTerminals.has(uri)) {
+-			throw new Error(`Terminal already exists: ${uri}`);
+-		}
++		this._checkTerminalAvailable(uri);
+ 		this._outputTerminals.set(uri, {
+ 			title: options.title,
+ 			content: [],
+--- a/lib/vscode/src/vs/platform/agentHost/node/mobileActivity.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/mobileActivity.ts
+@@ -17,6 +17,7 @@
+ import { JsonRpcErrorCodes, ProtocolError } from '../common/state/sessionProtocol.js';
+ import { ChatInteractivity, ChatOriginKind, getTurnError, isChatReadOnly, isMessageHiddenFromTranscript, isMessageRequestHiddenFromTranscript, isSessionChatArchived, isSessionStatusArchived, isSessionStatusRead, ResponsePartKind, ToolCallStatus, TurnState, type ActiveTurn, type SessionSummary, type Turn } from '../common/state/sessionState.js';
+ import { usageSamples } from '../common/usageDashboard.js';
++import { AGENT_HOST_CATALOG_ARTIFACT_LIMIT } from './agentHostCatalogProjection.js';
+ import type { AgentHostStateManager } from './agentHostStateManager.js';
+ 
+ interface ActivityHost {
+@@ -26,8 +27,8 @@
+ 	tasks(token: CancellationToken): Promise<readonly SessionTask[]>;
+ }
+ 
+-type ActivityState = Pick<AgentHostStateManager, 'getChatOwner' | 'getChatState' | 'getSessionSummary' | 'getDefaultChat' | 'getChatControlSeq' | 'isShownOnlyChat' | 'onDidEmitEnvelope' | 'onDidEndChatTurn' | 'onDidDeleteSession'>;
+-type Source = { session: SessionSummary; row: SessionChatSummary };
++type ActivityState = Pick<AgentHostStateManager, 'chatTimes' | 'getChatOwner' | 'getChatState' | 'getSessionSummary' | 'getDefaultChat' | 'getChatControlSeq' | 'isShownOnlyChat' | 'onDidEmitEnvelope' | 'onDidEndChatTurn' | 'onDidDeleteSession'>;
++type Source = { session: SessionSummary; row: SessionChatSummary; modifiedAt?: number };
+ type Feed = 'inbox' | 'events' | 'tasks';
+ type Row = { id: string; session: string; chat: string; kind: string; at?: number; turnId?: string; [key: string]: unknown };
+ type Page = { filter: string; chat: string; turn?: string };
+@@ -184,8 +185,10 @@
+ 				if (!access[i]) { continue; }
+ 				const main = session.defaultChat ?? this.state.getDefaultChat(session.resource);
+ 				const rows = session.chats ?? (main ? [{ resource: main, title: session.title, status: session.status }] : []);
++				// 标题按目录中的独立时间筛选. 旧聊天没有记录时不能借用会话或从父聊天继承的时间.
+ 				for (const row of rows) {
+-					const source = { session, row };
++					const modifiedAt = filter && filter.field !== 'message' ? this.state.chatTimes.getTime(session.resource, row.resource) : undefined;
++					const source = { session, row, modifiedAt };
+ 					if (this.visible(source)) { sources.set(row.resource, source); }
+ 				}
+ 			}
+@@ -246,8 +249,11 @@
+ 			if (visited.has(session.resource)) { continue; }
+ 			visited.add(session.resource);
+ 			const main = session.defaultChat ?? this.state.getDefaultChat(session.resource);
+-			const current = this.state.getSessionSummary(session.resource) ?? session;
+-			for (const item of readSessionArtifacts(current._meta)) {
++			const current = this.state.getSessionSummary(session.resource);
++			const entries = readSessionArtifacts((current ?? session)._meta);
++			// 冷目录可能仅保留末尾若干条. 在过滤引用之前判断, 避免漏报被裁掉的产物.
++			partial ||= !current && entries.length >= AGENT_HOST_CATALOG_ARTIFACT_LIMIT;
++			for (const item of entries) {
+ 				const chat = item.chat ?? main;
+ 				if (!item.isArtifact || !chat || sources.get(chat)?.session.resource !== session.resource) { continue; }
+ 				const list = artifacts.get(chat) ?? [];
+@@ -382,7 +388,7 @@
+ 			if (items.length >= limit || reads >= 12) { return more(chat); }
+ 			const base = { session: session.resource, chat, title: (live?.title || row.title || session.title).slice(0, 256), agent: provider, project: session.project?.uri };
+ 			const resume = index === start ? page?.turn : undefined;
+-			const at = stamp(live?.modifiedAt ?? session.modifiedAt);
++			const at = source.modifiedAt;
+ 			if (!resume && field !== 'message' && inRange(at)) {
+ 				const title = [live?.title ?? row.title, ...(chat === (session.defaultChat ?? this.state.getDefaultChat(session.resource)) ? [session.title] : [])]
+ 					.find(value => value && (!pattern || pattern.test(value)));
+--- a/lib/vscode/src/vs/platform/agentHost/node/mobileChatTime.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/mobileChatTime.ts
+@@ -148,13 +148,19 @@
+ 		}
+ 	}
+ 
++	// 搜索和目录共用同一份聊天时间, 迁移后旧会话不再匹配.
++	getTime(session: string, chat: string): number | undefined {
++		const row = this.rows.get(chat);
++		return row?.session === session ? row.time : undefined;
++	}
++
+ 	// visible 由连接目录和本机凭据共同限定. 全量替换该键, 不合并旧快照中已不可见的聊天.
+ 	project(summary: SessionSummary, visible: ReadonlySet<string>): SessionSummary {
+ 		const times: Record<string, string> = {};
+ 		for (const chat of visible) {
+-			const row = this.rows.get(chat);
+-			if (row?.session === summary.resource) {
+-				times[chat] = new Date(row.time).toISOString();
++			const time = this.getTime(summary.resource, chat);
++			if (time !== undefined) {
++				times[chat] = new Date(time).toISOString();
+ 			}
+ 		}
+ 		return { ...summary, _meta: { ...summary._meta, [metaKey]: times } };
+--- a/lib/vscode/src/vs/platform/agentHost/node/protocolServerHandler.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/protocolServerHandler.ts
+@@ -5423,6 +5423,10 @@
+ 	// ---- Broadcasting -------------------------------------------------------
+ 
+ 	private _recordAndBroadcastAction(envelope: ActionEnvelope, listenerOwned = false): void {
++		// PTY 仍从状态管理器接收原文. 广播和重放只保留输入回执, 不泄露关闭回显时的按键.
++		if (envelope.action.type === ActionType.TerminalInput) {
++			envelope = { ...envelope, action: { type: ActionType.TerminalInput, data: '' } };
++		}
+ 		if (this._config.sessionConfigAdapter && (envelope.action.type === ActionType.SessionConfigChanged || envelope.action.type === ActionType.ChatConfigChanged)) {
+ 			envelope = { ...envelope, action: this._config.sessionConfigAdapter.toClientAction(envelope.action, !!envelope.rejectionReason) };
+ 		}
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/mobileActivity.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/mobileActivity.test.ts
+@@ -14,6 +14,8 @@
+ import type { SessionTask } from '../../common/sessionTasks.js';
+ import { ActionType, type ActionEnvelope } from '../../common/state/sessionActions.js';
+ import { ChatInteractivity, createActiveTurn, createChatState, MessageKind, ResponsePartKind, SessionStatus, ToolCallStatus, TurnState, withMessageHiddenFromTranscript, type SessionSummary, type ToolCallState, type Turn } from '../../common/state/sessionState.js';
++import { AGENT_HOST_CATALOG_ARTIFACT_LIMIT } from '../../node/agentHostCatalogProjection.js';
++import { MobileChatTime } from '../../node/mobileChatTime.js';
+ import { MobileActivity } from '../../node/mobileActivity.js';
+ 
+ suite('MobileActivity', () => {
+@@ -44,7 +46,9 @@
+ 		};
+ 		const ended = store.add(new Emitter<{ chat: string; turn: Turn }>());
+ 		const actions = store.add(new Emitter<ActionEnvelope>());
++		const chatTimes = new MobileChatTime(() => { });
+ 		const activity = store.add(new MobileActivity({
++			chatTimes,
+ 			getSessionSummary: () => access.resident ? catalog : undefined,
+ 			getChatOwner: () => session, getDefaultChat: () => chat, getChatControlSeq: () => access.seq,
+ 			getChatState: id => access.resident && id === chat ? live : undefined,
+@@ -64,7 +68,7 @@
+ 			assert.ok(hasKey(result, { items: true }));
+ 			return result;
+ 		};
+-		return { access, catalog, live, query, feed, search, tasks, ended, actions };
++		return { access, catalog, chatTimes, live, query, feed, search, tasks, ended, actions };
+ 	}
+ 
+ 	test('普通聊天四类阻塞及跨端消费, 排除自动批准, 流式消息不会重复推送', async () => {
+@@ -142,6 +146,34 @@
+ 		assert.deepStrictEqual(update.upserts.map(item => [item.kind, item.input, item.output, item.durationMs]), [['turn', 12, 8, 30]]);
+ 	});
+ 
++	test('标题筛选使用独立时间, 冷热目录均不借用聚合时间', async () => {
++		const { access, search, catalog, chatTimes } = setupActivity();
++		catalog.modifiedAt = new Date(3000).toISOString();
++		const filter = { field: 'title', from: 2000, to: 2001 };
++		chatTimes.create(session, chat, 2000);
++		for (const resident of [true, false]) {
++			access.resident = resident;
++			assert.deepStrictEqual((await search(filter)).items.map(item => item.at), [2000]);
++			assert.deepStrictEqual((await search({ ...filter, from: 3000, to: 3001 })).items, []);
++		}
++		chatTimes.remove(chat);
++		assert.deepStrictEqual((await search({ field: 'title', from: 0 })).items, []);
++		assert.strictEqual(access.reads, 0);
++	});
++
++	test('冷目录产物达到裁剪上限时仅事件和任务标记不完整', async () => {
++		const { access, catalog, feed } = setupActivity();
++		catalog._meta = withSessionArtifacts({}, Array.from({ length: AGENT_HOST_CATALOG_ARTIFACT_LIMIT }, (_, i) => ({
++			id: String(i), type: SessionArtifactType.File, label: '输出', isArtifact: true, chat,
++		})));
++		access.resident = false;
++		assert.strictEqual((await feed('events')).partial, true);
++		assert.strictEqual((await feed('tasks')).partial, true);
++		assert.strictEqual((await feed('inbox')).partial, false);
++		access.resident = true;
++		assert.strictEqual((await feed('events')).partial, false);
++	});
++
+ 	test('冷历史检索分页, 时间半开区间, 过滤隐藏消息, 不搜索工具和推理', async () => {
+ 		const { search, live, access } = setupActivity();
+ 		access.resident = false;
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/mobileTerminal.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/mobileTerminal.test.ts
+@@ -52,6 +52,29 @@
+ 
+ suite('MobileTerminalAccess', () => {
+ 	const store = ensureNoDisposablesAreLeakedInTestSuite();
++
++	test('并发创建同一 URI 只发起一次 PTY 创建, 失败后允许重试', async () => {
++		const log = new NullLogService();
++		const states = store.add(new AgentHostStateManager(log));
++		let attempts = 0;
++		const manager = store.add(new class extends AgentHostTerminalManager {
++			protected override async _spawnPty(): Promise<IPty> {
++				attempts += 1;
++				throw new Error('合成启动失败');
++			}
++		}(states, log, upcastPartial<IProductService>({}), upcastPartial<IAgentConfigurationService>({})));
++		const create = () => manager.createTerminal({ channel, claim: terminal().claim }, { shell: 'test-pty' });
++		const output = () => manager.createOutputTerminal(channel, { title: 'output', claim: terminal().claim });
++		const first = assert.rejects(create(), /合成启动失败/);
++		assert.throws(output, /already exists/);
++		await Promise.all([first, assert.rejects(create(), /already exists/)]);
++		assert.strictEqual(attempts, 1);
++		await assert.rejects(create(), /合成启动失败/);
++		assert.strictEqual(attempts, 2);
++		output();
++		await assert.rejects(create(), /already exists/);
++		manager.disposeTerminal(channel);
++	});
+ 
+ 	test('原生管理器在无订阅时继续缓存输出, 重新接管后才能输入和显式销毁', async () => {
+ 		const log = new NullLogService();
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/protocolServerHandler.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/protocolServerHandler.test.ts
+@@ -78,7 +78,7 @@
+ import { isJsonRpcNotification, isJsonRpcRequest, isJsonRpcResponse, JSON_RPC_INTERNAL_ERROR, JsonRpcErrorCodes, ProtocolError, AhpErrorCodes, AHP_UNSUPPORTED_PROTOCOL_VERSION, AHP_SESSION_NOT_FOUND, AHP_AUTH_REQUIRED, type AhpNotification, type InitializeResult, type ProtocolMessage, type JsonRpcResponse, type ReconnectResult, type ResourceListResult, type ResourceWriteParams, type ResourceWriteResult, type IStateSnapshot, type SubscribeResult } from '../../common/state/sessionProtocol.js';
+ import { supportsAgentHostManagedWorktrees, supportsForceWorktreeCleanup } from '../../common/meta/agentHostWorktreeCleanupMeta.js';
+ import { ROOT_STATE_URI, AUTOMATION_CATALOG_URI, ChatInteractivity, ChatOriginKind, MessageKind, PendingMessageKind, ResponsePartKind, SessionStatus, ChangesetStatus, ToolCallCancellationReason, ToolCallConfirmationReason, ToolCallContributorKind, ToolCallStatus, ToolResultContentType, TurnState, buildChatUri, buildDefaultChatUri, buildSubagentChatUri, readSessionExternal, readSessionWorkspaceless, withSessionExternal, withSessionWorkspaceless, type AgentInfo, type ChangesetState, type ChatState, type Message, type RootState, type SessionState, type SessionSummary, type Turn } from '../../common/state/sessionState.js';
+-import { ChatInputResponseKind, ModelSourceStatus, SessionInputRequestKind, TerminalClaimKind, type AutomationEntry, type JsonPrimitive } from '../../common/state/protocol/state.js';
++import { ChatInputResponseKind, ModelSourceStatus, SessionInputRequestKind, TerminalClaimKind, TerminalLifecycleStatus, type AutomationEntry, type JsonPrimitive } from '../../common/state/protocol/state.js';
+ import type { ChatInputRequestWithPlanReview } from '../../common/agentHostPlanReview.js';
+ import type { SessionAddedParams, SessionSummaryChangedParams } from '../../common/state/protocol/notifications.js';
+ import { parseProtocolMessage, type IProtocolServer, type IProtocolTransport } from '../../common/state/sessionTransport.js';
+@@ -890,6 +890,43 @@
+ 				'vscode.copilotExtensions': true,
+ 			},
+ 		});
++	});
++
++	test('终端原始输入只发往本地 PTY, 观察和重放保留回执与输出', async () => {
++		const channel = 'agenthost-terminal://mobile/6ed280ad-b29a-4872-85c0-ea8e09aec867';
++		const original = stateManager.getSnapshot.bind(stateManager);
++		stateManager.getSnapshot = resource => resource === channel ? {
++			resource, fromSeq: stateManager.serverSeq, state: {
++				claim: { kind: TerminalClaimKind.Client, clientId: 'writer' }, title: 'PTY', isPty: true,
++				content: [], lifecycle: { status: TerminalLifecycleStatus.Running },
++			},
++		} : original(resource);
++		const observer = connectClient('observer', [channel]);
++		const cursor = stateManager.serverSeq;
++		const local: string[] = [];
++		disposables.add(stateManager.onDidEmitEnvelope(({ action }) => {
++			if (action.type === ActionType.TerminalInput) { local.push(action.data); }
++		}));
++		const origin = { clientId: 'writer', clientSeq: 12 };
++		stateManager.dispatchClientAction(channel, { type: ActionType.TerminalInput, data: 'synthetic-input' }, origin);
++		stateManager.dispatchServerAction(channel, { type: ActionType.TerminalData, data: 'output' });
++		const live = findNotifications(observer.sent, 'action').map(message => message.params as ActionEnvelope);
++		observer.simulateClose();
++		const next = new MockProtocolTransport();
++		server.simulateConnection(next);
++		const response = waitForResponse(next, 2);
++		next.simulateMessage(request(2, 'reconnect', { clientId: 'observer', lastSeenServerSeq: cursor, subscriptions: [channel] }));
++		const message = await response;
++		assert.ok(hasKey(message, { result: true }));
++		const replay = message.result as ReconnectResult;
++		assert.ok(replay.type === 'replay');
++		assert.deepStrictEqual(local, ['synthetic-input']);
++		for (const actions of [live, replay.actions]) {
++			assert.deepStrictEqual(actions.map(item => item.action), [
++				{ type: ActionType.TerminalInput, data: '' }, { type: ActionType.TerminalData, data: 'output' },
++			]);
++			assert.deepStrictEqual(actions[0].origin, origin);
++		}
+ 	});
+ 
+ 	test('mixed pending messages survive snapshots, live actions and reconnect replay', async () => {

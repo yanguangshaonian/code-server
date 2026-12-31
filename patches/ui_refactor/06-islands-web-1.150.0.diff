@@ -1,0 +1,305 @@
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islands.contribution.ts
+@@ -0,0 +1,157 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import { addDisposableListener, EventType, isHTMLElement } from '../../../../base/browser/dom.js';
++import { Disposable, toDisposable } from '../../../../base/common/lifecycle.js';
++import { isAndroid, isIOS, isMobile } from '../../../../base/common/platform.js';
++import { getNLSLanguage, localize } from '../../../../nls.js';
++import { IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
++import { ConfigurationScope, Extensions, IConfigurationRegistry } from '../../../../platform/configuration/common/configurationRegistry.js';
++import { IInstantiationService } from '../../../../platform/instantiation/common/instantiation.js';
++import { Registry } from '../../../../platform/registry/common/platform.js';
++import { isHighContrast } from '../../../../platform/theme/common/theme.js';
++import { IThemeService } from '../../../../platform/theme/common/themeService.js';
++import { IWorkbenchContribution, registerWorkbenchContribution2, WorkbenchPhase } from '../../../common/contributions.js';
++import { IWorkbenchEnvironmentService } from '../../../services/environment/common/environmentService.js';
++import { isHorizontal, IWorkbenchLayoutService, Parts } from '../../../services/layout/browser/layoutService.js';
++import { islandsDefaults, islandsSetting, readIslandsOptions, useIslandsLayout } from '../common/islands.js';
++import { IslandsFrame } from './islandsFrame.js';
++import './media/islands.css';
++import './media/files.css';
++import './media/actions.css';
++import './media/editor.css';
++
++// 上游语言包不包含定制设置, 与会话分组相同, 根据当前已加载的界面语言显示.
++const chinese = getNLSLanguage() === 'zh-cn';
++
++Registry.as<IConfigurationRegistry>(Extensions.Configuration).registerConfiguration({
++	id: 'cloudStudio',
++	title: 'Cloud Studio',
++	properties: {
++		[islandsSetting]: {
++			type: 'object',
++			// 仅用户设置可启用. 工作区不能覆盖用户的紧急回退开关.
++			scope: ConfigurationScope.APPLICATION,
++			default: islandsDefaults,
++			additionalProperties: false,
++			description: chinese ? '桌面工作台使用 JetBrains 模式. 修改后重新加载窗口生效. 将 enabled 设为 false 即可恢复原界面.' : localize('cloudStudio.ui', "JetBrains mode for the Cloud Studio desktop workbench. Reload the window to apply. Set enabled to false to restore the original interface."),
++			properties: {
++				enabled: { type: 'boolean', description: chinese ? '启用 JetBrains 模式.' : localize('islands.enabled', "Enable JetBrains mode.") },
++				layout: { type: 'boolean', description: chinese ? '项目和分支放在顶部, 左右两侧显示工具条, 底部显示当前文件路径.' : localize('islands.layout', "Show the project toolbar, side tool strips and bottom file path in wide editor windows.") },
++				workbench: { type: 'boolean', description: chinese ? '调整工作台面板、标签、文件树、工具栏和菜单的样式.' : localize('islands.workbench', "Style panels, tabs, the explorer, toolbars and menus.") },
++				fileIcons: { type: 'boolean', description: chinese ? '使用 Islands 文件及目录图标.' : localize('islands.fileIcons', "Use Islands file and folder icons.") },
++				actionIcons: { type: 'boolean', description: chinese ? '使用 Islands 工具栏图标.' : localize('islands.actionIcons', "Use Islands toolbar icons.") },
++				sessions: { type: 'boolean', description: chinese ? '调整会话树和聊天控件的样式.' : localize('islands.sessions', "Style the session tree and chat controls.") },
++				automations: { type: 'boolean', description: chinese ? '调整自动化任务界面的样式.' : localize('islands.automations', "Style automation dialogs.") },
++				usage: { type: 'boolean', description: chinese ? '调整用量统计和模型性能界面的样式.' : localize('islands.usage', "Style usage and model performance views.") },
++				interactions: { type: 'boolean', description: chinese ? '工具窗口快捷键, 双击面板标题空白处最大化或还原, 中键或 Shift+单击隐藏面板.' : localize('islands.interactions', "Use tool window shortcuts and double-click empty panel headers to maximize or restore. Middle-click or Shift+click to hide.") }
++			}
++		}
++	}
++});
++
++class IslandsContribution extends Disposable implements IWorkbenchContribution {
++	constructor(
++		@IConfigurationService configuration: IConfigurationService,
++		@IWorkbenchLayoutService layout: IWorkbenchLayoutService,
++		@IThemeService theme: IThemeService,
++		@IInstantiationService instantiation: IInstantiationService,
++		@IWorkbenchEnvironmentService environment: IWorkbenchEnvironmentService
++	) {
++		super();
++		const options = readIslandsOptions(configuration.getValue(islandsSetting));
++		if (!options || isMobile || isAndroid || isIOS) {
++			return;
++		}
++
++		// 只给本窗口增加作用域, 不修改主题、编辑器配置或持久化布局.
++		const root = layout.mainContainer;
++		const classes = ['cloud-islands'];
++		if (options.workbench) { classes.push('cloud-islands-workbench'); }
++		if (options.fileIcons) { classes.push('cloud-islands-files'); }
++		if (options.actionIcons) { classes.push('cloud-islands-actions'); }
++		if (options.sessions) { classes.push('cloud-islands-sessions'); }
++		if (options.automations) { classes.push('cloud-islands-automations'); }
++		if (options.usage) { classes.push('cloud-islands-usage'); }
++
++		// 高对比度或 Agents 切入手机布局时, 交还所有视觉和鼠标行为.
++		const update = () => {
++			const { width, height } = layout.mainContainerDimension;
++			// 窗口太小时整套退回原生, 不让两种界面各留一半.
++			let remainingWidth = width;
++			if (options.layout && !environment.isSessionsWindow && layout.isRestored()) {
++				// 在两种布局下都先加回当前工具栏, 防止临界宽度下反复启停.
++				const strip = root.classList.contains('cloud-islands-layout') ? 80
++					: layout.isVisible(Parts.ACTIVITYBAR_PART) ? layout.getSize(Parts.ACTIVITYBAR_PART).width : 0;
++				remainingWidth = layout.getMaximumEditorDimensions(root).width + strip;
++			}
++			const fits = environment.isSessionsWindow || !options.layout || useIslandsLayout(width, height, layout.isZenModeActive(), remainingWidth);
++			const active = fits && !isHighContrast(theme.getColorTheme().type) && !root.classList.contains('phone-layout');
++			if (active !== root.classList.contains('cloud-islands')) {
++				if (active) {
++					root.classList.add(...classes);
++				} else {
++					root.classList.remove(...classes);
++				}
++			}
++		};
++		update();
++		this._register(toDisposable(() => root.classList.remove(...classes)));
++		this._register(theme.onDidColorThemeChange(update));
++		this._register(layout.onDidLayoutMainContainer(update));
++		this._register(layout.onDidChangePanelPosition(update));
++		this._register(layout.onDidChangeZenMode(update));
++		if (environment.isSessionsWindow) {
++			return;
++		}
++
++		if (options.layout) {
++			// 原生面板和命令先就绪. 关闭总开关时不创建额外控件或绑定事件.
++			void layout.whenRestored.then(() => {
++				if (!this._store.isDisposed) {
++					update();
++					this._register(instantiation.createInstance(IslandsFrame, options.interactions));
++				}
++			});
++		}
++		if (options.interactions) {
++			// 仅普通工作台的原生面板支持这些操作, Agents 窗口保留自己的布局控制器.
++			const onTitle = (e: MouseEvent) => {
++				if (root.classList.contains('cloud-islands')) {
++					handlePanelTitle(e, layout);
++				}
++			};
++			this._register(addDisposableListener(root, EventType.DBLCLICK, onTitle));
++			this._register(addDisposableListener(root, EventType.MOUSE_DOWN, onTitle));
++		}
++	}
++}
++
++// 仅响应标题空白区, 不接管标签、按钮、拖动把手或编辑器标题.
++function handlePanelTitle(event: MouseEvent, layout: IWorkbenchLayoutService): void {
++	const hide = event.type === EventType.MOUSE_DOWN && (event.button === 1 || (event.shiftKey && event.button === 0));
++	const maximize = event.type === EventType.DBLCLICK && event.button === 0 && !event.shiftKey;
++	if ((!hide && !maximize) || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || !isHTMLElement(event.target)) {
++		return;
++	}
++	const target = event.target;
++	const part = target.closest('.part > .composite.title')?.parentElement?.id;
++	if ((part !== Parts.PANEL_PART && part !== Parts.AUXILIARYBAR_PART && part !== Parts.SIDEBAR_PART)
++		|| target.closest('.action-item, .title-label, button, a, input, [role="tab"], [role="button"], [role="separator"], [contenteditable="true"]')) {
++		return;
++	}
++
++	// 复用工作台的显隐、最大化和还原状态, 遵守与原按钮相同的布局限制.
++	if (hide) {
++		event.preventDefault();
++		layout.setPartHidden(true, part);
++	} else if (part === Parts.PANEL_PART && (layout.getPanelAlignment() === 'center' || !isHorizontal(layout.getPanelPosition()))) {
++		layout.toggleMaximizedPanel();
++	} else if (part === Parts.AUXILIARYBAR_PART && (layout.isAuxiliaryBarMaximized() || (!layout.isAuxiliaryBarMaximizeHidden() && !layout.isVisible(Parts.CHAT_PART)))) {
++		layout.toggleMaximizedAuxiliaryBar();
++	}
++}
++
++registerWorkbenchContribution2('workbench.contrib.cloudStudioIslands', IslandsContribution, WorkbenchPhase.BlockRestore);
+--- a/lib/vscode/build/lib/i18n.resources.json
++++ b/lib/vscode/build/lib/i18n.resources.json
+@@ -123,6 +123,10 @@
+ 			"project": "vscode-workbench"
+ 		},
+ 		{
++			"name": "vs/workbench/contrib/islands",
++			"project": "vscode-workbench"
++		},
++		{
+ 			"name": "vs/workbench/contrib/issue",
+ 			"project": "vscode-workbench"
+ 		},
+--- a/lib/vscode/src/vs/workbench/workbench.web.main.ts
++++ b/lib/vscode/src/vs/workbench/workbench.web.main.ts
+@@ -14,6 +14,7 @@
+ //#region --- workbench common
+ 
+ import './workbench.common.main.js';
++import './contrib/islands/browser/islands.contribution.js';
+ 
+ //#endregion
+ 
+--- a/lib/vscode/src/vs/sessions/sessions.web.main.ts
++++ b/lib/vscode/src/vs/sessions/sessions.web.main.ts
+@@ -13,6 +13,7 @@
+ //#region --- sessions common
+ 
+ import './sessions.common.main.js';
++import '../workbench/contrib/islands/browser/islands.contribution.js';
+ 
+ //#endregion
+ 
+--- a/lib/vscode/ThirdPartyNotices.txt
++++ b/lib/vscode/ThirdPartyNotices.txt
+@@ -0,0 +1,109 @@
++Cloud Studio Islands UI
++
++Color values and CMake icons from OpenIDEA (https://github.com/l0ng-ai/openidea).
++Copyright 2026 OpenIDEA contributors. Apache License, Version 2.0.
++The workbench styles and icon mappings have been adapted for VS Code.
++
++IntelliJ Platform New UI icons (https://github.com/JetBrains/intellij-community)
++via OpenIDEA and JetBrains. Copyright 2000-2026 JetBrains s.r.o. and contributors.
++Licensed under the Apache License, Version 2.0 (full text below).
++IntelliJ and IntelliJ IDEA are trademarks of JetBrains s.r.o.
++Cloud Studio is not affiliated with, endorsed by or sponsored by JetBrains s.r.o.
++
++Inter and JetBrains Mono: Latin variable WOFF2 from @fontsource-variable/inter
++and @fontsource-variable/jetbrains-mono, version 5.3.0.
++Copyright 2016 The Inter Project Authors (https://github.com/rsms/inter) Inter-Italic[opsz,wght].ttf: Copyright 2016 The Inter Project Authors (https://github.com/rsms/inter)
++Copyright 2020 The JetBrains Mono Project Authors (https://github.com/JetBrains/JetBrainsMono) JetBrainsMono-Italic[wght].ttf: Copyright 2020 The JetBrains Mono Project Authors (https://github.com/JetBrains/JetBrainsMono)
++
++This Font Software is licensed under the SIL Open Font License, Version 1.1.
++This license is copied below, and is also available with a FAQ at:
++http://scripts.sil.org/OFL
++
++
++-----------------------------------------------------------
++SIL OPEN FONT LICENSE Version 1.1 - 26 February 2007
++-----------------------------------------------------------
++
++PREAMBLE
++The goals of the Open Font License (OFL) are to stimulate worldwide
++development of collaborative font projects, to support the font creation
++efforts of academic and linguistic communities, and to provide a free and
++open framework in which fonts may be shared and improved in partnership
++with others.
++
++The OFL allows the licensed fonts to be used, studied, modified and
++redistributed freely as long as they are not sold by themselves. The
++fonts, including any derivative works, can be bundled, embedded,
++redistributed and/or sold with any software provided that any reserved
++names are not used by derivative works. The fonts and derivatives,
++however, cannot be released under any other type of license. The
++requirement for fonts to remain under this license does not apply
++to any document created using the fonts or their derivatives.
++
++DEFINITIONS
++"Font Software" refers to the set of files released by the Copyright
++Holder(s) under this license and clearly marked as such. This may
++include source files, build scripts and documentation.
++
++"Reserved Font Name" refers to any names specified as such after the
++copyright statement(s).
++
++"Original Version" refers to the collection of Font Software components as
++distributed by the Copyright Holder(s).
++
++"Modified Version" refers to any derivative made by adding to, deleting,
++or substituting -- in part or in whole -- any of the components of the
++Original Version, by changing formats or by porting the Font Software to a
++new environment.
++
++"Author" refers to any designer, engineer, programmer, technical
++writer or other person who contributed to the Font Software.
++
++PERMISSION & CONDITIONS
++Permission is hereby granted, free of charge, to any person obtaining
++a copy of the Font Software, to use, study, copy, merge, embed, modify,
++redistribute, and sell modified and unmodified copies of the Font
++Software, subject to the following conditions:
++
++1) Neither the Font Software nor any of its individual components,
++in Original or Modified Versions, may be sold by itself.
++
++2) Original or Modified Versions of the Font Software may be bundled,
++redistributed and/or sold with any software, provided that each copy
++contains the above copyright notice and this license. These can be
++included either as stand-alone text files, human-readable headers or
++in the appropriate machine-readable metadata fields within text or
++binary files as long as those fields can be easily viewed by the user.
++
++3) No Modified Version of the Font Software may use the Reserved Font
++Name(s) unless explicit written permission is granted by the corresponding
++Copyright Holder. This restriction only applies to the primary font name as
++presented to the users.
++
++4) The name(s) of the Copyright Holder(s) or the Author(s) of the Font
++Software shall not be used to promote, endorse or advertise any
++Modified Version, except to acknowledge the contribution(s) of the
++Copyright Holder(s) and the Author(s) or with their explicit written
++permission.
++
++5) The Font Software, modified or unmodified, in part or in whole,
++must be distributed entirely under this license, and must not be
++distributed under any other license. The requirement for fonts to
++remain under this license does not apply to any document created
++using the Font Software.
++
++TERMINATION
++This license becomes null and void if any of the above conditions are
++not met.
++
++DISCLAIMER
++THE FONT SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
++EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO ANY WARRANTIES OF
++MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT
++OF COPYRIGHT, PATENT, TRADEMARK, OR OTHER RIGHT. IN NO EVENT SHALL THE
++COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
++INCLUDING ANY GENERAL, SPECIAL, INDIRECT, INCIDENTAL, OR CONSEQUENTIAL
++DAMAGES, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
++FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
++OTHER DEALINGS IN THE FONT SOFTWARE.
++

@@ -1,0 +1,4081 @@
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsFrame.ts
+@@ -0,0 +1,229 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import { $, addDisposableListener, append, EventType } from '../../../../base/browser/dom.js';
++import { decodeBase64 } from '../../../../base/common/buffer.js';
++import { onUnexpectedError } from '../../../../base/common/errors.js';
++import { KeyCode, KeyMod } from '../../../../base/common/keyCodes.js';
++import { Disposable, DisposableStore, toDisposable } from '../../../../base/common/lifecycle.js';
++import { EditorContextKeys } from '../../../../editor/common/editorContextKeys.js';
++import { getNLSLanguage, localize } from '../../../../nls.js';
++import { ChatAIDisabledSettingId } from '../../../../platform/chat/common/chatSettings.js';
++import { ICommandService } from '../../../../platform/commands/common/commands.js';
++import { IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
++import { ContextKeyExpr, IContextKeyService, RawContextKey } from '../../../../platform/contextkey/common/contextkey.js';
++import { InputFocusedContext } from '../../../../platform/contextkey/common/contextkeys.js';
++import { IInstantiationService } from '../../../../platform/instantiation/common/instantiation.js';
++import { KeybindingsRegistry, KeybindingWeight } from '../../../../platform/keybinding/common/keybindingsRegistry.js';
++import { InQuickInputContextKey } from '../../../../platform/quickinput/browser/quickInput.js';
++import { IThemeService } from '../../../../platform/theme/common/themeService.js';
++import { AuxiliaryBarFocusContext, EditorAreaFocusContext, EditorPartModalVisibleContext, IsAuxiliaryWindowContext, NotificationAttentionContext, NotificationsCenterVisibleContext, PanelFocusContext, SidebarFocusContext } from '../../../common/contextkeys.js';
++import { IEditorGroupsService } from '../../../services/editor/common/editorGroupsService.js';
++import { IWorkbenchLayoutService, Parts } from '../../../services/layout/browser/layoutService.js';
++import { IViewsService } from '../../../services/views/common/viewsService.js';
++import { ChatViewId } from '../../chat/browser/chat.js';
++import { ChatContextKeys } from '../../chat/common/actions/chatContextKeys.js';
++import { ChatAutomationsEnabledContext } from '../../chat/common/automations/automationsEnabled.js';
++import { OPEN_AGENTS_WINDOW_COMMAND_ID } from '../../chat/common/constants.js';
++import { manageWorkbenchAutomations } from '../../sessions/browser/automations/sessionAutomationIndicator.js';
++import { TerminalContextKeys } from '../../terminal/common/terminalContextKey.js';
++import { IslandsAssistant } from './islandsAssistant.js';
++import { IslandsEditor } from './islandsEditor.js';
++import { IslandsHeader } from './islandsHeader.js';
++import { IslandsPalette } from './islandsPalette.js';
++import { IslandsPath } from './islandsPath.js';
++import { IslandsTools } from './islandsTools.js';
++import './media/frame.css';
++
++// 只在本窗口的工作区内启用. 使用工作台解析器, 用户自定义绑定仍然优先.
++const toolShortcuts = new RawContextKey<boolean>('cloudStudio.toolShortcuts', false);
++const toolFocus = ContextKeyExpr.or(SidebarFocusContext, AuxiliaryBarFocusContext, PanelFocusContext);
++const inWorkbench = ContextKeyExpr.and(toolShortcuts, IsAuxiliaryWindowContext.toNegated(), InQuickInputContextKey.toNegated(),
++	EditorPartModalVisibleContext.toNegated(), EditorContextKeys.isComposing.toNegated(), TerminalContextKeys.focusInAny.toNegated(),
++	ContextKeyExpr.or(EditorAreaFocusContext, toolFocus), ContextKeyExpr.or(InputFocusedContext.toNegated(), ContextKeyExpr.and(EditorAreaFocusContext, EditorContextKeys.editorTextFocus)));
++
++for (const [name, code] of [
++	['project-tool', KeyCode.Digit1], ['debug-tool', KeyCode.Digit5], ['problems-tool', KeyCode.Digit6],
++	['structure-tool', KeyCode.Digit7], ['vcs-tool', KeyCode.Digit9], ['terminal-tool', KeyCode.F12]
++] as const) {
++	KeybindingsRegistry.registerKeybindingRule({
++		id: 'cloudStudio.tools.' + name, when: inWorkbench, weight: KeybindingWeight.WorkbenchContrib + 10,
++		primary: KeyMod.Alt | code, mac: { primary: (code === KeyCode.F12 ? KeyMod.Alt : KeyMod.CtrlCmd) | code }
++	});
++}
++KeybindingsRegistry.registerKeybindingRule({
++	id: 'workbench.action.showAllEditorsByMostRecentlyUsed', primary: KeyMod.CtrlCmd | KeyCode.KeyE,
++	when: inWorkbench, weight: KeybindingWeight.WorkbenchContrib + 10
++});
++// 先让列表、菜单及输入控件处理 Escape, 剩余情况才回到编辑器.
++KeybindingsRegistry.registerKeybindingRule({
++	id: 'workbench.action.focusActiveEditorGroup', primary: KeyCode.Escape, weight: KeybindingWeight.EditorCore - 1,
++	when: ContextKeyExpr.and(inWorkbench, toolFocus, InputFocusedContext.toNegated(), EditorContextKeys.textInputFocus.toNegated())
++});
++
++export class IslandsFrame extends Disposable {
++	constructor(
++		interactions: boolean,
++		@IContextKeyService context: IContextKeyService,
++		@IWorkbenchLayoutService layout: IWorkbenchLayoutService,
++		@IThemeService theme: IThemeService,
++		@IEditorGroupsService groups: IEditorGroupsService,
++		@IInstantiationService instantiation: IInstantiationService
++	) {
++		super();
++		const root = layout.mainContainer;
++		const parts = this._register(new DisposableStore());
++		const marker = 'cloud-islands-layout';
++		const hiddenTools: Parts[] = [];
++
++		// 先切换标记再重新布局. 同步触发的下一次布局不会重复创建面板.
++		const update = () => {
++			const enabled = root.classList.contains('cloud-islands');
++			if (root.classList.contains(marker) === enabled) {
++				return;
++			}
++			// 原活动栏宽度切到零时, 网格会把空位分给相邻的项目栏. 不让这部分宽度随刷新反复累积.
++			const sidebarWidth = layout.isVisible(Parts.SIDEBAR_PART) ? layout.getSize(Parts.SIDEBAR_PART).width : undefined;
++			root.classList.toggle(marker, enabled);
++			if (enabled) {
++				try {
++					if (interactions) {
++						const active = toolShortcuts.bindTo(context);
++						active.set(true);
++						parts.add(toDisposable(() => active.reset()));
++					}
++					parts.add(instantiation.createInstance(IslandsHeader));
++					parts.add(instantiation.createInstance(IslandsTools));
++					parts.add(instantiation.createInstance(IslandsPath));
++					// 留一套标签和底部导航, 销毁作用域后自动恢复原生编辑器选项.
++					parts.add(groups.mainPart.enforcePartOptions({ showTabs: 'multiple', showBreadcrumbs: false, showMinimap: false }));
++					parts.add(instantiation.createInstance(IslandsRail));
++					parts.add(instantiation.createInstance(IslandsEditor, hiddenTools));
++					parts.add(instantiation.createInstance(IslandsAssistant));
++					if (root.classList.contains('cloud-islands-workbench')) {
++						parts.add(instantiation.createInstance(IslandsPalette));
++					}
++
++					// 字体真正加载后再让 Monaco 计算字宽. 异步返回时窗口可能已经切走.
++					const fonts = parts.add(new DisposableStore());
++					void import('./islandsFonts.js').then(async ({ inter, mono }) => {
++						if (fonts.isDisposed) {
++							return;
++						}
++						const set = root.ownerDocument.fonts;
++						const load = async (name: string, data: string, weight: string) => {
++							const face = new FontFace(name, decodeBase64(data).buffer.slice(), { weight });
++							await face.loaded;
++							if (!fonts.isDisposed) {
++								set.add(face);
++								fonts.add(toDisposable(() => set.delete(face)));
++							}
++						};
++						await Promise.all([load('Cloud Studio Inter', inter, '100 900'), load('Cloud Studio Mono', mono, '100 800')]);
++						if (!fonts.isDisposed) {
++							fonts.add(groups.mainPart.enforcePartOptions({ editorFontFamily: '"Cloud Studio Mono"' }));
++						}
++					}).catch(onUnexpectedError);
++				} catch (error) {
++					// 单个控件初始化失败不能留下空白边栏, 也不要在每次窗口缩放时重试.
++					this.dispose();
++					onUnexpectedError(error);
++				}
++			} else {
++				parts.clear();
++			}
++			layout.layout();
++			if (sidebarWidth !== undefined && layout.isVisible(Parts.SIDEBAR_PART)) {
++				const size = layout.getSize(Parts.SIDEBAR_PART);
++				if (size.width !== sidebarWidth) {
++					layout.setSize(Parts.SIDEBAR_PART, { width: sidebarWidth, height: size.height });
++				}
++			}
++		};
++		this._register(toDisposable(() => root.classList.remove(marker)));
++		this._register(layout.onDidLayoutMainContainer(update));
++		this._register(layout.onDidChangePanelPosition(update));
++		this._register(layout.onDidChangeZenMode(active => {
++			update();
++			// 离开禅模式后窗口可能仍太小, 没有新编辑器实例接管还原.
++			if (!active && !root.classList.contains(marker)) {
++				IslandsEditor.restoreTools(layout, hiddenTools);
++			}
++		}));
++		this._register(theme.onDidColorThemeChange(update));
++		update();
++	}
++}
++
++class IslandsRail extends Disposable {
++	constructor(
++		@IWorkbenchLayoutService layout: IWorkbenchLayoutService,
++		@ICommandService commands: ICommandService,
++		@IContextKeyService context: IContextKeyService,
++		@IViewsService views: IViewsService,
++		@IConfigurationService configuration: IConfigurationService
++	) {
++		super();
++		const chinese = getNLSLanguage() === 'zh-cn';
++		const rail = append(layout.mainContainer, $('nav.islands-rail'));
++		this._register(toDisposable(() => rail.remove()));
++		rail.setAttribute('aria-label', chinese ? '工作台工具' : localize('rail.label', "Workbench Tools"));
++
++		// 不复制聊天、用量或调度逻辑, 入口都调用现有的工作台命令.
++		const add = (icon: string, label: string, command: string) => {
++			const button = append(rail, $('button.islands-rail-action', { type: 'button', title: label, 'aria-label': label }));
++			button.classList.add('islands-' + icon);
++			this._register(addDisposableListener(button, EventType.CLICK, () => {
++				void commands.executeCommand(command).catch(onUnexpectedError);
++			}));
++			return button;
++		};
++		const bell = add('bell', chinese ? '通知' : localize('rail.notifications', "Notifications"), 'notifications.toggleList');
++		const chat = add('assistant', chinese ? '切换聊天' : localize('rail.chat', "Toggle Chat"), 'workbench.action.chat.toggle');
++		const agents = add('agents', chinese ? '打开智能体窗口' : localize('rail.agents', "Open Agents Window"), OPEN_AGENTS_WINDOW_COMMAND_ID);
++		const automations = add('calendar', chinese ? '管理自动化' : localize('rail.automations', "Manage Automations"), manageWorkbenchAutomations);
++		const usage = add('statistics', chinese ? '用量统计' : localize('rail.usage', "Token Usage"), 'workbench.action.chat.tokenUsage');
++
++		// 视图可能被移到其他位置. 跟踪真实的聊天视图, 而非仅看右侧栏是否打开.
++		const updateChat = () => {
++			chat.setAttribute('aria-pressed', String(views.isViewVisible(ChatViewId)));
++			chat.classList.toggle('islands-focused', views.getFocusedView()?.id === ChatViewId);
++		};
++		this._register(views.onDidChangeFocusedView(updateChat));
++		this._register(views.onDidChangeViewVisibility(e => {
++			if (e.id === ChatViewId) {
++				updateChat();
++			}
++		}));
++		updateChat();
++
++		const modalSetting = 'chat.automations.modal';
++		const updateVisibility = () => {
++			// 通知中心已统一统计未读、静默和后台进度. 工具条只展示同一份状态.
++			const attention = NotificationAttentionContext.getValue(context);
++			bell.classList.toggle('has-notifications', !!attention && attention.endsWith('-dot'));
++			bell.classList.toggle('is-muted', !!attention && attention.startsWith('bell-slash'));
++			bell.setAttribute('aria-pressed', String(!!NotificationsCenterVisibleContext.getValue(context)));
++			const disabled = configuration.getValue<boolean>(ChatAIDisabledSettingId);
++			chat.hidden = disabled;
++			agents.hidden = disabled;
++			const available = !disabled && ChatContextKeys.enabled.getValue(context);
++			usage.hidden = !available;
++			automations.hidden = !available || !ChatAutomationsEnabledContext.getValue(context) || configuration.getValue(modalSetting) !== true;
++		};
++		const keys = new Set([NotificationAttentionContext.key, NotificationsCenterVisibleContext.key, ChatContextKeys.enabled.key, ChatAutomationsEnabledContext.key]);
++		this._register(context.onDidChangeContext(e => {
++			if (e.affectsSome(keys)) {
++				updateVisibility();
++			}
++		}));
++		this._register(configuration.onDidChangeConfiguration(e => {
++			if (e.affectsConfiguration(modalSetting) || e.affectsConfiguration(ChatAIDisabledSettingId)) {
++				updateVisibility();
++			}
++		}));
++		updateVisibility();
++	}
++}
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/media/frame.css
+@@ -0,0 +1,130 @@
++/* 两条独立的工具条位于编辑网格两侧. 保留原来的工作台布局和用户持久化偏好. */
++.monaco-workbench.cloud-islands-layout {
++	--islands-rail-width: 40px;
++	--vscode-font-family: "Cloud Studio Inter", system-ui, sans-serif;
++	--vscode-font-size: 13px;
++	--vscode-list-focusOutline: transparent;
++	--vscode-focusBorder: var(--islands-accent);
++	font-family: var(--vscode-font-family);
++	--islands-tool: #f7f8fa;
++	--islands-glyph: #565b66;
++	--islands-focus: #3574f0;
++	--islands-border: #dfe1e5;
++	--modern-ui-shell-background: var(--islands-frame) !important;
++	background: var(--islands-frame);
++
++	&.vs-dark {
++		--islands-tool: #2b2d30;
++		--islands-glyph: #ced0d6;
++		--islands-focus: #315fbd;
++		--islands-border: #393b40;
++	}
++
++	& > .monaco-grid-view {
++		width: calc(100% - 2 * var(--islands-rail-width));
++		margin-left: var(--islands-rail-width);
++	}
++
++	/* 窗口顶栏从左到右连续着色, 工具条只占用中间区域. */
++	&::before {
++		content: "";
++		position: absolute;
++		inset: 0 0 auto;
++		height: 40px;
++		background: #25272d;
++		pointer-events: none;
++	}
++
++	& .part.titlebar > .titlebar-container:has(> .islands-header) {
++		position: fixed;
++		top: 0;
++		left: 0;
++		width: 100%;
++		height: 40px;
++	}
++
++	& .part.activitybar,
++	& .part.sidebar > .header-or-footer {
++		display: none !important;
++	}
++
++	& > :is(.islands-tools, .islands-rail) {
++		position: absolute;
++		top: 40px;
++		bottom: 28px;
++		width: var(--islands-rail-width);
++		box-sizing: border-box;
++		display: flex;
++		flex-direction: column;
++		align-items: center;
++		gap: 6px;
++		padding: 5px 0;
++		color: var(--islands-glyph);
++		background: var(--islands-frame);
++	}
++
++	& > .islands-tools { left: 0; }
++	& > .islands-rail { right: 0; }
++
++	& > :is(.islands-tools, .islands-rail) > button {
++		box-sizing: border-box;
++		display: grid;
++		place-items: center;
++		flex: 0 0 32px;
++		width: 32px;
++		height: 32px;
++		padding: 0;
++		border: none;
++		border-radius: 6px;
++		color: inherit;
++		background: none;
++		cursor: pointer;
++		font-size: 19px;
++
++		&[hidden] { display: none; }
++		&:hover { background: var(--islands-hover); }
++		&:focus-visible { outline: 2px solid var(--islands-accent); }
++		&[aria-pressed="true"] { background: var(--islands-inactive); color: var(--islands-text); }
++		&[aria-pressed="true"].islands-focused { background: var(--islands-focus); color: white; }
++	}
++
++	& > .islands-rail .islands-rail-action {
++		position: relative;
++		&::before {
++			content: "";
++			width: 20px;
++			height: 20px;
++			background-color: currentColor;
++			mask: var(--jb-icon) center / contain no-repeat;
++		}
++		&.islands-bell { --jb-icon: url("./files/jb-notifications@20x20.svg"); }
++		&.islands-assistant { --jb-icon: url("./files/jb-assistant.svg"); }
++		&.islands-agents { --jb-icon: url("./files/jb-agents.svg"); }
++		&.islands-calendar { --jb-icon: url("./files/jb-calendar.svg"); }
++		&.islands-statistics { --jb-icon: url("./files/jb-statistics.svg"); }
++		&.is-muted { color: var(--islands-muted); }
++		&.is-muted::before {
++			background: linear-gradient(45deg, currentColor 44%, transparent 45% 54%, currentColor 55%);
++		}
++		&.has-notifications::after {
++			content: "";
++			position: absolute;
++			inset: 5px 5px auto auto;
++			width: 7px;
++			height: 7px;
++			border-radius: 50%;
++			background: #548af7;
++			box-shadow: 0 0 0 2px var(--islands-frame);
++		}
++	}
++
++	& > .islands-tools .islands-spacer { flex: 1 1 0; }
++	& > .islands-tools .islands-divider { width: 20px; height: 1px; margin: 1px 0; background: var(--islands-line); }
++}
++
++@media (max-height: 420px) {
++	.monaco-workbench.cloud-islands-layout > :is(.islands-tools, .islands-rail) {
++		gap: 1px;
++		padding: 1px 0;
++	}
++}
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsHeader.ts
+@@ -0,0 +1,578 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import { $, addDisposableListener, append, EventType, isActiveElement, prepend } from '../../../../base/browser/dom.js';
++import { ActionBar } from '../../../../base/browser/ui/actionbar/actionbar.js';
++import { AnchorAlignment } from '../../../../base/browser/ui/contextview/contextview.js';
++import { HoverPosition } from '../../../../base/browser/ui/hover/hoverWidget.js';
++import { IAction, Separator, toAction } from '../../../../base/common/actions.js';
++import { cancelOnDispose, CancellationToken } from '../../../../base/common/cancellation.js';
++import { Codicon } from '../../../../base/common/codicons.js';
++import { onUnexpectedError } from '../../../../base/common/errors.js';
++import { Event } from '../../../../base/common/event.js';
++import { hash } from '../../../../base/common/hash.js';
++import { unmnemonicLabel } from '../../../../base/common/labels.js';
++import { Disposable, DisposableStore, MutableDisposable, toDisposable } from '../../../../base/common/lifecycle.js';
++import { autorun, derived } from '../../../../base/common/observable.js';
++import { truncateMiddle } from '../../../../base/common/strings.js';
++import { ThemeIcon } from '../../../../base/common/themables.js';
++import { EditorExtensionsRegistry } from '../../../../editor/browser/editorExtensions.js';
++import { getNLSLanguage, localize } from '../../../../nls.js';
++import { getFlatContextMenuActions } from '../../../../platform/actions/browser/menuEntryActionViewItem.js';
++import { IMenu, IMenuService, MenuId, MenuItemAction, MenuRegistry, SubmenuItemAction } from '../../../../platform/actions/common/actions.js';
++import { CommandsRegistry, ICommandService } from '../../../../platform/commands/common/commands.js';
++import { IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
++import { ContextKeyExpr, IContextKeyService } from '../../../../platform/contextkey/common/contextkey.js';
++import { IContextMenuService, IContextViewService } from '../../../../platform/contextview/browser/contextView.js';
++import { IHoverService } from '../../../../platform/hover/browser/hover.js';
++import { IInstantiationService } from '../../../../platform/instantiation/common/instantiation.js';
++import { IKeybindingService } from '../../../../platform/keybinding/common/keybinding.js';
++import { ILabelService, Verbosity } from '../../../../platform/label/common/label.js';
++import { IStorageService, StorageScope } from '../../../../platform/storage/common/storage.js';
++import { MenuBarVisibility } from '../../../../platform/window/common/window.js';
++import { IWorkspaceContextService, WorkbenchState } from '../../../../platform/workspace/common/workspace.js';
++import { isRecentFolder, IWorkspacesService } from '../../../../platform/workspaces/common/workspaces.js';
++import { AccountsActivityActionViewItem, isAccountsActionVisible, SimpleAccountActivityActionViewItem, SimpleGlobalActivityActionViewItem } from '../../../browser/parts/globalCompositeBar.js';
++import { CustomMenubarControl } from '../../../browser/parts/titlebar/menubarControl.js';
++import { ACCOUNTS_ACTIVITY_TILE_ACTION, GLOBAL_ACTIVITY_TITLE_ACTION } from '../../../browser/parts/titlebar/titlebarActions.js';
++import { IViewDescriptorService } from '../../../common/views.js';
++import { IEditorService } from '../../../services/editor/common/editorService.js';
++import { IHostService } from '../../../services/host/browser/host.js';
++import { IWorkbenchLayoutService } from '../../../services/layout/browser/layoutService.js';
++import { ADD_CONFIGURATION_ID, DEBUG_CONFIGURE_COMMAND_ID, DEBUG_CONFIGURE_LABEL, DEBUG_RUN_COMMAND_ID, DEBUG_RUN_LABEL, DEBUG_START_COMMAND_ID, DEBUG_START_LABEL, DISCONNECT_AND_SUSPEND_ID, DISCONNECT_ID, DISCONNECT_LABEL, FOCUS_SESSION_ID, RESTART_LABEL, RESTART_SESSION_ID, SELECT_DEBUG_SESSION_ID, SELECT_DEBUG_SESSION_LABEL, STOP_ID, STOP_LABEL } from '../../debug/browser/debugCommands.js';
++import { CONTEXT_DEBUGGERS_AVAILABLE, CONTEXT_FOCUSED_SESSION_IS_ATTACH, IDebugService, State, VIEWLET_ID as DEBUG_VIEW } from '../../debug/common/debug.js';
++import { ISCMViewService, VIEWLET_ID as SCM_VIEW } from '../../scm/common/scm.js';
++import { IslandsSearch } from './islandsSearch.js';
++import './media/header.css';
++
++const chinese = getNLSLanguage() === 'zh-cn';
++
++function isGitEnabled(context: IContextKeyService): boolean {
++	return !!context.getContextKeyValue('config.git.enabled') && !context.getContextKeyValue('git.missing');
++}
++
++// 只让本实例按需展开. 原菜单仍由工作台管理, 不改 window.menuBarVisibility.
++class IslandsMenubar extends CustomMenubarControl {
++	protected override get currentMenubarVisibility(): MenuBarVisibility {
++		return 'toggle';
++	}
++
++	private editorContext?: IContextKeyService;
++	private readonly editorKeys = new Set<string>();
++
++	// 菜单获得焦点后仍按当前编辑器的语言服务和只读状态判断可用性.
++	trackEditor(editors: IEditorService): void {
++		const listener = this._register(new MutableDisposable());
++		this._register(Event.runAndSubscribe(editors.onDidActiveEditorChange, () => {
++			this.editorContext = editors.activeEditorPane?.scopedContextKeyService;
++			listener.value = this.editorContext?.onDidChangeContext(e => {
++				if (e.affectsSome(this.editorKeys)) {
++					this.updateMenubar();
++				}
++			});
++			this.updateMenubar();
++		}));
++
++		// Git 扩展和仓库可能晚于工作台就绪.
++		const keys = new Set(['config.git.enabled', 'git.missing', 'gitOpenRepositoryCount']);
++		this._register(Event.filter(this.contextKeyService.onDidChangeContext, e => e.affectsSome(keys))(() => this.updateMenubar()));
++		this._register(Event.filter(MenuRegistry.onDidChangeMenu, e => e.has(MenuId.CommandPalette))(() => this.updateMenubar()));
++	}
++
++	protected override setupMainMenu(): void {
++		super.setupMainMenu();
++		const native = this.menus;
++		const titles = this.topLevelTitles;
++		// 只在本实例重组菜单. 原始菜单仍归基类所有, 更新、溢出和快捷键沿用原控制器.
++		const compose = (getActions: IMenu['getActions'], ...sources: IMenu[]): IMenu => ({
++			getActions, onDidChange: Event.any(...sources.map(source => source.onDidChange)), dispose: Disposable.None.dispose
++		});
++		const group = (...ids: string[]): ReturnType<IMenu['getActions']> => {
++			const actions = ids.flatMap(id => {
++				const command = MenuRegistry.getCommand(id);
++				return command ? [new MenuItemAction(command, undefined, undefined, undefined, undefined, this.contextKeyService, this.commandService)] : [];
++			});
++			return actions.length ? [['commands', actions]] : [];
++		};
++
++		// 老式 EditorAction 不在命令面板注册表中, 两类动作都复用原始标题和前置条件.
++		const editorActions = new Map(Array.from(EditorExtensionsRegistry.getEditorActions(), action => [action.id, action]));
++		const code = (...ids: string[]): ReturnType<IMenu['getActions']> => {
++			const actions = ids.flatMap(id => {
++				const action = editorActions.get(id);
++				const command = action ? { id, title: action.label, precondition: action.precondition } : MenuRegistry.getCommand(id);
++				if (!command) {
++					return [];
++				}
++				for (const key of command.precondition?.keys() ?? []) {
++					this.editorKeys.add(key);
++				}
++				const item = this.editorContext ? command : { ...command, precondition: ContextKeyExpr.false() };
++				return [new MenuItemAction(item, undefined, undefined, undefined, undefined, this.editorContext ?? this.contextKeyService, this.commandService)];
++			});
++			return actions.length ? [['code', actions]] : [];
++		};
++
++		const edit = native.Edit!;
++		const selection = native.Selection!;
++		const terminal = native.Terminal!;
++		// 同一个 Run 分组中既有任务也有终端操作, 按命令区分, 保留扩展的其他分组.
++		const terminalGroups = (target: 'Build' | 'Run' | 'Tools'): ReturnType<IMenu['getActions']> => terminal.getActions().flatMap(([name, items]) => {
++			const actions = items.filter(({ id }) => {
++				if (id.startsWith('workbench.action.tasks.')) {
++					return target === 'Build';
++				}
++				return id === 'workbench.action.terminal.runActiveFile' || id === 'workbench.action.terminal.runSelectedText' ? target === 'Run' : target === 'Tools';
++			});
++			return actions.length ? [[name, actions]] : [];
++		});
++		const submenu = (id: MenuId) => this.mainMenuDisposables.add(this.menuService.createMenu(id, this.contextKeyService, { emitEventsForSubmenuChanges: true }));
++		const preferences = submenu(MenuId.MenubarPreferencesMenu);
++		const run = native.Run!;
++		this.menus = {
++			...native,
++			Edit: compose(() => [
++				...edit.getActions().filter(([name]) => name !== '5_insert'),
++				['selection', [new SubmenuItemAction({ title: titles.Selection, submenu: MenuId.MenubarSelectionMenu }, undefined, getFlatContextMenuActions(selection.getActions()))]]
++			], edit, selection),
++			Code: compose(() => [
++				...code('editor.action.triggerSuggest', 'editor.action.quickFix'),
++				...code('editor.action.formatDocument', 'editor.action.formatSelection', 'editor.action.organizeImports'),
++				...edit.getActions().filter(([name]) => name === '5_insert')
++			], edit),
++			Refactor: compose(() => [
++				...code('editor.action.refactor', 'editor.action.rename'),
++				...code('editor.action.sourceAction', 'editor.action.fixAll')
++			]),
++			Build: compose(() => [...terminalGroups('Build'), ...group('workbench.actions.view.problems')], terminal),
++			Run: compose(() => [...run.getActions(), ...terminalGroups('Run'), ...group(DEBUG_VIEW)], run, terminal),
++			Git: compose(() => {
++				const enabled = isGitEnabled(this.contextKeyService);
++				const hasRepository = enabled && Number(this.contextKeyService.getContextKeyValue('gitOpenRepositoryCount')) > 0;
++				return [
++					...group(SCM_VIEW),
++					...hasRepository ? group('git.commit', 'git.pull', 'git.push', 'git.fetch') : [],
++					...hasRepository ? group('git.checkout', 'git.branch', 'git.merge') : [],
++					...enabled ? group('git.clone', 'git.openRepository') : []
++				];
++			}),
++			Tools: compose(() => [
++				...terminalGroups('Tools'),
++				...preferences.getActions().filter(([name]) => name === '2_configuration')
++			], terminal, preferences),
++			Window: submenu(MenuId.MenubarLayoutMenu)
++		};
++
++		// 保留 File 等内部键, 让最近文件、网页版导航和其他新增顶级菜单继续生效.
++		this.topLevelTitles = {
++			File: titles.File, Edit: titles.Edit, View: titles.View,
++			Go: chinese ? '导航(&&N)' : localize('islands.navigate', "&&Navigate"),
++			Code: chinese ? '代码(&&C)' : localize('islands.code', "&&Code"),
++			Refactor: chinese ? '重构(&&R)' : localize('islands.refactor', "&&Refactor"),
++			Build: chinese ? '构建(&&B)' : localize('islands.build', "&&Build"),
++			Run: chinese ? '运行(&&U)' : localize('islands.run', "R&&un"),
++			Git: '&&Git',
++			Tools: chinese ? '工具(&&T)' : localize('islands.toolsMenu', "&&Tools"),
++			Window: chinese ? '窗口(&&W)' : localize('islands.window', "&&Window"),
++			Help: titles.Help
++		};
++		for (const [name, title] of Object.entries(titles)) {
++			if (name !== 'Selection' && name !== 'Terminal' && !this.topLevelTitles[name]) {
++				this.topLevelTitles[name] = title;
++			}
++		}
++	}
++}
++
++export class IslandsHeader extends Disposable {
++	constructor(
++		@IWorkbenchLayoutService layout: IWorkbenchLayoutService,
++		@IWorkspaceContextService workspace: IWorkspaceContextService,
++		@ILabelService labels: ILabelService,
++		@IWorkspacesService workspaces: IWorkspacesService,
++		@IEditorService editors: IEditorService,
++		@IHostService host: IHostService,
++		@ISCMViewService scm: ISCMViewService,
++		@IDebugService debug: IDebugService,
++		@IConfigurationService configuration: IConfigurationService,
++		@IContextKeyService contextKeys: IContextKeyService,
++		@ICommandService commands: ICommandService,
++		@IKeybindingService keybindings: IKeybindingService,
++		@IHoverService hover: IHoverService,
++		@IContextMenuService menus: IContextMenuService,
++		@IContextViewService contextView: IContextViewService,
++		@IInstantiationService instantiation: IInstantiationService,
++		@IMenuService menuService: IMenuService,
++		@IStorageService storage: IStorageService,
++		@IViewDescriptorService views: IViewDescriptorService
++	) {
++		super();
++
++		// 与原生三栏同级, 命令中心的重建和显隐不会影响这条工具栏.
++		// eslint-disable-next-line eslint-js/no-restricted-syntax
++		const toolbar = layout.mainContainer.querySelector<HTMLElement>(':scope.monaco-workbench.cloud-islands-layout .part.titlebar > .titlebar-container');
++		if (!toolbar) {
++			return;
++		}
++		const header = prepend(toolbar, $('.islands-header'));
++		this._register(toDisposable(() => header.remove()));
++
++		// 下拉项收起文字后仍保留完整的读屏名称和快捷键提示.
++		const button = (parent: HTMLElement, name: string, label: string, run: () => Promise<unknown>, command?: () => string) => {
++			const element = append(parent, $<HTMLButtonElement>(`button.islands-button.islands-${name}`, { type: 'button', 'aria-label': label }));
++			this._register(hover.setupDelayedHover(element, () => ({ content: keybindings.appendKeybinding(element.ariaLabel ?? label, command?.()) })));
++			this._register(addDisposableListener(element, EventType.CLICK, () => run().catch(onUnexpectedError)));
++			return element;
++		};
++		const icon = (element: HTMLElement, glyph: ThemeIcon) => append(element, $(`span${ThemeIcon.asCSSSelector(glyph)}`, { 'aria-hidden': 'true' }));
++
++		// 汉堡键展开为同一行的真实菜单. 缩放溢出、子菜单、Alt+F10 和 Esc 由原生控制器处理.
++		const menubar = this._register(instantiation.createInstance(IslandsMenubar));
++		menubar.trackEditor(editors);
++		const menu = button(header, 'menu', (chinese ? '主菜单' : localize('islands.mainMenu', "Main Menu")), async () => menubar.toggleFocus(), () => 'workbench.actions.menubar.focus');
++		icon(menu, Codicon.menu);
++		// 让原生菜单从编辑器接收焦点, Esc 和编辑命令才能回到原来的输入控件.
++		this._register(addDisposableListener(menu, EventType.MOUSE_DOWN, event => {
++			if (event.button === 0) {
++				event.preventDefault();
++			}
++		}));
++		menu.ariaHasPopup = 'menu';
++		menu.ariaExpanded = 'false';
++		this._register(menubar.onVisibilityChange(visible => menu.ariaExpanded = String(visible)));
++		menubar.create(append(header, $('.menubar.islands-menubar')), true);
++		const widgets = append(header, $('.islands-widgets'));
++
++		// 使用工作台自带的分组标题, 读屏、方向键和首项定位会跳过标题.
++		const section = (title: string, items: IAction[]) => items.length ? [new Separator(title), ...items] : [];
++		const dropdown = (name: string, label: string, getActions: (token: CancellationToken) => IAction[] | Promise<IAction[]>) => {
++			const pending = this._register(new MutableDisposable<DisposableStore>());
++			const element: HTMLButtonElement = button(widgets, name, label, async () => {
++				element.focus();
++				// 每次点击替换旧请求. 即使焦点又回到同一按钮, 旧结果也不能重开菜单.
++				const request = pending.value = new DisposableStore();
++				request.add(addDisposableListener(element, EventType.BLUR, () => pending.clear()));
++				request.add(host.onDidChangeFocus(focused => {
++					if (!focused) {
++						pending.clear();
++					}
++				}));
++				let actions: IAction[];
++				try {
++					actions = await getActions(cancelOnDispose(request));
++					if (request.isDisposed || !isActiveElement(element) || element.disabled || !actions.length) {
++						return;
++					}
++				} finally {
++					if (pending.value === request) {
++						pending.clear();
++					}
++				}
++				const selected = actions.findIndex(item => item.checked && item.enabled);
++				element.ariaExpanded = 'true';
++				menus.showContextMenu({
++					getAnchor: () => element,
++					getActions: () => actions,
++					getMenuClassName: () => 'islands-header-popup',
++					anchorAlignment: name === 'project' || name === 'branch' ? AnchorAlignment.LEFT : AnchorAlignment.RIGHT,
++					getCheckedActionsRepresentation: () => name === 'config' ? 'radio' : 'checkbox',
++					autoSelectItem: selected >= 0 ? selected : true,
++					onHide: () => element.ariaExpanded = 'false'
++				});
++			});
++			element.ariaHasPopup = 'menu';
++			element.ariaExpanded = 'false';
++			this._register(addDisposableListener(element, EventType.KEY_DOWN, event => {
++				if (event.key === 'Escape' && pending.value) {
++					event.preventDefault();
++					event.stopPropagation();
++					pending.clear();
++				} else if (event.key === 'ArrowDown') {
++					event.preventDefault();
++					element.click();
++				}
++			}));
++			this._register(toDisposable(() => {
++				if (element.ariaExpanded === 'true') {
++					contextView.hideContextView(true);
++				}
++			}));
++			return element;
++		};
++
++		// 从命令注册表读取当前语言的标题和可用条件. 仅列出本窗口支持的项目操作.
++		const project = dropdown('project', (chinese ? '项目' : localize('islands.project', "Project")), async () => {
++			const { workspaces: recent } = await workspaces.getRecentlyOpened();
++			const ids = ['workbench.action.newWindow', 'workbench.action.files.openFolder', 'workbench.action.openWorkspace'];
++			if (isGitEnabled(contextKeys)) {
++				ids.push('git.clone');
++			}
++			const open = ids.flatMap(id => {
++				const command = MenuRegistry.getCommand(id);
++				return command ? [instantiation.createInstance(MenuItemAction, command, undefined, undefined, undefined, undefined)] : [];
++			});
++
++			// 保留工作区类型和远程目标, 其余历史与文件交给原生 Open Recent.
++			const projects = recent.filter(item => !workspace.isCurrentWorkspace(isRecentFolder(item) ? item.folderUri : item.workspace)).slice(0, 8);
++			const items = projects.map(item => {
++				const target = isRecentFolder(item) ? { folderUri: item.folderUri } : { workspaceUri: item.workspace.configPath };
++				const path = labels.getUriLabel(isRecentFolder(item) ? item.folderUri : item.workspace.configPath);
++				const label = item.label && !item.label.includes(path) ? `${item.label} — ${path}` : item.label || path;
++				return toAction({
++					id: 'islands.openProject', label: unmnemonicLabel(truncateMiddle(label, 64)), tooltip: label,
++					run: () => host.openWindow([target], { remoteAuthority: item.remoteAuthority || null })
++				});
++			});
++			const all = MenuRegistry.getCommand('workbench.action.openRecent')!;
++			return [
++				...open,
++				...section(chinese ? '最近的项目' : localize('islands.recentProjects', "Recent Projects"), items),
++				new Separator(), instantiation.createInstance(MenuItemAction, all, undefined, undefined, undefined, undefined)
++			];
++		});
++		const badge = append(project, $('span.islands-initial', { 'aria-hidden': 'true' }));
++		const projectName = append(project, $('span.islands-label'));
++		icon(project, Codicon.chevronDown);
++		const projectChanged = Event.any(workspace.onDidChangeWorkspaceName, workspace.onDidChangeWorkspaceFolders, workspace.onDidChangeWorkbenchState, labels.onDidChangeFormatters);
++		this._register(Event.runAndSubscribe(projectChanged, () => {
++			const current = workspace.getWorkspace();
++			const name = labels.getWorkspaceLabel(current, { verbose: Verbosity.SHORT }) || (chinese ? '项目' : localize('islands.project', "Project"));
++			projectName.textContent = name;
++			project.ariaLabel = (chinese ? `切换项目: ${name}` : localize('islands.switchProject', "Switch Project: {0}", name));
++			const parts = name.split(/[\s._-]+/u).filter(Boolean).slice(0, 2);
++			badge.textContent = (parts.length === 2 && parts.every(part => /^[a-z0-9]/i.test(part)) ? parts[0][0] + parts[1][0] : Array.from(name)[0]).toUpperCase();
++			header.style.setProperty('--islands-hue', String(210 + Math.abs(hash(current.id)) % 60));
++		}));
++
++		// 跟随当前仓库. Git 检出、提交、同步时与原生状态栏一起禁用切换.
++		const sourceControl = chinese ? '版本控制' : localize('islands.scm', "Version Control");
++		const activeBranch = derived(reader => {
++			const provider = scm.activeRepository.read(reader)?.repository.provider;
++			const history = provider?.historyProvider.read(reader);
++			const current = history?.historyItemRef.read(reader);
++			const name = current?.name;
++			const root = name && provider?.providerId === 'git' ? provider.rootUri : undefined;
++			const busy = !!root && provider?.statusBarCommands.read(reader)?.[0]?.id === '';
++			return { name, root, busy, history, current };
++		});
++		const branch = dropdown('branch', sourceControl, async token => {
++			const { root, current, history } = activeBranch.get();
++			const git = (...ids: string[]) => ids.flatMap(id => {
++				const command = MenuRegistry.getCommand(id);
++				return command ? [instantiation.createInstance(MenuItemAction, command, undefined, root ? { arg: root } : undefined, undefined, undefined)] : [];
++			});
++			const view = toAction({ id: SCM_VIEW, label: sourceControl, run: () => commands.executeCommand(SCM_VIEW) });
++			if (!root || !history || !current) {
++				const enabled = isGitEnabled(contextKeys);
++				return Separator.join([view], enabled ? git('git.clone', 'git.openRepository') : []);
++			}
++
++			// 只枚举本地分支. 完整检出入口仍处理远程跟踪、标签和搜索.
++			const refs = await history.provideHistoryItemRefs(['refs/heads'], token).catch(onUnexpectedError);
++			if (token.isCancellationRequested || activeBranch.get().current !== current) {
++				return [];
++			}
++			const branches = (refs ?? []).filter(ref => ref.id.startsWith('refs/heads/') && ref.id !== current.id).slice(0, 10);
++			const local = branches.map(ref => toAction({
++				id: 'islands.checkoutBranch', label: unmnemonicLabel(ref.name),
++				run: () => commands.executeCommand('git.checkout', root, ref.name)
++			}));
++			return [
++				...section(current.name, git('git.branch', 'git.checkout', 'git.merge')),
++				...section(chinese ? '本地分支' : localize('islands.localBranches', "Local Branches"), local),
++				new Separator(), ...git('git.fetch', 'git.pull', 'git.push'), view
++			];
++		});
++		icon(branch, Codicon.gitBranch);
++		const branchName = append(branch, $('span.islands-label'));
++		icon(branch, Codicon.chevronDown);
++		this._register(autorun(reader => {
++			const { name, root, busy } = activeBranch.read(reader);
++			branchName.textContent = name || sourceControl;
++			branch.ariaLabel = root ? (chinese ? `切换分支: ${name}` : localize('islands.checkout', "Switch Branch: {0}", name)) : sourceControl;
++			branch.disabled = busy;
++		}));
++
++		// 和调试视图共用选择, 包括多根工作区、最近使用的动态配置和提供方. 选择本身不启动.
++		const manager = debug.getConfigurationManager();
++		const debugView = views.getViewContainerById(DEBUG_VIEW)?.title.value ?? (chinese ? '运行与调试' : localize('islands.debugView', "Run and Debug"));
++		const addLabel = MenuItemAction.label(MenuRegistry.getCommand(ADD_CONFIGURATION_ID)!);
++		const config = dropdown('config', debugView, async () => {
++			const providers = await manager.getDynamicProviders();
++			const selected = manager.selectedConfiguration;
++			const multiRoot = workspace.getWorkbenchState() === WorkbenchState.WORKSPACE;
++			const saved = manager.getAllConfigurations().map(({ launch, name }) => toAction({
++				id: 'islands.selectConfiguration', label: unmnemonicLabel(multiRoot ? `${name} (${launch.name})` : name),
++				checked: selected.launch === launch && selected.name === name,
++				run: () => manager.selectConfiguration(launch, name)
++			}));
++			const recent = manager.getRecentDynamicConfigurations().slice(0, 3).map(({ type, name }) => toAction({
++				id: 'islands.recentConfiguration', label: unmnemonicLabel(name),
++				checked: selected.type === type && selected.name === name,
++				run: () => manager.selectConfiguration(undefined, name, undefined, { type })
++			}));
++			const dynamic = providers.map(provider => toAction({
++				id: 'islands.selectDynamicConfiguration', label: `${provider.label || provider.type}...`,
++				run: async () => {
++					const picked = await provider.pick();
++					if (picked) {
++						await manager.selectConfiguration(picked.launch, picked.config.name, picked.config, { type: provider.type });
++					}
++				}
++			}));
++			const add = manager.getLaunches().filter(launch => !launch.hidden).map(launch => toAction({
++				id: ADD_CONFIGURATION_ID, label: multiRoot ? `${addLabel} (${unmnemonicLabel(launch.name)})` : addLabel,
++				run: () => commands.executeCommand(ADD_CONFIGURATION_ID, launch.uri.toString())
++			}));
++			return [
++				...section(chinese ? '运行配置' : localize('islands.configurations', "Run Configurations"), saved),
++				...section(chinese ? '最近使用' : localize('islands.recentConfigurations', "Recent"), recent),
++				...section(chinese ? '动态配置' : localize('islands.dynamicConfigurations', "Dynamic Configurations"), dynamic),
++				new Separator(), ...runActions(),
++				new Separator(), ...add, ...configurationActions()
++			];
++		});
++		const configIcon = icon(config, Codicon.listSelection);
++		const configName = append(config, $('span.islands-label'));
++		icon(config, Codicon.chevronDown);
++
++		// 只有焦点会话确实对应当前配置时才提供重启. 切换配置后运行键启动新选择.
++		let runId = DEBUG_RUN_COMMAND_ID;
++		let debugId = DEBUG_START_COMMAND_ID;
++		let stopId = STOP_ID;
++		const run = button(widgets, 'run', DEBUG_RUN_LABEL.value, () => commands.executeCommand(runId), () => runId);
++		const runIcon = icon(run, Codicon.run);
++		const start = button(widgets, 'debug', DEBUG_START_LABEL.value, () => commands.executeCommand(debugId), () => debugId);
++		const debugIcon = icon(start, Codicon.debug);
++		const stop = button(widgets, 'stop', STOP_LABEL.value, () => commands.executeCommand(stopId), () => stopId);
++		const stopIcon = icon(stop, Codicon.debugStop);
++		const model = debug.getViewModel();
++		const keys = new Set([CONTEXT_DEBUGGERS_AVAILABLE.key, CONTEXT_FOCUSED_SESSION_IS_ATTACH.key]);
++		const runChanged = Event.any(manager.onDidSelectConfiguration, debug.onDidChangeState, model.onDidFocusSession, Event.filter(contextKeys.onDidChangeContext, e => e.affectsSome(keys)));
++		this._register(Event.runAndSubscribe(runChanged, () => {
++			const { name, launch, type } = manager.selectedConfiguration;
++			const session = model.focusedSession;
++			const active = !!session && session.state !== State.Inactive && debug.state !== State.Inactive && !session.suppressDebugToolbar;
++			const matches = active && !!name && name === session.configuration.name && type === session.configuration.type
++				&& launch?.workspace?.uri.toString() === session.root?.uri.toString();
++			const rerun = matches && !!session.configuration.noDebug;
++			const restart = matches && !session.configuration.noDebug;
++			const attach = CONTEXT_FOCUSED_SESSION_IS_ATTACH.getValue(contextKeys);
++
++			// 没有选中配置时展示添加入口, 运行和调试仍走原生的活动文件流程.
++			configName.textContent = name || (manager.getLaunches().some(item => !item.hidden) ? addLabel : debugView);
++			config.ariaLabel = name && launch ? `${name} (${launch.name})` : configName.textContent;
++			configIcon.className = ThemeIcon.asClassName(name ? Codicon.window : Codicon.listSelection);
++			config.classList.toggle('islands-running', matches);
++
++			runId = rerun ? RESTART_SESSION_ID : DEBUG_RUN_COMMAND_ID;
++			debugId = restart ? RESTART_SESSION_ID : DEBUG_START_COMMAND_ID;
++			runIcon.className = ThemeIcon.asClassName(rerun ? Codicon.debugRerun : Codicon.run);
++			debugIcon.className = ThemeIcon.asClassName(restart ? Codicon.debugRestart : Codicon.debug);
++			const reason = debug.state === State.Initializing ? (chinese ? '正在初始化调试器' : localize('islands.initializing', "Initializing Debugger"))
++				: !CONTEXT_DEBUGGERS_AVAILABLE.getValue(contextKeys) ? (chinese ? '没有可用的调试器' : localize('islands.unavailable', "No Debugger Available")) : '';
++			run.disabled = start.disabled = !!reason;
++			run.ariaLabel = reason ? `${DEBUG_RUN_LABEL.value}: ${reason}` : rerun ? RESTART_LABEL.value : DEBUG_RUN_LABEL.value;
++			start.ariaLabel = reason ? `${DEBUG_START_LABEL.value}: ${reason}` : restart ? RESTART_LABEL.value : DEBUG_START_LABEL.value;
++
++			// 附加会话默认断开连接, 不把断开替换成终止进程.
++			stop.hidden = !active;
++			stopId = attach ? DISCONNECT_ID : STOP_ID;
++			stopIcon.className = ThemeIcon.asClassName(attach ? Codicon.debugDisconnect : Codicon.debugStop);
++			stop.ariaLabel = active ? `${attach ? DISCONNECT_LABEL.value : STOP_LABEL.value}: ${session.getLabel()}` : STOP_LABEL.value;
++		}));
++
++		// 下拉菜单与按钮共享当前动作及禁用状态, 包括重启和断开附加会话.
++		const runActions = (includeControls = false) => {
++			const session = model.focusedSession;
++			const buttons: [HTMLButtonElement, string][] = [[run, runId], [start, debugId], [stop, stopId]];
++			const primary = buttons.filter(([element]) => !element.hidden).map(([element, id]) =>
++				toAction({ id, label: element.ariaLabel!, enabled: !element.disabled, run: () => commands.executeCommand(id) }));
++			const controls = (id: MenuId) => getFlatContextMenuActions(menuService.getMenuActions(id, contextKeys))
++				.filter(action => action.id !== FOCUS_SESSION_ID && !primary.some(item => item.id === action.id));
++			const actions = includeControls && !stop.hidden ? Separator.join(primary, controls(MenuId.DebugToolBar), controls(MenuId.DebugToolBarStop)) : primary;
++
++			// 会话操作直接绑定菜单打开时的对象. 不能传入失效的会话 ID, 原生停止命令会把空目标当作全部会话.
++			return actions.map(action => {
++				const { id } = action;
++				if (id !== STOP_ID && id !== DISCONNECT_ID && id !== DISCONNECT_AND_SUSPEND_ID && id !== RESTART_SESSION_ID) {
++					return action;
++				}
++				return toAction({ ...action, run: async () => {
++					if (!session || session !== model.focusedSession || session !== debug.getModel().getSession(session.getId())) {
++						return;
++					}
++					// 遵循原生命令对托管子会话的处理, 重启时清空对应的调试控制台.
++					let target = session;
++					const showChildren = configuration.getValue<boolean>('debug.showSubSessionsInToolBar');
++					while (!showChildren && target.lifecycleManagedByParent && target.parentSession) {
++						target = target.parentSession;
++					}
++					if (id === RESTART_SESSION_ID) {
++						target.removeReplExpressions();
++						await debug.restartSession(target);
++					} else {
++						await debug.stopSession(target, id !== STOP_ID, id === DISCONNECT_AND_SUSPEND_ID);
++					}
++				} });
++			});
++		};
++		const configurationActions = () => {
++			const actions = [toAction({ id: DEBUG_VIEW, label: debugView, run: () => commands.executeCommand(DEBUG_VIEW) })];
++			if (manager.getLaunches().some(launch => !launch.hidden)) {
++				actions.push(toAction({ id: DEBUG_CONFIGURE_COMMAND_ID, label: DEBUG_CONFIGURE_LABEL, run: () => commands.executeCommand(DEBUG_CONFIGURE_COMMAND_ID) }));
++			}
++			return actions;
++		};
++
++		// 命令中心收起后仍可从运行组访问单步、暂停和扩展调试操作.
++		const more = dropdown('run-more', (chinese ? '更多运行操作' : localize('islands.moreRun', "More Run Actions")), () => {
++			const actions = configurationActions();
++			if (!stop.hidden && debug.getModel().getSessions().length > 1) {
++				actions.push(toAction({ id: SELECT_DEBUG_SESSION_ID, label: SELECT_DEBUG_SESSION_LABEL.value, run: () => commands.executeCommand(SELECT_DEBUG_SESSION_ID) }));
++			}
++			return Separator.join(runActions(true), actions);
++		});
++		icon(more, Codicon.kebabVertical);
++
++		// 原生单步和扩展操作同样依赖焦点. 上下文变化时只关闭这两个运行菜单.
++		this._register(Event.any(runChanged, debug.onDidEndSession, debug.onDidNewSession)(() => {
++			if (config.ariaExpanded === 'true' || more.ariaExpanded === 'true') {
++				contextView.hideContextView(true);
++			}
++		}));
++
++		// 复用标题栏的账户和管理菜单, 包括头像、徽标、配置文件及右键显隐偏好.
++		const tools = this._register(new ActionBar(append(header, $('.islands-actions')), {
++			allowContextMenu: true,
++			ariaLabel: (chinese ? '工作台操作' : localize('islands.tools', "Workbench Actions")),
++			actionViewItemProvider: (action, options) => {
++				if (action === ACCOUNTS_ACTIVITY_TILE_ACTION) {
++					return instantiation.createInstance(SimpleAccountActivityActionViewItem, { position: () => HoverPosition.BELOW }, options);
++				}
++				if (action === GLOBAL_ACTIVITY_TITLE_ACTION) {
++					return instantiation.createInstance(SimpleGlobalActivityActionViewItem, { position: () => HoverPosition.BELOW }, options);
++				}
++				return undefined;
++			}
++		}));
++		const everywhere = this._register(instantiation.createInstance(IslandsSearch));
++		this._register(CommandsRegistry.registerCommand('cloudStudio.searchEverywhere', () => everywhere.show()));
++		const search = toAction({
++			id: 'cloudStudio.searchEverywhere', label: (chinese ? '全局搜索 (双击 Shift)' : localize('islands.search', "Search Everywhere (Double Shift)")),
++			class: `islands-search ${ThemeIcon.asClassName(Codicon.search)}`,
++			run: () => everywhere.show()
++		});
++		const accountsChanged = storage.onDidChangeValue(StorageScope.PROFILE, AccountsActivityActionViewItem.ACCOUNTS_VISIBILITY_PREFERENCE_KEY, this._store);
++		this._register(Event.runAndSubscribe(accountsChanged, () => {
++			const actions = [search, GLOBAL_ACTIVITY_TITLE_ACTION];
++			if (isAccountsActionVisible(storage)) {
++				actions.unshift(ACCOUNTS_ACTIVITY_TILE_ACTION);
++			}
++			tools.clear();
++			tools.push(actions, { icon: true, label: false });
++		}));
++	}
++}
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/media/header.css
+@@ -0,0 +1,376 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++/* 挂载后才接管标题栏. 保留两端系统窗口控件的占位, 不让原生标题、菜单和操作占用宽度. */
++.monaco-workbench.cloud-islands-layout .part.titlebar:has(> .titlebar-container > .islands-header) {
++	/* 失焦时原生容器会降低不透明度, 底层也要保持深色. */
++	background-color: #25272d !important;
++	border-bottom: 0 !important;
++	box-shadow: none;
++}
++
++.monaco-workbench.cloud-islands-layout .part.titlebar > .titlebar-container:has(> .islands-header) {
++	/* fixed 的标题栏本身形成层叠上下文. 只提升展开的菜单, 不挡住其它弹层. */
++	&:has(> .islands-header > .islands-menubar.menu-open) {
++		z-index: 2575;
++	}
++
++	& > .titlebar-center,
++	& > :is(.titlebar-left, .titlebar-right) > :not(.window-controls-container) {
++		display: none !important;
++	}
++
++	& > :is(.titlebar-left, .titlebar-right) {
++		flex: none;
++		width: auto;
++		min-width: 0;
++		padding: 0;
++	}
++
++	& > .titlebar-left { order: 0; }
++	& > .titlebar-right { order: 2; }
++}
++
++/* 浅色编辑区同样使用深色主工具栏. 只有项目色随工作区变化, 弹出菜单沿用工作台主题. */
++.monaco-workbench.cloud-islands-layout .part.titlebar .islands-header {
++	--islands-header-icon: #ced0d6;
++	--islands-header-hover: #ffffff16;
++	--islands-header-pressed: #ffffff24;
++	--islands-header-focus: #84adff;
++	--vscode-titleBar-activeForeground: #e6e7ea;
++	--vscode-titleBar-inactiveForeground: #b4b8bf;
++	--vscode-menubar-selectionForeground: #fff;
++	--vscode-menubar-selectionBackground: var(--islands-header-hover);
++	--vscode-menubar-selectionBorder: transparent;
++	--vscode-toolbar-hoverBackground: var(--islands-header-hover);
++	box-sizing: border-box;
++	order: 1;
++	flex: 1 1 0;
++	min-width: 0;
++	display: flex;
++	align-items: center;
++	height: 40px;
++	padding: 0 5px;
++	gap: 10px;
++	font-size: 13px;
++	line-height: 20px;
++	color: #e6e7ea;
++	white-space: nowrap;
++	background: linear-gradient(90deg, #25272d, transparent 110px),
++		radial-gradient(ellipse 400px 120px at 110px 6px, hsl(var(--islands-hue) 76% 58% / 42%), transparent);
++	pointer-events: none;
++	z-index: 2500;
++
++	& > .islands-menubar,
++	& > .islands-actions,
++	& .islands-button {
++		pointer-events: auto;
++		-webkit-app-region: no-drag;
++	}
++
++	/* 展开时整行留给菜单标题. 原生 menubar 按可用宽度计算溢出, 不另起第二行. */
++	& > .islands-menu[aria-expanded="true"],
++	& > .islands-menu[aria-expanded="true"] ~ .islands-widgets,
++	& .islands-button[hidden],
++	& .islands-button > [hidden] {
++		display: none;
++	}
++
++	& > .islands-menubar,
++	& > .islands-widgets {
++		flex: 1 1 0;
++		min-width: 0;
++		align-items: center;
++	}
++
++	& > .islands-menubar > .menubar-menu-button > .menubar-menu-title {
++		border-radius: 6px;
++		line-height: 30px;
++	}
++
++	& > .islands-menubar > .menubar-menu-button:focus-visible > .menubar-menu-title {
++		box-shadow: inset 0 0 0 1px var(--islands-header-focus);
++	}
++
++	& > .islands-widgets {
++		container: islands-widgets / inline-size;
++		display: flex;
++		gap: 4px;
++	}
++
++	& .islands-button,
++	& .islands-actions .action-item > .action-label {
++		box-sizing: border-box;
++		display: inline-flex;
++		flex: none;
++		align-items: center;
++		justify-content: center;
++		gap: 6px;
++		min-width: 30px;
++		height: 30px;
++		border-radius: 6px;
++		border: 0;
++		padding: 0 5px;
++		background: transparent;
++		color: inherit;
++		cursor: pointer;
++	}
++
++	& .islands-button {
++		font: inherit;
++		white-space: nowrap;
++	}
++
++	& .islands-button:enabled:hover,
++	& .islands-actions .action-item:hover > .action-label {
++		background-color: var(--islands-header-hover);
++	}
++
++	& .islands-button:enabled:active,
++	& .islands-button[aria-expanded="true"],
++	& .islands-actions .action-item:active > .action-label {
++		background-color: var(--islands-header-pressed);
++	}
++
++	& .islands-button:focus:not(:focus-visible) {
++		outline: none;
++	}
++
++	& .islands-button:focus-visible,
++	& .islands-actions :is(.action-item, .action-label):focus-visible {
++		outline: 2px solid var(--islands-header-focus);
++		outline-offset: 0;
++	}
++
++	& .islands-button:disabled {
++		opacity: .5;
++		cursor: default;
++	}
++
++	& .islands-button > .codicon {
++		flex: none;
++		font-size: 16px;
++		color: var(--islands-header-icon);
++	}
++
++	& .islands-button > .codicon-chevron-down {
++		font-size: 14px;
++		color: #a3a8b5;
++	}
++
++	& .islands-menu > .codicon {
++		font-size: 20px;
++	}
++
++	& .islands-widgets > :is(.islands-project, .islands-branch, .islands-config) {
++		flex-shrink: 1;
++		min-width: 66px;
++		padding: 0 7px;
++	}
++
++	& .islands-label {
++		min-width: 0;
++		max-width: 23ch;
++		overflow: hidden;
++		text-overflow: ellipsis;
++	}
++
++	& .islands-project {
++		margin-inline-end: 8px;
++	}
++
++	& .islands-initial {
++		display: grid;
++		place-items: center;
++		flex: none;
++		width: 20px;
++		height: 20px;
++		border-radius: 5px;
++		color: white;
++		font: 500 12px/1 var(--monaco-monospace-font, monospace);
++		background: linear-gradient(155deg, hsl(var(--islands-hue) 85% 56%), hsl(calc(var(--islands-hue) + 30) 76% 63%));
++	}
++
++	& .islands-config {
++		margin-inline-start: auto;
++	}
++
++	& .islands-config > .codicon-window {
++		position: relative;
++		color: #548af7;
++	}
++
++	& .islands-running > .codicon-window::after {
++		content: "";
++		position: absolute;
++		top: -1px;
++		right: -1px;
++		width: 6px;
++		height: 6px;
++		border-radius: 50%;
++		background: #5fba6c;
++		box-shadow: 0 0 0 1px #25272d;
++	}
++
++	& :is(.islands-run, .islands-debug) > .codicon {
++		font-size: 18px;
++		color: #5fba6c;
++	}
++
++	& .islands-button:has(> :is(.codicon-debug-rerun, .codicon-debug-restart)) {
++		background-color: #579c60;
++	}
++
++	& .islands-button.islands-stop {
++		background-color: #c94f50;
++	}
++
++	& .islands-button > :is(.codicon-debug-rerun, .codicon-debug-restart, .codicon-debug-stop, .codicon-debug-disconnect) {
++		color: white;
++	}
++
++	& .islands-button:has(> :is(.codicon-debug-rerun, .codicon-debug-restart, .codicon-debug-stop, .codicon-debug-disconnect)):hover {
++		filter: brightness(1.14);
++	}
++
++	/* 账户、搜索和管理使用真实的 ActionBar. 头像及活动徽标不参与按钮测宽. */
++	& > .islands-actions {
++		flex: none;
++		margin-inline-start: clamp(0px, 10vw - 64px, 58px);
++		color: var(--islands-header-icon);
++	}
++
++	& .islands-actions .actions-container {
++		gap: 8px;
++	}
++
++	& .islands-actions .action-item > .action-label {
++		width: 32px;
++		font-size: 20px;
++	}
++
++	& .islands-actions :is(.badge, .profile-badge) {
++		position: absolute;
++		right: 0;
++		bottom: 0;
++		pointer-events: none;
++	}
++
++	& .islands-actions :is(.badge-content, .profile-badge-content) {
++		box-sizing: border-box;
++		min-width: 12px;
++		padding: 0 2px;
++		background: #416ac6;
++		color: white;
++		border-radius: 6px;
++		font-size: 9px;
++		line-height: 12px;
++		text-align: center;
++	}
++}
++
++/* 只在启用操作图标时覆盖对应字形. 右侧 ActionBar 复用 actions.css 的图标映射. */
++.monaco-workbench.cloud-islands-layout.cloud-islands-actions .part.titlebar .islands-header .islands-button {
++	& > :is(.codicon-git-branch, .codicon-chevron-down, .codicon-list-selection, .codicon-debug-rerun, .codicon-debug-restart, .codicon-kebab-vertical)::before {
++		content: "";
++		display: block;
++		width: 1em;
++		height: 1em;
++		background: currentColor;
++		mask: var(--islands-glyph) center / contain no-repeat;
++	}
++
++	& > .codicon-chevron-down { --islands-glyph: url("./actions/general/chevronDownLarge.svg"); }
++	& > .codicon-git-branch { --islands-glyph: url("./actions/general/vcs.svg"); }
++	& > .codicon-list-selection { --islands-glyph: url("./actions/general/listFiles.svg"); }
++	/* 运行和调试图标有独立的描边与填充色, 不将双色 SVG 合并为实心蒙版. */
++	& > :is(.codicon-run, .codicon-debug)::before {
++		content: "";
++		display: block;
++		width: 1em;
++		height: 1em;
++		background: var(--islands-glyph) center / contain no-repeat;
++	}
++
++	& > .codicon-run { --islands-glyph: url("./actions/run/run_dark.svg"); }
++	& > .codicon-debug { --islands-glyph: url("./actions/run/debug_dark.svg"); }
++	& > .codicon-debug-rerun { --islands-glyph: url("./actions/run/rerun_dark.svg"); }
++	& > .codicon-debug-restart { --islands-glyph: url("./actions/run/restartDebug_dark.svg"); }
++	& > .codicon-kebab-vertical {
++		--islands-glyph: url("./actions/general/moreHorizontal.svg");
++		transform: rotate(90deg);
++	}
++}
++
++/* 仅调整顶栏下拉菜单. 长路径和配置名不挤占右侧快捷键, 高度由原生可滚动菜单控制. */
++.monaco-workbench.cloud-islands-layout .islands-header-popup .monaco-menu .monaco-action-bar.vertical {
++	min-width: 240px;
++
++	& .action-item .action-menu-item {
++		min-height: 26px;
++		padding-inline-end: 6px;
++	}
++
++	& .action-label:not(.separator),
++	& .menu-header-title > span {
++		max-width: min(480px, 60vw);
++		white-space: nowrap;
++		overflow: hidden;
++		text-overflow: ellipsis;
++	}
++
++	& .menu-header-title {
++		height: 24px;
++		color: var(--islands-muted);
++	}
++
++	& .menu-header-title > span {
++		font-size: 12px;
++		font-weight: 600;
++	}
++
++	& .keybinding {
++		flex-shrink: 0;
++	}
++}
++
++/* 根据窗口控件和账户工具实际让出的空间收起文字, 不隐藏功能入口. */
++@container islands-widgets (max-width: 500px) {
++	.monaco-workbench.cloud-islands-layout .part.titlebar .islands-header .islands-widgets > .islands-branch {
++		min-width: 0;
++		flex-shrink: 0;
++		padding: 0 4px;
++		gap: 2px;
++	}
++
++	.monaco-workbench.cloud-islands-layout .islands-branch .islands-label {
++		display: none;
++	}
++}
++
++@container islands-widgets (max-width: 380px) {
++	.monaco-workbench.cloud-islands-layout .part.titlebar .islands-header .islands-widgets > .islands-config {
++		min-width: 0;
++		flex-shrink: 0;
++		padding: 0 4px;
++		gap: 2px;
++	}
++
++	.monaco-workbench.cloud-islands-layout .islands-config .islands-label {
++		display: none;
++	}
++}
++
++@container islands-widgets (max-width: 295px) {
++	.monaco-workbench.cloud-islands-layout .part.titlebar .islands-header .islands-widgets > .islands-button {
++		padding: 0 3px;
++		min-width: 26px;
++		margin-inline-end: 0;
++	}
++
++	.monaco-workbench.cloud-islands-layout .islands-widgets :is(.islands-label, .codicon-chevron-down) {
++		display: none;
++	}
++}
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsSearch.ts
+@@ -0,0 +1,336 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import { $, addDisposableListener, append, EventType, isHTMLInputElement, prepend } from '../../../../base/browser/dom.js';
++import { RunOnceScheduler } from '../../../../base/common/async.js';
++import { CancellationTokenSource } from '../../../../base/common/cancellation.js';
++import { Disposable, DisposableStore, isDisposable, toDisposable } from '../../../../base/common/lifecycle.js';
++import { IModelService } from '../../../../editor/common/services/model.js';
++import { getNLSLanguage, localize } from '../../../../nls.js';
++import { IContextKeyService } from '../../../../platform/contextkey/common/contextkey.js';
++import { IInstantiationService } from '../../../../platform/instantiation/common/instantiation.js';
++import { Extensions, IQuickAccessProvider, IQuickAccessRegistry } from '../../../../platform/quickinput/common/quickAccess.js';
++import { IQuickInputService, IQuickPick, QuickInputHideReason } from '../../../../platform/quickinput/common/quickInput.js';
++import { Registry } from '../../../../platform/registry/common/platform.js';
++import { IWorkbenchLayoutService } from '../../../services/layout/browser/layoutService.js';
++import { ITextFileService } from '../../../services/textfile/common/textfiles.js';
++import { ISymbolQuickPickItem } from '../../search/browser/symbolsQuickAccess.js';
++import './media/search.css';
++
++const chinese = getNLSLanguage() === 'zh-cn';
++const scopes = [
++	{
++		prefix: '', name: chinese ? '文件' : localize('search.files', "Files"),
++		hint: chinese ? '输入文件名或路径, 留空查看最近文件' : localize('search.files.hint', "File name or path, or browse recent files")
++	},
++	{
++		prefix: '#', name: chinese ? '符号' : localize('search.symbols', "Symbols"),
++		hint: chinese ? '搜索项目中的符号' : localize('search.symbols.hint', "Symbol name in project")
++	},
++	{
++		prefix: '>', name: chinese ? '操作' : localize('search.actions', "Actions"),
++		hint: chinese ? '搜索操作或命令' : localize('search.actions.hint', "Action or command name")
++	},
++	{
++		prefix: '%', name: chinese ? '文本' : localize('search.text', "Text"),
++		hint: chinese ? '搜索项目中的文本' : localize('search.text.hint', "Text in project files")
++	}
++];
++
++type SearchPicker = IQuickPick<ISymbolQuickPickItem, { useSeparators: true }>;
++
++interface FileContext {
++	readonly filter: string;
++	readonly items: SearchPicker['items'];
++	readonly active: ISymbolQuickPickItem;
++}
++
++/** 独立的选择器沿用 Quick Access 的提供方, 不接管 Ctrl+P 的控制器或输入历史. */
++export class IslandsSearch extends Disposable {
++	private readonly providers = new Map<string, IQuickAccessProvider>();
++	private current: SearchPicker | undefined;
++	private preview = false;
++
++	constructor(
++		@IWorkbenchLayoutService private readonly layout: IWorkbenchLayoutService,
++		@IQuickInputService private readonly quick: IQuickInputService,
++		@IInstantiationService private readonly instantiation: IInstantiationService,
++		@IContextKeyService private readonly context: IContextKeyService,
++		@IModelService private readonly models: IModelService,
++		@ITextFileService private readonly textFiles: ITextFileService
++	) {
++		super();
++		const root = layout.mainContainer;
++		// 缩小窗口或退出模式时, 只取消本组件仍在显示的选择器.
++		this._register(toDisposable(() => {
++			if (this.current && this.quick.currentQuickInput === this.current) {
++				void this.quick.cancel(QuickInputHideReason.Gesture);
++			}
++		}));
++		let pressed = false;
++		let lastTap = -Infinity;
++		const reset = () => { pressed = false; lastTap = -Infinity; };
++		// 只有连续两次单独轻按 Shift 生效. 大写输入、选择文本、鼠标多选都不能触发.
++		this._register(addDisposableListener(root, EventType.POINTER_DOWN, reset, true));
++		this._register(addDisposableListener(root, EventType.KEY_DOWN, e => {
++			if (e.key !== 'Shift' || e.repeat || e.altKey || e.ctrlKey || e.metaKey || e.isComposing) {
++				reset();
++			} else {
++				pressed = true;
++			}
++		}, true));
++		this._register(addDisposableListener(root, EventType.KEY_UP, e => {
++			if (e.key !== 'Shift' || !pressed || e.defaultPrevented || this.quick.currentQuickInput) {
++				reset();
++				return;
++			}
++			pressed = false;
++			if (e.timeStamp - lastTap <= 400) {
++				reset();
++				this.show();
++			} else {
++				lastTap = e.timeStamp;
++			}
++		}, true));
++	}
++
++	show(): void {
++		if (!this.quick.currentQuickInput && this.layout.mainContainer.classList.contains('cloud-islands-layout')) {
++			this.open(0, '', [0, 0]);
++		}
++	}
++
++	private open(index: number, query: string, selection: readonly [number, number] | undefined, file?: FileContext): void {
++		const { prefix, name, hint } = scopes[index];
++		const descriptor = Registry.as<IQuickAccessRegistry>(Extensions.Quickaccess).getQuickAccessProvider(prefix, this.context);
++		// 注册表找不到专用提供方时会返回文件搜索, 不能把文件结果当成另一种范围.
++		if (descriptor?.prefix !== prefix) {
++			return;
++		}
++		let provider = this.providers.get(prefix);
++		if (!provider) {
++			provider = this.instantiation.createInstance(descriptor.ctor);
++			this.providers.set(prefix, provider);
++			if (isDisposable(provider)) {
++				this._register(provider);
++			}
++		}
++
++		const session = new DisposableStore();
++		const picker = this.quick.createQuickPick<ISymbolQuickPickItem>({ useSeparators: true });
++		// 文件内的 @ 查询依赖追加符号前的候选列表和选中文件. 直接粘贴含 @ 的路径仍按文件名处理.
++		const resume = !prefix && file && query.startsWith(file.filter + '@') ? file : undefined;
++		picker.value = resume?.filter ?? query;
++		if (!prefix) {
++			let previous = picker.value;
++			file = resume;
++			session.add(picker.onDidChangeValue(value => {
++				if (file && !value.startsWith(file.filter + '@')) {
++					file = undefined;
++				}
++				const [active] = picker.activeItems;
++				if (!file && previous && value.startsWith(previous + '@') && active?.resource) {
++					file = { filter: previous, items: picker.items, active };
++				}
++				previous = value;
++			}));
++		}
++		picker.placeholder = hint;
++		picker.ariaLabel = name + ': ' + hint;
++		picker.contextKey = descriptor.contextKey;
++
++		// 原生提供方读取 value 时会剥掉自己的前缀. 只为它补前缀, 写入和 UI 更新
++		// 仍在原对象上执行, 因而全选、删除、粘贴和输入法看到的始终是纯查询.
++		const source = prefix ? new Proxy(picker, {
++			get: (target, key) => key === 'value' ? prefix + target.value : Reflect.get(target, key),
++			set: (target, key, value) => Reflect.set(target, key, value)
++		}) : picker;
++		const cts = new CancellationTokenSource();
++		session.add(provider.provide(source, cts.token));
++		// 在显示前重放从文件过滤到符号过滤的切换, 由原生提供方重新获取符号和定位.
++		if (resume) {
++			picker.items = resume.items;
++			picker.activeItems = [resume.active];
++			picker.value = query;
++		}
++		picker.valueSelection = selection;
++		// 其他选择器接管时只发 didHide. 等提供方完成预览清理, 再释放本次搜索.
++		session.add(picker.onDidHide(() => {
++			this.current = undefined;
++			cts.dispose(!picker.selectedItems.length);
++			session.dispose();
++			picker.dispose();
++		}));
++		picker.show();
++		this.current = picker;
++		picker.focusOnInput();
++
++		const input = this.layout.mainContainer.ownerDocument.activeElement;
++		const filter = isHTMLInputElement(input) ? input.closest<HTMLElement>('.quick-input-filter') : null;
++		const header = filter?.closest<HTMLElement>('.quick-input-header');
++		const widget = header?.closest<HTMLElement>('.quick-input-widget');
++		if (!filter || !header || !widget) {
++			picker.hide();
++			return;
++		}
++
++		// 原生拖动从标题空白处按下开始, 双击重置看第二次抬起. 不干预输入框和操作按钮.
++		session.add(addDisposableListener(header, EventType.MOUSE_DOWN, e => {
++			if (e.target === header) {
++				e.preventDefault();
++				e.stopPropagation();
++				picker.focusOnInput();
++			}
++		}));
++		session.add(addDisposableListener(header, EventType.MOUSE_UP, e => {
++			if (e.target === header && e.detail === 2) {
++				e.stopPropagation();
++			}
++		}));
++
++		const bar = prepend(widget, $('.islands-search-bar'));
++		const tabs = append(bar, $('.islands-search-tabs', {
++			role: 'tablist', 'aria-label': chinese ? '搜索范围' : localize('search.scopes', "Search Scope")
++		}));
++		const icon = prepend(filter, $('span.islands-search-icon', { 'aria-hidden': 'true' }));
++		const clearLabel = chinese ? '清空搜索' : localize('search.clear', "Clear search");
++		const clear = append(filter, $('button.islands-search-clear.codicon.codicon-close', {
++			type: 'button', title: clearLabel, 'aria-label': clearLabel
++		}));
++		const footer = append(widget, $('.islands-search-footer'));
++		session.add(toDisposable(() => {
++			bar.remove();
++			icon.remove();
++			clear.remove();
++			footer.remove();
++		}));
++
++		const change = async (target: number) => {
++			if (target === index) {
++				picker.focusOnInput();
++				return;
++			}
++			// 选区由共享输入框维护, 必须先取出. 文本和文件提供方分别在 willHide 和 didHide 恢复预览.
++			const { value, valueSelection } = picker;
++			await this.quick.cancel(QuickInputHideReason.Gesture);
++			if (!this._store.isDisposed && !this.quick.currentQuickInput) {
++				this.open(target, value, valueSelection, file);
++			}
++		};
++		scopes.forEach(({ name }, position) => {
++			const shortcut = 'Alt+' + (position + 1);
++			const button = append(tabs, $('button', {
++				type: 'button', role: 'tab', 'aria-selected': String(position === index), tabIndex: position === index ? 0 : -1,
++				'aria-keyshortcuts': shortcut, title: name + ' (' + shortcut + ')'
++			}, name));
++			session.add(addDisposableListener(button, EventType.CLICK, () => change(position)));
++		});
++		session.add(addDisposableListener(bar, EventType.MOUSE_DOWN, e => e.preventDefault()));
++		session.add(addDisposableListener(clear, EventType.MOUSE_DOWN, e => e.preventDefault()));
++		session.add(addDisposableListener(clear, EventType.CLICK, () => {
++			picker.value = '';
++			picker.focusOnInput();
++		}));
++		const updateClear = () => { clear.hidden = !picker.value; };
++		session.add(picker.onDidChangeValue(updateClear));
++		updateClear();
++
++		const canPreview = prefix === '' || prefix === '#';
++		const toggle = canPreview ? this.addPreview(session, picker, bar, footer) : undefined;
++		const accept = prefix === '>' ? (chinese ? '执行' : localize('search.run', "Run")) : (chinese ? '打开' : localize('search.open', "Open"));
++		footer.append($('kbd', {}, '↑ ↓'), chinese ? '选择' : localize('search.navigate', "Navigate"),
++			$('kbd', {}, 'Enter'), accept, $('kbd', {}, 'Alt+1–4'), chinese ? '切换范围' : localize('search.switch', "Switch scope"),
++			$('kbd', {}, 'Esc'), chinese ? '关闭' : localize('search.close', "Close"));
++
++		// Tab 和 Shift+Tab 留给原生焦点遍历, 包括结果操作栏和转到搜索面板的按钮.
++		session.add(addDisposableListener(widget, EventType.KEY_DOWN, e => {
++			if (e.ctrlKey || e.metaKey || e.shiftKey || e.isComposing || e.defaultPrevented) {
++				return;
++			}
++			// 让浏览器激活获得焦点的按钮, 不同时执行 QuickPick 的 Enter 或空格命令.
++			if (!e.altKey && (e.key === 'Enter' || e.key === ' ') && (bar.contains(e.target as Node) || e.target === clear)) {
++				e.stopPropagation();
++				return;
++			}
++			let target = e.altKey ? scopes.findIndex((_, i) => e.code === 'Digit' + (i + 1)) : -1;
++			if (!e.altKey && tabs.contains(e.target as Node) && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
++				target = (index + scopes.length + (e.key === 'ArrowLeft' ? -1 : 1)) % scopes.length;
++			}
++			if (target >= 0) {
++				e.preventDefault();
++				e.stopPropagation();
++				void change(target);
++			} else if (toggle && e.altKey && e.code === 'KeyP') {
++				e.preventDefault();
++				e.stopPropagation();
++				toggle();
++			}
++		}, true));
++	}
++
++	private addPreview(session: DisposableStore, picker: SearchPicker, bar: HTMLElement, footer: HTMLElement): () => void {
++		const label = chinese ? '预览' : localize('search.preview', "Preview");
++		const button = append(bar, $('button.islands-search-toggle', { type: 'button', title: label + ' (Alt+P)' },
++			$('span.codicon.codicon-split-horizontal', { 'aria-hidden': 'true' }), label));
++		const pane = $('pre.islands-search-preview', { 'aria-label': label });
++		footer.before(pane);
++		session.add(toDisposable(() => pane.remove()));
++
++		// 快速上下移动时只读停留的结果. 不打开临时编辑器, 也不让迟到的读取覆盖新选项.
++		const render = session.add(new RunOnceScheduler(async () => {
++			const [item] = picker.activeItems;
++			if (!item?.resource) {
++				return;
++			}
++			const line = item.symbol?.location.range?.startLineNumber ?? 1;
++			const start = Math.max(1, line - 3);
++			const model = this.models.getModel(item.resource);
++			let lines: string[];
++			if (model) {
++				// 已打开的文件直接读取内存, 包括未保存的修改.
++				const count = Math.max(0, Math.min(30, model.getLineCount() - start + 1));
++				lines = Array.from({ length: count }, (_, offset) => model.getLineContent(start + offset));
++			} else {
++				try {
++					const text = await this.textFiles.read(item.resource, { acceptTextOnly: true, limits: { size: 1024 * 1024 } });
++					lines = text.value.split(/\r?\n/, start + 29).slice(start - 1);
++				} catch {
++					// 二进制、过大或已失效的文件仍可交给原生编辑器打开.
++					lines = [];
++				}
++			}
++			if (session.isDisposed || !this.preview || picker.activeItems[0] !== item) {
++				return;
++			}
++			pane.replaceChildren();
++			if (!lines.length) {
++				pane.textContent = chinese ? '无法预览此文件' : localize('search.noPreview', "Preview unavailable");
++			}
++			lines.forEach((text, offset) => {
++				const number = start + offset;
++				append(pane, $(item.symbol && number === line ? 'div.current' : 'div', {}, $('span', {}, String(number)), text.slice(0, 500)));
++			});
++		}, 120));
++		const update = () => {
++			button.setAttribute('aria-pressed', String(this.preview));
++			pane.hidden = !this.preview;
++			pane.textContent = '';
++			pane.scrollTop = pane.scrollLeft = 0;
++			render.cancel();
++			if (this.preview) {
++				render.schedule();
++			}
++		};
++		const toggle = () => {
++			this.preview = !this.preview;
++			update();
++			picker.focusOnInput();
++		};
++		session.add(addDisposableListener(button, EventType.CLICK, toggle));
++		session.add(picker.onDidChangeActive(update));
++		update();
++		return toggle;
++	}
++}
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsPath.ts
+@@ -0,0 +1,497 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import { $, addDisposableListener, append, clearNode, DisposableResizeObserver, EventHelper, EventType, isMouseEvent, prepend, trackFocus } from '../../../../base/browser/dom.js';
++import { StandardKeyboardEvent } from '../../../../base/browser/keyboardEvent.js';
++import { IListRenderer } from '../../../../base/browser/ui/list/list.js';
++import { List } from '../../../../base/browser/ui/list/listWidget.js';
++import { mainWindow } from '../../../../base/browser/window.js';
++import { IAction, toAction } from '../../../../base/common/actions.js';
++import { compareFileNames } from '../../../../base/common/comparers.js';
++import { toErrorMessage } from '../../../../base/common/errorMessage.js';
++import { onUnexpectedError } from '../../../../base/common/errors.js';
++import { unmnemonicLabel } from '../../../../base/common/labels.js';
++import { AnchorPosition } from '../../../../base/common/layout.js';
++import { Disposable, DisposableStore, MutableDisposable, toDisposable } from '../../../../base/common/lifecycle.js';
++import { basename, dirname, joinPath } from '../../../../base/common/resources.js';
++import { URI } from '../../../../base/common/uri.js';
++import { getCodeEditor } from '../../../../editor/browser/editorBrowser.js';
++import { getNLSLanguage, localize } from '../../../../nls.js';
++import { ICommandService } from '../../../../platform/commands/common/commands.js';
++import { IContextMenuService, IContextViewService, IOpenContextView } from '../../../../platform/contextview/browser/contextView.js';
++import { FileKind, IFileService, IFileStat } from '../../../../platform/files/common/files.js';
++import { IInstantiationService } from '../../../../platform/instantiation/common/instantiation.js';
++import { IKeybindingService } from '../../../../platform/keybinding/common/keybinding.js';
++import { ResultKind } from '../../../../platform/keybinding/common/keybindingResolver.js';
++import { ILabelService } from '../../../../platform/label/common/label.js';
++import { IUriIdentityService } from '../../../../platform/uriIdentity/common/uriIdentity.js';
++import { IWorkspaceContextService } from '../../../../platform/workspace/common/workspace.js';
++import { DEFAULT_LABELS_CONTAINER, IResourceLabel, ResourceLabels } from '../../../browser/labels.js';
++import { EditorResourceAccessor, SideBySideEditor } from '../../../common/editor.js';
++import { IEditorGroupsService } from '../../../services/editor/common/editorGroupsService.js';
++import { IEditorService } from '../../../services/editor/common/editorService.js';
++import { IWorkbenchLayoutService, Parts } from '../../../services/layout/browser/layoutService.js';
++import { IStatusbarService } from '../../../services/statusbar/browser/statusbar.js';
++import { REVEAL_IN_EXPLORER_COMMAND_ID } from '../../files/browser/fileConstants.js';
++import './media/path.css';
++
++const chinese = getNLSLanguage() === 'zh-cn';
++
++/** 状态栏的路径只跟踪主编辑器资源, 不接管编辑器组的符号导航. */
++export class IslandsPath extends Disposable {
++	private readonly editors: IEditorService;
++	private picker: IOpenContextView | undefined;
++
++	constructor(
++		@IWorkbenchLayoutService layout: IWorkbenchLayoutService,
++		@IInstantiationService private readonly instantiation: IInstantiationService,
++		@IEditorGroupsService groups: IEditorGroupsService,
++		@IEditorService editorService: IEditorService,
++		@IWorkspaceContextService workspace: IWorkspaceContextService,
++		@IFileService private readonly files: IFileService,
++		@IUriIdentityService private readonly identity: IUriIdentityService,
++		@ILabelService private readonly labelService: ILabelService,
++		@ICommandService private readonly commands: ICommandService,
++		@IContextMenuService menus: IContextMenuService,
++		@IContextViewService private readonly contextView: IContextViewService,
++		@IKeybindingService keybindings: IKeybindingService,
++		@IStatusbarService status: IStatusbarService
++	) {
++		super();
++		// 自动化等弹窗有独立的编辑器组, 不让它们清空主窗口底部的文件路径.
++		this.editors = editorService.createScoped(groups.mainPart, this._store);
++		const statusbar = layout.getContainer(mainWindow, Parts.STATUSBAR_PART);
++		if (!statusbar) {
++			return;
++		}
++
++		// 原生状态栏会清空并重建左右两组条目, 因此路径与两组并列.
++		const path = prepend(statusbar, $('nav.islands-path.show-file-icons', {
++			'aria-label': (chinese ? '导航栏' : localize('path.label', "Navigation Bar"))
++		}));
++		this._register(toDisposable(() => path.remove()));
++		this._register(bindWidgets(statusbar, status, this.editors));
++		const labels = this._register(instantiation.createInstance(ResourceLabels, DEFAULT_LABELS_CONTAINER));
++		const current = this._register(new DisposableStore());
++		const activeResource = () => EditorResourceAccessor.getCanonicalUri(this.editors.activeEditor, { supportSideBySide: SideBySideEditor.PRIMARY });
++
++		const update = () => {
++			current.clear();
++			labels.clear();
++			clearNode(path);
++
++			// 欢迎页、未保存的缓冲区等没有可定位的文件, 不保留上个编辑器的路径.
++			const resource = activeResource();
++			if (!resource || !files.hasProvider(resource) || !basename(resource)) {
++				return;
++			}
++
++			const folder = workspace.getWorkspaceFolder(resource);
++			const actions: HTMLElement[] = [];
++			let menuOpen = false;
++			const menu = (anchor: HTMLElement, items: IAction[]) => {
++				anchor.focus();
++				menuOpen = true;
++				menus.showContextMenu({
++					getAnchor: () => anchor, getActions: () => items, autoSelectItem: true,
++					onHide: () => menuOpen = false
++				});
++			};
++			current.add(toDisposable(() => {
++				this.picker?.close();
++				if (menuOpen) {
++					contextView.hideContextView(true);
++				}
++			}));
++
++			const add = (uri: URI, fileKind: FileKind, child?: URI) => {
++				const item = append(path, $('span.islands-path-item'));
++				const title = labelService.getUriLabel(uri);
++				const button = append(item, $('button', { type: 'button', 'aria-label': title }));
++				actions.push(button);
++				button.classList.toggle('islands-root', fileKind === FileKind.ROOT_FOLDER);
++				labels.create(button).setFile(uri, { fileKind, hideIcon: fileKind !== FileKind.FILE, hidePath: true, title, labelEscapeNewLines: true });
++
++				// 工作区外的资源不推测可浏览的目录范围, 仍然返回现有编辑器.
++				if (!folder) {
++					current.add(addDisposableListener(button, EventType.CLICK, () => this.editors.activeEditorPane?.focus()));
++					return item;
++				}
++
++				// 目录预选路径的下一段, 文件预选自身. 上键或右键可直接转到目录的同级项.
++				const siblings = () => this.browse(button, folder.uri, dirname(uri), uri);
++				const open = () => child ? this.browse(button, folder.uri, uri, child) : siblings();
++				button.ariaHasPopup = 'menu';
++				button.ariaExpanded = 'false';
++				// 再点同一段时, 不让按下先触发失焦关闭, 随后的 click 才能正确切换菜单.
++				current.add(addDisposableListener(button, EventType.MOUSE_DOWN, event => {
++					if (event.button === 0 && button.ariaExpanded === 'true') {
++						event.preventDefault();
++					}
++				}));
++				current.add(addDisposableListener(button, EventType.CLICK, event => {
++					if (event.ctrlKey || event.metaKey) {
++						this.picker?.close();
++						this.reveal(uri);
++					} else {
++						open();
++					}
++				}));
++				current.add(addDisposableListener(button, EventType.KEY_DOWN, event => {
++					if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
++						EventHelper.stop(event, true);
++						this.reveal(uri);
++					} else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
++						EventHelper.stop(event, true);
++						if (event.key === 'ArrowUp' && fileKind !== FileKind.ROOT_FOLDER) {
++							siblings();
++						} else {
++							open();
++						}
++					}
++				}));
++				current.add(addDisposableListener(button, EventType.CONTEXT_MENU, event => {
++					EventHelper.stop(event, true);
++					const items = [toAction({ id: REVEAL_IN_EXPLORER_COMMAND_ID, label: (chinese ? '在项目中定位' : localize('path.reveal', "Reveal in Explorer")), run: () => this.reveal(uri) })];
++					if (fileKind === FileKind.FOLDER) {
++						items.push(toAction({ id: 'islands.path.siblings', label: (chinese ? '显示同级项目' : localize('path.siblings', "Show Siblings")), run: siblings }));
++					}
++					menu(button, items);
++				}));
++				return item;
++			};
++
++			if (!folder) {
++				add(resource, FileKind.FILE);
++				return;
++			}
++
++			// 从工作区根构造 URI, 保留远程文件系统的 scheme 和 authority.
++			const segments = [{ uri: folder.uri, name: folder.name }];
++			const relative = identity.extUri.relativePath(folder.uri, resource);
++			for (const name of relative?.split('/').slice(0, -1) ?? []) {
++				segments.push({ uri: joinPath(segments[segments.length - 1].uri, name), name });
++			}
++
++			const root = add(folder.uri, FileKind.ROOT_FOLDER, segments[1]?.uri ?? resource);
++			const more = append(path, $('span.islands-path-item'));
++			const moreLabel = (chinese ? '显示省略的目录' : localize('path.more', "Show Hidden Folders"));
++			const button = append(more, $('button', { type: 'button', 'aria-label': moreLabel, 'aria-haspopup': 'menu', title: moreLabel }, '…'));
++			actions.push(button);
++			const items = segments.map((dir, index) => index === 0 ? root : add(dir.uri, FileKind.FOLDER, segments[index + 1]?.uri ?? resource));
++			const file = add(resource, FileKind.FILE);
++
++			// 省略号只列折叠的路径段, 选择后仍从同一个按钮向上展开.
++			current.add(addDisposableListener(button, EventType.CLICK, () => {
++				const hidden: IAction[] = [];
++				for (const [index, dir] of segments.entries()) {
++					if (items[index].hidden) {
++						hidden.push(toAction({
++							id: `islands.path.folder.${index}`, label: unmnemonicLabel(dir.name),
++							run: () => this.browse(button, folder.uri, dir.uri, segments[index + 1]?.uri ?? resource)
++						}));
++					}
++				}
++				menu(button, hidden);
++			}));
++
++			// Tab 和 Enter/空格沿用按钮行为. 左右键到达边界后交回状态栏.
++			current.add(addDisposableListener(path, EventType.KEY_DOWN, event => {
++				if ((event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') || event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) {
++					return;
++				}
++				const buttons = actions.filter(action => !action.parentElement?.hidden);
++				const index = buttons.findIndex(button => button === event.target);
++				const next = buttons[index + (event.key === 'ArrowLeft' ? -1 : 1)];
++				if (index >= 0 && next) {
++					EventHelper.stop(event, true);
++					next.focus();
++				}
++			}));
++
++			// 仅主编辑区未绑定的 Alt+Home 进入路径, 不截走列表或用户快捷键.
++			current.add(addDisposableListener(layout.mainContainer, EventType.KEY_DOWN, event => {
++				if (event.key !== 'Home' || !event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.defaultPrevented) {
++					return;
++				}
++				const key = new StandardKeyboardEvent(event);
++				if (layout.hasFocus(Parts.EDITOR_PART) && file.getClientRects().length && keybindings.softDispatch(key, key.target).kind === ResultKind.NoMatchingKb) {
++					EventHelper.stop(event, true);
++					actions[actions.length - 1].focus();
++				}
++			}));
++
++			// 监听分到的实际宽度, 扩展更新状态栏时不依赖窗口大小变化.
++			const observer = current.add(new DisposableResizeObserver('islandsPath', () => fitPath(path, items, more, file)));
++			current.add(observer.observe(path));
++		};
++
++		this._register(this.editors.onDidActiveEditorChange(update));
++		this._register(workspace.onDidChangeWorkspaceFolders(update));
++		this._register(files.onDidChangeFileSystemProviderRegistrations(e => {
++			if (e.scheme === activeResource()?.scheme) {
++				update();
++			}
++		}));
++		update();
++	}
++
++	private reveal(uri: URI): void {
++		void this.commands.executeCommand(REVEAL_IN_EXPLORER_COMMAND_ID, uri).catch(onUnexpectedError);
++	}
++
++	/** 菜单挂在当前段上, 由工作台负责上方定位、外部点击和焦点恢复. */
++	private browse(anchor: HTMLElement, root: URI, directory: URI, selected: URI): void {
++		if (anchor.ariaExpanded === 'true') {
++			this.picker?.close();
++			return;
++		}
++
++		anchor.focus();
++		anchor.ariaExpanded = 'true';
++		this.picker = this.contextView.showContextView({
++			hostAsPopover: true,
++			anchorPosition: AnchorPosition.ABOVE,
++			getAnchor: () => anchor,
++			render: container => this.renderPicker(container, root, directory, selected),
++			onHide: () => {
++				anchor.ariaExpanded = 'false';
++				this.picker = undefined;
++			}
++		}, anchor.parentElement!);
++	}
++
++	private renderPicker(container: HTMLElement, root: URI, directory: URI, selected: URI): DisposableStore {
++		const store = new DisposableStore();
++		const popup = append(container, $('.islands-path-popup.show-file-icons'));
++		const back = append(popup, $<HTMLButtonElement>('button.islands-path-back', { type: 'button', tabindex: -1 }));
++		const message = append(popup, $('.islands-path-message', { role: 'status' }));
++		const body = append(popup, $('.islands-path-list'));
++
++		// 复用虚拟列表的滚动、上下键、翻页和按文件名前缀查找, 不为大目录逐项创建 DOM.
++		const labels = store.add(this.instantiation.createInstance(ResourceLabels, DEFAULT_LABELS_CONTAINER));
++		const renderer: IListRenderer<IFileStat, IResourceLabel> = {
++			templateId: 'path',
++			renderTemplate: row => labels.create(row),
++			renderElement: (entry, index, label) => label.setFile(entry.resource, {
++				fileKind: entry.isDirectory ? FileKind.FOLDER : FileKind.FILE,
++				hidePath: true, labelEscapeNewLines: true
++			}),
++			disposeTemplate: label => label.dispose()
++		};
++		const rowHeight = 24;
++		const list = store.add(new List<IFileStat>('IslandsPath', body, {
++			getHeight: () => rowHeight,
++			getTemplateId: () => renderer.templateId
++		}, [renderer], {
++			multipleSelectionSupport: false,
++			keyboardNavigationLabelProvider: { getKeyboardNavigationLabel: entry => entry.name },
++			accessibilityProvider: {
++				getWidgetRole: () => 'menu', getRole: () => 'menuitem',
++				getWidgetAriaLabel: () => this.labelService.getUriLabel(directory),
++				getAriaLabel: entry => entry.name
++			}
++		}));
++
++		// 每次只读一级. 返回上层、切换文件或关闭布局后, 晚到的远程结果不能改写新菜单.
++		const extUri = this.identity.extUri;
++		let request = 0;
++		const load = async (uri: URI, focus?: URI) => {
++			request += 1;
++			const pending = request;
++			directory = uri;
++			back.disabled = extUri.isEqual(uri, root) || !extUri.isEqualOrParent(dirname(uri), root);
++			back.textContent = basename(uri) || this.labelService.getUriLabel(uri);
++			back.title = back.disabled ? this.labelService.getUriLabel(uri) : (chinese ? `上级目录: ${this.labelService.getUriLabel(dirname(uri))}` : localize('path.parent', "Go to Parent Folder: {0}", this.labelService.getUriLabel(dirname(uri))));
++			list.ariaLabel = this.labelService.getUriLabel(uri);
++			list.splice(0, list.length);
++			body.style.height = '0px';
++			message.textContent = (chinese ? '正在加载...' : localize('path.loading', "Loading..."));
++			this.contextView.layout();
++
++			let entries: IFileStat[];
++			try {
++				entries = (await this.files.resolve(uri)).children ?? [];
++			} catch (error) {
++				if (!store.isDisposed && request === pending) {
++					message.textContent = toErrorMessage(error);
++					this.contextView.layout();
++				}
++				return;
++			}
++			if (store.isDisposed || request !== pending) {
++				return;
++			}
++
++			message.textContent = entries.length ? '' : (chinese ? '空目录' : localize('path.empty', "Empty Folder"));
++			if (entries.length) {
++				entries.sort((a, b) => Number(b.isDirectory) - Number(a.isDirectory) || compareFileNames(a.name, b.name));
++				const height = Math.min(rowHeight * entries.length, rowHeight * 14, Math.floor(mainWindow.innerHeight / 2));
++				body.style.height = `${height}px`;
++				list.layout(height);
++				list.splice(0, 0, entries);
++				const index = focus ? Math.max(0, entries.findIndex(entry => extUri.isEqual(entry.resource, focus))) : 0;
++				list.setFocus([index]);
++				list.reveal(index, 0.5);
++			}
++			this.contextView.layout();
++		};
++
++		const parent = () => {
++			if (!back.disabled) {
++				void load(dirname(directory), directory);
++			}
++		};
++		store.add(addDisposableListener(back, EventType.MOUSE_DOWN, event => event.preventDefault()));
++		store.add(addDisposableListener(back, EventType.CLICK, parent));
++		store.add(list.onMouseMove(({ index }) => {
++			if (index !== undefined && index !== list.getFocus()[0]) {
++				list.setFocus([index]);
++			}
++		}));
++
++		// 点击和 Enter 共用选择逻辑. 在菜单中逐级深入, 选中文件后交回主编辑器.
++		store.add(list.onDidChangeSelection(({ elements, browserEvent }) => {
++			const [entry] = elements;
++			if (!entry || !browserEvent) {
++				return;
++			}
++			if (isMouseEvent(browserEvent) && (browserEvent.ctrlKey || browserEvent.metaKey)) {
++				this.picker?.close();
++				this.reveal(entry.resource);
++			} else if (entry.isDirectory) {
++				void load(entry.resource);
++			} else {
++				this.picker?.close();
++				void this.editors.openEditor({ resource: entry.resource }).catch(onUnexpectedError);
++			}
++		}));
++		store.add(addDisposableListener(popup, EventType.KEY_DOWN, event => {
++			const [entry] = list.getFocusedElements();
++			if (event.key === 'Escape' || event.key === 'Tab') {
++				this.picker?.close();
++			} else if (event.key === 'ArrowLeft' || event.key === 'Backspace') {
++				parent();
++			} else if (event.key === 'ArrowRight' && entry?.isDirectory) {
++				void load(entry.resource);
++			} else if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
++				this.picker?.close();
++				this.reveal(entry?.resource ?? directory);
++			} else if (list.length && (event.key === 'Home' || event.key === 'End')) {
++				const index = event.key === 'Home' ? 0 : list.length - 1;
++				list.setFocus([index]);
++				list.reveal(index);
++			} else {
++				// 空目录或正在加载时没有可供列表滚动的行.
++				if (!list.length && ['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown'].includes(event.key)) {
++					EventHelper.stop(event, true);
++				}
++				return;
++			}
++			EventHelper.stop(event, true);
++		}, true));
++		const tracker = store.add(trackFocus(popup));
++		store.add(tracker.onDidBlur(() => this.picker?.close()));
++		list.domFocus();
++		void load(directory, selected);
++		return store;
++	}
++}
++
++/** 只改原生条目的显示文本, 保留各自的命令、提示、读屏标签和用户显隐设置. */
++function bindWidgets(statusbar: HTMLElement, status: IStatusbarService, editors: IEditorService): DisposableStore {
++	const store = new DisposableStore();
++	const part = status.getPart(statusbar);
++	const moreLabel = (chinese ? '更多状态栏控件' : localize('path.widgets', "More Status Bar Widgets"));
++	const more = append(statusbar, $('button.islands-status-more.codicon.codicon-ellipsis', {
++		type: 'button', 'aria-label': moreLabel, title: moreLabel, 'aria-expanded': 'false'
++	}));
++	store.add(toDisposable(() => more.remove()));
++	store.add(addDisposableListener(more, EventType.CLICK, () => more.ariaExpanded = String(more.ariaExpanded !== 'true')));
++	store.add(addDisposableListener(statusbar, EventType.KEY_DOWN, event => {
++		if (event.key === 'Escape' && more.ariaExpanded === 'true') {
++			EventHelper.stop(event, true);
++			more.ariaExpanded = 'false';
++			more.focus();
++		}
++	}));
++
++	const current = store.add(new DisposableStore());
++	const bind = () => {
++		current.clear();
++		const pane = editors.activeEditorPane;
++		if (!pane) {
++			return;
++		}
++		current.add(pane.onDidChangeControl(bind));
++		const editor = getCodeEditor(pane.getControl());
++		if (!editor) {
++			return;
++		}
++
++		// 多光标、选区和混合缩进仍用原生的完整说明. 列号包含制表符的显示宽度.
++		const selection = current.add(new MutableDisposable());
++		const indentation = current.add(new MutableDisposable());
++		const updatePosition = () => {
++			const ranges = editor.getSelections();
++			if (ranges?.length === 1 && ranges[0].isEmpty()) {
++				const position = ranges[0].getPosition();
++				selection.value = part.overrideEntry('status.editor.selection', { text: `${position.lineNumber}:${editor.getStatusbarColumn(position)}` });
++			} else {
++				selection.clear();
++			}
++		};
++		const updateOptions = () => {
++			const options = editor.getModel()?.getOptions();
++			if (options?.insertSpaces && options.indentSize === options.tabSize) {
++				indentation.value = part.overrideEntry('status.editor.indentation', { text: (chinese ? `${options.indentSize} 个空格` : localize('path.spaces', "{0} spaces", options.indentSize)) });
++			} else {
++				indentation.clear();
++			}
++			updatePosition();
++		};
++		current.add(editor.onDidChangeCursorSelection(updatePosition));
++		current.add(editor.onDidChangeModelOptions(updateOptions));
++		current.add(editor.onDidChangeModel(updateOptions));
++		updateOptions();
++	};
++	store.add(editors.onDidActiveEditorChange(bind));
++	bind();
++	return store;
++}
++
++/** 按实际文字和图标宽度折叠中段, 优先保留项目根、文件和最近的父目录. */
++function fitPath(path: HTMLElement, directories: HTMLElement[], more: HTMLElement, file: HTMLElement): void {
++	for (const item of directories) {
++		item.hidden = false;
++	}
++	more.hidden = false;
++	file.style.removeProperty('max-width');
++
++	const width = path.getBoundingClientRect().width;
++	const widths = directories.map(item => item.getBoundingClientRect().width);
++	const fileWidth = file.getBoundingClientRect().width;
++	const moreWidth = more.getBoundingClientRect().width;
++	if (widths.reduce((sum, value) => sum + value, fileWidth) <= width) {
++		more.hidden = true;
++		return;
++	}
++
++	// 很窄时先收起根目录, 再让出菜单宽度给文件名.
++	more.hidden = width < moreWidth + 64;
++	const available = width - (more.hidden ? 0 : moreWidth);
++	file.style.maxWidth = `${available}px`;
++	let remaining = available - fileWidth;
++	directories[0].hidden = widths[0] > remaining;
++	if (!directories[0].hidden) {
++		remaining -= widths[0];
++	}
++
++	// 只显示连续的尾段, 省略号始终对应同一段目录.
++	for (let index = directories.length - 1; index > 0; index -= 1) {
++		remaining -= widths[index];
++		directories[index].hidden = remaining < 0;
++	}
++}
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/media/path.css
+@@ -0,0 +1,245 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++/* 路径占满状态栏左端. 右侧保留原生部件, 不创建第二组看起来相同的按钮. */
++.monaco-workbench.cloud-islands-layout .part.statusbar {
++	align-items: center;
++	padding-inline: 12px 6px;
++	font-size: 13px;
++	font-variant-numeric: tabular-nums;
++
++	> .items-container {
++		min-width: 0;
++		height: min(100%, 22px);
++		flex: 0 1 auto;
++		flex-wrap: nowrap;
++		overflow-x: auto;
++		scrollbar-width: none;
++	}
++
++	> .items-container > .statusbar-item {
++		flex: none;
++		box-sizing: border-box;
++
++		> .statusbar-item-label {
++			box-sizing: border-box;
++			border-radius: 4px;
++		}
++	}
++
++	/* 原生右侧按 row-reverse 排列. 行列、换行符、编码、缩进保持相邻. */
++	> .right-items {
++		> [id="status.editor.selection"] { order: 4; }
++		> [id="status.editor.eol"] { order: 3; }
++		> [id="status.editor.encoding"] { order: 2; }
++		> [id="status.editor.indentation"] { order: 1; }
++	}
++
++	/* 收起次要部件时不改写显隐设置, 方向键聚焦原生条目时仍能看见并操作它.
++	 * 进度、任务、调试和异常状态始终保留. */
++	&:has(> .islands-status-more[aria-expanded="false"]) {
++		> .items-container > .statusbar-item:is(
++			[id="status.host"], [id="status.problems"], [id="status.problemsVisibility"], [id="status.forwardedPorts"],
++			[id^="status.scm."], [id="status.workspace.folderLocation"], [id="status.workbench.keyboardLayout"],
++			[id="chat.statusBarEntry"], [id="codex.statusBarEntry"]
++		):not(:focus-within, .has-background-color) {
++			position: absolute;
++			width: 0;
++			height: 0;
++			padding: 0;
++			overflow: hidden;
++		}
++	}
++
++	> .islands-status-more {
++		box-sizing: border-box;
++		flex: none;
++		width: 24px;
++		height: 20px;
++		padding: 0;
++		border: 0;
++		border-radius: 4px;
++		background: transparent;
++		color: inherit;
++		cursor: pointer;
++	}
++
++	> .islands-path > .islands-path-item > button,
++	> .islands-status-more {
++		&:hover,
++		&[aria-expanded="true"] {
++			background-color: var(--islands-hover);
++		}
++
++		&:focus-visible {
++			outline: 1px solid var(--islands-accent);
++			outline-offset: -1px;
++		}
++	}
++
++	/* 调试或无工作区时, 保留能与特殊底色搭配的原生前景色. */
++	&.matches-shell-background {
++		--vscode-statusBarItem-hoverBackground: var(--islands-hover);
++		--vscode-statusBarItem-hoverForeground: var(--islands-text);
++		color: var(--islands-muted) !important;
++
++		> .islands-path > .islands-path-item > button:is(:hover, :focus-visible, [aria-expanded="true"]),
++		> .islands-status-more:is(:hover, :focus-visible, [aria-expanded="true"]) {
++			color: var(--islands-text);
++		}
++	}
++}
++
++/* 通知入口已在右侧工具条, 不在两个位置各画一个铃铛. */
++.monaco-workbench.cloud-islands-layout:has(> .islands-rail > .islands-bell:not([hidden])) .part.statusbar > .items-container > [id="status.notifications"]:not(:focus-within) {
++	position: absolute;
++	width: 0;
++	height: 0;
++	padding: 0;
++	overflow: hidden;
++}
++
++.monaco-workbench.cloud-islands-layout .part.statusbar > .islands-path {
++	box-sizing: border-box;
++	display: flex;
++	flex: 1 1 0;
++	min-width: min(176px, 24%);
++	height: 100%;
++	align-items: center;
++	overflow: hidden;
++	white-space: nowrap;
++
++	> .islands-path-item:not([hidden]) {
++		display: flex;
++		align-items: center;
++		flex: none;
++		max-width: 100%;
++	}
++
++	/* 分隔符不属于按钮, 悬停与键盘焦点只覆盖名称. */
++	> .islands-path-item:not(:last-child)::after {
++		content: var(--vscode-icon-chevron-right-content);
++		font: 12px var(--vscode-icon-chevron-right-font-family);
++		flex: none;
++		width: 14px;
++		text-align: center;
++		opacity: 0.8;
++	}
++
++	> .islands-path-item > button {
++		box-sizing: border-box;
++		display: flex;
++		align-items: center;
++		min-width: 0;
++		max-width: 14em;
++		height: 20px;
++		padding: 0 4px;
++		border: 0;
++		border-radius: 4px;
++		background: transparent;
++		color: inherit;
++		font: inherit;
++		cursor: pointer;
++		overflow: hidden;
++	}
++
++	> .islands-path-item:last-child > button {
++		max-width: 22em;
++	}
++
++	.monaco-icon-label {
++		align-items: center;
++	}
++}
++
++/* 只标记项目根和文件, 中间目录用名称和分隔符串联. */
++.monaco-workbench.cloud-islands-layout.file-icons-enabled .islands-path .islands-root::before {
++	content: '';
++	box-sizing: border-box;
++	flex: none;
++	width: 9px;
++	height: 9px;
++	border: 1px solid var(--islands-accent);
++	border-radius: 2px;
++	margin-inline-end: 4px;
++}
++
++.monaco-workbench.cloud-islands-layout .islands-path-popup {
++	box-sizing: border-box;
++	width: clamp(204px, 20vw, 340px);
++	padding: 4px;
++	margin-bottom: 4px;
++	color: var(--islands-text);
++	background: var(--islands-surface);
++	border: 1px solid var(--islands-line);
++	border-radius: 8px;
++	box-shadow: var(--vscode-shadow-lg);
++	font-size: 13px;
++	white-space: normal;
++
++	.islands-path-back,
++	.islands-path-message {
++		box-sizing: border-box;
++		padding: 4px 8px;
++		color: var(--islands-muted);
++		overflow-wrap: anywhere;
++	}
++
++	.islands-path-back {
++		display: block;
++		width: 100%;
++		background: transparent;
++		border: 0;
++		border-radius: 4px;
++		font: inherit;
++		text-align: start;
++		white-space: nowrap;
++		overflow: hidden;
++		text-overflow: ellipsis;
++
++		&:not(:disabled) {
++			cursor: pointer;
++		}
++
++		&:not(:disabled)::before {
++			content: var(--vscode-icon-chevron-left-content);
++			font: 12px var(--vscode-icon-chevron-left-font-family);
++			margin-right: 6px;
++		}
++
++		&:hover:not(:disabled) {
++			color: var(--islands-text);
++			background-color: var(--islands-hover);
++		}
++	}
++
++	.islands-path-message {
++		max-height: 40vh;
++		overflow: auto;
++
++		&:empty {
++			display: none;
++		}
++	}
++
++	.monaco-list-row {
++		display: flex;
++		align-items: center;
++		padding: 0 8px;
++		border-radius: 4px;
++		line-height: 24px;
++
++		&.focused {
++			background-color: var(--islands-selected);
++		}
++
++		&:has(> .folder-icon)::after {
++			content: var(--vscode-icon-chevron-right-content);
++			font: 12px var(--vscode-icon-chevron-right-font-family);
++			color: var(--islands-muted);
++			margin-left: auto;
++		}
++	}
++}
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsTools.ts
+@@ -0,0 +1,512 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import { asCSSUrl } from '../../../../base/browser/cssValue.js';
++import { $, addDisposableListener, append, EventType, isHTMLButtonElement, isHTMLElement, setParentFlowTo } from '../../../../base/browser/dom.js';
++import { AnchorAxisAlignment } from '../../../../base/browser/ui/contextview/contextview.js';
++import { mainWindow } from '../../../../base/browser/window.js';
++import { IAction, IActionRunner, Separator, SubmenuAction, toAction } from '../../../../base/common/actions.js';
++import { Codicon } from '../../../../base/common/codicons.js';
++import { onUnexpectedError } from '../../../../base/common/errors.js';
++import { Disposable, DisposableStore, toDisposable } from '../../../../base/common/lifecycle.js';
++import { Schemas } from '../../../../base/common/network.js';
++import { ThemeIcon } from '../../../../base/common/themables.js';
++import { getNLSLanguage, localize } from '../../../../nls.js';
++import { CommandsRegistry, ICommandService } from '../../../../platform/commands/common/commands.js';
++import { IContextMenuService, IContextViewService } from '../../../../platform/contextview/browser/contextView.js';
++import { IKeybindingService } from '../../../../platform/keybinding/common/keybinding.js';
++import { IStorageService, StorageScope, StorageTarget } from '../../../../platform/storage/common/storage.js';
++import { IWorkspaceContextService } from '../../../../platform/workspace/common/workspace.js';
++import type { ViewPaneContainer } from '../../../browser/parts/views/viewPaneContainer.js';
++import { EditorResourceAccessor, SideBySideEditor } from '../../../common/editor.js';
++import { IViewDescriptor, IViewDescriptorService, ViewContainerLocation } from '../../../common/views.js';
++import { IActivityService, NumberBadge } from '../../../services/activity/common/activity.js';
++import { IEditorService } from '../../../services/editor/common/editorService.js';
++import { IWorkbenchLayoutService, Parts } from '../../../services/layout/browser/layoutService.js';
++import { IViewsService } from '../../../services/views/common/viewsService.js';
++import { ChatViewId } from '../../chat/browser/chat.js';
++import { VIEWLET_ID as DEBUG } from '../../debug/common/debug.js';
++import type { ExplorerView } from '../../files/browser/views/explorerView.js';
++import { VIEW_ID as FILES, VIEWLET_ID as PROJECT } from '../../files/common/files.js';
++import { Markers } from '../../markers/common/markers.js';
++import { VIEWLET_ID as VCS } from '../../scm/common/scm.js';
++import { TERMINAL_VIEW_ID } from '../../terminal/common/terminal.js';
++import './media/tools.css';
++
++const chinese = getNLSLanguage() === 'zh-cn';
++const project = chinese ? '项目' : localize('tools.project', "Project");
++const structure = chinese ? '结构' : localize('tools.structure', "Structure");
++const hide = chinese ? '隐藏工具窗口' : localize('project.hide', "Hide Tool Window");
++const outline = 'outline';
++const empty = 'workbench.explorer.emptyView';
++const openFiles = 'workbench.explorer.openEditorsView';
++const search = 'workbench.view.search';
++const pinsKey = 'cloudStudio.tools.pinned';
++// 空串是上下两组的分界, 只记录本工具条顺序, 不移动原生视图或改写设置.
++const defaults = [FILES, VCS, search, outline, '', TERMINAL_VIEW_ID, DEBUG, Markers.MARKERS_VIEW_ID];
++
++function viewLabel(view: IViewDescriptor): string {
++	switch (view.id) {
++		case FILES:
++		case empty: return project;
++		case openFiles: return chinese ? '打开的文件' : localize('tools.openFiles', "Open Files");
++		case outline: return structure;
++		case 'timeline': return chinese ? '文件历史' : localize('tools.history', "File History");
++		default: return view.name.value;
++	}
++}
++
++interface Tool {
++	id: string;
++	label: string;
++	command: string;
++	node: HTMLButtonElement;
++	view: boolean;
++}
++
++export class IslandsTools extends Disposable {
++	constructor(
++		@IWorkbenchLayoutService layout: IWorkbenchLayoutService,
++		@IViewsService views: IViewsService,
++		@IViewDescriptorService descriptors: IViewDescriptorService,
++		@IContextMenuService menus: IContextMenuService,
++		@ICommandService commands: ICommandService,
++		@IKeybindingService keys: IKeybindingService,
++		@IStorageService storage: IStorageService,
++		@IActivityService activity: IActivityService,
++		@IContextViewService contextView: IContextViewService,
++		@IEditorService editors: IEditorService,
++		@IWorkspaceContextService workspace: IWorkspaceContextService
++	) {
++		super();
++		const rail = append(layout.mainContainer, $('nav.islands-tools', {
++			'aria-label': chinese ? '工具窗口' : localize('tools.label', "Tool Windows")
++		}));
++		// 工具条在网格外渲染, F6 的焦点判断仍按活动栏处理.
++		const activityBar = layout.getContainer(mainWindow, Parts.ACTIVITYBAR_PART);
++		if (activityBar) {
++			setParentFlowTo(rail, activityBar);
++		}
++		this._register(toDisposable(() => rail.remove()));
++		const button = (parent: HTMLElement, name: string, label: string, run: () => unknown, commandId?: string, store = this._store) => {
++			const title = commandId ? keys.appendKeybinding(label, commandId) : label;
++			const node = append(parent, $<HTMLButtonElement>('button.islands-' + name, { type: 'button', title, 'aria-label': label }));
++			store.add(addDisposableListener(node, EventType.CLICK, () => {
++				void Promise.resolve(run()).catch(onUnexpectedError);
++			}));
++			return node;
++		};
++
++		// 菜单跟随按钮布局. 退出模式时只收起自己打开的菜单.
++		let owner: HTMLElement | undefined;
++		const pop = (anchor: HTMLElement, actions: IAction[], actionRunner?: IActionRunner) => {
++			if (!actions.length) {
++				return;
++			}
++			anchor.focus();
++			const selection = actions.findIndex(a => a.checked);
++			menus.showContextMenu({
++				getAnchor: () => anchor, getActions: () => actions, actionRunner,
++				getKeyBinding: action => keys.lookupKeybinding(action.id),
++				anchorAxisAlignment: rail.contains(anchor) ? AnchorAxisAlignment.HORIZONTAL : AnchorAxisAlignment.VERTICAL,
++				autoSelectItem: selection < 0 ? true : selection,
++				onHide: () => {
++					anchor.ariaExpanded = 'false';
++					owner = undefined;
++				}
++			});
++			owner = anchor;
++			anchor.ariaExpanded = 'true';
++		};
++		this._register(toDisposable(() => {
++			if (owner) {
++				contextView.hideContextView(true);
++			}
++		}));
++		const dropdown = (parent: HTMLElement, name: string, label: string, open: (anchor: HTMLButtonElement) => void) => {
++			const node: HTMLButtonElement = button(parent, name, label, () => open(node));
++			node.ariaHasPopup = 'menu';
++			node.ariaExpanded = 'false';
++			if (parent !== rail) {
++				this._register(addDisposableListener(node, EventType.KEY_DOWN, e => {
++					if (e.key === 'ArrowDown') {
++						e.preventDefault();
++						node.click();
++					}
++				}));
++			}
++			return node;
++		};
++		const onContext = (parent: HTMLElement, show: (target: EventTarget | null) => void) => {
++			this._register(addDisposableListener(parent, EventType.CONTEXT_MENU, e => {
++				e.preventDefault();
++				e.stopPropagation();
++				show(e.target);
++			}));
++			this._register(addDisposableListener(parent, EventType.KEY_DOWN, e => {
++				if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) {
++					e.preventDefault();
++					e.stopPropagation();
++					show(e.target);
++				}
++			}));
++		};
++
++		const items = new Map<string, Tool>();
++		let pins = storage.getObject<string[]>(pinsKey, StorageScope.WORKSPACE, defaults);
++		const viewId = (id: string) => id === FILES && !descriptors.getViewDescriptorById(FILES) ? empty : id;
++		const containerOf = (id: string, view: boolean) => view ? descriptors.getViewContainerByViewId(viewId(id))?.id : id;
++		const visible = (id: string, view: boolean) => view ? views.isViewVisible(viewId(id)) : views.isViewContainerVisible(id);
++		const projectContainer = descriptors.getViewContainerById(PROJECT);
++		const projectModel = projectContainer && descriptors.getViewContainerModel(projectContainer);
++		// 只在已有面板之间切换. 原生已隐藏的视图由用户在“打开视图”或视图管理中显式启用.
++		const projectViews = () => projectModel?.visibleViewDescriptors ?? [];
++		const openTool = (id: string, view: boolean) => {
++			if (!view) {
++				return views.openViewContainer(id, true);
++			}
++			const target = viewId(id);
++			if (containerOf(id, true) === PROJECT && !projectViews().some(d => d.id === target)) {
++				return commands.executeCommand('workbench.action.openView');
++			}
++			return views.openView(target, true);
++		};
++		const tool = (name: string, id: string, label: string, view = false, command = id, store = this._store) => {
++			const toggle = () => {
++				const container = containerOf(id, view);
++				if (container && visible(id, view)) {
++					return views.closeViewContainer(container);
++				}
++				return openTool(id, view);
++			};
++			// 快捷键与点击使用同一动作. 取消固定只隐藏按钮, 不注销内置工具命令.
++			const actionId = 'cloudStudio.tools.' + name;
++			if (store === this._store) {
++				this._register(CommandsRegistry.registerCommand(actionId, toggle));
++				command = keys.lookupKeybinding(actionId) ? actionId : command;
++			}
++			const node = button(rail, name, label, toggle, command, store);
++			items.set(id, { id, label, command, node, view });
++			return node;
++		};
++		tool('project-tool', FILES, project, true, PROJECT);
++		tool('vcs-tool', VCS, chinese ? '版本控制' : localize('tools.vcs', "Version Control"));
++		tool('find-tool', search, chinese ? '在文件中查找' : localize('tools.find', "Find in Files"));
++		tool('structure-tool', outline, structure, true, 'outline.focus');
++		tool('terminal-tool', TERMINAL_VIEW_ID, chinese ? '终端' : localize('tools.terminal', "Terminal"), true, 'workbench.action.terminal.toggleTerminal');
++		tool('debug-tool', DEBUG, chinese ? '运行与调试' : localize('tools.debug', "Run and Debug"));
++		tool('problems-tool', Markers.MARKERS_VIEW_ID, chinese ? '问题' : localize('tools.problems', "Problems"), true, 'workbench.actions.view.problems');
++
++		const spacer = append(rail, $('.islands-spacer'));
++		const divider = append(rail, $('.islands-divider'));
++		const savePins = (next: string[]) => {
++			pins = next;
++			storage.store(pinsKey, pins, StorageScope.WORKSPACE, StorageTarget.MACHINE);
++			update();
++		};
++		const reset = toAction({ id: 'islands.restore', label: chinese ? '恢复默认工具条' : localize('tools.restore', "Restore Default Tool Window Bar"), run: () => savePins(defaults) });
++		const selectView = toAction({ id: 'workbench.action.openView', label: chinese ? '打开视图…' : localize('tools.openView', "Open View…"), run: () => commands.executeCommand('workbench.action.openView') });
++		const isAvailable = ({ id, view }: Tool) => {
++			const container = containerOf(id, view);
++			if (!container || !views.isViewContainerActive(container)) {
++				return false;
++			}
++			if (!view) {
++				return true;
++			}
++			const list = container === PROJECT ? projectViews() : descriptors.getViewContainerModel(descriptors.getViewContainerById(container)!).activeViewDescriptors;
++			return list.some(d => d.id === viewId(id));
++		};
++		const pin = (item: Tool) => {
++			const container = descriptors.getViewContainerById(containerOf(item.id, item.view)!);
++			const next = pins.slice();
++			const bottom = container && descriptors.getViewContainerLocation(container) === ViewContainerLocation.Panel;
++			next.splice(bottom ? next.length : next.indexOf(''), 0, item.id);
++			savePins(next);
++		};
++		const pinLabel = chinese ? '固定到工具条' : localize('tools.pin', "Pin to Tool Window Bar");
++		const pinAction = (item: Tool) => {
++			const pinned = pins.includes(item.id);
++			return toAction({
++				id: 'islands.pin', label: pinned ? (chinese ? '从工具条移除' : localize('tools.remove', "Remove from Tool Window Bar")) : pinLabel,
++				run: () => {
++					if (pinned) {
++						savePins(pins.filter(id => id !== item.id));
++						if (item.node === mainWindow.document.activeElement || item.node.hidden) {
++							more.focus();
++						}
++					} else {
++						pin(item);
++					}
++				}
++			});
++		};
++		const more = dropdown(rail, 'more-tool', chinese ? '更多工具窗口' : localize('tools.more', "More Tool Windows"), anchor => {
++			// 只列出没有工具条入口的窗口. 按实际停靠区域分组, 每组按当前语言排序.
++			const groups = [ViewContainerLocation.Sidebar, ViewContainerLocation.Panel, ViewContainerLocation.AuxiliaryBar].map(location => {
++				const available = Array.from(items.values()).filter(item => {
++					if (pins.includes(item.id) || !isAvailable(item)) {
++						return false;
++					}
++					const container = descriptors.getViewContainerById(containerOf(item.id, item.view)!);
++					return container && descriptors.getViewContainerLocation(container) === location;
++				});
++				return available.sort((a, b) => a.label.localeCompare(b.label));
++			});
++			// 打开只切换窗口. 只有明确选择固定操作才保存工具条布局.
++			const openActions = groups.map(group => group.map(item => toAction({
++				id: item.command, label: item.label, checked: visible(item.id, item.view), run: () => openTool(item.id, item.view)
++			})));
++			const pinActions = Separator.join(...groups.map(group => group.map(item => toAction({
++				id: 'islands.pin.' + item.id, label: item.label, run: () => pin(item)
++			}))));
++			const manage = [selectView, reset];
++			if (pinActions.length) {
++				manage.unshift(new SubmenuAction('islands.pinTool', pinLabel, pinActions));
++			}
++			pop(anchor, Separator.join(...openActions, manage));
++		});
++		onContext(rail, target => {
++			const item = Array.from(items.values()).find(t => t.node === target);
++			if (!item) {
++				more.click();
++				return;
++			}
++			const { id, view, node } = item;
++			const active = visible(id, view);
++			const actions = [toAction({ id: item.command, label: active ? hide : (chinese ? '显示工具窗口' : localize('tools.show', "Show Tool Window")), run: () => node.click() })];
++			if (active) {
++				actions.push(toAction({ id: 'islands.focus', label: chinese ? '聚焦工具窗口' : localize('tools.focus', "Focus Tool Window"), run: () => openTool(id, view) }));
++			}
++			// 移动跨过分界时切换上下组, 不改变工具窗口在工作台的停靠位置.
++			const index = pins.indexOf(id);
++			const move = (offset: number, label: string) => toAction({
++				id: offset < 0 ? 'islands.up' : 'islands.down', label,
++				enabled: index + offset >= 0 && index + offset < pins.length,
++				run: () => {
++					const next = pins.slice();
++					next.splice(index, 1);
++					next.splice(index + offset, 0, id);
++					savePins(next);
++					node.focus();
++				}
++			});
++			pop(node, Separator.join(actions, [
++				move(-1, chinese ? '上移' : localize('tools.up', "Move Up")),
++				move(1, chinese ? '下移' : localize('tools.down', "Move Down")), pinAction(item)
++			], [reset]));
++		});
++
++		const titleOf = (part: Parts.SIDEBAR_PART | Parts.PANEL_PART) => {
++			const container = layout.getContainer(mainWindow, part);
++			return container && Array.from(container.children).find((child): child is HTMLElement => isHTMLElement(child) && child.classList.contains('title'));
++		};
++		const title = titleOf(Parts.SIDEBAR_PART);
++		const toolbar = title && append(title, $('.islands-project-bar'));
++		const currentView = () => projectViews().find(d => views.isViewVisible(d.id));
++		const setTitle = (node: HTMLButtonElement, label: string) => {
++			if (node.title !== label) {
++				node.replaceChildren($('span', undefined, label));
++				node.title = label;
++				node.ariaLabel = label;
++			}
++		};
++		let picker: HTMLButtonElement | undefined;
++		if (toolbar) {
++			this._register(toDisposable(() => toolbar.remove()));
++			picker = dropdown(toolbar, 'project-picker', '', anchor => {
++				// 项目与打开的文件优先, 扩展视图保留注册时的名称和操作.
++				const order = [FILES, empty, openFiles, outline, 'timeline'];
++				const available = projectViews();
++				const primary = order.flatMap(id => available.filter(d => d.id === id));
++				const other = available.filter(d => !order.includes(d.id));
++				const action = (d: IViewDescriptor) => toAction({
++					id: d.focusCommand?.id ?? d.id + '.focus', label: viewLabel(d),
++					checked: views.isViewVisible(d.id), run: () => openTool(d.id, true)
++				});
++				pop(anchor, Separator.join(primary.map(action), other.map(action)));
++			});
++			const tree = () => views.getActiveViewWithId<ExplorerView>(FILES);
++			const newItems = () => {
++				const actions = tree()?.menuActions.getPrimaryActions();
++				const create = (id: string, label: string, source: string) => toAction({
++					id, label, enabled: actions?.find(a => a.id === source)?.enabled, run: () => commands.executeCommand(id)
++				});
++				return [
++					create('explorer.newFile', chinese ? '文件' : localize('project.file', "File"), 'workbench.files.action.createFileFromExplorer'),
++					create('explorer.newFolder', chinese ? '目录' : localize('project.directory', "Directory"), 'workbench.files.action.createFolderFromExplorer')
++				];
++			};
++			const newLabel = chinese ? '新建' : localize('project.new', "New");
++			dropdown(toolbar, 'create', newLabel, anchor => pop(anchor, newItems()));
++			const locate = toAction({
++				id: 'workbench.files.action.showActiveFileInExplorer', label: chinese ? '定位打开的文件' : localize('project.locate', "Select Opened File"),
++				run: () => commands.executeCommand('workbench.files.action.showActiveFileInExplorer')
++			});
++			const locateButton = button(toolbar, 'locate', locate.label, () => locate.run(), locate.id);
++			const updateLocate = () => {
++				const resource = EditorResourceAccessor.getOriginalUri(editors.activeEditor, { supportSideBySide: SideBySideEditor.PRIMARY });
++				locate.enabled = !!resource && resource.scheme !== Schemas.untitled && workspace.isInsideWorkspace(resource);
++				locateButton.disabled = !locate.enabled;
++			};
++			this._register(editors.onDidActiveEditorChange(updateLocate));
++			this._register(workspace.onDidChangeWorkspaceFolders(updateLocate));
++			updateLocate();
++			const expand = toAction({ id: 'islands.expand', label: chinese ? '全部展开' : localize('project.expand', "Expand All"), run: () => tree()?.expandAll() });
++			const collapse = toAction({ id: 'workbench.files.action.collapseExplorerFolders', label: chinese ? '全部折叠' : localize('project.collapse', "Collapse All"), run: () => tree()?.collapseAll() });
++			button(toolbar, 'expand', expand.label, () => expand.run());
++			button(toolbar, 'collapse', collapse.label, () => collapse.run(), collapse.id);
++
++			// 主操作、筛选框和更多菜单由原生标题栏渲染. 右键只补工具条与项目树操作.
++			onContext(toolbar, target => {
++				const container = views.getActiveViewPaneContainerWithId(PROJECT) as ViewPaneContainer | null;
++				const pane = container?.titlePane;
++				const actions: IAction[] = [];
++				if (pane?.id === FILES) {
++					actions.push(new SubmenuAction('islands.new', newLabel, newItems()), locate, toAction({
++						id: 'list.find', label: chinese ? '在项目树中查找…' : localize('tools.treeFind', "Find in Project Tree…"),
++						run: () => {
++							pane.focus();
++							return commands.executeCommand('list.find');
++						}
++					}), expand, collapse);
++				}
++
++				// 视图可以移入 Project. 没有独立工具按钮的视图不提供固定操作.
++				const item = pane && items.get(pane.id === empty ? FILES : pane.id);
++				const windowActions = item?.view ? [pinAction(item)] : [];
++				windowActions.push(toAction({ id: 'islands.hide', label: hide, run: () => views.closeViewContainer(PROJECT) }));
++				pop(isHTMLButtonElement(target) ? target : picker!, Separator.join(actions, container?.getContextMenuActions() ?? [], windowActions), container?.titleActionRunner);
++			});
++			button(toolbar, 'hide', hide, () => views.closeViewContainer(PROJECT));
++		}
++
++		const panel = titleOf(Parts.PANEL_PART);
++		const panelPicker = panel && dropdown(panel, 'panel-picker', '', anchor => {
++			const list = descriptors.getViewContainersByLocation(ViewContainerLocation.Panel).filter(c => views.isViewContainerActive(c.id));
++			pop(anchor, list.map(c => {
++				const model = descriptors.getViewContainerModel(c);
++				return toAction({
++					id: model.keybindingId ?? c.id, label: model.title, checked: views.isViewContainerVisible(c.id),
++					run: () => views.openViewContainer(c.id, true)
++				});
++			}));
++		});
++		if (panelPicker) {
++			this._register(toDisposable(() => panelPicker.remove()));
++			onContext(panelPicker, () => {
++				const current = views.getVisibleViewContainer(ViewContainerLocation.Panel);
++				if (current) {
++					const item = Array.from(items.values()).find(t => containerOf(t.id, t.view) === current.id);
++					pop(panelPicker, [...(item ? [pinAction(item)] : []), toAction({ id: 'islands.hide', label: hide, run: () => views.closeViewContainer(current.id) })]);
++				}
++			});
++		}
++
++		const update = () => {
++			if (panelPicker) {
++				const current = views.getVisibleViewContainer(ViewContainerLocation.Panel);
++				panelPicker.hidden = !current;
++				if (current) {
++					setTitle(panelPicker, descriptors.getViewContainerModel(current).title);
++				}
++			}
++			const focused = views.getFocusedView()?.id;
++			const focusedContainer = focused && descriptors.getViewContainerByViewId(focused)?.id;
++			const split = pins.indexOf('');
++			more.style.order = String(split * 2);
++			spacer.style.order = String(split * 2 + 1);
++			divider.hidden = true;
++			let hasTool = false;
++			for (const item of items.values()) {
++				const { id, node, view, label, command } = item;
++				const index = pins.indexOf(id);
++				node.hidden = index < 0 || !isAvailable(item);
++				if (node.hidden) {
++					continue;
++				}
++				hasTool = true;
++				node.style.order = String(index * 2);
++				if (id === outline && index > 0 && index < split) {
++					divider.hidden = false;
++					divider.style.order = String(index * 2 - 1);
++				}
++				const checked = visible(id, view);
++				node.ariaPressed = String(checked);
++				node.classList.toggle('islands-focused', checked && (view ? viewId(id) === focused : id === focusedContainer));
++				// 同一容器的活动仅标记一次, 不在 Structure 上重复显示项目活动.
++				const container = containerOf(id, view)!;
++				const badges = id !== outline && descriptors.getViewContainerBadgeEnablementState(container) ? activity.getViewContainerActivities(container) : [];
++				const badge = badges.find(entry => entry.badge instanceof NumberBadge)?.badge ?? badges[0]?.badge;
++				node.classList.toggle('islands-badged', !!badge);
++				const title = keys.appendKeybinding(label, command);
++				node.title = badge ? title + ' — ' + badge.getDescription() : title;
++				node.ariaLabel = badge ? label + ', ' + badge.getDescription() : label;
++			}
++			spacer.hidden = !hasTool;
++			if (toolbar && picker) {
++				toolbar.hidden = views.getVisibleViewContainer(ViewContainerLocation.Sidebar)?.id !== PROJECT;
++				const active = currentView();
++				setTitle(picker, active ? viewLabel(active) : project);
++				toolbar.classList.toggle('islands-folders', active?.id === FILES);
++			}
++		};
++
++		// 容器按实际归属去重. 重新注册插件时释放旧按钮和监听器, 不改变已固定的顺序.
++		const extra = this._register(new DisposableStore());
++		const refresh = () => {
++			extra.clear();
++			for (const c of descriptors.viewContainers) {
++				const model = descriptors.getViewContainerModel(c);
++				extra.add(model.onDidChangeActiveViewDescriptors(refresh));
++				extra.add(model.onDidChangeContainerInfo(refresh));
++				if (items.has(c.id) || Array.from(items.values()).some(t => t.view && containerOf(t.id, true) === c.id)
++					|| (model.activeViewDescriptors.length === 1 && model.activeViewDescriptors[0].id === ChatViewId)) {
++					continue;
++				}
++				const node = tool('extra-tool', c.id, model.title, false, model.keybindingId ?? c.id, extra);
++				const icon = model.icon ?? Codicon.extensions;
++				if (ThemeIcon.isThemeIcon(icon)) {
++					append(node, $('span' + ThemeIcon.asCSSSelector(icon), { 'aria-hidden': 'true' }));
++				} else {
++					node.style.setProperty('--jb-icon', asCSSUrl(icon));
++				}
++				extra.add(toDisposable(() => {
++					node.remove();
++					items.delete(c.id);
++				}));
++			}
++			update();
++		};
++		if (projectModel) {
++			this._register(projectModel.onDidAddVisibleViewDescriptors(update));
++			this._register(projectModel.onDidRemoveVisibleViewDescriptors(update));
++		}
++		this._register(views.onDidChangeViewContainerVisibility(update));
++		this._register(views.onDidChangeViewVisibility(update));
++		this._register(views.onDidChangeFocusedView(update));
++		this._register(descriptors.onDidChangeViewContainers(refresh));
++		this._register(descriptors.onDidChangeContainer(refresh));
++		this._register(descriptors.onDidChangeContainerLocation(update));
++		this._register(layout.onDidChangePartVisibility(update));
++		this._register(activity.onDidChangeActivity(update));
++		refresh();
++
++		this._register(addDisposableListener(rail, EventType.KEY_DOWN, e => {
++			if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) {
++				return;
++			}
++			const tools = Array.from(rail.children).filter((child): child is HTMLButtonElement => isHTMLButtonElement(child) && !child.hidden);
++			tools.sort((a, b) => Number(a.style.order) - Number(b.style.order));
++			const index = tools.findIndex(tool => tool === e.target);
++			if (index !== -1) {
++				e.preventDefault();
++				e.stopPropagation();
++				const next = (index + (e.key === 'ArrowDown' ? 1 : -1) + tools.length) % tools.length;
++				tools[e.key === 'Home' ? 0 : e.key === 'End' ? tools.length - 1 : next].focus();
++			}
++		}));
++	}
++}
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/media/tools.css
+@@ -0,0 +1,223 @@
++/* 工具窗口使用 20px 图形, 标题内的操作为 16px. 蒙版随焦点状态变色. */
++.monaco-workbench.cloud-islands-layout {
++	& > .islands-tools > button:not(:has(> .codicon))::before,
++	& .islands-project-bar > button:not(.islands-project-picker)::before {
++		content: "";
++		display: block;
++		width: 20px;
++		height: 20px;
++		background-color: currentColor;
++		mask: var(--jb-icon) center / contain no-repeat;
++	}
++
++	& .islands-project-tool { --jb-icon: url("./actions/toolwindows/project@20x20.svg"); }
++	& .islands-vcs-tool { --jb-icon: url("./actions/toolwindows/vcs@20x20.svg"); }
++	& .islands-find-tool { --jb-icon: url("./actions/toolwindows/find@20x20.svg"); }
++	& .islands-structure-tool { --jb-icon: url("./files/jb-structure@20x20.svg"); }
++	& .islands-more-tool { --jb-icon: url("./actions/general/moreHorizontal.svg"); }
++	& .islands-terminal-tool { --jb-icon: url("./actions/toolwindows/terminal@20x20.svg"); }
++	& .islands-debug-tool { --jb-icon: url("./actions/toolwindows/debug@20x20.svg"); }
++	& .islands-problems-tool { --jb-icon: url("./files/jb-problems@20x20.svg"); }
++	& .islands-create { --jb-icon: url("./actions/general/add.svg"); }
++	& .islands-locate { --jb-icon: url("./actions/general/locate.svg"); }
++	& .islands-expand { --jb-icon: url("./actions/general/expandAll.svg"); }
++	& .islands-collapse { --jb-icon: url("./actions/general/collapseAll.svg"); }
++	& .islands-hide { --jb-icon: url("./actions/general/remove.svg"); }
++
++	/* 固定项超过可用高度时保留滚动, 不覆盖底部导航. */
++	& > .islands-tools {
++		overflow-y: auto;
++		scrollbar-width: none;
++		& > button { position: relative; }
++		& > button > .codicon { pointer-events: none; font-size: 20px; }
++		& > button[aria-expanded="true"] { background: var(--islands-hover); }
++		& > button.islands-badged::after {
++			content: "";
++			position: absolute;
++			right: 2px;
++			top: 2px;
++			box-sizing: border-box;
++			width: 9px;
++			height: 9px;
++			border: 1px solid var(--islands-frame);
++			border-radius: 50%;
++			background: var(--islands-accent);
++		}
++	}
++
++	& .part.sidebar > .title:has(> .islands-project-bar:not([hidden])) {
++		padding-inline: 6px;
++		gap: 0;
++		container-type: inline-size;
++		& > .title-label { display: none; }
++
++		/* 视图原生操作位于项目快捷操作和隐藏按钮之间, 筛选框可占用剩余空间. */
++		& > .title-actions {
++			order: 1;
++			flex: 0 0 auto;
++			padding-left: 2px;
++			&:has(.viewpane-filter-container) {
++				flex: 1 1 auto;
++				min-width: 0;
++			}
++		}
++		& > .global-actions { order: 2; }
++	}
++
++	& .islands-project-bar {
++		display: contents;
++		& > .islands-hide { order: 3; }
++		&[hidden], &:not(.islands-folders) > :is(.islands-create, .islands-locate, .islands-expand, .islands-collapse) { display: none; }
++
++		& > button {
++			flex: none;
++			align-self: center;
++			display: flex;
++			justify-content: center;
++			align-items: center;
++			padding: 0;
++			width: 24px;
++			height: 24px;
++			background: none;
++			border: none;
++			border-radius: 4px;
++			color: var(--islands-glyph);
++			cursor: pointer;
++			&::before { width: 16px !important; height: 16px !important; }
++			&:focus-visible { outline: 2px solid var(--islands-accent); }
++			&:disabled { opacity: .45; cursor: default; }
++			&:enabled:hover, &[aria-expanded="true"] { background: var(--islands-hover); }
++		}
++
++		& > .islands-project-picker {
++			flex: 0 1 auto;
++			box-sizing: border-box;
++			margin-right: auto;
++			width: auto;
++			min-width: 24px;
++			max-width: 40%;
++			padding: 0 6px;
++			color: var(--islands-text);
++			font: 600 13px/20px "Cloud Studio Inter", var(--vscode-font-family, system-ui), sans-serif;
++			white-space: nowrap;
++			overflow: hidden;
++			justify-content: flex-start;
++			gap: 5px;
++			&::after {
++				content: "";
++				flex: none;
++				width: 12px;
++				height: 12px;
++				mask: url("./actions/general/chevronDownLarge.svg") center / contain no-repeat;
++				background-color: var(--islands-muted);
++			}
++		}
++	}
++
++	/* 窄标题只保留高频动作, 其余操作仍在选项菜单中. */
++	@container (max-width: 275px) {
++		& .islands-project-bar > .islands-expand { display: none; }
++	}
++	@container (max-width: 235px) {
++		& .islands-project-bar > :is(.islands-collapse, .islands-locate) { display: none; }
++	}
++	& :is(.islands-project-picker, .islands-panel-picker) > span {
++		min-width: 0;
++		overflow: hidden;
++		text-overflow: ellipsis;
++	}
++
++	& .part.sidebar {
++		--vscode-list-hoverBackground: var(--islands-hover);
++		--vscode-list-activeSelectionBackground: var(--islands-selected);
++		--vscode-list-inactiveSelectionBackground: var(--islands-inactive);
++		--vscode-tree-indentGuidesStroke: transparent;
++		--vscode-tree-inactiveIndentGuidesStroke: transparent;
++		background-color: var(--islands-surface) !important;
++		--vscode-sideBar-background: var(--islands-surface);
++		--vscode-sideBarSectionHeader-background: var(--islands-surface);
++		& .explorer-folders-view .monaco-list-row { border-radius: 5px; }
++		& .monaco-list-row .rootfolder-icon .label-name { font-weight: 600; }
++		& .monaco-tl-twistie { color: var(--islands-muted); }
++	}
++
++	& :is(.part.sidebar, .part.auxiliarybar, .part.panel) .composite.title {
++		color: var(--islands-text);
++		background: inherit;
++		& .title-label h2 { font-weight: 600; font-size: 13px; text-transform: none; }
++	}
++
++	/* 菜单与快速查找共用 JetBrains 选中态和边距, 保留命令本来的键盘行为. */
++	& :is(.monaco-menu-container, .quick-input-widget, .monaco-hover) {
++		--vscode-menu-background: var(--islands-tool);
++		--vscode-menu-foreground: var(--islands-text);
++		--vscode-menu-selectionBackground: var(--islands-selected);
++		--vscode-menu-selectionForeground: var(--islands-text);
++		--vscode-menu-border: var(--islands-line);
++		--vscode-menu-separatorBackground: var(--islands-line);
++		--vscode-quickInput-background: var(--islands-tool);
++		--vscode-quickInput-foreground: var(--islands-text);
++		--vscode-quickInputList-focusBackground: var(--islands-selected);
++		--vscode-quickInputList-focusForeground: var(--islands-text);
++		--vscode-widget-border: var(--islands-line);
++		font-size: 13px;
++	}
++
++	& .monaco-menu .monaco-action-bar.vertical .action-item .action-menu-item {
++		border-radius: 4px;
++		min-height: 24px;
++	}
++}
++
++.monaco-workbench.cloud-islands-layout.cloud-islands-files.file-icons-enabled:is(.vs, .vs-dark) .show-file-icons {
++	.rootfolder-icon {
++		--cloud-islands-file-light: url('./files/jb-module.svg');
++		--cloud-islands-file-dark: url('./files/jb-module_dark.svg');
++	}
++	:is(.src-name-folder-icon, .source-name-folder-icon) {
++		--cloud-islands-file-light: url('./files/jb-sourceRoot.svg');
++		--cloud-islands-file-dark: url('./files/jb-sourceRoot_dark.svg');
++	}
++	:is(.test-name-folder-icon, .tests-name-folder-icon) {
++		--cloud-islands-file-light: url('./files/jb-testRoot.svg');
++		--cloud-islands-file-dark: url('./files/jb-testRoot_dark.svg');
++	}
++}
++
++.monaco-workbench.cloud-islands-layout .part.panel > .composite.title:has(> .islands-panel-picker:not([hidden])) {
++	& > :is(.composite-bar-container, .title-label) { display: none !important; }
++	& > .islands-panel-picker {
++		order: -1;
++		box-sizing: border-box;
++		display: flex;
++		align-items: center;
++		gap: 6px;
++		flex: 0 0 auto;
++		max-width: 40%;
++		overflow: hidden;
++		white-space: nowrap;
++		padding: 0 6px;
++		margin: 0 auto 0 4px;
++		height: 24px;
++		font: 600 13px/20px "Cloud Studio Inter", var(--vscode-font-family, system-ui), sans-serif;
++		color: var(--islands-text);
++		border: 0;
++		border-radius: 4px;
++		background: none;
++		cursor: pointer;
++		&:hover, &[aria-expanded="true"] { background: var(--islands-hover); }
++		&:focus-visible { outline: 2px solid var(--islands-accent); }
++		&::after {
++			content: "";
++			flex: 0 0 12px;
++			height: 12px;
++			mask: url("./actions/general/chevronDownLarge.svg") center / contain no-repeat;
++			background-color: var(--islands-muted);
++		}
++	}
++	& > .title-actions {
++		flex: 1 1 auto;
++		min-width: 0;
++		overflow: hidden;
++	}
++}
+--- a/lib/vscode/src/vs/workbench/browser/layout.ts
++++ b/lib/vscode/src/vs/workbench/browser/layout.ts
+@@ -609,12 +609,12 @@
+ 
+ 			// The menu bar toggles the title bar in web because it does not need to be shown for window controls only
+ 			if (isWeb && menuBarVisibility === 'toggle') {
+-				this.workbenchGrid.setViewVisible(this.titleBarPartView, shouldShowCustomTitleBar(this.configurationService, mainWindow, this.state.runtime.menuBar.toggled));
++				this.workbenchGrid.setViewVisible(this.titleBarPartView, this.needsMainTitleBar);
+ 			}
+ 
+ 			// The menu bar toggles the title bar in full screen for toggle and classic settings
+ 			else if (this.state.runtime.mainWindowFullscreen && (menuBarVisibility === 'toggle' || menuBarVisibility === 'classic')) {
+-				this.workbenchGrid.setViewVisible(this.titleBarPartView, shouldShowCustomTitleBar(this.configurationService, mainWindow, this.state.runtime.menuBar.toggled));
++				this.workbenchGrid.setViewVisible(this.titleBarPartView, this.needsMainTitleBar);
+ 			}
+ 
+ 			// Move layout call to any time the menubar
+@@ -670,7 +670,7 @@
+ 		if (hasCustomTitlebar(this.configurationService)) {
+ 
+ 			// Propagate to grid
+-			this.workbenchGrid.setViewVisible(this.titleBarPartView, shouldShowCustomTitleBar(this.configurationService, mainWindow, this.state.runtime.menuBar.toggled));
++			this.workbenchGrid.setViewVisible(this.titleBarPartView, this.needsMainTitleBar);
+ 
+ 			// Indicate active window border
+ 			this.updateWindowBorder(true);
+@@ -1501,7 +1501,7 @@
+ 			case Parts.TITLEBAR_PART:
+ 				return this.initialized ?
+ 					this.workbenchGrid.isViewVisible(this.titleBarPartView) :
+-					shouldShowCustomTitleBar(this.configurationService, mainWindow, this.state.runtime.menuBar.toggled);
++					this.needsMainTitleBar;
+ 			case Parts.SIDEBAR_PART:
+ 				return !this.stateModel.getRuntimeValue(LayoutStateKeys.SIDEBAR_HIDDEN);
+ 			case Parts.PANEL_PART:
+@@ -1548,13 +1548,20 @@
+ 		}
+ 	}
+ 
++	private toolStripWidth = 0;
++
++	private get needsMainTitleBar(): boolean {
++		// 关闭命令中心和布局控件后原生标题栏可能为空, 但项目、菜单和运行栏仍需占位.
++		return this.toolStripWidth > 0 || shouldShowCustomTitleBar(this.configurationService, mainWindow, this.state.runtime.menuBar.toggled);
++	}
++
+ 	getMaximumEditorDimensions(container: HTMLElement): IDimension {
+ 		const targetWindow = getWindow(container);
+ 		const containerDimension = this.getContainerDimension(container);
+ 
+ 		if (container === this.mainContainer) {
+ 			const isPanelHorizontal = isHorizontal(this.getPanelPosition());
+-			const takenWidth =
++			const takenWidth = this.toolStripWidth +
+ 				(this.isVisible(Parts.ACTIVITYBAR_PART) ? this.activityBarPartView.minimumWidth : 0) +
+ 				(this.isVisible(Parts.SIDEBAR_PART) ? this.sideBarPartView.minimumWidth : 0) +
+ 				(this.isVisible(Parts.PANEL_PART) && !isPanelHorizontal ? this.panelPartView.minimumWidth : 0) +
+@@ -2215,8 +2222,12 @@
+ 
+ 	//#endregion
+ 
++	// 仅记录因浏览器缩窄而被网格压缩的工具窗口. 用户拖动分隔线后, 以新宽度为准.
++	private readonly compressedTools = new Map<Parts, { desired: number; actual: number }>();
++
+ 	layout(): void {
+ 		if (!this.disposed) {
++			const oldWidth = this._mainContainerDimension?.width;
+ 			this._mainContainerDimension = getClientArea(this.state.runtime.mainWindowFullscreen ?
+ 				mainWindow.document.body : 	// in fullscreen mode, make sure to use <body> element because
+ 				this.parent,				// in that case the workbench will span the entire site
+@@ -2227,8 +2238,40 @@
+ 
+ 			size(this.mainContainer, this._mainContainerDimension.width, this._mainContainerDimension.height);
+ 
+-			// Layout the grid widget
+-			this.workbenchGrid.layout(this._mainContainerDimension.width, this._mainContainerDimension.height);
++			// 左右工具条独立于原活动栏的位置和显隐偏好. 让出真实网格空间, 避免挡住拖动手柄.
++			const strip = this.mainContainer.classList.contains('cloud-islands-layout') ? 80 : 0;
++			if (strip !== this.toolStripWidth) {
++				this.toolStripWidth = strip;
++				this.updateCustomTitleBarVisibility();
++			}
++			const width = this._mainContainerDimension.width;
++			const remember = this.initialized && width !== oldWidth && (this.toolStripWidth || this.compressedTools.size);
++			const tools = remember ? [Parts.SIDEBAR_PART, Parts.AUXILIARYBAR_PART].filter(part => this.isVisible(part)) : [];
++			const before = tools.map(part => this.getSize(part).width);
++			this.workbenchGrid.layout(width - this.toolStripWidth, this._mainContainerDimension.height);
++			if (remember) {
++				// 只用编辑器可让出的空间, 避免两边同时恢复时互相挤压.
++				// 回退期间底部面板也有自己的最小宽度. 同列时必须留出两者中较大的值.
++				const sharesColumn = this.isVisible(Parts.PANEL_PART) && isHorizontal(this.getPanelPosition()) && this.getPanelAlignment() === 'center';
++				const minimum = Math.max(220, this.editorPartView.minimumWidth, sharesColumn ? this.panelPartView.minimumWidth : 0);
++				let spare = Math.max(0, this.getSize(Parts.EDITOR_PART).width - minimum);
++				tools.forEach((part, index) => {
++					const saved = this.compressedTools.get(part);
++					const desired = saved?.actual === before[index] ? saved.desired : before[index];
++					const size = this.getSize(part);
++					if (width > oldWidth && spare > 0 && size.width < desired && saved) {
++						const grow = Math.min(spare, desired - size.width);
++						this.setSize(part, { ...size, width: size.width + grow });
++						spare -= grow;
++					}
++					const actual = this.getSize(part).width;
++					if (actual < desired && (this.toolStripWidth || saved)) {
++						this.compressedTools.set(part, { desired, actual });
++					} else {
++						this.compressedTools.delete(part);
++					}
++				});
++			}
+ 			this.initialized = true;
+ 
+ 			// Emit as event
+@@ -3402,14 +3445,14 @@
+ 	}
+ 
+ 	updateMenubarVisibility(skipLayout: boolean): void {
+-		const shouldShowTitleBar = shouldShowCustomTitleBar(this.configurationService, mainWindow, this.state.runtime.menuBar.toggled);
++		const shouldShowTitleBar = this.needsMainTitleBar;
+ 		if (!skipLayout && this.workbenchGrid && shouldShowTitleBar !== this.isVisible(Parts.TITLEBAR_PART, mainWindow)) {
+ 			this.workbenchGrid.setViewVisible(this.titleBarPartView, shouldShowTitleBar);
+ 		}
+ 	}
+ 
+ 	updateCustomTitleBarVisibility(): void {
+-		const shouldShowTitleBar = shouldShowCustomTitleBar(this.configurationService, mainWindow, this.state.runtime.menuBar.toggled);
++		const shouldShowTitleBar = this.needsMainTitleBar;
+ 		const titlebarVisible = this.isVisible(Parts.TITLEBAR_PART);
+ 		if (shouldShowTitleBar !== titlebarVisible) {
+ 			this.workbenchGrid.setViewVisible(this.titleBarPartView, shouldShowTitleBar);
+@@ -3588,7 +3631,7 @@
+ 			this.workbenchGrid.moveView(this.bannerPartView, Sizing.Distribute, this.titleBarPartView, shouldBannerBeFirst ? Direction.Up : Direction.Down);
+ 		}
+ 
+-		this.workbenchGrid.setViewVisible(this.titleBarPartView, shouldShowCustomTitleBar(this.configurationService, mainWindow, this.state.runtime.menuBar.toggled));
++		this.workbenchGrid.setViewVisible(this.titleBarPartView, this.needsMainTitleBar);
+ 	}
+ 
+ 	private arrangeEditorNodes(nodes: { editor: ISerializedNode; chat?: ISerializedNode; sideBar?: ISerializedNode; auxiliaryBar?: ISerializedNode }, availableHeight: number, availableWidth: number): ISerializedNode {
+--- a/lib/vscode/src/vs/workbench/browser/parts/titlebar/titlebarPart.ts
++++ b/lib/vscode/src/vs/workbench/browser/parts/titlebar/titlebarPart.ts
+@@ -234,6 +234,10 @@
+ 	get minimumHeight(): number {
+ 		const wcoEnabled = isWeb && isWCOEnabled();
+ 		let value = this.isCommandCenterVisible || wcoEnabled ? DEFAULT_CUSTOM_TITLEBAR_HEIGHT : 30;
++		// 顶部项目和运行控件共用原生标题栏的空间, 避免另加一行或遮住系统窗口按钮.
++		if (!this.isAuxiliary && this.layoutService.mainContainer.classList.contains('cloud-islands-layout')) {
++			value = 40;
++		}
+ 		if (wcoEnabled) {
+ 			value = Math.max(value, getWCOTitlebarAreaRect(getWindow(this.element))?.height ?? 0);
+ 		}
+@@ -1023,8 +1027,9 @@
+ 	}
+ 
+ 	focus(): void {
+-		if (this.customMenubar.value) {
+-			this.customMenubar.value.toggleFocus();
++		const menubar = CustomMenubarControl.getFocusOverride(this.element.ownerDocument) ?? this.customMenubar.value;
++		if (menubar) {
++			menubar.toggleFocus();
+ 		} else {
+ 			// eslint-disable-next-line eslint-js/no-restricted-syntax
+ 			(this.element.querySelector('[tabindex]:not([tabindex="-1"])') as HTMLElement | null)?.focus();
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsPalette.ts
+@@ -0,0 +1,66 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++
++import { createStyleSheet } from '../../../../base/browser/domStylesheets.js';
++import { Disposable } from '../../../../base/common/lifecycle.js';
++import { IConfigurationService, isConfigured } from '../../../../platform/configuration/common/configuration.js';
++import { ColorScheme } from '../../../../platform/theme/common/theme.js';
++import { IWorkbenchThemeService } from '../../../services/themes/common/workbenchThemeService.js';
++
++// 只适配原装明暗主题. 使用当前主题解析出的作用域和颜色索引, 不修改全局语法、终端或扩展主题.
++const defaults = new Set(['Dark 2026', 'Light 2026', 'Dark Modern', 'Light Modern', 'Dark+', 'Light+']);
++const accents = [
++	['comment', '#7a7e85', '#808080'],
++	['string', '#6aab73', '#067d17'],
++	['constant.numeric', '#2aacb8', '#1750eb'],
++	['entity.name.function', '#56a8f5', '#00627a'],
++	['variable.other.constant', '#c77dbb', '#871094'],
++	['keyword', '#cf8e6d', '#0033b3'],
++	['keyword.control', '#cf8e6d', '#0033b3'],
++	['storage.type', '#cf8e6d', '#0033b3']
++] as const;
++
++export class IslandsPalette extends Disposable {
++	constructor(
++		@IWorkbenchThemeService themes: IWorkbenchThemeService,
++		@IConfigurationService config: IConfigurationService
++	) {
++		super();
++		const sheet = createStyleSheet(undefined, undefined, this._store);
++		const update = () => {
++			const theme = themes.getColorTheme();
++			sheet.textContent = '';
++			if (!defaults.has(theme.settingsId) || isConfigured(config.inspect('editor.tokenColorCustomizations'))
++				|| isConfigured(config.inspect('editor.semanticTokenColorCustomizations')) || isConfigured(config.inspect('workbench.colorCustomizations'))) {
++				return;
++			}
++
++			// 多种词法类别可能共用同一颜色. 以最后生效的关键词规则为准, 不扫描编辑器文本.
++			const dark = theme.type === ColorScheme.DARK;
++			const colors = theme.tokenColorMap;
++			const rules = new Map<number, string>();
++			for (const [scope, night, day] of accents) {
++				const rule = theme.tokenColors.findLast(entry => entry.settings.foreground &&
++					(Array.isArray(entry.scope) ? entry.scope.includes(scope) : entry.scope === scope));
++				const index = rule?.settings.foreground && colors.indexOf(rule.settings.foreground);
++				if (index && index > 0) {
++					rules.set(index, dark ? night : day);
++				}
++			}
++
++			const selector = '.monaco-workbench.cloud-islands-layout .part.editor .editor-instance .monaco-editor .view-lines';
++			const base = dark ? '#bcbec4' : '#080808';
++			const foreground = theme.tokenColors[0]?.settings.foreground;
++			if (foreground && colors.includes(foreground)) {
++				rules.set(colors.indexOf(foreground), base);
++			}
++			sheet.textContent = Array.from(rules, ([index, color]) => selector + ' .mtk' + index + '{color:' + color + '}').join('\n')
++				+ '\n' + selector + ' [class*="bracket-highlighting-"]{color:' + base + '}';
++		};
++		this._register(themes.onDidColorThemeChange(update));
++		update();
++	}
++}
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/media/search.css
+@@ -0,0 +1,153 @@
++/* 仅本次搜索挂载的工具条决定浮窗布局, 不覆盖 Quick Input 保存的坐标. */
++.monaco-workbench.cloud-islands-layout .quick-input-widget:has(> .islands-search-bar) {
++	--search-width: min(720px, 100% - 48px);
++	--vscode-quickInput-background: var(--islands-surface);
++	box-sizing: border-box;
++	top: clamp(48px, 13%, 160px) !important;
++	left: calc((100% - var(--search-width)) / 2) !important;
++	width: var(--search-width) !important;
++	border: 1px solid var(--islands-line);
++	border-radius: 12px;
++	box-shadow: 0 10px 42px #0004, 0 2px 8px #0002;
++	background: var(--islands-surface);
++	color: var(--islands-text);
++	font: 13px var(--vscode-font-family);
++
++	/* 切换范围会关闭再打开选择器, 不在共享容器上反复播放进出动画. */
++	animation: none !important;
++	will-change: auto;
++
++	/* 预览和原生结果同排, 不移动列表或改写它的高度和滚动位置. */
++	&:has(> .islands-search-preview:not([hidden])) {
++		--search-width: min(960px, 100% - 32px);
++		display: grid;
++		grid-template-columns: minmax(0, 56fr) minmax(0, 44fr);
++		& > :not(.quick-input-list, .islands-search-preview) { grid-column: 1 / -1; }
++		& > .quick-input-list { min-height: min(36vh, 320px); }
++	}
++
++	& .islands-search-bar, & .islands-search-tabs, & .islands-search-footer {
++		box-sizing: border-box;
++		display: flex;
++		align-items: center;
++		gap: 3px;
++	}
++
++	& .islands-search-bar {
++		justify-content: space-between;
++		padding: 7px 10px;
++		border-radius: 11px 11px 0 0;
++		background: var(--islands-tool);
++		border-bottom: 1px solid var(--islands-border);
++	}
++
++	& .islands-search-bar button, & .islands-search-clear {
++		box-sizing: border-box;
++		color: inherit;
++		background: none;
++		border: 1px solid transparent;
++		border-radius: 5px;
++		cursor: pointer;
++		&:hover { background: var(--islands-hover); }
++		&:focus-visible { outline: 1px solid var(--islands-accent); }
++		&:is([aria-selected=true], [aria-pressed=true]) {
++			background: var(--islands-tab);
++			border-color: var(--islands-tab-border);
++		}
++	}
++
++	& .islands-search-bar button {
++		display: flex;
++		align-items: center;
++		gap: 6px;
++		padding: 0 10px;
++		height: 27px;
++		font: inherit;
++	}
++
++	& .quick-input-header {
++		padding: 6px 12px;
++		align-items: center;
++		cursor: text;
++		border-bottom: 1px solid var(--islands-line);
++		&:focus-within { border-color: var(--islands-accent); }
++	}
++
++	& .quick-input-filter {
++		align-items: center;
++		gap: 6px;
++		& .quick-input-box { min-width: 0; }
++		& .monaco-inputbox {
++			background: transparent !important;
++			border-color: transparent !important;
++			outline: none !important;
++		}
++		& input.input {
++			color: var(--islands-text);
++			font: 14px var(--vscode-font-family);
++			height: 28px;
++			&::placeholder { color: var(--islands-muted); }
++		}
++	}
++
++	& .islands-search-icon {
++		flex: 0 0 16px;
++		height: 16px;
++		background: var(--islands-glyph);
++		mask: url('./actions/general/search.svg') center / contain no-repeat;
++	}
++	& .islands-search-clear {
++		flex: 0 0 24px;
++		height: 24px;
++		padding: 0;
++	}
++	& .islands-search-clear[hidden], & .islands-search-preview[hidden] { display: none; }
++
++	/* 列表行高及滚动由 QuickPick 管理. 命中较少时保留稳定的结果区. */
++	& .quick-input-list {
++		padding: 5px 0 0;
++		min-height: min(24vh, 180px);
++		& .monaco-list-row { border-radius: 5px; }
++		& .quick-input-list-separator { color: var(--islands-muted); }
++	}
++
++	& .islands-search-preview {
++		box-sizing: border-box;
++		min-width: 0;
++		min-height: 0;
++		contain: size;
++		margin: 0;
++		padding: 4px 0;
++		border-left: 1px solid var(--islands-border);
++		overflow: auto;
++		scrollbar-width: thin;
++		scrollbar-color: color-mix(in srgb, var(--islands-muted) 52%, transparent) transparent;
++		white-space: pre;
++		tab-size: 4;
++		font: 12px/19px "Cloud Studio Mono", monospace;
++		& .current { background: var(--islands-selected); }
++		& span {
++			display: inline-block;
++			min-width: 4ch;
++			text-align: right;
++			margin-right: 12px;
++			color: var(--islands-muted);
++		}
++	}
++
++	& .islands-search-footer {
++		padding: 7px 14px;
++		gap: 6px;
++		color: var(--islands-muted);
++		font-size: 12px;
++		background: var(--islands-tool);
++		border-radius: 0 0 11px 11px;
++		border-top: 1px solid var(--islands-border);
++		& kbd {
++			font: inherit;
++			color: var(--islands-text);
++			font-weight: 500;
++			&:not(:first-child) { margin-left: 12px; }
++		}
++	}
++}
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsAssistant.ts
+@@ -0,0 +1,315 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import { $, addDisposableListener, append, EventType, isHTMLButtonElement, isHTMLElement } from '../../../../base/browser/dom.js';
++import { cancelOnDispose } from '../../../../base/common/cancellation.js';
++import { Codicon } from '../../../../base/common/codicons.js';
++import { Event } from '../../../../base/common/event.js';
++import { Disposable, DisposableStore, toDisposable } from '../../../../base/common/lifecycle.js';
++import { Schemas } from '../../../../base/common/network.js';
++import { autorun, observableFromEvent } from '../../../../base/common/observable.js';
++import { basename } from '../../../../base/common/resources.js';
++import { ThemeIcon } from '../../../../base/common/themables.js';
++import { getCodeEditor } from '../../../../editor/browser/editorBrowser.js';
++import { EditorOption } from '../../../../editor/common/config/editorOptions.js';
++import { Range } from '../../../../editor/common/core/range.js';
++import { getNLSLanguage, localize } from '../../../../nls.js';
++import { MenuId, MenuRegistry } from '../../../../platform/actions/common/actions.js';
++import { CommandsRegistry } from '../../../../platform/commands/common/commands.js';
++import { ContextKeyExpr, RawContextKey } from '../../../../platform/contextkey/common/contextkey.js';
++import { IInstantiationService } from '../../../../platform/instantiation/common/instantiation.js';
++import { IQuickInputService } from '../../../../platform/quickinput/common/quickInput.js';
++import { IEditorService } from '../../../services/editor/common/editorService.js';
++import { IWorkbenchLayoutService } from '../../../services/layout/browser/layoutService.js';
++import { AgentSessionsPicker } from '../../chat/browser/agentSessions/agentSessionsPicker.js';
++import { ChatViewId, IChatWidget, isIChatViewViewContext } from '../../chat/browser/chat.js';
++import { isTerminalCommandInput } from '../../chat/browser/chatTerminalCommandPaste.js';
++import { chatWelcomeContentRegistry, IChatWelcomeContentContext } from '../../chat/browser/viewsWelcome/chatWelcomeContent.js';
++import { ChatContextKeys } from '../../chat/common/actions/chatContextKeys.js';
++import { IChatSessionsService } from '../../chat/common/chatSessionsService.js';
++import { getChatSessionType } from '../../chat/common/model/chatUri.js';
++import './media/assistant.css';
++
++const chinese = getNLSLanguage() === 'zh-cn';
++const assistant = chinese ? 'AI 助手' : localize('assistant', "AI Assistant");
++const inView = ContextKeyExpr.equals('view', ChatViewId);
++const editable = ContextKeyExpr.and(inView, ChatContextKeys.readOnly.negate(), ChatContextKeys.currentlyEditing.negate(),
++	ChatContextKeys.editingRequestType.negate(), ChatContextKeys.transcriptProgressActive.negate());
++const terminalDraft = new RawContextKey<boolean>('cloudStudio.islandsTerminalDraft', undefined, true);
++const terminalReason = chinese ? '终端命令中不能使用 AI 操作' : localize('terminalDraft', "AI actions are unavailable in terminal commands");
++
++const codeActions = [
++	{
++		icon: Codicon.book,
++		label: chinese ? '解释代码' : localize('explain', "Explain Code"),
++		prompt: chinese ? '请解释所附代码的用途、执行流程和关键假设.' : localize('explainPrompt', "Explain what the attached code does, how it works, and what it assumes.")
++	},
++	{
++		icon: Codicon.codeReview,
++		label: chinese ? '审查代码' : localize('review', "Review Code"),
++		prompt: chinese ? '请审查所附代码, 指出具体缺陷、触发条件和影响. 先不要修改文件.' : localize('reviewPrompt', "Review the attached code for bugs. Identify triggers and impact without editing files.")
++	},
++	{
++		icon: Codicon.beaker,
++		label: chinese ? '生成单元测试' : localize('tests', "Generate Unit Tests"),
++		prompt: chinese ? '请按项目现有测试风格为所附代码生成单元测试, 覆盖正常和边界情况.' : localize('testsPrompt', "Generate unit tests for the attached code in the project's style. Cover normal and boundary cases.")
++	}
++];
++
++const projectActions = [
++	{
++		icon: Codicon.folderOpened,
++		label: chinese ? '了解项目结构' : localize('structure', "Explore Project Structure"),
++		prompt: chinese ? '请介绍当前项目的主要模块和依赖关系, 标出相关文件.' : localize('structurePrompt', "Describe the main modules and dependencies in this project. Point me to the relevant files.")
++	},
++	{
++		icon: Codicon.debugStart,
++		label: chinese ? '查找程序入口' : localize('entry', "Find Entry Points"),
++		prompt: chinese ? '请找出当前项目的入口, 说明从启动到主要逻辑的调用路径.' : localize('entryPrompt', "Find the entry points in this project and trace startup through to the main logic.")
++	}
++];
++
++export class IslandsAssistant extends Disposable {
++	private readonly lifetime = cancelOnDispose(this._store);
++
++	constructor(
++		@IWorkbenchLayoutService layout: IWorkbenchLayoutService,
++		@IEditorService private readonly editors: IEditorService,
++		@IQuickInputService private readonly quick: IQuickInputService,
++		@IChatSessionsService private readonly sessions: IChatSessionsService,
++	) {
++		super();
++		const root = layout.mainContainer;
++		if (!root.classList.contains('cloud-islands-layout')) {
++			return;
++		}
++		if (root.classList.contains('cloud-islands-automations') || root.classList.contains('cloud-islands-usage')) {
++			this._register(addDisposableListener(root, EventType.KEY_DOWN, handlePanelKeys, true));
++		}
++		if (!root.classList.contains('cloud-islands-sessions')) {
++			return;
++		}
++
++		const historyId = 'cloudStudio.islands.chatHistory';
++		const historyTitle = chinese ? '聊天历史记录' : localize('history', "Chat History");
++		this._register(CommandsRegistry.registerCommand(historyId, accessor => {
++			// ViewTitle 的命令上下文没有按钮引用. 空会话的原生标题隐藏, 只锚定可见的历史按钮, 溢出时默认居中.
++			// eslint-disable-next-line eslint-js/no-restricted-syntax
++			const buttons = root.querySelectorAll<HTMLElement>(':is(.composite.title, .pane-header) .action-label.codicon-history');
++			const anchor = Array.from(buttons).find(button => button.ariaLabel === historyTitle && button.getClientRects().length);
++			return accessor.get(IInstantiationService).createInstance(AgentSessionsPicker, anchor, undefined).pickAgentSession();
++		}));
++		this._register(MenuRegistry.appendMenuItem(MenuId.ViewTitle, {
++			command: { id: historyId, title: historyTitle, icon: Codicon.history },
++			group: 'navigation', order: -2, when: inView
++		}));
++
++		// 次工具栏会自行折叠到溢出菜单. 只认按钮传入的 Chat 视图, 不猜最后聚焦的会话.
++		const id = 'cloudStudio.islands.chatActions';
++		this._register(CommandsRegistry.registerCommand(id, (_, context?: { widget?: IChatWidget }) => {
++			const widget = context?.widget;
++			if (widget && this.canInsert(widget)) {
++				return this.pickAction(widget);
++			}
++			return undefined;
++		}));
++		// 终端命令保留灰显入口及原因, 编辑已发送或待发请求时不显示草稿操作.
++		for (const blocked of [false, true]) {
++			this._register(MenuRegistry.appendMenuItem(MenuId.ChatInputSecondary, {
++				command: {
++					id, title: blocked ? terminalReason : chinese ? 'AI 操作…' : localize('actions', "AI Actions..."),
++					icon: Codicon.wand, precondition: terminalDraft.negate()
++				},
++				group: 'navigation', order: 100, when: ContextKeyExpr.and(editable, blocked ? terminalDraft : terminalDraft.negate())
++			}));
++		}
++		this._register(chatWelcomeContentRegistry.register({ render: (container, context) => this.renderWelcome(container, context) }));
++	}
++
++	private isTerminalDraft(widget: IChatWidget): boolean {
++		// 与原生输入框一致, 从当前会话类型而非上次选中的智能体读取命令前缀.
++		const resource = widget.viewModel?.model.sessionResource;
++		const prefix = resource && this.sessions.getCapabilitiesForSessionType(getChatSessionType(resource))?.terminalCommandPrefix;
++		return !!prefix && isTerminalCommandInput(widget.inputPart?.inputEditor.getModel()?.getLineContent(1) ?? '', prefix);
++	}
++
++	private canInsert(widget: IChatWidget): boolean {
++		// 队列编辑会借用底部编辑器. 选择器打开后也可能进入编辑, 不能只看输入控件或菜单快照.
++		return widget.visible && !widget.viewModel?.editing && widget.input === widget.inputPart
++			&& widget.scopedContextKeyService.contextMatchesRules(editable) && !this.isTerminalDraft(widget);
++	}
++
++	private getTarget(widget: IChatWidget) {
++		const editor = getCodeEditor(this.editors.activeTextEditorControl);
++		const uri = editor?.getModel()?.uri;
++		if (!uri || !widget.attachmentCapabilities.supportsFileAttachments || ![Schemas.file, Schemas.vscodeRemote, Schemas.untitled].includes(uri.scheme)) {
++			return undefined;
++		}
++		// 选中代码时只附选区, 不把整份文件的内容粘到输入框里.
++		const selection = editor?.getSelection();
++		const range = selection && !selection.isEmpty() ? selection : undefined;
++		const lines = range ? ':' + range.startLineNumber + (range.endLineNumber === range.startLineNumber ? '' : '–' + range.endLineNumber) : '';
++		return { uri, range, name: basename(uri) + lines };
++	}
++
++	private renderWelcome(container: HTMLElement, { widget, visible }: IChatWelcomeContentContext) {
++		if (!isIChatViewViewContext(widget.viewContext) || widget.viewContext.viewId !== ChatViewId) {
++			return Disposable.None;
++		}
++
++		const keys = widget.scopedContextKeyService;
++		const lifetime = new DisposableStore();
++		// 欢迎区和非空聊天的工具栏共享这个视图的状态. 新控件渲染欢迎扩展时输入框还没创建.
++		const terminal = terminalDraft.bindTo(keys);
++		const inputChanged = Event.any(widget.onDidChangeParsedInput, widget.onDidChangeViewModel, this.sessions.onDidChangeContentProviderSchemes);
++		lifetime.add(Event.runAndSubscribe(inputChanged, () => terminal.set(this.isTerminalDraft(widget))));
++
++		const rules = ContextKeyExpr.and(editable, ContextKeyExpr.or(ChatContextKeys.lockedToCodingAgent.negate(), ChatContextKeys.chatIsAgentHostSession));
++		const relevant = new Set([...rules!.keys(), terminalDraft.key]);
++		const changed = Event.filter(keys.onDidChangeContext, e => e.affectsSome(relevant));
++		const state = observableFromEvent(this, changed, () => keys.contextMatchesRules(rules) ? (terminal.get() ? 'terminal' : 'draft') : undefined);
++		lifetime.add(autorun(reader => {
++			const mode = visible.read(reader) && state.read(reader);
++			// 自定义智能体和委派会话有自己的欢迎说明. 非空会话不保留编辑器选区监听.
++			if (!mode || !widget.inputPart.currentModeObs.read(reader).isBuiltin) {
++				return;
++			}
++			const store = reader.store;
++			// 低矮窗口允许滚到原生链接, 不让工作台根节点拦截滚轮.
++			const welcome = container.closest<HTMLElement>('.chat-welcome-view-container');
++			if (welcome) {
++				store.add(addDisposableListener(welcome, EventType.WHEEL, event => {
++					if (!event.ctrlKey && welcome.scrollHeight > welcome.clientHeight) {
++						event.stopPropagation();
++					}
++				}, { passive: true }));
++			}
++			const group = append(container, $('.islands-assistant-start', { role: 'group', 'aria-label': assistant }));
++			store.add(toDisposable(() => group.remove()));
++			const heading = append(group, $('.islands-assistant-heading'));
++			append(heading, $('span.codicon.codicon-sparkle', { 'aria-hidden': 'true' }));
++			append(heading, $('span', {}, assistant));
++			const scope = append(group, $('.islands-assistant-scope'));
++			scope.classList.toggle('terminal', mode === 'terminal');
++			const rows = append(group, $('.islands-assistant-actions'));
++			const buttons = store.add(new DisposableStore());
++			let actions: typeof codeActions | undefined;
++			const update = () => {
++				const target = this.getTarget(widget);
++				const label = mode === 'terminal' ? terminalReason : target ? (chinese ? '附加到草稿: ' : localize('attach', "Attach to draft: ")) + target.name
++					: chinese ? '插入到草稿' : localize('draft', "Insert into draft");
++				if (scope.textContent !== label) {
++					scope.textContent = scope.title = label;
++				}
++
++				// 移动光标只更新范围, 不重建仍可使用的按钮或丢掉键盘焦点.
++				const next = target ? codeActions : projectActions;
++				if (next === actions) {
++					return;
++				}
++				actions = next;
++				buttons.clear();
++				rows.replaceChildren();
++				for (const action of next) {
++					const button = append(rows, $<HTMLButtonElement>('button', { type: 'button', title: mode === 'terminal' ? terminalReason : action.prompt }));
++					button.disabled = mode === 'terminal';
++					append(button, $('span', { 'aria-hidden': 'true' })).classList.add(...ThemeIcon.asClassNameArray(action.icon));
++					append(button, $('span', {}, action.label));
++					buttons.add(addDisposableListener(button, EventType.CLICK, () => this.insert(widget, action.prompt, this.getTarget(widget))));
++				}
++			};
++			store.add(widget.onDidChangeViewModel(update));
++			store.add(widget.onDidChangeAgent(update));
++			const listeners = store.add(new DisposableStore());
++			store.add(Event.runAndSubscribe(this.editors.onDidActiveEditorChange, () => {
++				listeners.clear();
++				const editor = getCodeEditor(this.editors.activeTextEditorControl);
++				if (editor) {
++					listeners.add(editor.onDidChangeCursorSelection(update));
++					listeners.add(editor.onDidChangeModel(update));
++				}
++				update();
++			}));
++		}));
++		lifetime.add(toDisposable(() => terminal.reset()));
++		return lifetime;
++	}
++
++	private async pickAction(widget: IChatWidget): Promise<void> {
++		const session = widget.viewModel;
++		const target = this.getTarget(widget);
++		const actions = target ? codeActions : projectActions;
++		const items = actions.map(action => ({ ...action, iconClass: ThemeIcon.asClassName(action.icon), description: target?.name }));
++		if (target) {
++			const label = target.range ? (chinese ? '附加选区' : localize('selection', "Attach Selection")) : (chinese ? '附加当前文件' : localize('file', "Attach Current File"));
++			items.unshift({ label, icon: Codicon.attach, iconClass: ThemeIcon.asClassName(Codicon.attach), prompt: '', description: target.name });
++		}
++		const choice = await this.quick.pick(items, { anchor: widget.inputPart.inputToolbarElement, placeHolder: chinese ? '选择操作, 仅插入草稿' : localize('pick', "Choose an action to insert into the draft") }, this.lifetime);
++		// 选择期间可能切换会话或退出桌面模式, 不向另一个会话写入草稿.
++		if (choice && !this.lifetime.isCancellationRequested && session === widget.viewModel) {
++			this.insert(widget, choice.prompt, target);
++		}
++	}
++
++	private insert(widget: IChatWidget, prompt: string, target: ReturnType<IslandsAssistant['getTarget']>): void {
++		if (!this.canInsert(widget) || (target && !widget.attachmentCapabilities.supportsFileAttachments)) {
++			return;
++		}
++		const editor = widget.inputEditor;
++		const model = editor.getModel();
++		if (!model || editor.getOption(EditorOption.readOnly)) {
++			return;
++		}
++
++		// 在末尾追加一次可撤销的编辑, 不覆盖草稿、内联引用或选区, 不调用提交命令.
++		widget.focusInput();
++		if (prompt) {
++			const end = model.getFullModelRange().getEndPosition();
++			const text = end.column > 1 ? '\n' + prompt : prompt;
++			editor.pushUndoStop();
++			const applied = editor.executeEdits('islands.chatAction', [{ range: Range.fromPositions(end), text }]);
++			editor.pushUndoStop();
++			if (!applied) {
++				return;
++			}
++			editor.setPosition(model.getFullModelRange().getEndPosition());
++		}
++		if (target) {
++			const attachments = widget.attachmentModel;
++			attachments.addContext(attachments.asFileVariableEntry(target.uri, target.range));
++		}
++	}
++}
++
++// 只处理面板自身的搜索和同组按钮焦点, Enter/Space、日期网格和列表交给原控件.
++function handlePanelKeys(event: KeyboardEvent): void {
++	if (event.defaultPrevented || event.isComposing || event.altKey || event.shiftKey || !isHTMLElement(event.target)) {
++		return;
++	}
++	const target = event.target;
++	if (event.ctrlKey || event.metaKey) {
++		if (event.key === 'f') {
++			// 原生自动化面板未公开搜索框引用, 只定位当前面板的搜索输入.
++			// eslint-disable-next-line eslint-js/no-restricted-syntax
++			const search = target.closest('.cloud-islands-automations .automations-modal-widget')?.querySelector<HTMLInputElement>('.automations-modal-search input');
++			if (search) {
++				event.preventDefault();
++				event.stopPropagation();
++				search.focus();
++				search.select();
++			}
++		}
++		return;
++	}
++	if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key) || !isHTMLButtonElement(target) || !target.matches('.cloud-islands-usage .usage-board :is(h2, .perf-options) > button')) {
++		return;
++	}
++	const buttons = Array.from(target.parentElement!.children).filter(isHTMLButtonElement).filter(button => !button.disabled && !button.hidden);
++	const index = buttons.indexOf(target);
++	const next = event.key === 'Home' ? 0 : event.key === 'End' ? buttons.length - 1 : index + (event.key === 'ArrowRight' ? 1 : -1);
++	event.preventDefault();
++	event.stopPropagation();
++	buttons[(next + buttons.length) % buttons.length].focus();
++}
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/media/assistant.css
+@@ -0,0 +1,193 @@
++/* 只改 Chat 视图. 内联聊天、编辑器中的聊天及扩展自己的欢迎页保留原样. */
++.monaco-workbench.cloud-islands-layout.cloud-islands-sessions .chat-viewpane {
++	& .chat-view-title-container.visible {
++		border-bottom: 1px solid var(--islands-border);
++		padding-block: 3px;
++	}
++
++	& :is(.chat-view-title-label, .agent-sessions-title-container) {
++		font-size: 13px;
++		font-weight: 500;
++		text-transform: none;
++	}
++
++	/* 只收起内置的图标和口号. 保留条款、提示、生成说明链接与其他贡献的内容. */
++	& .chat-welcome-view-container:has(.islands-assistant-start) {
++		justify-content: safe center;
++		overflow-y: auto;
++		scrollbar-width: thin;
++
++		& > .chat-welcome-view {
++			order: 1;
++			flex: none;
++			box-sizing: border-box;
++			width: min(100%, 348px);
++			padding: 8px 20px 12px;
++			align-items: start;
++		}
++
++		& > .chat-welcome-view > :is(.chat-welcome-view-icon, .chat-welcome-view-title) {
++			display: none;
++		}
++
++		& > .chat-welcome-view > :is(.chat-welcome-view-message, .chat-welcome-view-disclaimer) {
++			text-align: start;
++			margin: 0;
++			padding: 0;
++			line-height: 1.5;
++			max-width: 100%;
++			overflow-wrap: anywhere;
++			color: var(--islands-muted);
++		}
++
++		& .chat-welcome-content-spacer {
++			order: 2;
++		}
++	}
++
++	& .islands-assistant-start {
++		box-sizing: border-box;
++		width: min(100%, 320px);
++		padding: 12px 0 4px;
++		font-size: 13px;
++		color: var(--islands-text);
++	}
++
++	& .islands-assistant-heading {
++		display: flex;
++		gap: 8px;
++		align-items: center;
++		font-size: 16px;
++		font-weight: 600;
++		padding-inline: 4px;
++
++		& .codicon { font-size: 19px; color: var(--islands-accent); }
++	}
++
++	& .islands-assistant-scope {
++		margin: 14px 4px 5px;
++		color: var(--islands-muted);
++		font-size: 12px;
++		white-space: nowrap;
++		overflow: hidden;
++		text-overflow: ellipsis;
++
++		&.terminal { white-space: normal; overflow-wrap: anywhere; }
++	}
++
++	& .islands-assistant-actions {
++		display: grid;
++		gap: 2px;
++		padding-block: 5px;
++		border-block: 1px solid var(--islands-border);
++
++		& button {
++			display: flex;
++			align-items: center;
++			gap: 9px;
++			box-sizing: border-box;
++			min-width: 0;
++			min-height: 30px;
++			padding: 4px 6px;
++			border: none;
++			border-radius: 5px;
++			background: transparent;
++			color: var(--islands-text);
++			cursor: pointer;
++			font: inherit;
++			text-align: start;
++			overflow-wrap: anywhere;
++
++			& .codicon { color: var(--islands-glyph); }
++			&:disabled { color: var(--islands-muted); cursor: default; }
++			&:disabled .codicon { color: inherit; }
++			&:enabled:hover { background: var(--islands-hover); }
++			&:focus-visible { outline: 2px solid var(--islands-accent); outline-offset: -2px; }
++		}
++	}
++
++	/* 输入、模型选择和发送仍由原生工具栏测量宽度. 保留工作中及历史编辑的状态. */
++	& .interactive-input-part:not(.editing, .compact) .chat-input-container:not(.working) {
++		background-color: var(--islands-tool);
++		border-color: var(--islands-border);
++		border-radius: var(--chat-input-stack-radius-top, 8px) var(--chat-input-stack-radius-top, 8px) 8px 8px;
++		transition: none;
++
++		&:focus-within {
++			border-color: var(--islands-accent);
++			box-shadow: 0 0 0 1px var(--islands-accent);
++		}
++
++		& .interactive-input-editor {
++			--vscode-input-background: var(--islands-tool);
++			--vscode-input-foreground: var(--islands-text);
++		}
++
++		& .chat-input-toolbars {
++			box-shadow: 0 -1px var(--islands-border);
++		}
++
++		& .chat-input-picker-item .action-label:not([aria-expanded="true"]):not(:hover) {
++			background-color: var(--islands-hover);
++			border-radius: 5px;
++		}
++	}
++}
++
++/* 任务表仍使用原生行高、滚动容器及选择状态. 窄窗口优先给搜索框完整一行. */
++.monaco-workbench.cloud-islands-layout.cloud-islands-automations .automations-modal-widget {
++	padding: 12px 16px;
++	gap: 16px;
++
++	& .automations-modal-content { gap: 8px; }
++	& .automations-modal-title h2 { font-size: 16px; overflow-wrap: anywhere; }
++	& .automations-modal-controls { gap: 6px; padding-block: 4px; }
++	& .automations-modal-actions { margin-inline-start: auto; }
++	&.narrow .automations-modal-search { flex-basis: 100%; }
++	& .automations-modal-sort { min-width: 0; flex: 0 1 220px; }
++	& .automations-modal-table {
++		box-shadow: 0 0 0 1px var(--islands-border);
++		border-radius: 6px;
++		font-variant-numeric: tabular-nums;
++	}
++	& .automations-modal-detail { padding-inline-start: 12px; }
++	&.narrow .automations-modal-detail { padding-inline-start: 0; }
++	& .automations-modal-detail h3 { margin-block: 6px; font-size: 13px; }
++}
++
++/* 统计和性能共用固定页签. 只压缩筛选器与表格, 不改变日期网格的定位. */
++.monaco-workbench.cloud-islands-layout.cloud-islands-usage .usage-board {
++	padding: 0 12px 12px;
++	scroll-padding-top: 76px;
++	scrollbar-width: thin;
++
++	& > header {
++		position: sticky;
++		z-index: 4;
++		top: 0;
++		background: var(--islands-frame);
++		padding-block: 4px;
++		border-bottom: 1px solid var(--islands-border);
++	}
++
++	& h2 { font-size: 13px; gap: 4px; }
++	& h2 button { padding: 6px 9px; font-weight: 500; }
++	& h2 button[aria-pressed="true"] {
++		background: var(--islands-surface);
++		border-radius: 5px 5px 0 0;
++	}
++	& .usage-filters {
++		margin: 8px 0;
++		padding: 8px;
++		background: var(--islands-surface);
++		border-radius: 8px;
++		gap: 4px;
++	}
++	& .usage-options { gap: 2px 4px; }
++	& .usage-options label { padding: 3px 7px; }
++	& .usage-body { gap: 8px; }
++	& .usage-card { padding: 10px 12px; }
++	& h3 { font-size: 13px; }
++	& .perf-table { --surface: var(--islands-surface); }
++	& .perf-table :is(td, th) { height: 30px; }
++}
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/media/files/jb-agents.svg
+@@ -0,0 +1,3 @@
++<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 20 20" stroke="#6C707E" stroke-width="1.5" fill="none" stroke-linecap="round" stroke-linejoin="round">
++<rect x="2.5" y="5.5" width="15" height="11.5" rx="3.5"/><path d="M10 5V2m-3 8v2m6-2v2M1 10v2m18-2v2"/>
++</svg>
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/media/files/jb-assistant.svg
+@@ -0,0 +1,4 @@
++<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 20 20" stroke="#6C707E" stroke-width="1.5" fill="none" stroke-linecap="round" stroke-linejoin="round">
++<path d="M9.25 3.5H5A2.5 2.5 0 0 0 2.5 6v6A2.5 2.5 0 0 0 5 14.5h1v3l4.5-3H15a2.5 2.5 0 0 0 2.5-2.5v-1.5"/>
++<path d="M14.5 1.5c.65 3.22 1.28 3.85 4.5 4.5-3.22.65-3.85 1.28-4.5 4.5C13.85 7.28 13.22 6.65 10 6c3.22-.65 3.85-1.28 4.5-4.5Z"/>
++</svg>
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/media/files/jb-calendar.svg
+@@ -0,0 +1,3 @@
++<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 20 20" stroke="#6C707E" stroke-width="1.5" fill="none" stroke-linecap="round" stroke-linejoin="round">
++<rect x="2.5" y="4" width="15" height="13.5" rx="2"/><path d="M6.5 2v4m7-4v4M3 8.5h14M7 13l2 2 4-4"/>
++</svg>
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/media/files/jb-statistics.svg
+@@ -0,0 +1,3 @@
++<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 20 20" stroke="#6C707E" stroke-width="1.5" fill="none" stroke-linecap="round" stroke-linejoin="round">
++<path d="M2.5 2.5v13A1.5 1.5 0 0 0 4 17h13.5M6.5 13.5v-4m4 4v-10m4 10v-7"/>
++</svg>

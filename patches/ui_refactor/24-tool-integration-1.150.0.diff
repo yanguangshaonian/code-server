@@ -1,0 +1,403 @@
+--- a/lib/vscode/src/vs/base/browser/ui/menu/menu.ts
++++ b/lib/vscode/src/vs/base/browser/ui/menu/menu.ts
+@@ -815,6 +815,11 @@
+ 				// with BaseActionViewItem #101537
+ 				// add back if issues arise and link new issue
+ 				EventHelper.stop(e, true);
++
++				// 工具弹窗的二级菜单也只允许主键确认, 中键和右键不能新建文件或修改选区.
++				if (this.options.islands && e.button !== 0) {
++					return;
++				}
+ 
+ 				// See https://developer.mozilla.org/en-US/Add-ons/WebExtensions/Interact_with_the_clipboard
+ 				// > Writing to the clipboard
+--- a/lib/vscode/src/vs/base/test/browser/ui/menu/menu.test.ts
++++ b/lib/vscode/src/vs/base/test/browser/ui/menu/menu.test.ts
+@@ -40,6 +40,23 @@
+ 	teardown(() => {
+ 		sinon.restore();
+ 		ModifierKeyEmitter.getInstance().resetKeyStatus();
++	});
++
++	test('Islands menus only execute pointer actions on primary release', async () => {
++		const clock = sinon.useFakeTimers();
++		const root = append(document.body, $('.monaco-workbench.cloud-islands-layout'));
++		disposables.add(toDisposable(() => root.remove()));
++		const host = append(root, $('div'));
++		const runs: string[] = [];
++		const action = toAction({ id: 'create', label: 'New Scratch Buffer', run: () => runs.push('create') });
++		disposables.add(new Menu(host, [action], {}, unthemedMenuStyles));
++		await clock.tickAsync(100);
++		const row = host.querySelector<HTMLElement>('.action-item')!;
++		for (const button of [1, 2, 0]) {
++			row.dispatchEvent(new MouseEvent(EventType.MOUSE_UP, { button, bubbles: true }));
++			await clock.tickAsync(1);
++		}
++		assert.deepStrictEqual(runs, ['create']);
+ 	});
+ 
+ 	test('Islands action label is scoped to the active workbench', () => {
+--- a/lib/vscode/src/vs/editor/contrib/contextmenu/browser/contextmenu.ts
++++ b/lib/vscode/src/vs/editor/contrib/contextmenu/browser/contextmenu.ts
+@@ -18,10 +18,12 @@
+ import { EditorOption } from '../../../common/config/editorOptions.js';
+ import { IEditorContribution, ScrollType } from '../../../common/editorCommon.js';
+ import { EditorContextKeys } from '../../../common/editorContextKeys.js';
++import { Position } from '../../../common/core/position.js';
+ import { ITextModel } from '../../../common/model.js';
+ import { PeekContext } from '../../peekView/browser/peekView.js';
+ import * as nls from '../../../../nls.js';
+ import { IMenuService, MenuId, MenuRegistry, SubmenuItemAction } from '../../../../platform/actions/common/actions.js';
++import { ICommandService } from '../../../../platform/commands/common/commands.js';
+ import { IContextKeyService } from '../../../../platform/contextkey/common/contextkey.js';
+ import { IContextMenuService, IContextViewService } from '../../../../platform/contextview/browser/contextView.js';
+ import { IKeybindingService } from '../../../../platform/keybinding/common/keybinding.js';
+@@ -140,10 +142,12 @@
+ 		}
+ 
+ 		// Show the context menu
+-		this.showContextMenu(anchor);
+-	}
+-
+-	public showContextMenu(anchor?: IMouseEvent | null): void {
++		// 相邻选区共享边界. 用被点击字符的起点, 不能用距离鼠标最近的插入点.
++		const hit = e.target.type === MouseTargetType.CONTENT_TEXT ? e.target.range.getStartPosition() : e.target.position;
++		this.showContextMenu(anchor, anchor ? hit ?? undefined : undefined);
++	}
++
++	public showContextMenu(anchor?: IMouseEvent | null, hit?: Position): void {
+ 		if (!this._editor.getOption(EditorOption.contextmenu)) {
+ 			return; // Context menu is turned off through configuration
+ 		}
+@@ -153,7 +157,7 @@
+ 
+ 		// Find actions available for menu
+ 		const menuActions = this._getMenuActions(this._editor.getModel(),
+-			this._editor.contextMenuId);
++			this._editor.contextMenuId, hit);
+ 
+ 		// Show menu if we have actions to show
+ 		if (menuActions.length > 0) {
+@@ -161,8 +165,12 @@
+ 		}
+ 	}
+ 
+-	private _getMenuActions(model: ITextModel, menuId: MenuId): IAction[] {
++	private _getMenuActions(model: ITextModel, menuId: MenuId, hit?: Position): IAction[] {
+ 		const result = new Map<string, IAction[]>();
++		// 只重排主编辑器的正文菜单. Peek、扩展子菜单和独立 Monaco 保留各自的上下文.
++		const islands = menuId === MenuId.EditorContext
++			&& this._editor.getDomNode()?.closest('.monaco-workbench.cloud-islands-layout .part.editor:not(.modal-editor-part) .editor-group-container > .editor-container')
++			&& this._contextKeyService.contextMatchesRules(PeekContext.notInPeekEditor);
+ 
+ 		// get menu groups
+ 		const groups = this._menuService.getMenuActions(menuId, this._contextKeyService, { arg: model.uri });
+@@ -176,6 +184,15 @@
+ 					if (subActions.length > 0) {
+ 						items.push(new SubmenuAction(action.id, action.label, subActions));
+ 					}
++				} else if (islands && ['cloudStudio.showUsages', 'cloudStudio.quickDefinition', 'cloudStudio.compareText', 'cloudStudio.checkRegExp', 'cloudStudio.transformSelection'].includes(action.id)) {
++					// 差异两侧可能是同一 URI. 用编辑器 ID 区分侧别, 鼠标菜单还要区分同一侧的多个选区.
++					const version = model.getVersionId();
++					items.push(toAction({ id: action.id, label: action.label, enabled: action.enabled, run: () => {
++						if (this._editor.getModel() !== model || model.getVersionId() !== version) {
++							return;
++						}
++						return this._editor.invokeWithinContext(accessor => accessor.get(ICommandService).executeCommand(action.id, model.uri, hit, this._editor.getId()));
++					} }));
+ 				} else {
+ 					items.push(action);
+ 				}
+@@ -186,13 +203,7 @@
+ 			}
+ 		}
+ 
+-		// 只重排主编辑器的正文菜单. Peek、扩展子菜单和独立 Monaco 保留各自的上下文.
+-		if (menuId === MenuId.EditorContext
+-			&& this._editor.getDomNode()?.closest('.monaco-workbench.cloud-islands-layout .part.editor:not(.modal-editor-part) .editor-group-container > .editor-container')
+-			&& this._contextKeyService.contextMatchesRules(PeekContext.notInPeekEditor)) {
+-			return this._islandsActions(result);
+-		}
+-		return Separator.join(...result.values());
++		return islands ? this._islandsActions(result) : Separator.join(...result.values());
+ 	}
+ 
+ 	private _islandsActions(groups: Map<string, IAction[]>): IAction[] {
+--- a/lib/vscode/src/vs/workbench/contrib/files/browser/views/explorerView.ts
++++ b/lib/vscode/src/vs/workbench/contrib/files/browser/views/explorerView.ts
+@@ -950,6 +950,7 @@
+ 				switch (action.id) {
+ 					case NEW_FILE_COMMAND_ID:
+ 					case NEW_FOLDER_COMMAND_ID:
++					case 'cloudStudio.fileTemplate':
+ 						create.push(action);
+ 						break;
+ 					case COPY_PATH_COMMAND_ID:
+--- a/lib/vscode/src/vs/workbench/contrib/islands/browser/islands.contribution.ts
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islands.contribution.ts
+@@ -45,6 +45,16 @@
+ import './media/structure.css';
+ import './media/switcher.css';
+ import './media/welcome.css';
++import './media/checkRegExp.css';
++import './media/compareText.css';
++import './media/favorites.css';
++import './media/fileTemplate.css';
++import './media/findInFiles.css';
++import './media/quickDefinition.css';
++import './media/scratchFiles.css';
++import './media/showUsages.css';
++import './media/todoItems.css';
++import './media/transformSelection.css';
+ 
+ // 上游语言包不包含定制设置, 与会话分组相同, 根据当前已加载的界面语言显示.
+ const chinese = getNLSLanguage() === 'zh-cn';
+--- a/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsEditor.ts
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsEditor.ts
+@@ -331,7 +331,7 @@
+ 			}));
+ 			// 空查询的 Quick Open 已转到全局搜索. 用原生历史列表从第一项开始选择.
+ 			command('cloudStudio.recentFiles', chinese ? '最近的文件' : localize('empty.recent', "Recent Files"));
+-			command('workbench.action.findInFiles', chinese ? '在文件中查找' : localize('empty.find', "Find in Files"));
++			command('cloudStudio.findInFiles', chinese ? '在文件中查找' : localize('empty.find', "Find in Files"));
+ 		}
+ 		command('workbench.action.showCommands', chinese ? '查找操作' : localize('empty.action', "Find Action"));
+ 		command('workbench.action.files.newUntitledFile', chinese ? '新建文件' : localize('empty.new', "New File"));
+--- a/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsFrame.ts
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsFrame.ts
+@@ -38,22 +38,32 @@
+ import { IslandsAssistant } from './islandsAssistant.js';
+ import { IslandsBookmarks } from './islandsBookmarks.js';
+ import { IslandsBuild } from './islandsBuild.js';
++import { IslandsCheckRegExp } from './islandsCheckRegExp.js';
++import { IslandsCompareText } from './islandsCompareText.js';
+ import { railNavigation, toolTip } from './islandsControls.js';
+ import { IslandsEditor } from './islandsEditor.js';
++import { IslandsFavorites } from './islandsFavorites.js';
++import { IslandsFileTemplate } from './islandsFileTemplate.js';
++import { IslandsFindInFiles } from './islandsFindInFiles.js';
+ import { IslandsHeader } from './islandsHeader.js';
+ import { IslandsHistory } from './islandsHistory.js';
+ import { IslandsLocations } from './islandsLocations.js';
+ import { IslandsLog } from './islandsLog.js';
+ import { IslandsPalette } from './islandsPalette.js';
+ import { IslandsPath } from './islandsPath.js';
++import { IslandsQuickDefinition } from './islandsQuickDefinition.js';
+ import { IslandsRecent } from './islandsRecent.js';
+ import { IslandsRunAnything } from './islandsRunAnything.js';
++import { IslandsScratchFiles } from './islandsScratchFiles.js';
+ import { IslandsSelectIn } from './islandsSelectIn.js';
++import { IslandsShowUsages } from './islandsShowUsages.js';
+ import { IslandsSplits } from './islandsSplits.js';
+ import { IslandsStatus } from './islandsStatus.js';
+ import { IslandsStructure } from './islandsStructure.js';
+ import { IslandsSwitcher } from './islandsSwitcher.js';
++import { IslandsTodoItems } from './islandsTodoItems.js';
+ import { IslandsTools } from './islandsTools.js';
++import { IslandsTransformSelection } from './islandsTransformSelection.js';
+ import { IslandsWelcome } from './islandsWelcome.js';
+ import './media/frame.css';
+ 
+@@ -115,37 +125,34 @@
+ 						active.set(true);
+ 						parts.add(toDisposable(() => active.reset()));
+ 					}
+-					parts.add(instantiation.createInstance(IslandsRecent));
+-					parts.add(instantiation.createInstance(IslandsRunAnything));
+-					parts.add(instantiation.createInstance(IslandsSwitcher));
+-					parts.add(instantiation.createInstance(IslandsBookmarks));
+-					parts.add(instantiation.createInstance(IslandsLocations));
+-					parts.add(instantiation.createInstance(IslandsSelectIn));
+-					parts.add(instantiation.createInstance(IslandsSplits));
+-					parts.add(instantiation.createInstance(IslandsBuild));
+-					parts.add(instantiation.createInstance(IslandsStructure));
+-					parts.add(instantiation.createInstance(IslandsLog));
+-					parts.add(instantiation.createInstance(IslandsStatus));
+-					parts.add(instantiation.createInstance(IslandsHistory));
+-					parts.add(instantiation.createInstance(IslandsWelcome));
+-
+-					// 主菜单和操作搜索共用命令元数据. 同时保留英文别名, 退出布局时一起注销.
++					// 主菜单和操作搜索共用标题与英文别名. 处理器与命令随桌面布局一起注销.
+ 					const chinese = getNLSLanguage() === 'zh-cn';
+-					for (const [id, label, title] of [
+-						['cloudStudio.runAnything', '运行任何内容', localize2('islands.command.runAnything', "Run Anything")],
+-						['cloudStudio.switcher', '切换器', localize2('islands.command.switcher', "Switcher")],
+-						['cloudStudio.bookmarks', '书签', localize2('islands.command.bookmarks', "Bookmarks")],
+-						['cloudStudio.recentLocations', '最近位置', localize2('islands.command.recentLocations', "Recent Locations")],
+-						['cloudStudio.selectIn', '定位到…', localize2('islands.command.selectIn', "Select In…")],
+-						['cloudStudio.splitActions', '编辑器分屏', localize2('islands.command.splitActions', "Editor Splits")],
+-						['cloudStudio.buildTasks', '构建任务', localize2('islands.command.buildTasks', "Build Tasks")],
+-						['cloudStudio.fileStructure', '文件结构', localize2('islands.command.fileStructure', "File Structure")],
+-						['cloudStudio.gitLog', 'Git 日志', localize2('islands.command.gitLog', "Git Log")],
+-						['cloudStudio.editorStatus', '编辑器状态', localize2('islands.command.editorStatus', "Editor Status")],
+-						['cloudStudio.fileHistory', '本地历史', localize2('islands.command.fileHistory', "Local History")],
+-						['cloudStudio.welcome', '欢迎页 · 项目', localize2('islands.command.welcome', "Welcome · Projects")],
+-						['cloudStudio.recentFiles', '最近文件', localize2('islands.command.recentFiles', "Recent Files")]
++					for (const [component, id, label, title] of [
++						[IslandsRecent, 'cloudStudio.recentFiles', '最近文件', localize2('islands.command.recentFiles', "Recent Files")],
++						[IslandsRunAnything, 'cloudStudio.runAnything', '运行任何内容', localize2('islands.command.runAnything', "Run Anything")],
++						[IslandsSwitcher, 'cloudStudio.switcher', '切换器', localize2('islands.command.switcher', "Switcher")],
++						[IslandsBookmarks, 'cloudStudio.bookmarks', '书签', localize2('islands.command.bookmarks', "Bookmarks")],
++						[IslandsLocations, 'cloudStudio.recentLocations', '最近位置', localize2('islands.command.recentLocations', "Recent Locations")],
++						[IslandsSelectIn, 'cloudStudio.selectIn', '定位到…', localize2('islands.command.selectIn', "Select In…")],
++						[IslandsSplits, 'cloudStudio.splitActions', '编辑器分屏', localize2('islands.command.splitActions', "Editor Splits")],
++						[IslandsBuild, 'cloudStudio.buildTasks', '构建任务', localize2('islands.command.buildTasks', "Build Tasks")],
++						[IslandsStructure, 'cloudStudio.fileStructure', '文件结构', localize2('islands.command.fileStructure', "File Structure")],
++						[IslandsLog, 'cloudStudio.gitLog', 'Git 日志', localize2('islands.command.gitLog', "Git Log")],
++						[IslandsStatus, 'cloudStudio.editorStatus', '编辑器状态', localize2('islands.command.editorStatus', "Editor Status")],
++						[IslandsHistory, 'cloudStudio.fileHistory', '本地历史', localize2('islands.command.fileHistory', "Local History")],
++						[IslandsWelcome, 'cloudStudio.welcome', '欢迎页 · 项目', localize2('islands.command.welcome', "Welcome · Projects")],
++						[IslandsFindInFiles, 'cloudStudio.findInFiles', '在文件中查找', localize2('islands.command.findInFiles', "Find in Files")],
++						[IslandsShowUsages, 'cloudStudio.showUsages', '查找用法', localize2('islands.command.showUsages', "Show Usages")],
++						[IslandsTodoItems, 'cloudStudio.todoItems', '待办工具窗口', localize2('islands.command.todoItems', "TODO")],
++						[IslandsScratchFiles, 'cloudStudio.scratchFiles', '草稿文件与缓冲区', localize2('islands.command.scratchFiles', "Scratch Files")],
++						[IslandsFileTemplate, 'cloudStudio.fileTemplate', '从模板新建文件', localize2('islands.command.fileTemplate', "New from Template")],
++						[IslandsCheckRegExp, 'cloudStudio.checkRegExp', '正则表达式检查器', localize2('islands.command.checkRegExp', "Check RegExp")],
++						[IslandsTransformSelection, 'cloudStudio.transformSelection', '选区转换', localize2('islands.command.transformSelection', "Transform Selection")],
++						[IslandsQuickDefinition, 'cloudStudio.quickDefinition', '快速定义', localize2('islands.command.quickDefinition', "Quick Definition")],
++						[IslandsCompareText, 'cloudStudio.compareText', '文本对比', localize2('islands.command.compareText', "Compare Text")],
++						[IslandsFavorites, 'cloudStudio.favorites', '收藏列表', localize2('islands.command.favorites', "Favorites")]
+ 					] as const) {
++						parts.add(instantiation.createInstance(component));
+ 						parts.add(MenuRegistry.addCommand({
+ 							id, title: chinese ? { value: label, original: title.original } : title,
+ 							precondition: IsAuxiliaryWindowContext.toNegated()
+--- a/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsHeader.ts
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsHeader.ts
+@@ -139,11 +139,16 @@
+ 		], menu);
+ 		this.menus = {
+ 			...native,
+-			File: withCommands(native.File!, 'cloudStudio.welcome', 'cloudStudio.fileHistory'),
+-			View: withCommands(native.View!, 'cloudStudio.recentFiles', 'cloudStudio.recentLocations', 'cloudStudio.editorStatus'),
+-			Go: withCommands(native.Go!, 'cloudStudio.fileStructure', 'cloudStudio.selectIn', 'cloudStudio.bookmarks'),
++			File: withCommands(native.File!, 'cloudStudio.welcome', 'cloudStudio.fileTemplate', 'cloudStudio.scratchFiles', 'cloudStudio.fileHistory'),
++			View: withCommands(native.View!, 'cloudStudio.recentFiles', 'cloudStudio.recentLocations', 'cloudStudio.favorites', 'cloudStudio.todoItems', 'cloudStudio.editorStatus'),
++			Go: withCommands(native.Go!, 'cloudStudio.fileStructure', 'cloudStudio.quickDefinition', 'cloudStudio.showUsages', 'cloudStudio.selectIn', 'cloudStudio.bookmarks'),
+ 			Edit: compose(() => [
+-				...edit.getActions().filter(([name]) => name !== '5_insert'),
++				...group('cloudStudio.findInFiles', 'cloudStudio.transformSelection'),
++				// 仅在此菜单替换查找入口. 原生带参数命令、侧栏和替换操作保持可用.
++				...edit.getActions().flatMap(([name, items]): ReturnType<IMenu['getActions']> => {
++					const actions = items.filter(item => item.id !== 'workbench.action.findInFiles');
++					return name !== '5_insert' && actions.length ? [[name, actions]] : [];
++				}),
+ 				['selection', [new SubmenuItemAction({ title: titles.Selection, submenu: MenuId.MenubarSelectionMenu }, undefined, getFlatContextMenuActions(selection.getActions()))]]
+ 			], edit, selection),
+ 			Code: compose(() => [
+@@ -168,6 +173,7 @@
+ 				];
+ 			}),
+ 			Tools: compose(() => [
++				...group('cloudStudio.checkRegExp', 'cloudStudio.compareText'),
+ 				...terminalGroups('Tools'),
+ 				...preferences.getActions().filter(([name]) => name === '2_configuration')
+ 			], terminal, preferences),
+@@ -618,7 +624,7 @@
+ 				primary = Separator.join(commandItems('cloudStudio.runAnything', 'cloudStudio.buildTasks'), runActions(true), configurationActions());
+ 			} else if (target.closest('.islands-navigation')) {
+ 				primary = Separator.join(commandItems('cloudStudio.recentFiles', 'cloudStudio.recentLocations'),
+-					commandItems('cloudStudio.fileStructure', 'cloudStudio.selectIn', 'cloudStudio.bookmarks'));
++					commandItems('cloudStudio.fileStructure', 'cloudStudio.selectIn', 'cloudStudio.bookmarks', 'cloudStudio.favorites'));
+ 			} else {
+ 				primary = [search, action('workbench.action.openRecent', chinese ? '打开最近项目…' : localize('islands.openRecent', "Open Recent…"))];
+ 			}
+--- a/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsSearch.ts
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsSearch.ts
+@@ -53,7 +53,7 @@
+ 	}
+ ];
+ 
+-type SearchItem = ISymbolQuickPickItem & Partial<Pick<ICommandQuickPick, 'commandId' | 'commandWhen'>>;
++type SearchItem = ISymbolQuickPickItem & Partial<Pick<ICommandQuickPick, 'commandId' | 'commandWhen' | 'commandAlias'>>;
+ type SearchPicker = IQuickPick<SearchItem, { useSeparators: true }>;
+ 
+ interface FileContext {
+@@ -201,7 +201,24 @@
+ 		// 仍在原对象上执行, 因而全选、删除、粘贴和输入法看到的始终是纯查询.
+ 		const source = prefix ? new Proxy(picker, {
+ 			get: (target, key) => key === 'value' ? prefix + target.value : Reflect.get(target, key),
+-			set: (target, key, value) => Reflect.set(target, key, value)
++			set: (target, key, value) => {
++				// “TODO” 等短名称会模糊命中最近用过的无关命令. 精确匹配时只提取这一项, 其余结果保持原分组.
++				if (prefix === '>' && key === 'items' && target.value.trim()) {
++					const term = target.value.trim().toLowerCase();
++					const items: SearchPicker['items'] = value;
++					const index = items.findIndex(item => item.type !== 'separator' && item.commandId?.startsWith('cloudStudio.')
++						&& [item.label, item.commandAlias, item.commandId].some(name => name?.toLowerCase() === term));
++					if (index > 0) {
++						const rest = items.slice();
++						const [match] = rest.splice(index, 1);
++						if (rest[index - 1].type === 'separator' && (!rest[index] || rest[index].type === 'separator')) {
++							rest.splice(index - 1, 1);
++						}
++						value = [match, ...rest];
++					}
++				}
++				return Reflect.set(target, key, value);
++			}
+ 		}) : picker;
+ 		const cts = new CancellationTokenSource();
+ 		session.add(provider.provide(source, cts.token));
+--- a/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsTools.ts
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsTools.ts
+@@ -14,6 +14,7 @@
+ import { Schemas } from '../../../../base/common/network.js';
+ import { ThemeIcon } from '../../../../base/common/themables.js';
+ import { getNLSLanguage, localize } from '../../../../nls.js';
++import { MenuItemAction, MenuRegistry } from '../../../../platform/actions/common/actions.js';
+ import { CommandsRegistry, ICommandService } from '../../../../platform/commands/common/commands.js';
+ import { IContextMenuService, IContextViewService } from '../../../../platform/contextview/browser/contextView.js';
+ import { IHoverService } from '../../../../platform/hover/browser/hover.js';
+@@ -246,6 +247,11 @@
+ 				}
+ 			});
+ 		};
++		// 列表弹窗不是停靠窗口, 不把它们写入工具条的固定顺序.
++		const quickAction = (id: string, ...args: unknown[]) => toAction({
++			id, label: MenuItemAction.label(MenuRegistry.getCommand(id)!),
++			run: () => CommandsRegistry.getCommand(id) && commands.executeCommand(id, ...args)
++		});
+ 		const more = dropdown(rail, 'more-tool', chinese ? '更多工具窗口' : localize('tools.more', "More Tool Windows"), anchor => {
+ 			// 只列出没有工具条入口的窗口. 按实际停靠区域分组, 每组按当前语言排序.
+ 			const groups = [ViewContainerLocation.Sidebar, ViewContainerLocation.Panel, ViewContainerLocation.AuxiliaryBar].map(location => {
+@@ -269,7 +275,9 @@
+ 			if (pinActions.length) {
+ 				manage.unshift(new SubmenuAction('islands.pinTool', pinLabel, pinActions));
+ 			}
+-			pop(anchor, Separator.join(...openActions, manage));
++			pop(anchor, Separator.join([
++				quickAction('cloudStudio.todoItems'), quickAction('cloudStudio.favorites'), quickAction('cloudStudio.scratchFiles')
++			], ...openActions, manage));
+ 		});
+ 		onContext(rail, target => {
+ 			const item = Array.from(items.values()).find(t => t.node === target);
+@@ -328,17 +336,24 @@
+ 					id: d.focusCommand?.id ?? d.id + '.focus', label: viewLabel(d),
+ 					checked: views.isViewVisible(d.id), run: () => openTool(d.id, true)
+ 				});
+-				pop(anchor, Separator.join(primary.map(action), other.map(action)));
++				pop(anchor, Separator.join(primary.map(action), other.map(action), [
++					quickAction('cloudStudio.favorites'), quickAction('cloudStudio.scratchFiles')
++				]));
+ 			});
+ 			const tree = () => views.getActiveViewWithId<ExplorerView>(FILES);
+ 			const newItems = () => {
+-				const actions = tree()?.menuActions.getPrimaryActions();
++				const explorer = tree();
++				const actions = explorer?.menuActions.getPrimaryActions();
++				// 菜单打开时固定目标. 文件取所在目录, 不让后续焦点变化改变新文件的落点.
++				const focused = explorer?.getContext(false)[0];
++				const folder = focused?.isDirectory ? focused : focused?.parent;
+ 				const create = (id: string, label: string, source: string) => toAction({
+ 					id, label, enabled: actions?.find(a => a.id === source)?.enabled, run: () => commands.executeCommand(id)
+ 				});
+ 				return [
+ 					create('explorer.newFile', chinese ? '文件' : localize('project.file', "File"), 'workbench.files.action.createFileFromExplorer'),
+-					create('explorer.newFolder', chinese ? '目录' : localize('project.directory', "Directory"), 'workbench.files.action.createFolderFromExplorer')
++					create('explorer.newFolder', chinese ? '目录' : localize('project.directory', "Directory"), 'workbench.files.action.createFolderFromExplorer'),
++					new Separator(), quickAction('cloudStudio.fileTemplate', folder?.resource), quickAction('cloudStudio.scratchFiles')
+ 				];
+ 			};
+ 			const newLabel = chinese ? '新建' : localize('project.new', "New");

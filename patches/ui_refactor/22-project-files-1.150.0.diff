@@ -1,0 +1,1558 @@
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsFavorites.ts
+@@ -0,0 +1,630 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import { BroadcastDataChannel } from '../../../../base/browser/broadcast.js';
++import { Limiter, raceCancellation, Sequencer } from '../../../../base/common/async.js';
++import { cancelOnDispose } from '../../../../base/common/cancellation.js';
++import { Codicon } from '../../../../base/common/codicons.js';
++import { compareFileNames } from '../../../../base/common/comparers.js';
++import { onUnexpectedError } from '../../../../base/common/errors.js';
++import { escapeIcons } from '../../../../base/common/iconLabels.js';
++import { Disposable, DisposableStore, MutableDisposable, toDisposable } from '../../../../base/common/lifecycle.js';
++import { ThemeIcon } from '../../../../base/common/themables.js';
++import { URI } from '../../../../base/common/uri.js';
++import { ILanguageService } from '../../../../editor/common/languages/language.js';
++import { getIconClasses } from '../../../../editor/common/services/getIconClasses.js';
++import { IModelService } from '../../../../editor/common/services/model.js';
++import { getNLSLanguage, localize } from '../../../../nls.js';
++import { MenuId, MenuRegistry } from '../../../../platform/actions/common/actions.js';
++import { CommandsRegistry } from '../../../../platform/commands/common/commands.js';
++import { ContextKeyExpr } from '../../../../platform/contextkey/common/contextkey.js';
++import { FileKind, FileOperation, IFileService, IFileStat } from '../../../../platform/files/common/files.js';
++import { ILabelService } from '../../../../platform/label/common/label.js';
++import { ILogService } from '../../../../platform/log/common/log.js';
++import { INotificationService } from '../../../../platform/notification/common/notification.js';
++import { registerQuickInputListMenu } from '../../../../platform/quickinput/browser/quickInputList.js';
++import { IQuickInput, IQuickInputService, IQuickPickItem, IQuickPickSeparator } from '../../../../platform/quickinput/common/quickInput.js';
++import { IStorageService, StorageScope, StorageTarget } from '../../../../platform/storage/common/storage.js';
++import { IUriIdentityService } from '../../../../platform/uriIdentity/common/uriIdentity.js';
++import { IWorkspaceContextService, toWorkspaceIdentifier } from '../../../../platform/workspace/common/workspace.js';
++import { EditorPartModalVisibleContext, IsAuxiliaryWindowContext, ResourceContextKey } from '../../../common/contextkeys.js';
++import { EditorResourceAccessor, isEditorCommandsContext, SideBySideEditor } from '../../../common/editor.js';
++import { IEditorGroupsService } from '../../../services/editor/common/editorGroupsService.js';
++import { IEditorService } from '../../../services/editor/common/editorService.js';
++import { IWorkbenchLayoutService } from '../../../services/layout/browser/layoutService.js';
++import { IRemoteAgentService } from '../../../services/remote/common/remoteAgentService.js';
++import { BrowserStorageService, IndexedDBStorageDatabase } from '../../../services/storage/browser/storageService.js';
++import { RemoteWorkbenchStorageService } from '../../../services/storage/common/remoteStorageService.js';
++
++const chinese = getNLSLanguage() === 'zh-cn';
++const title = chinese ? '收藏' : localize('favorites.title', "Favorites");
++const addTitle = chinese ? '添加到收藏…' : localize('favorites.add', "Add to Favorites…");
++const newTitle = chinese ? '新建收藏列表…' : localize('favorites.new', "New Favorites List…");
++const all = chinese ? '全部列表' : localize('favorites.all', "All Lists");
++const missing = chinese ? '资源不可用' : localize('favorites.missing', "Resource unavailable");
++const storageKey = 'cloudStudio.favorites';
++const createButton = { iconClass: ThemeIcon.asClassName(Codicon.add), tooltip: newTitle };
++const filterButton = { iconClass: ThemeIcon.asClassName(Codicon.listSelection), tooltip: chinese ? '切换收藏列表' : localize('favorites.filter', "Switch Favorites List") };
++const viewButton = { iconClass: ThemeIcon.asClassName(Codicon.listTree), tooltip: chinese ? '仅查看此列表' : localize('favorites.view', "Show Only This List") };
++const moveButton = { iconClass: ThemeIcon.asClassName(Codicon.arrowSwap), tooltip: chinese ? '移入其他列表…' : localize('favorites.move', "Move to Another List…") };
++const removeButton = { iconClass: ThemeIcon.asClassName(Codicon.close), tooltip: chinese ? '从收藏中移除' : localize('favorites.remove', "Remove from Favorites") };
++
++interface FavoriteList {
++	readonly name: string;
++	resources: URI[];
++}
++
++type FavoritesDatabase = Pick<Awaited<ReturnType<typeof IndexedDBStorageDatabase.createWorkspaceStorage>>, 'getValue' | 'compareAndSwap'>;
++type Edit = (lists: FavoriteList[]) => boolean;
++
++interface FavoriteItem extends IQuickPickItem {
++	readonly resource?: URI;
++	readonly list?: FavoriteList;
++}
++
++interface Folder {
++	readonly resource: URI;
++	readonly children: IFileStat[];
++	readonly back: () => void;
++}
++
++export class IslandsFavorites extends Disposable {
++	private readonly session = this._register(new MutableDisposable<DisposableStore>());
++	private lists: FavoriteList[] = [];
++	private readonly writes = new Sequencer();
++	private readonly database: Promise<FavoritesDatabase>;
++	private channel?: BroadcastDataChannel<boolean>;
++	private refresh?: () => void;
++	private pending: URI | undefined;
++
++	constructor(
++		@IWorkbenchLayoutService private readonly layout: IWorkbenchLayoutService,
++		@IWorkspaceContextService private readonly workspace: IWorkspaceContextService,
++		@IUriIdentityService private readonly identity: IUriIdentityService,
++		@IStorageService private readonly storage: IStorageService,
++		@IFileService private readonly files: IFileService,
++		@IEditorGroupsService private readonly groups: IEditorGroupsService,
++		@IEditorService private readonly editors: IEditorService,
++		@IQuickInputService private readonly quick: IQuickInputService,
++		@ILabelService private readonly labels: ILabelService,
++		@IModelService private readonly models: IModelService,
++		@ILanguageService private readonly languages: ILanguageService,
++		@INotificationService private readonly notifications: INotificationService,
++		@ILogService log: ILogService,
++		@IRemoteAgentService remote: IRemoteAgentService
++	) {
++		super();
++		this.database = this.connect(log, remote);
++		this._register(CommandsRegistry.registerCommand('cloudStudio.favorites', async () => {
++			if (this.active()) {
++				const store = this.begin();
++				store.add(this.quick.onShow(() => store.dispose()));
++				await this.sync();
++				if (!store.isDisposed) {
++					this.show();
++				}
++			}
++		}));
++
++		// 项目树首参是点击的目录段或文件, 后续多选数组不参与收藏. 标签还需核对整组索引.
++		const command = { id: 'cloudStudio.favorites.add', title: addTitle };
++		this._register(CommandsRegistry.registerCommand(command.id, async (_accessor, resource: unknown, context: unknown) => {
++			if (!this.active() || !URI.isUri(resource)) {
++				return;
++			}
++			if (isEditorCommandsContext(context)) {
++				const group = this.groups.mainPart.getGroup(context.groupId);
++				const input = context.editorIndex === undefined ? undefined : group?.getEditorByIndex(context.editorIndex);
++				const original = EditorResourceAccessor.getOriginalUri(input, { supportSideBySide: SideBySideEditor.PRIMARY });
++				if (!this.identity.extUri.isEqual(original, resource)) {
++					return;
++				}
++			}
++			if (!this.allowed(resource)) {
++				this.notifications.info(chinese ? '请选择当前工作区中的文件或目录。' : localize('favorites.workspace', "Select a file or folder in the current workspace."));
++				return;
++			}
++			// 目标可能在菜单打开后已被移走, 不以相同组中的其他文件代替.
++			const store = this.begin(resource);
++			// 远程查询期间若用户已开始另一项操作, 不再抢回选择器焦点.
++			store.add(this.quick.onShow(() => store.dispose()));
++			const exists = await raceCancellation(files.exists(resource).catch(() => false), cancelOnDispose(store));
++			if (exists && !store.isDisposed) {
++				await this.sync();
++			}
++			if (!store.isDisposed && this.active()) {
++				if (exists) {
++					this.choose(resource);
++				} else {
++					store.dispose();
++					this.notifications.info(missing + ': ' + labels.getUriLabel(resource));
++				}
++			}
++		}));
++		const when = ContextKeyExpr.and(ResourceContextKey.IsFileSystemResource, IsAuxiliaryWindowContext.toNegated(), EditorPartModalVisibleContext.toNegated());
++		this._register(MenuRegistry.appendMenuItem(MenuId.ExplorerContext, { command, when, group: '3_compare', order: 11 }));
++		this._register(MenuRegistry.appendMenuItem(MenuId.EditorTitleContext, {
++			command, when: ContextKeyExpr.and(when, ContextKeyExpr.has('cloudStudio.islandsEditor')), group: '2_files', order: 11
++		}));
++		this._register(files.onDidRunOperation(event => {
++			if (event.isOperation(FileOperation.MOVE)) {
++				const from = event.resource;
++				const to = event.target.resource;
++				if (this.pending && identity.extUri.isEqualOrParent(this.pending, from)) {
++					this.session.clear();
++				}
++				if (this.allowed(from)) {
++					this.sync(lists => this.relocate(lists, from, to)).then(changed => {
++						if (changed) {
++							this.refresh?.();
++						}
++					}, onUnexpectedError);
++				}
++			}
++		}));
++		this._register(workspace.onDidChangeWorkspaceFolders(() => this.session.clear()));
++	}
++
++	private active(): boolean {
++		return !this._store.isDisposed && this.layout.activeContainer === this.layout.mainContainer &&
++			this.layout.mainContainer.matches('.monaco-workbench.cloud-islands-layout');
++	}
++
++	// 存储中的 URI 不是打开指令. 仅允许当前根目录下的规范路径, 不接受其他协议、参数或越界路径.
++	private allowed(resource: URI): boolean {
++		const root = this.workspace.getWorkspaceFolder(resource)?.uri;
++		const ext = this.identity.extUri;
++		return !!root && !resource.query && !resource.fragment && resource.path.startsWith('/') &&
++			ext.normalizePath(resource).path === resource.path && ext.isEqualOrParent(resource, root);
++	}
++
++	// 工作区缓存不接收其他标签的写入. 复用当前工作区数据库的原子读改写, 不把收藏放入全局存储.
++	private async connect(log: ILogService, remote: IRemoteAgentService): Promise<FavoritesDatabase> {
++		const workspace = toWorkspaceIdentifier(this.workspace.getWorkspace());
++		const connection = this.storage instanceof RemoteWorkbenchStorageService && remote.getConnection();
++		if (connection) {
++			const channel = connection.getChannel('storage');
++			const scope = { workspace, profile: undefined };
++			this.listen(workspace.id);
++			return {
++				getValue: key => channel.call('getValue', { ...scope, key }),
++				compareAndSwap: (key, expectedValue, newValue) => channel.call('compareAndSwap', { ...scope, key, expectedValue, newValue })
++			};
++		}
++
++		if (this.storage instanceof BrowserStorageService) {
++			const db = await IndexedDBStorageDatabase.createWorkspaceStorage(workspace.id, log);
++			const close = toDisposable(() => {
++				void db.close().catch(onUnexpectedError);
++				db.dispose();
++			});
++			if (this._store.isDisposed) {
++				close.dispose();
++				return db;
++			}
++			this._register(close);
++			if (db instanceof IndexedDBStorageDatabase) {
++				this.listen(db.name);
++				return db;
++			}
++		}
++
++		// IndexedDB 不可用时沿用工作台的内存存储, 避免关闭再启用布局时丢失本页收藏.
++		const read = (key: string) => this.storage.get(key, StorageScope.WORKSPACE);
++		return {
++			getValue: async key => read(key),
++			compareAndSwap: async (key, expected, value) => {
++				const currentValue = read(key);
++				if (currentValue !== expected) {
++					return { swapped: false, currentValue };
++				}
++				this.storage.store(key, value, StorageScope.WORKSPACE, StorageTarget.MACHINE);
++				return { swapped: true, currentValue: value };
++			}
++		};
++	}
++
++	private listen(scope: string): void {
++		const channel = this.channel = this._register(new BroadcastDataChannel<boolean>(storageKey + ':' + scope));
++		// 广播只提示刷新, 不传文件地址. 未打开的列表下次显示前会重新读取.
++		this._register(channel.onDidReceiveData(() => {
++			const refresh = this.refresh;
++			if (refresh) {
++				this.sync().then(() => {
++					if (refresh === this.refresh) {
++						refresh();
++					}
++				}, onUnexpectedError);
++			}
++		}));
++	}
++
++	private restore(raw: string | undefined): FavoriteList[] {
++		const lists: FavoriteList[] = [];
++		let saved: unknown;
++		try {
++			saved = raw && JSON.parse(raw);
++		} catch {
++			saved = undefined;
++		}
++		if (Array.isArray(saved)) {
++			for (const entry of saved) {
++				if (typeof entry?.name !== 'string' || !entry.name.trim() || !Array.isArray(entry.resources)) {
++					continue;
++				}
++				const list: FavoriteList = { name: entry.name, resources: [] };
++				for (const value of entry.resources) {
++					if (typeof value === 'string') {
++						try {
++							const resource = URI.parse(value, true);
++							if (this.allowed(resource) && !this.contains(list, resource)) {
++								list.resources.push(resource);
++							}
++						} catch {
++							// 单条损坏的地址不影响同列表中的其他收藏.
++						}
++					}
++				}
++				lists.push(list);
++			}
++		}
++		return lists.length ? lists : [{ name: title, resources: [] }];
++	}
++
++	// 每次只重放用户本次操作. 两个标签同时提交时用获胜者的新值重算, 不用旧快照覆盖它.
++	private sync(edit?: Edit): Promise<boolean> {
++		return this.writes.queue(async () => {
++			const db = await this.database;
++			if (this._store.isDisposed) {
++				return false;
++			}
++			let raw = await db.getValue(storageKey);
++			for (let attempt = 0; attempt < 5 && !this._store.isDisposed; attempt += 1) {
++				const lists = this.restore(raw);
++				if (!edit?.(lists)) {
++					this.lists = lists;
++					return false;
++				}
++				const data = lists.map(list => ({ name: list.name, resources: list.resources.map(resource => resource.toString()) }));
++				const result = await db.compareAndSwap(storageKey, raw, JSON.stringify(data));
++				if (result.swapped) {
++					if (!this._store.isDisposed) {
++						this.lists = lists;
++						this.channel?.postData(true);
++					}
++					return true;
++				}
++				raw = result.currentValue;
++			}
++			if (this._store.isDisposed) {
++				return false;
++			}
++			throw new Error(chinese ? '收藏已在其他窗口更改，请重试。' : localize('favorites.conflict', "Favorites changed in another window. Try again."));
++		});
++	}
++
++	private edit(change: Edit, done: () => void): void {
++		const picker = this.quick.currentQuickInput;
++		if (!picker || picker.busy || !this.active()) {
++			return;
++		}
++		picker.busy = true;
++		picker.enabled = false;
++		this.sync(change).then(() => {
++			if (this.active() && picker === this.quick.currentQuickInput) {
++				done();
++			}
++		}, error => {
++			if (picker === this.quick.currentQuickInput) {
++				picker.enabled = true;
++				picker.busy = false;
++			}
++			if (!this._store.isDisposed) {
++				this.notifications.error(error);
++			}
++		});
++	}
++
++	private save(list: FavoriteList, resource?: URI, source?: FavoriteList): void {
++		// 后台同步会重建列表对象. 即使旧选择器提交了同名目标, 也不能移除来源中的收藏.
++		const targetName = list.name.toLowerCase();
++		if (source?.name.toLowerCase() === targetName) {
++			return;
++		}
++		this.edit(lists => {
++			const origin = lists.find(item => item.name === source?.name);
++			// 其他标签可能已移除或移动该条目. 过期的移动不能重新创建它.
++			if (resource && (!this.allowed(resource) || (source && (!origin || !this.contains(origin, resource))))) {
++				return false;
++			}
++			const target = lists.find(item => item.name.toLowerCase() === targetName);
++			const destination = target ?? { name: list.name, resources: [] };
++			if (!target) {
++				lists.push(destination);
++			}
++			if (resource && !this.contains(destination, resource)) {
++				destination.resources.push(resource);
++			} else if (target && !origin) {
++				return false;
++			}
++			if (origin) {
++				origin.resources = origin.resources.filter(item => !this.identity.extUri.isEqual(item, resource));
++			}
++			return true;
++		}, () => this.show(list));
++	}
++
++	private contains(list: FavoriteList, resource: URI): boolean {
++		return list.resources.some(item => this.identity.extUri.isEqual(item, resource));
++	}
++
++	private relocate(lists: FavoriteList[], from: URI, to: URI): boolean {
++		const ext = this.identity.extUri;
++		let changed = false;
++		for (const list of lists) {
++			// 移动目录时保留每个后代的相对路径. 覆盖已有目标时在当前列表去重.
++			const updated = new Map<string, URI>();
++			for (let resource of list.resources) {
++				if (ext.isEqualOrParent(resource, from)) {
++					const relative = ext.relativePath(from, resource);
++					resource = relative ? ext.joinPath(to, relative) : to;
++					changed = true;
++					if (!this.allowed(resource)) {
++						continue;
++					}
++				}
++				updated.set(ext.getComparisonKey(resource), resource);
++			}
++			list.resources = [...updated.values()];
++		}
++		return changed;
++	}
++
++	private begin(pending?: URI): DisposableStore {
++		const store = new DisposableStore();
++		this.session.value = store;
++		this.pending = pending;
++		store.add(toDisposable(() => this.pending = undefined));
++		return store;
++	}
++
++	private showPicker(picker: IQuickInput, store: DisposableStore): void {
++		store.add(picker.onDidHide(() => store.dispose()));
++		picker.show();
++
++		// 原生列表在调用菜单前已聚焦命中行. 不再选中它, 避免右击直接打开文件或提交列表变更.
++		const widget = this.layout.mainContainer.ownerDocument.activeElement?.closest<HTMLElement>('.monaco-workbench.cloud-islands-layout .quick-input-widget');
++		if (widget && this.quick.currentQuickInput === picker) {
++			store.add(registerQuickInputListMenu(widget, () => {}));
++		}
++	}
++
++	private newList(accept: (list: FavoriteList) => void, back: () => void, resource?: URI): void {
++		const store = this.begin(resource);
++		const input = store.add(this.quick.createInputBox());
++		input.title = newTitle;
++		input.placeholder = chinese ? '列表名称' : localize('favorites.name', "List name");
++		input.buttons = [this.quick.backButton];
++		store.add(input.onDidTriggerButton(back));
++		store.add(input.onDidChangeValue(() => input.validationMessage = undefined));
++		store.add(input.onDidAccept(() => {
++			const name = input.value.trim();
++			if (!name || this.lists.some(list => list.name.toLowerCase() === name.toLowerCase())) {
++				input.validationMessage = chinese ? '请输入未使用的列表名称。' : localize('favorites.unique', "Enter an unused list name.");
++				return;
++			}
++			accept({ name, resources: [] });
++		}));
++		store.add(input.onDidHide(() => store.dispose()));
++		input.show();
++	}
++
++	// 收藏、移入、按列表查看共用一个目标选择器. 不将列表名解释为操作或存储键.
++	private choose(resource?: URI, source?: FavoriteList, back?: () => void): void {
++		const store = this.begin(resource);
++		const picker = store.add(this.quick.createQuickPick<IQuickPickItem & { list?: FavoriteList; create?: boolean }>());
++		const sourceName = source?.name.toLowerCase();
++		const label = resource ? (source ? moveButton.tooltip : addTitle) : filterButton.tooltip;
++		picker.title = resource ? label + ' · ' + this.labels.getUriBasenameLabel(resource) : label;
++		picker.placeholder = chinese ? '按列表名称查找' : localize('favorites.choose', "Find a list by name");
++		picker.ariaLabel = picker.title;
++		picker.sortByLabel = false;
++		const iconClass = 'islands-favorites-list ' + ThemeIcon.asClassName(Codicon.starFull);
++		picker.items = [
++			...(!resource ? [{ label: all, iconClass }] : []),
++			...this.lists.filter(list => list.name.toLowerCase() !== sourceName).map(list => ({
++				list, label: escapeIcons(list.name), description: String(list.resources.length), iconClass
++			})),
++			{ label: newTitle, create: true, alwaysShow: true, iconClass: ThemeIcon.asClassName(Codicon.add) }
++		];
++		if (back) {
++			picker.buttons = [this.quick.backButton];
++			store.add(picker.onDidTriggerButton(back));
++		}
++		const finish = (list: FavoriteList) => this.save(list, resource, source);
++		store.add(picker.onDidAccept(({ inBackground }) => {
++			if (inBackground) {
++				// 清除中键选择, 否则随后左击同一行不会再次触发确认.
++				picker.selectedItems = [];
++				return;
++			}
++			const item = picker.selectedItems[0] ?? picker.activeItems[0];
++			if (item?.create) {
++				this.newList(finish, () => this.choose(resource, source, back), resource);
++			} else if (item?.list && resource) {
++				finish(item.list);
++			} else if (item) {
++				this.show(item.list);
++			}
++		}));
++		this.showPicker(picker, store);
++	}
++
++	private row(resource: URI, kind: FileKind | undefined, list?: FavoriteList): FavoriteItem {
++		const path = this.labels.getUriLabel(resource);
++		const label = this.labels.getUriBasenameLabel(resource) || path;
++		return {
++			resource, list, label: escapeIcons(label), description: escapeIcons(path), tooltip: path,
++			iconClasses: ['islands-favorite', ...getIconClasses(this.models, this.languages, resource, kind)],
++			...(kind === undefined ? { strikethrough: true, description: missing + ' · ' + escapeIcons(path) } : {}),
++			buttons: list ? [moveButton, removeButton] : undefined
++		};
++	}
++
++	private show(filter?: FavoriteList, query = '', folder?: Folder): void {
++		if (!this.active()) {
++			return;
++		}
++		filter = this.lists.find(list => list.name.toLowerCase() === filter?.name.toLowerCase());
++		const store = this.begin(folder?.resource);
++		const token = cancelOnDispose(store);
++		const picker = store.add(this.quick.createQuickPick<FavoriteItem>({ useSeparators: true }));
++		const scope = folder ? this.labels.getUriLabel(folder.resource, { relative: true }) : filter?.name;
++		picker.title = scope ? title + ' · ' + scope : title;
++		picker.placeholder = chinese ? '按名称或路径查找' : localize('favorites.search', "Search by name or path");
++		picker.ariaLabel = picker.title + ': ' + picker.placeholder;
++		picker.matchOnDescription = true;
++		picker.sortByLabel = false;
++		picker.value = query;
++
++		// 目录按需读取一层, 返回时保留上一级的筛选和列表. 只有收藏本身显示移动及移除按钮.
++		const back = () => this.show(filter, picker.value, folder);
++		picker.buttons = folder ? [this.quick.backButton] : [filterButton, createButton];
++		store.add(picker.onDidTriggerButton(button => {
++			if (folder) {
++				folder.back();
++			} else if (button === filterButton) {
++				this.choose(undefined, undefined, back);
++			} else if (button === createButton) {
++				this.newList(list => this.save(list), back);
++			}
++		}));
++		store.add(picker.onDidTriggerSeparatorButton(({ separator }) => {
++			const list = this.lists.find(candidate => candidate.name === separator.id);
++			if (list) {
++				this.show(list, picker.value);
++			}
++		}));
++		store.add(picker.onDidTriggerItemButton(({ item, button }) => {
++			const { resource, list } = item;
++			if (!list || !resource || !list.resources.includes(resource)) {
++				return;
++			}
++			if (button === moveButton) {
++				this.choose(resource, list, back);
++			} else if (button === removeButton) {
++				this.edit(lists => {
++					const target = lists.find(item => item.name === list.name);
++					if (!target || !this.contains(target, resource)) {
++						return false;
++					}
++					target.resources = target.resources.filter(item => !this.identity.extUri.isEqual(item, resource));
++					return true;
++				}, back);
++			}
++		}));
++		store.add(picker.onDidAccept(async ({ inBackground }) => {
++			if (inBackground) {
++				// 清除中键选择, 否则随后左击同一行不会再次触发确认.
++				picker.selectedItems = [];
++				return;
++			}
++			const item = picker.selectedItems[0] ?? picker.activeItems[0];
++			const resource = item?.resource;
++			if (!resource || picker.busy || !this.active() || !this.allowed(resource)) {
++				return;
++			}
++			picker.busy = true;
++			let opening = false;
++			try {
++				// 即使列表已标为缺失也允许重试. 不把目录交给 openEditor 或打开新工作区.
++				const stat = await raceCancellation(this.files.resolve(resource), token);
++				if (!stat || store.isDisposed || !this.active() || !this.allowed(resource)) {
++					return;
++				}
++				if (stat.isDirectory) {
++					const children = (stat.children ?? []).filter(child => this.allowed(child.resource) && this.identity.extUri.isEqual(this.identity.extUri.dirname(child.resource), resource));
++					children.sort((a, b) => Number(b.isDirectory) - Number(a.isDirectory) || compareFileNames(a.name, b.name));
++					this.show(filter, '', { resource, children, back });
++				} else if (stat.isFile) {
++					opening = true;
++					picker.hide();
++					await this.editors.openEditor({ resource, options: { pinned: true, revealIfOpened: true } });
++				}
++			} catch (error) {
++				if (!store.isDisposed) {
++					picker.validationMessage = missing + ': ' + this.labels.getUriLabel(resource);
++				} else if (opening && this.active()) {
++					this.notifications.error(error);
++				}
++			} finally {
++				if (!store.isDisposed) {
++					picker.busy = false;
++				}
++			}
++		}));
++		this.showPicker(picker, store);
++
++		if (folder) {
++			picker.items = folder.children.length ? folder.children.map(child => this.row(child.resource, child.isDirectory ? FileKind.FOLDER : FileKind.FILE))
++				: [{ label: chinese ? '空目录' : localize('favorites.emptyFolder', "Empty folder"), pickable: false }];
++			return;
++		}
++
++		// 只替换元数据查询, 不打断打开文件或保存操作. 保留当前选择器、输入和筛选范围.
++		const loading = store.add(new MutableDisposable<DisposableStore>());
++		this.refresh = () => {
++			if (store.isDisposed || (picker.busy && !loading.value)) {
++				return;
++			}
++			const request = new DisposableStore();
++			loading.value = request;
++			picker.busy = true;
++			picker.items = [];
++			const lists = filter ? this.lists.filter(list => list.name === filter.name) : this.lists;
++			this.loadRows(lists, !filter, request).then(items => {
++				if (!request.isDisposed) {
++					picker.items = items;
++					picker.busy = false;
++					loading.clear();
++				}
++			}, onUnexpectedError);
++		};
++		store.add(toDisposable(() => this.refresh = undefined));
++		this.refresh();
++	}
++
++	// 不把文件类型、失效状态或搜索内容存入工作区. 只查元数据, 不读取目录树和文件内容.
++	private async loadRows(lists: FavoriteList[], grouped: boolean, store: DisposableStore): Promise<(FavoriteItem | IQuickPickSeparator)[]> {
++		const entries = lists.flatMap(list => list.resources.map(resource => ({ resource, list })));
++		if (!entries.length) {
++			return [{
++				label: chinese ? '暂无收藏' : localize('favorites.empty', "No favorites yet"),
++				detail: chinese ? '在项目树或编辑器标签上右击，选择“添加到收藏”。' : localize('favorites.hint', "Right-click a project item or editor tab and choose Add to Favorites."),
++				iconClass: 'islands-favorites-list ' + ThemeIcon.asClassName(Codicon.starFull), pickable: false
++			}];
++		}
++		const token = cancelOnDispose(store);
++		const limiter = store.add(new Limiter<FileKind | undefined>(8));
++		const rows = entries.map(({ resource }) => limiter.queue(async () => {
++			const stat = this.allowed(resource) ? await this.files.stat(resource).catch(() => undefined) : undefined;
++			return stat ? (stat.isDirectory ? FileKind.FOLDER : FileKind.FILE) : undefined;
++		}));
++		const results = await raceCancellation(Promise.all(rows), token);
++		if (!results || store.isDisposed) {
++			return [];
++		}
++		const items: (FavoriteItem | IQuickPickSeparator)[] = [];
++		let last: FavoriteList | undefined;
++		for (const [index, { resource, list }] of entries.entries()) {
++			if (grouped && list !== last) {
++				items.push({ type: 'separator', id: list.name, label: escapeIcons(list.name), description: String(list.resources.length), buttons: [viewButton] });
++				last = list;
++			}
++			items.push(this.row(resource, results[index], list));
++		}
++		return items;
++	}
++}
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsFileTemplate.ts
+@@ -0,0 +1,260 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import { $, addDisposableListener, append, EventType, getActiveElement } from '../../../../base/browser/dom.js';
++import { toErrorMessage } from '../../../../base/common/errorMessage.js';
++import { Disposable, DisposableStore, MutableDisposable, toDisposable } from '../../../../base/common/lifecycle.js';
++import { Schemas } from '../../../../base/common/network.js';
++import { toLocalResource } from '../../../../base/common/resources.js';
++import { URI } from '../../../../base/common/uri.js';
++import { getIconClassesForLanguageId } from '../../../../editor/common/services/getIconClasses.js';
++import { getNLSLanguage, localize } from '../../../../nls.js';
++import { MenuId, MenuRegistry } from '../../../../platform/actions/common/actions.js';
++import { CommandsRegistry } from '../../../../platform/commands/common/commands.js';
++import { ContextKeyExpr } from '../../../../platform/contextkey/common/contextkey.js';
++import { FileOperationResult, IFileService, toFileOperationResult } from '../../../../platform/files/common/files.js';
++import { ILabelService } from '../../../../platform/label/common/label.js';
++import { INotificationService } from '../../../../platform/notification/common/notification.js';
++import { IPathService } from '../../../../platform/path/common/pathService.js';
++import { registerQuickInputListMenu } from '../../../../platform/quickinput/browser/quickInputList.js';
++import { IQuickInputService, IQuickPickItem } from '../../../../platform/quickinput/common/quickInput.js';
++import { IUriIdentityService } from '../../../../platform/uriIdentity/common/uriIdentity.js';
++import { IWorkspaceContextService } from '../../../../platform/workspace/common/workspace.js';
++import { IsAuxiliaryWindowContext } from '../../../common/contextkeys.js';
++import { DEFAULT_EDITOR_ASSOCIATION } from '../../../common/editor.js';
++import { IEditorService } from '../../../services/editor/common/editorService.js';
++import { IWorkbenchEnvironmentService } from '../../../services/environment/common/environmentService.js';
++import { IFilesConfigurationService } from '../../../services/filesConfiguration/common/filesConfigurationService.js';
++import { IWorkbenchLayoutService } from '../../../services/layout/browser/layoutService.js';
++import { IWorkingCopyService } from '../../../services/workingCopy/common/workingCopyService.js';
++import { IExplorerService } from '../../files/browser/files.js';
++import { ExplorerFolderContext, ExplorerResourceWritableContext } from '../../files/common/files.js';
++import { planTemplate, TemplateLanguage } from '../common/fileTemplate.js';
++
++const zh = getNLSLanguage() === 'zh-cn';
++const title = zh ? '从模板新建文件' : localize('template.title', "New from Template");
++const invalid = zh ? '请输入有效的文件名，不包含路径。' : localize('template.invalid', "Enter a valid file name without a path.");
++const outside = zh ? '请选择当前项目内的目录。' : localize('template.outside', "Choose a directory inside the current project.");
++const templates: readonly [TemplateLanguage, string, string, string][] = [
++	['typescript', zh ? 'TypeScript 类' : localize('template.ts', "TypeScript Class"), '.ts', 'OrderItem'],
++	['cpp', zh ? 'C++ 头文件' : localize('template.cpp', "C++ Header"), '.hpp', 'SocketPool'],
++	['python', zh ? 'Python 模块' : localize('template.py', "Python Module"), '.py', 'worker'],
++	['markdown', zh ? 'Markdown 文档' : localize('template.md', "Markdown Document"), '.md', 'README']
++];
++
++interface Choice extends IQuickPickItem {
++	choose(): void;
++}
++
++export class IslandsFileTemplate extends Disposable {
++	private readonly session = this._register(new MutableDisposable<DisposableStore>());
++
++	constructor(
++		@IWorkbenchLayoutService layout: IWorkbenchLayoutService,
++		@IQuickInputService private readonly quick: IQuickInputService,
++		@IWorkspaceContextService private readonly workspace: IWorkspaceContextService,
++		@IExplorerService private readonly explorer: IExplorerService,
++		@IFileService private readonly files: IFileService,
++		@IFilesConfigurationService private readonly config: IFilesConfigurationService,
++		@IPathService private readonly paths: IPathService,
++		@IUriIdentityService private readonly identity: IUriIdentityService,
++		@IWorkbenchEnvironmentService private readonly environment: IWorkbenchEnvironmentService,
++		@IWorkingCopyService private readonly copies: IWorkingCopyService,
++		@IEditorService private readonly editors: IEditorService,
++		@ILabelService private readonly labels: ILabelService,
++		@INotificationService private readonly notifications: INotificationService
++	) {
++		super();
++		const id = 'cloudStudio.fileTemplate';
++		this._register(CommandsRegistry.registerCommand(id, (_accessor, directory?: URI) => {
++			if (layout.activeContainer !== layout.mainContainer || !layout.mainContainer.matches('.monaco-workbench.cloud-islands-layout')) {
++				return;
++			}
++			// 右键与项目工具栏传入的是实际目录, 不能用后来变化的焦点替换它.
++			if (directory !== undefined) {
++				if (URI.isUri(directory)) {
++					this.chooseTemplate(directory);
++				}
++				return;
++			}
++			const selected = this.explorer.getContext(false)[0];
++			const folder = selected?.isDirectory ? selected : selected?.parent;
++			const roots = this.workspace.getWorkspace().folders;
++			if (folder || roots.length === 1) {
++				this.chooseTemplate(folder?.resource ?? roots[0].uri);
++			} else if (roots.length) {
++				this.pick(zh ? '选择项目根目录' : localize('template.root', "Select a project root"), roots.map(root => ({
++					label: root.name, description: this.labels.getUriLabel(root.uri), iconClass: 'codicon codicon-root-folder',
++					choose: () => this.chooseTemplate(root.uri)
++				})));
++			} else {
++				this.notifications.info(zh ? '请先打开项目目录。' : localize('template.noFolder', "Open a project folder first."));
++			}
++		}));
++		this._register(MenuRegistry.appendMenuItem(MenuId.ExplorerContext, {
++			command: { id, title: title + '…', precondition: ExplorerResourceWritableContext },
++			when: ContextKeyExpr.and(ExplorerFolderContext, IsAuxiliaryWindowContext.toNegated()), group: 'navigation', order: 7
++		}));
++	}
++
++	private pick(placeholder: string, items: Choice[], directory?: URI): void {
++		const store = this.session.value = new DisposableStore();
++		const picker = this.quick.createQuickPick<Choice>();
++		store.add(picker.onDidHide(() => this.session.clear()));
++		store.add(picker);
++		picker.title = title;
++		picker.placeholder = placeholder;
++		picker.description = directory && this.labels.getUriLabel(directory);
++		picker.matchOnDescription = true;
++		picker.items = items;
++		store.add(picker.onDidAccept(({ inBackground }) => {
++			// 中键不推进向导. 清空后台选择, 让随后左击同一行仍能正常确认.
++			if (inBackground) {
++				picker.selectedItems = [];
++				return;
++			}
++			const item = picker.selectedItems[0] ?? picker.activeItems[0];
++			if (item) {
++				picker.hide();
++				item.choose();
++			}
++		}));
++		picker.show();
++
++		// 目录和模板共用此入口. 原生列表先聚焦右击行, 注册菜单后不会再把它当作确认.
++		const widget = getActiveElement()?.closest<HTMLElement>('.quick-input-widget');
++		if (widget && this.quick.currentQuickInput === picker) {
++			store.add(registerQuickInputListMenu(widget, () => picker.focusOnInput()));
++		}
++	}
++
++	private chooseTemplate(directory: URI): void {
++		if (!this.workspace.getWorkspaceFolder(directory)) {
++			this.notifications.warn(outside);
++			return;
++		}
++		this.pick(zh ? '搜索语言或模板名' : localize('template.filter', "Search by language or template name"),
++			templates.map(([language, label, extension, example]) => ({
++				label, description: extension, iconClasses: getIconClassesForLanguageId(language),
++				choose: () => this.nameFile(directory, language, label, example)
++			})), directory);
++	}
++
++	private nameFile(directory: URI, language: TemplateLanguage, label: string, example: string): void {
++		const store = this.session.value = new DisposableStore();
++		const widget = this.quick.createQuickWidget();
++		store.add(widget.onDidHide(() => this.session.clear()));
++		store.add(widget);
++		const form = $<HTMLFormElement>('form.islands-file-template', { 'aria-label': title });
++		widget.widget = form;
++		store.add(toDisposable(() => form.remove()));
++		const header = append(form, $('header'));
++		const back = append(header, $<HTMLButtonElement>('button.codicon.codicon-arrow-left', {
++			type: 'button', 'aria-label': zh ? '返回模板列表' : localize('template.back', "Back to templates")
++		}));
++		append(header, $('strong', undefined, label));
++		const path = this.labels.getUriLabel(directory);
++		append(form, $('.directory', { title: path }, path));
++		const field = append(form, $('label'));
++		append(field, $('span', undefined, zh ? '文件名：' : localize('template.name', "File name:")));
++		const input = append(field, $<HTMLInputElement>('input', { placeholder: example, autocomplete: 'off', spellcheck: 'false' }));
++		const caption = append(form, $('.caption'));
++		const preview = append(form, $('pre', { tabindex: '0', 'aria-label': zh ? '预览' : localize('template.preview', "Preview") }));
++		const message = append(form, $('.message', { role: 'alert' }));
++		const footer = append(form, $('footer'));
++		append(footer, $('span', undefined, zh ? '在未保存的编辑器中打开' : localize('template.draft', "Opens in an unsaved editor")));
++		const cancel = append(footer, $<HTMLButtonElement>('button', { type: 'button' }, zh ? '取消' : localize('template.cancel', "Cancel")));
++		const create = append(footer, $<HTMLButtonElement>('button.primary', { type: 'submit' }, zh ? '创建' : localize('template.create', "Create")));
++
++		// 预览只展示最终字符串. 在提交期间冻结文件名, 取消或返回后丢弃异步检查结果.
++		let plan: ReturnType<typeof planTemplate>;
++		const update = () => {
++			plan = planTemplate(language, input.value);
++			const error = !plan && !!input.value;
++			input.setAttribute('aria-invalid', String(error));
++			message.textContent = error ? invalid : '';
++			caption.textContent = (zh ? '预览' : localize('template.preview', "Preview")) + (plan ? ' · ' + plan.name : '');
++			preview.textContent = plan?.contents ?? '';
++			create.disabled = !plan;
++		};
++		store.add(addDisposableListener(input, EventType.INPUT, update));
++		store.add(addDisposableListener(cancel, EventType.CLICK, () => widget.hide()));
++		store.add(addDisposableListener(back, EventType.CLICK, () => {
++			widget.hide();
++			this.chooseTemplate(directory);
++		}));
++		store.add(addDisposableListener(form, EventType.SUBMIT, async event => {
++			event.preventDefault();
++			if (!plan || create.disabled) {
++				return;
++			}
++			const { name, contents } = plan;
++			create.disabled = input.readOnly = true;
++			let resource: URI;
++			try {
++				resource = await this.validate(directory, name);
++			} catch (error) {
++				if (!store.isDisposed) {
++					create.disabled = input.readOnly = false;
++					message.textContent = toErrorMessage(error);
++					input.setAttribute('aria-invalid', 'true');
++					input.focus();
++				}
++				return;
++			}
++			if (store.isDisposed) {
++				return;
++			}
++			// 不写文件. 将同一份预览内容交给原生关联路径草稿, 由用户按保存键落盘.
++			widget.hide();
++			await this.editors.openEditor({
++				resource, languageId: language, contents, forceUntitled: true,
++				options: { pinned: true, override: DEFAULT_EDITOR_ASSOCIATION.id }
++			}).catch(error => this.notifications.error(toErrorMessage(error)));
++		}));
++		update();
++		widget.show();
++		input.focus();
++	}
++
++	private async validate(directory: URI, name: string): Promise<URI> {
++		const ext = this.identity.extUri;
++		const root = this.workspace.getWorkspaceFolder(directory)?.uri;
++		const resource = URI.joinPath(directory, name);
++		const draft = resource.with({ scheme: Schemas.untitled });
++		// 关联路径保存时按窗口的协议及远程主机还原, 不能把另一文件系统的目录映射到本地.
++		if (!root || !ext.isEqual(ext.dirname(resource), ext.removeTrailingPathSeparator(directory))
++			|| !ext.isEqual(toLocalResource(draft, this.environment.remoteAuthority, this.paths.defaultUriScheme), resource)) {
++			throw new Error(outside);
++		}
++		if (!await this.paths.hasValidBasename(resource, name)) {
++			throw new Error(invalid);
++		}
++		const stat = await this.files.stat(directory);
++		if (!stat.isDirectory || this.config.isReadonly(directory, stat) || this.config.isReadonly(resource)) {
++			throw new Error(zh ? '请选择可写目录。' : localize('template.readonly', "Choose a writable directory."));
++		}
++
++		// 文件系统支持时核对符号链接解析后的边界. 只把明确的 NotFound 当成可用文件名.
++		const [base, parent] = await Promise.all([this.files.realpath(root), this.files.realpath(directory)]);
++		if (base && parent && !ext.isEqualOrParent(parent, base)) {
++			throw new Error(outside);
++		}
++		const conflict = zh ? '同名文件或草稿已存在。' : localize('template.conflict', "A file or draft with this name already exists.");
++		try {
++			await this.files.stat(resource);
++		} catch (error) {
++			if (toFileOperationResult(error) !== FileOperationResult.FILE_NOT_FOUND) {
++				throw error;
++			}
++			const occupied = this.copies.workingCopies.some(copy => ext.isEqual(resource,
++				copy.resource.scheme === Schemas.untitled ? copy.resource.with({ scheme: resource.scheme }) : copy.resource));
++			if (!occupied) {
++				return resource;
++			}
++		}
++		throw new Error(conflict);
++	}
++}
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsScratchFiles.ts
+@@ -0,0 +1,408 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import { isHTMLElement } from '../../../../base/browser/dom.js';
++import { mainWindow } from '../../../../base/browser/window.js';
++import { toAction } from '../../../../base/common/actions.js';
++import { VSBuffer } from '../../../../base/common/buffer.js';
++import { Codicon } from '../../../../base/common/codicons.js';
++import { safeIntl } from '../../../../base/common/date.js';
++import { escapeIcons } from '../../../../base/common/iconLabels.js';
++import { KeyCode, KeyMod } from '../../../../base/common/keyCodes.js';
++import { Disposable, DisposableStore, MutableDisposable, toDisposable } from '../../../../base/common/lifecycle.js';
++import { Schemas } from '../../../../base/common/network.js';
++import { language } from '../../../../base/common/platform.js';
++import { ThemeIcon } from '../../../../base/common/themables.js';
++import { URI } from '../../../../base/common/uri.js';
++import { generateUuid } from '../../../../base/common/uuid.js';
++import { getCodeEditor, ICodeEditor, isDiffEditor } from '../../../../editor/browser/editorBrowser.js';
++import { EditorContextKeys } from '../../../../editor/common/editorContextKeys.js';
++import { ILanguageService } from '../../../../editor/common/languages/language.js';
++import { getIconClasses, getIconClassesForLanguageId } from '../../../../editor/common/services/getIconClasses.js';
++import { IModelService } from '../../../../editor/common/services/model.js';
++import { getNLSLanguage, localize } from '../../../../nls.js';
++import { CommandsRegistry } from '../../../../platform/commands/common/commands.js';
++import { ContextKeyExpr } from '../../../../platform/contextkey/common/contextkey.js';
++import { IContextMenuService, IContextViewService } from '../../../../platform/contextview/browser/contextView.js';
++import { IDialogService } from '../../../../platform/dialogs/common/dialogs.js';
++import { ByteSize, FileOperationResult, IFileService, toFileOperationResult } from '../../../../platform/files/common/files.js';
++import { KeybindingsRegistry, KeybindingWeight } from '../../../../platform/keybinding/common/keybindingsRegistry.js';
++import { INotificationService } from '../../../../platform/notification/common/notification.js';
++import { InQuickInputContextKey } from '../../../../platform/quickinput/browser/quickInput.js';
++import { registerQuickInputListMenu } from '../../../../platform/quickinput/browser/quickInputList.js';
++import { IQuickInputService, IQuickPickItem, QuickPickInput } from '../../../../platform/quickinput/common/quickInput.js';
++import { IWorkspaceContextService } from '../../../../platform/workspace/common/workspace.js';
++import { EditorAreaFocusContext, EditorPartModalVisibleContext, IsAuxiliaryWindowContext } from '../../../common/contextkeys.js';
++import { IEditorService } from '../../../services/editor/common/editorService.js';
++import { IWorkbenchEnvironmentService } from '../../../services/environment/common/environmentService.js';
++import { IWorkbenchLayoutService } from '../../../services/layout/browser/layoutService.js';
++import { IUserDataProfileService } from '../../../services/userDataProfile/common/userDataProfile.js';
++import { IWorkingCopyService } from '../../../services/workingCopy/common/workingCopyService.js';
++import { LocalHistoryFileSystemProvider } from '../../localHistory/browser/localHistoryFileSystemProvider.js';
++
++const command = 'cloudStudio.scratchFiles';
++const chinese = getNLSLanguage() === 'zh-cn';
++const title = chinese ? '草稿文件与缓冲区' : localize('scratch.title', "Scratch Files and Buffers");
++const modified = safeIntl.DateTimeFormat(language, { dateStyle: 'medium', timeStyle: 'short' });
++
++// 不占用工作台的新建文件键位. 仅在启用桌面工具快捷键且焦点位于正文时响应.
++KeybindingsRegistry.registerKeybindingRule({
++	id: command, primary: KeyMod.CtrlCmd | KeyMod.Alt | KeyMod.Shift | KeyCode.Insert,
++	weight: KeybindingWeight.WorkbenchContrib,
++	when: ContextKeyExpr.and(ContextKeyExpr.has('cloudStudio.toolShortcuts'), EditorAreaFocusContext,
++		EditorContextKeys.editorTextFocus, EditorContextKeys.isComposing.toNegated(), InQuickInputContextKey.toNegated(),
++		EditorPartModalVisibleContext.toNegated(), IsAuxiliaryWindowContext.toNegated())
++});
++
++type Entry = IQuickPickItem & (
++	{ kind: 'new' | 'selection' | 'buffer' } |
++	{ kind: 'file'; resource: URI } |
++	{ kind: 'language'; languageId: string; extension: string }
++);
++
++export class IslandsScratchFiles extends Disposable {
++	private readonly session = this._register(new MutableDisposable<DisposableStore>());
++	private lastDiffSide: ICodeEditor | undefined;
++
++	constructor(
++		@IWorkbenchLayoutService private readonly layout: IWorkbenchLayoutService,
++		@IQuickInputService private readonly quick: IQuickInputService,
++		@IEditorService private readonly editors: IEditorService,
++		@ILanguageService private readonly languages: ILanguageService,
++		@IModelService private readonly models: IModelService,
++		@IFileService private readonly files: IFileService,
++		@IWorkingCopyService private readonly copies: IWorkingCopyService,
++		@IUserDataProfileService private readonly profiles: IUserDataProfileService,
++		@IWorkbenchEnvironmentService private readonly environment: IWorkbenchEnvironmentService,
++		@IWorkspaceContextService private readonly workspace: IWorkspaceContextService,
++		@INotificationService private readonly notifications: INotificationService,
++		@IContextMenuService private readonly menus: IContextMenuService,
++		@IContextViewService private readonly views: IContextViewService,
++		@IDialogService dialogs: IDialogService
++	) {
++		super();
++		// 菜单和命令面板会先移走焦点. 只记当前差异编辑器最后聚焦的一侧, 不缓存选区内容.
++		const active = this._register(new DisposableStore());
++		const track = () => {
++			active.clear();
++			this.lastDiffSide = undefined;
++			const pane = editors.activeEditorPane;
++			if (pane) {
++				active.add(pane.onDidChangeControl(track));
++			}
++			const control = editors.activeTextEditorControl;
++			if (isDiffEditor(control)) {
++				for (const side of [control.getOriginalEditor(), control.getModifiedEditor()]) {
++					if (side.hasTextFocus()) {
++						this.lastDiffSide = side;
++					}
++					active.add(side.onDidFocusEditorText(() => this.lastDiffSide = side));
++					active.add(side.onDidChangeModel(() => this.lastDiffSide = undefined));
++				}
++			}
++		};
++		this._register(editors.onDidActiveEditorChange(track));
++		track();
++		this._register(profiles.onDidChangeCurrentProfile(() => this.session.clear()));
++		this._register(CommandsRegistry.registerCommand(command, () => {
++			if (layout.activeContainer !== layout.mainContainer || !layout.mainContainer.matches('.monaco-workbench.cloud-islands-layout') || dialogs.hasDialog) {
++				return;
++			}
++			return this.show();
++		}));
++	}
++
++	private source(): { languageId: string; text: string } | undefined {
++		// 在 QuickPick 接管焦点前取正文选区, 不读取搜索框、输出或嵌入式输入控件.
++		const control = this.editors.activeTextEditorControl;
++		// 两侧都可能保留选区. 无法确定焦点侧时不默认复制右侧内容.
++		const sides = isDiffEditor(control) ? [control.getOriginalEditor(), control.getModifiedEditor()] : undefined;
++		const editor = sides ? sides.find(side => side.hasTextFocus()) ?? sides.find(side => side === this.lastDiffSide) : getCodeEditor(control);
++		const model = editor?.getModel();
++		if (!editor || !model || model.isDisposed() || !editor.getDomNode()?.closest('.part.editor:not(.modal-editor-part) .editor-group-container > .editor-container')
++			|| (model.uri.scheme !== Schemas.file && model.uri.scheme !== Schemas.vscodeRemote && model.uri.scheme !== Schemas.untitled
++				&& !(sides && (model.uri.scheme === Schemas.git || model.uri.scheme === LocalHistoryFileSystemProvider.SCHEMA)))) {
++			return undefined;
++		}
++		const selection = editor.getSelection();
++		return { languageId: model.getLanguageId(), text: selection && !selection.isEmpty() ? model.getValueInRange(selection) : '' };
++	}
++
++	private languageItems(preferred: string | undefined): Entry[] {
++		const items: Entry[] = [];
++		for (const languageId of this.languages.getRegisteredLanguageIds()) {
++			// 插件提供的扩展名只能是文件名后缀, 允许多段后缀, 禁止插入路径.
++			const extension = this.languages.getExtensions(languageId).find(ext => /^\.[\p{L}\p{N}_+-]+(?:\.[\p{L}\p{N}_+-]+)*$/u.test(ext));
++			const name = this.languages.getLanguageName(languageId);
++			if (name && extension) {
++				items.push({
++					kind: 'language', languageId, extension, label: escapeIcons(name), description: extension,
++					iconClasses: ['islands-scratch-type', ...getIconClassesForLanguageId(languageId)]
++				});
++			}
++		}
++		items.sort((a, b) => a.label.localeCompare(b.label));
++		const index = items.findIndex(item => item.kind === 'language' && item.languageId === preferred);
++		if (index > 0) {
++			items.unshift(...items.splice(index, 1));
++		}
++		return items;
++	}
++
++	private async checkFolder(folder: URI): Promise<boolean> {
++		// code-server 的 profile URI 可以省略远端 authority, 工作区的 URI 则带有它.
++		const target = folder.scheme === Schemas.vscodeRemote && !folder.authority ? folder.with({ authority: this.environment.remoteAuthority }) : folder;
++		if (this.workspace.isInsideWorkspace(target)) {
++			throw new Error(chinese ? '草稿目录位于当前工程内。' : localize('scratch.workspace', "The scratch directory is inside the workspace."));
++		}
++		try {
++			const stat = await this.files.stat(folder);
++			if (!stat.isDirectory || stat.isSymbolicLink) {
++				throw new Error(chinese ? '草稿目录不是普通目录。' : localize('scratch.invalid', "The scratch path is not a regular directory."));
++			}
++			return true;
++		} catch (error) {
++			if (toFileOperationResult(error) === FileOperationResult.FILE_NOT_FOUND) {
++				return false;
++			}
++			throw error;
++		}
++	}
++
++	private async saved(folder: URI): Promise<Entry[]> {
++		// 每次打开都从当前配置文件目录读取, 不向设置或历史服务写入草稿内容.
++		if (!await this.checkFolder(folder)) {
++			return [];
++		}
++		const entries = (await this.files.resolve(folder, { resolveMetadata: true })).children ?? [];
++		return entries.filter(entry => entry.isFile && !entry.isSymbolicLink)
++			.sort((a, b) => b.mtime - a.mtime || a.name.localeCompare(b.name))
++			.map(entry => ({
++				kind: 'file', resource: entry.resource, label: escapeIcons(entry.name),
++				description: [entry.mtime ? modified.value.format(entry.mtime) : '', ByteSize.formatSize(entry.size)].filter(Boolean).join(' · '),
++				iconClasses: ['islands-scratch-file', ...getIconClasses(this.models, this.languages, entry.resource)]
++			}));
++	}
++
++	private create(folder: URI, extension: string, text: string, signal: AbortSignal): Promise<URI | undefined> {
++		const locks = mainWindow.navigator.locks;
++		// HTTPS 下不同浏览器也不共享 Web Locks. 每次创建都生成独立尾缀, 避免相同目录快照指向同一文件.
++		const suffix = '-' + generateUuid().slice(-12);
++		const create = async () => {
++			// 只有显式选定语言后才创建目录. 同名目录、链接和仍在编辑的工作副本也占用编号.
++			if (!await this.checkFolder(folder) && !signal.aborted) {
++				await this.files.createFolder(folder);
++				if (!await this.checkFolder(folder)) {
++					return undefined;
++				}
++			}
++			if (signal.aborted) {
++				return undefined;
++			}
++			const children = (await this.files.resolve(folder)).children ?? [];
++			// 计算已用编号时忽略随机尾缀, 无锁和有锁的窗口共用相同的编号序列.
++			const taken = new Set(children.map(child => child.name.toLowerCase().replace(/^(scratch(?:_\d+)?)-[\da-f]{12}\./, '$1.')));
++			const content = VSBuffer.fromString(text);
++			for (let index = 0; !signal.aborted; index += 1) {
++				const stem = index ? 'scratch_' + index : 'scratch';
++				const resource = URI.joinPath(folder, stem + suffix + extension);
++				if (taken.has((stem + extension).toLowerCase()) || this.copies.has(resource) || this.editors.findEditors(resource).length) {
++					continue;
++				}
++				try {
++					await this.files.createFile(resource, content, { overwrite: false });
++					return resource;
++				} catch (error) {
++					// 目录快照之后被占用时尝试下一编号. 权限和其他错误直接交给选择器展示.
++					const result = toFileOperationResult(error);
++					if (result !== FileOperationResult.FILE_MODIFIED_SINCE && result !== FileOperationResult.FILE_MOVE_CONFLICT) {
++						throw error;
++					}
++				}
++			}
++			return undefined;
++		};
++		// 同一浏览器有锁时串行分配编号. 跨浏览器或无锁时仍靠独立尾缀区分文件.
++		return locks ? locks.request('cloudStudio.scratch:' + folder.toString(), { signal }, create) : create();
++	}
++
++	private async show(): Promise<void> {
++		const store = new DisposableStore();
++		this.session.value = store;
++		const controller = new AbortController();
++		store.add(toDisposable(() => controller.abort()));
++		const picker = store.add(this.quick.createQuickPick<Entry>({ useSeparators: true }));
++		const folder = URI.joinPath(this.profiles.currentProfile.location, 'Scratches');
++		const source = this.source();
++		const actions: Entry[] = [{
++			kind: 'new', label: chinese ? '新建草稿文件…' : localize('scratch.new', "New Scratch File…"),
++			iconClass: ThemeIcon.asClassName(Codicon.newFile) + ' islands-scratch-action'
++		}];
++		if (source?.text) {
++			actions.push({
++				kind: 'selection', label: chinese ? '从选区新建草稿…' : localize('scratch.selection', "New Scratch from Selection…"),
++				iconClass: ThemeIcon.asClassName(Codicon.selection) + ' islands-scratch-action'
++			});
++		}
++		actions.push({
++			kind: 'buffer', label: chinese ? '新建临时缓冲区' : localize('scratch.buffer', "New Scratch Buffer"),
++			description: chinese ? '未命名' : localize('scratch.untitled', "Untitled"),
++			iconClass: ThemeIcon.asClassName(Codicon.edit) + ' islands-scratch-action'
++		});
++
++		let saved: QuickPickInput<Entry>[] = [];
++		let filtering = false;
++		let creating = false;
++		let initialText = '';
++		let pending = false;
++		let failure: string | undefined;
++		const list = () => {
++			// 输入时只检索文件名, 不把动作标题、日期和大小混进结果.
++			picker.items = picker.value ? saved : [...actions, ...saved];
++		};
++		const page = (action?: Entry) => {
++			creating = !!action;
++			initialText = action?.kind === 'selection' ? source!.text : '';
++			picker.buttons = creating ? [this.quick.backButton] : [];
++			picker.matchOnDescription = creating;
++			picker.validationMessage = creating ? undefined : failure;
++			if (action) {
++				picker.value = '';
++				picker.title = action.label;
++				picker.placeholder = chinese ? '搜索语言或扩展名' : localize('scratch.language', "Search languages or extensions");
++				picker.items = this.languageItems(source?.languageId);
++			} else {
++				picker.title = title;
++				picker.placeholder = chinese ? '按草稿文件名筛选' : localize('scratch.search', "Filter scratch files by name");
++				picker.value = '';
++				list();
++			}
++			picker.ariaLabel = picker.title + ': ' + picker.placeholder;
++		};
++
++		picker.sortByLabel = false;
++		store.add(picker.onDidHide(() => store.dispose()));
++		store.add(picker.onDidTriggerButton(() => {
++			if (!pending) {
++				page();
++			}
++		}));
++		store.add(picker.onDidChangeValue(value => {
++			if (!creating && filtering !== !!value) {
++				filtering = !!value;
++				list();
++			}
++		}));
++		const accept = async (item: Entry | undefined) => {
++			if (store.isDisposed || !item || pending || !picker.items.includes(item)) {
++				return;
++			}
++			if (item.kind === 'new' || item.kind === 'selection') {
++				page(item);
++				return;
++			}
++			pending = true;
++			picker.busy = true;
++			let opening = false;
++			try {
++				const options = { pinned: true, revealIfOpened: true };
++				if (item.kind === 'buffer') {
++					opening = true;
++					picker.hide();
++					await this.editors.openEditor({ resource: undefined, forceUntitled: true, options });
++					return;
++				}
++				let resource: URI | undefined;
++				if (item.kind === 'language') {
++					resource = await this.create(folder, item.extension, initialText, controller.signal);
++				} else if (item.kind === 'file') {
++					// 文件可能在选择器打开后被移走或替换为链接, 不能按旧快照打开.
++					const exists = await this.checkFolder(folder);
++					const stat = exists && await this.files.stat(item.resource);
++					if (!stat || !stat.isFile || stat.isSymbolicLink) {
++						throw new Error(chinese ? '草稿已不可用。' : localize('scratch.missing', "This scratch file is no longer available."));
++					}
++					resource = item.resource;
++				}
++				if (resource && !store.isDisposed) {
++					opening = true;
++					picker.hide();
++					await this.editors.openEditor({ resource, languageId: item.kind === 'language' ? item.languageId : undefined, options });
++				}
++			} catch (error) {
++				if (opening) {
++					this.notifications.error(error);
++				} else if (!store.isDisposed) {
++					picker.validationMessage = error.message;
++				}
++			} finally {
++				if (!store.isDisposed) {
++					pending = false;
++					picker.busy = false;
++				}
++			}
++		};
++		store.add(picker.onDidAccept(({ inBackground }) => {
++			// 中键会触发后台接受. 清除这次选择, 允许随后左击同一行进行显式确认.
++			if (inBackground) {
++				picker.selectedItems = [];
++				return;
++			}
++			return accept(picker.selectedItems[0]);
++		}));
++		page();
++		picker.busy = true;
++		picker.show();
++
++		// 原生单选列表默认把右击转成确认. 仅聚焦实际命中行, 显式选择菜单操作后才执行.
++		const root = this.layout.mainContainer;
++		const widget = root.ownerDocument.activeElement?.closest<HTMLElement>('.monaco-workbench.cloud-islands-layout > .quick-input-widget')
++			?? Array.from(root.children).find((child): child is HTMLElement => isHTMLElement(child) && child.classList.contains('quick-input-widget'));
++		if (!widget) {
++			picker.hide();
++			return;
++		}
++		let menuOpen = false;
++		store.add(registerQuickInputListMenu(widget, (anchor, item) => {
++			const row = picker.activeItems[0];
++			if (pending || !row || row !== item) {
++				return;
++			}
++			const label = row.kind === 'language' ? (chinese ? '新建 ' + row.label + ' 草稿' : localize('scratch.create', "Create {0} Scratch", row.label))
++				: row.kind === 'file' ? (chinese ? '打开草稿' : localize('scratch.open', "Open Scratch File")) : row.label;
++			picker.focusOnInput();
++			this.menus.showContextMenu({
++				getAnchor: () => anchor, domForShadowRoot: widget, hostAsPopover: true,
++				getActions: () => [toAction({ id: command + '.accept', label, run: () => accept(row) })],
++				onHide: () => { menuOpen = false; }
++			});
++			menuOpen = true;
++		}));
++		store.add(toDisposable(() => {
++			if (menuOpen) {
++				this.views.hideContextView(true);
++			}
++		}));
++		try {
++			const entries = await this.saved(folder);
++			if (entries.length) {
++				saved = [{ type: 'separator', label: chinese ? '已保存的草稿' : localize('scratch.saved', "Saved Scratches") }, ...entries];
++			}
++		} catch (error) {
++			failure = error.message;
++		}
++		if (!store.isDisposed && !pending) {
++			picker.busy = false;
++			if (!creating) {
++				const active = picker.activeItems[0];
++				picker.validationMessage = failure;
++				list();
++				if (active && actions.includes(active) && !filtering) {
++					picker.activeItems = [active];
++				}
++			}
++		}
++	}
++}
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/media/favorites.css
+@@ -0,0 +1,50 @@
++/* 复用状态一致的原生选择器: 文件名优先, 长路径让位给当前行的操作. */
++.monaco-workbench.cloud-islands-layout .quick-input-widget .quick-input-list {
++	.quick-input-list-icon.islands-favorites-list {
++		color: var(--islands-accent);
++		margin-inline-end: 4px;
++	}
++
++	.monaco-icon-label.islands-favorite {
++		align-items: center;
++
++		.monaco-icon-label-container {
++			display: flex;
++			align-items: baseline;
++			min-width: 0;
++			gap: 8px;
++		}
++
++		.monaco-icon-name-container,
++		.monaco-icon-description-container {
++			min-width: 0;
++			overflow: hidden;
++			text-overflow: ellipsis;
++			white-space: nowrap;
++		}
++
++		.monaco-icon-name-container {
++			flex: 0 0 auto;
++			max-width: 65%;
++		}
++
++		.label-description {
++			opacity: 1;
++			margin: 0;
++			color: var(--islands-muted);
++			font-size: 12px;
++		}
++
++		&.folder-icon .monaco-icon-name-container::after {
++			content: var(--vscode-icon-chevron-right-content);
++			font: 12px var(--vscode-icon-chevron-right-font-family);
++			margin-inline-start: 4px;
++			color: var(--islands-muted);
++		}
++	}
++
++	.quick-input-list-entry:has(.islands-favorite) .quick-input-list-entry-action-bar {
++		flex-shrink: 0;
++		margin-inline-start: 6px;
++	}
++}
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/media/fileTemplate.css
+@@ -0,0 +1,67 @@
++/* 模板名步骤沿用工作台的焦点管理, 仅为当前 QuickWidget 提供命名与预览布局. */
++.monaco-workbench.cloud-islands-layout > .quick-input-widget:has(> .quick-input-html-widget > .islands-file-template) {
++	--template-width: min(496px, 88%);
++	box-sizing: border-box;
++	width: var(--template-width) !important;
++	left: calc((100% - var(--template-width)) / 2) !important;
++	top: clamp(24px, 10%, 104px) !important;
++	background: var(--islands-tool) !important;
++	color: var(--islands-text) !important;
++	border: 1px solid var(--islands-line) !important;
++	border-radius: var(--vscode-cornerRadius-xLarge);
++	box-shadow: var(--islands-shadow, var(--vscode-shadow-xl));
++	overflow: hidden;
++
++	& > .quick-input-header { display: none; }
++	& .islands-file-template {
++		box-sizing: border-box;
++		max-height: 82vh;
++		overflow: auto;
++		padding: 12px 16px 14px;
++		font: 13px/20px var(--vscode-font-family);
++
++		& :is(header, label, footer) { display: flex; align-items: center; gap: 8px; }
++		& :is(.directory, .caption, footer span) {
++			color: var(--islands-muted);
++			font-size: 12px;
++			white-space: nowrap;
++			text-overflow: ellipsis;
++			overflow: hidden;
++		}
++		& .directory { margin: 2px 0 12px; }
++		& .caption { margin: 10px 0 3px; }
++		& :is(input, button, pre) {
++			box-sizing: border-box;
++			color: inherit;
++			border: 1px solid var(--islands-line);
++			border-radius: var(--vscode-cornerRadius-medium);
++			background: var(--islands-surface);
++		}
++		& :is(input, button):not(.codicon) { font: inherit; }
++		& input { min-width: 0; flex: 1; padding: 4px 8px; }
++		& pre {
++			padding: 8px 10px;
++			margin: 0;
++			height: clamp(78px, 22vh, 162px);
++			overflow: auto;
++			font: 13px/19px var(--monaco-monospace-font);
++			white-space: pre;
++		}
++		& .message { color: var(--vscode-errorForeground); overflow-wrap: anywhere; }
++		& .message:not(:empty) { margin-top: 6px; }
++		& footer { margin-top: 14px; }
++		& footer span { margin-inline-end: auto; }
++		& button { padding: 3px 14px; white-space: nowrap; }
++		& button.codicon { padding: 4px; background: transparent; border-color: transparent; }
++		& button:hover { background: var(--islands-hover); }
++		& button.primary {
++			background: var(--vscode-button-background);
++			border-color: transparent;
++			color: var(--vscode-button-foreground);
++			&:hover:not(:disabled) { background: var(--vscode-button-hoverBackground); }
++			&:disabled { opacity: .55; }
++		}
++		& :focus-visible { outline: 2px solid var(--islands-accent); outline-offset: 1px; }
++		& input[aria-invalid="true"] { outline-color: var(--vscode-errorForeground); }
++	}
++}
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/media/scratchFiles.css
+@@ -0,0 +1,27 @@
++/* 只标记草稿选择器的行, 保留原生列表的尺寸、虚拟滚动和焦点配色. */
++.monaco-workbench.cloud-islands-layout > .quick-input-widget .quick-input-list-entry {
++	& .islands-scratch-action {
++		color: var(--islands-accent);
++	}
++
++	& :is(.islands-scratch-file, .islands-scratch-type) .monaco-icon-label-container {
++		display: flex;
++		flex: 1;
++		min-width: 0;
++		align-items: baseline;
++	}
++
++	& :is(.islands-scratch-file, .islands-scratch-type) .monaco-icon-description-container {
++		margin-inline-start: auto;
++		padding-inline-start: 12px;
++		font-variant-numeric: tabular-nums;
++	}
++
++	& .islands-scratch-type .label-description {
++		font-family: var(--monaco-monospace-font);
++	}
++
++	& .islands-scratch-file .label-description {
++		opacity: 0.85;
++	}
++}
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/common/fileTemplate.ts
+@@ -0,0 +1,46 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++const extensions = {
++	typescript: ['.ts'],
++	cpp: ['.hpp', '.h', '.hh', '.hxx'],
++	python: ['.py'],
++	markdown: ['.md', '.markdown']
++};
++
++export type TemplateLanguage = keyof typeof extensions;
++
++// 只接受一个文件名. 预览与新编辑器共用展开结果, 不解释宏或用户脚本.
++export function planTemplate(language: TemplateLanguage, value: string): { name: string; contents: string } | undefined {
++	if (!value.trim() || value !== value.trim() || value.endsWith('.') || /[\\/:]|\p{Cc}/u.test(value)) {
++		return undefined;
++	}
++
++	const suffixes = extensions[language];
++	const suffix = suffixes.find(ext => value.toLowerCase().endsWith(ext));
++	const stem = suffix ? value.slice(0, -suffix.length) : value;
++	const name = suffix ? value : value + suffixes[0];
++	if (!stem.trim() || /^\.+$/.test(stem) || name.length > 255) {
++		return undefined;
++	}
++
++	if (language === 'markdown') {
++		return { name, contents: '# ' + stem + '\n\n' };
++	}
++	if (language === 'python') {
++		return { name, contents: JSON.stringify(stem) + '\n\n\ndef main() -> None:\n    pass\n\n\nif __name__ == "__main__":\n    main()\n' };
++	}
++
++	// 保留缩写和非拉丁文字, 将文件名分隔符变成单词边界, 避免数字开头的标识符.
++	const words = stem.match(/[\p{L}\p{Nd}]+/gu);
++	if (!words) {
++		return undefined;
++	}
++	const identifier = words.map(word => word.replace(/^./u, c => c.toUpperCase())).join('').replace(/^\p{Nd}/u, '_$&');
++	const contents = language === 'typescript'
++		? 'export class ' + identifier + ' {\n}\n'
++		: '#pragma once\n\nclass ' + identifier + ' {\npublic:\n    ' + identifier + '() = default;\n};\n';
++	return { name, contents };
++}
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/test/common/fileTemplate.test.ts
+@@ -0,0 +1,46 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import assert from 'assert';
++import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../base/test/common/utils.js';
++import { planTemplate } from '../../common/fileTemplate.js';
++
++suite('Cloud Studio New from Template', () => {
++	ensureNoDisposablesAreLeakedInTestSuite();
++
++	test('TypeScript uses the file stem, not the extension, for the class name', () => {
++		assert.deepStrictEqual(planTemplate('typescript', 'order-item.ts'), {
++			name: 'order-item.ts', contents: 'export class OrderItem {\n}\n'
++		});
++		assert.strictEqual(planTemplate('typescript', 'XMLParser')?.contents, 'export class XMLParser {\n}\n');
++		assert.strictEqual(planTemplate('typescript', '2d-point')?.contents, 'export class _2dPoint {\n}\n');
++	});
++
++	test('C++ generates a guarded header and respects an explicit header extension', () => {
++		assert.deepStrictEqual(planTemplate('cpp', 'socket_pool'), {
++			name: 'socket_pool.hpp', contents: '#pragma once\n\nclass SocketPool {\npublic:\n    SocketPool() = default;\n};\n'
++		});
++		assert.strictEqual(planTemplate('cpp', '网络.h')?.name, '网络.h');
++		assert.strictEqual(planTemplate('cpp', 'Worker.HPP')?.name, 'Worker.HPP');
++	});
++
++	test('Python emits a module without running the filename as code', () => {
++		assert.deepStrictEqual(planTemplate('python', 'worker'), {
++			name: 'worker.py', contents: '"worker"\n\n\ndef main() -> None:\n    pass\n\n\nif __name__ == "__main__":\n    main()\n'
++		});
++		assert.strictEqual(planTemplate('python', 'a"b.py')?.contents.split('\n')[0], '"a\\"b"');
++	});
++
++	test('Markdown keeps the actual title and treats template markers as text', () => {
++		assert.deepStrictEqual(planTemplate('markdown', '版本 1.2.md'), { name: '版本 1.2.md', contents: '# 版本 1.2\n\n' });
++		assert.deepStrictEqual(planTemplate('markdown', '$NAME$'), { name: '$NAME$.md', contents: '# $NAME$\n\n' });
++	});
++
++	test('rejects empty stems, control characters, path separators and drive paths', () => {
++		for (const name of ['', ' ', '.', '..', '.ts', 'a.', '../outside', 'x/y', '..\\outside', '/etc/passwd', 'C:temp', 'a\nb', 'x\0y', '---']) {
++			assert.strictEqual(planTemplate('typescript', name), undefined, name);
++		}
++	});
++});

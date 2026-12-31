@@ -1,0 +1,1736 @@
+--- a/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsControls.ts
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsControls.ts
+@@ -41,9 +41,12 @@
+ 		const walker = popup.ownerDocument.createTreeWalker(popup, NodeFilter.SHOW_ELEMENT, node =>
+ 			isHTMLElement(node) && node.tabIndex >= 0 && !node.matches(':disabled') && node.getClientRects().length > 0
+ 				? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP);
+-		const first = walker.firstChild();
+-		walker.currentNode = popup;
+-		const last = walker.lastChild();
++		const first = walker.nextNode();
++		// 列表本身和内部的文档展开按钮都能获得焦点, 以实际 Tab 顺序的末项为准.
++		let last = first;
++		while (walker.nextNode()) {
++			last = walker.currentNode;
++		}
+ 		const target = e.shiftKey ? last : first;
+ 		if (e.target === (e.shiftKey ? first : last) && isHTMLElement(target)) {
+ 			e.preventDefault();
+--- a/lib/vscode/src/vs/editor/browser/viewParts/contentWidgets/contentWidgets.ts
++++ b/lib/vscode/src/vs/editor/browser/viewParts/contentWidgets/contentWidgets.ts
+@@ -349,6 +349,14 @@
+ 	}
+ 
+ 	private _layoutHorizontalSegmentInPage(windowSize: dom.Dimension, domNodePosition: dom.IDomNodePagePosition, left: number, width: number): [number, number] {
++		// 工具窗口与编辑器并排时, 先在当前编辑器内摆放代码提示. 过窄的分屏仍使用窗口边界, 不裁掉内容.
++		if (width <= domNodePosition.width
++			&& (this.id === 'editor.contrib.resizableContentHoverWidget' || this.id === 'editor.widget.suggestWidget'
++				|| this.id === 'editor.widget.parameterHintsWidget' || this.id === '__renameInputWidget')
++			&& this._viewDomNode.domNode.closest('.monaco-workbench.cloud-islands-layout .part.editor:not(.modal-editor-part)')) {
++			left = Math.max(0, Math.min(left, domNodePosition.width - width));
++		}
++
+ 		// Initially, the limits are defined as the dom node limits
+ 		const MIN_LIMIT = Math.max(OVERFLOWING_WIDGET_WINDOW_PADDING, domNodePosition.left - width);
+ 		const MAX_LIMIT = Math.min(domNodePosition.left + domNodePosition.width + width, windowSize.width - OVERFLOWING_WIDGET_WINDOW_PADDING);
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsCppInsight.ts
+@@ -0,0 +1,196 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import { $, addDisposableListener, append, EventType, isHTMLElement } from '../../../../base/browser/dom.js';
++import { renderAsPlaintext } from '../../../../base/browser/markdownRenderer.js';
++import { cancelOnDispose } from '../../../../base/common/cancellation.js';
++import { Disposable, DisposableStore, MutableDisposable, toDisposable } from '../../../../base/common/lifecycle.js';
++import { ICodeEditor, isCodeEditor, isDiffEditor } from '../../../../editor/browser/editorBrowser.js';
++import { EditorContextKeys } from '../../../../editor/common/editorContextKeys.js';
++import { SignatureHelpTriggerKind, SignatureInformation } from '../../../../editor/common/languages.js';
++import { ILanguageFeaturesService } from '../../../../editor/common/services/languageFeatures.js';
++import { provideSignatureHelp } from '../../../../editor/contrib/parameterHints/browser/provideSignatureHelp.js';
++import { getNLSLanguage, localize } from '../../../../nls.js';
++import { MenuId, MenuRegistry } from '../../../../platform/actions/common/actions.js';
++import { CommandsRegistry } from '../../../../platform/commands/common/commands.js';
++import { ContextKeyExpr } from '../../../../platform/contextkey/common/contextkey.js';
++import { IQuickInputService } from '../../../../platform/quickinput/common/quickInput.js';
++import { EditorPartModalVisibleContext, IsAuxiliaryWindowContext } from '../../../common/contextkeys.js';
++import { IEditorService } from '../../../services/editor/common/editorService.js';
++import { IWorkbenchLayoutService } from '../../../services/layout/browser/layoutService.js';
++import { cyclePopupFocus } from './islandsControls.js';
++
++const chinese = getNLSLanguage() === 'zh-cn';
++const title = chinese ? 'C/C++: 查看函数重载' : localize('cpp.overloads', "C/C++: View Function Overloads");
++const languages = ['c', 'cpp', 'cuda-cpp', 'objective-cpp'];
++
++// LSP 允许 UTF-16 偏移对或字符串. 重复参数按声明顺序查找, 无法定位时保留原始签名.
++function parameterRange(signature: SignatureInformation, index: number): [number, number] | undefined {
++	const label = signature.parameters[index]?.label;
++	if (!label) {
++		return undefined;
++	}
++	if (Array.isArray(label)) {
++		return label;
++	}
++	let offset = signature.label.indexOf('(') + 1;
++	for (const param of signature.parameters.slice(0, index)) {
++		if (Array.isArray(param.label)) {
++			offset = param.label[1];
++		} else {
++			const start = signature.label.indexOf(param.label, offset);
++			if (start < 0) {
++				return undefined;
++			}
++			offset = start + param.label.length;
++		}
++	}
++	const start = signature.label.indexOf(label, offset);
++	return start < 0 ? undefined : [start, start + label.length];
++}
++
++export class IslandsCppInsight extends Disposable {
++	private readonly session = this._register(new MutableDisposable<DisposableStore>());
++
++	constructor(
++		@IWorkbenchLayoutService private readonly layout: IWorkbenchLayoutService,
++		@IEditorService private readonly editors: IEditorService,
++		@IQuickInputService private readonly quick: IQuickInputService,
++		@ILanguageFeaturesService private readonly features: ILanguageFeaturesService
++	) {
++		super();
++		const id = 'cloudStudio.cppOverloads';
++		this._register(CommandsRegistry.registerCommand(id, () => {
++			const editor = editors.activeTextEditorControl;
++			if (isCodeEditor(editor)) {
++				return this.show(editor);
++			}
++			return;
++		}));
++		this._register(MenuRegistry.appendMenuItem(MenuId.CommandPalette, {
++			command: { id, title },
++			when: ContextKeyExpr.and(ContextKeyExpr.has('cloudStudio.islandsEditor'), EditorContextKeys.hasSignatureHelpProvider,
++				EditorContextKeys.inDiffEditor.toNegated(), EditorContextKeys.isInEmbeddedEditor.toNegated(),
++				EditorPartModalVisibleContext.toNegated(), IsAuxiliaryWindowContext.toNegated(),
++				ContextKeyExpr.or(...languages.map(language => EditorContextKeys.languageId.isEqualTo(language))))
++		}));
++
++		// 原生上下箭头仍逐个浏览. 只有直接点击重载计数才展开对照表, 不拦截键盘、右键或拖选.
++		this._register(addDisposableListener(layout.mainContainer, EventType.CLICK, event => {
++			const target = event.target;
++			if (event.button !== 0 || event.defaultPrevented || !isHTMLElement(target)
++				|| !target.matches('.parameter-hints-widget.multiple .controls > .overloads') || target.ownerDocument.getSelection()?.isCollapsed === false) {
++				return;
++			}
++			const control = editors.activeTextEditorControl;
++			const sides = isDiffEditor(control) ? [control.getOriginalEditor(), control.getModifiedEditor()] : isCodeEditor(control) ? [control] : [];
++			const owner = sides.find(side => side.getDomNode() === target.closest('.monaco-editor'));
++			if (owner) {
++				void this.show(owner);
++			}
++		}));
++	}
++
++	private async show(editor: ICodeEditor): Promise<void> {
++		const root = this.layout.mainContainer;
++		const model = editor.getModel();
++		const position = editor.getPosition();
++		if (this.layout.activeContainer !== root || !root.matches('.monaco-workbench.cloud-islands-layout') || editor.inComposition
++			|| !editor.getDomNode()?.closest('.part.editor:not(.modal-editor-part) .editor-group-container > .editor-container')
++			|| !model || !position || !languages.includes(model.getLanguageId()) || !this.features.signatureHelpProvider.has(model)) {
++			return;
++		}
++
++		const store = new DisposableStore();
++		this.session.value = store;
++		const token = cancelOnDispose(store);
++		const widget = store.add(this.quick.createQuickWidget());
++		const popup = $('.islands-cpp-overloads', { role: 'dialog', 'aria-label': title });
++		const bar = append(popup, $('.overload-bar'));
++		const hint = chinese ? '按参数或类型筛选重载' : localize('cpp.filter', "Filter overloads by parameter or type");
++		const input = append(bar, $<HTMLInputElement>('input', { type: 'search', placeholder: hint, 'aria-label': hint }));
++		const status = append(bar, $('span', { role: 'status' }));
++		const close = chinese ? '关闭' : localize('cpp.close', "Close");
++		const button = append(bar, $('button.codicon.codicon-close', { type: 'button', title: close, 'aria-label': close }));
++		const list = append(popup, $('.overload-list', { tabIndex: 0, role: 'list', 'aria-label': title }));
++		widget.widget = popup;
++		const hide = () => widget.hide();
++		// QuickInput 的共享容器直到下次弹出才会重置, 关闭时立即移走签名和文档.
++		store.add(toDisposable(() => popup.remove()));
++		store.add(cyclePopupFocus(popup));
++		store.add(addDisposableListener(button, EventType.CLICK, hide));
++		store.add(widget.onDidHide(() => store.dispose()));
++		store.add(editor.onDidDispose(hide));
++		store.add(editor.onDidChangeModel(hide));
++		store.add(editor.onDidChangeModelLanguage(hide));
++		store.add(editor.onDidChangeModelContent(hide));
++		store.add(editor.onDidChangeCursorPosition(hide));
++		store.add(this.editors.onDidActiveEditorChange(hide));
++		status.textContent = chinese ? '正在查询…' : localize('cpp.loading', "Loading…");
++		widget.show();
++		input.focus();
++
++		// 显式打开才请求原有签名提供方, 不接管自动提示或修改其选中的重载.
++		const result = await provideSignatureHelp(this.features.signatureHelpProvider, model, position,
++			{ triggerKind: SignatureHelpTriggerKind.Invoke, isRetrigger: false }, token);
++		if (store.isDisposed) {
++			result?.dispose();
++			return;
++		}
++		if (!result?.value.signatures.length) {
++			result?.dispose();
++			status.textContent = chinese ? '此处没有签名信息' : localize('cpp.empty', "No signatures here");
++			return;
++		}
++
++		try {
++			const { signatures, activeSignature, activeParameter } = result.value;
++			const rows = signatures.map((signature, index) => {
++				const row = append(list, $('.overload-row', { role: 'listitem' }));
++				if (index === activeSignature) {
++					row.setAttribute('aria-current', 'true');
++				}
++				const code = append(row, $('code'));
++				const current = signature.activeParameter ?? activeParameter;
++				const range = parameterRange(signature, current);
++				const label = signature.label;
++				if (range && range[0] >= 0 && range[0] < range[1] && range[1] <= label.length) {
++					code.append(label.slice(0, range[0]), $('mark', undefined, label.slice(range[0], range[1])), label.slice(range[1]));
++				} else {
++					code.textContent = label;
++				}
++
++				// 说明只读且不执行 Markdown 链接. 需要时展开, 不让长注释挤掉其他重载.
++				const docs = [signature.parameters[current]?.documentation, signature.documentation]
++					.map(doc => doc ? renderAsPlaintext(doc).trim() : '').filter(Boolean);
++				if (docs.length) {
++					const details = append(row, $('details'));
++					append(details, $('summary', undefined, chinese ? '文档' : localize('cpp.docs', "Documentation")));
++					append(details, $('div', undefined, [...new Set(docs)].join('\n\n')));
++				}
++				return { row, key: label.toLowerCase() };
++			});
++			const filter = () => {
++				const query = input.value.trim().toLowerCase();
++				let count = 0;
++				for (const { row, key } of rows) {
++					row.hidden = !key.includes(query);
++					if (!row.hidden) {
++						count += 1;
++					}
++				}
++				status.textContent = count + ' / ' + rows.length;
++				list.scrollTop = 0;
++			};
++			store.add(addDisposableListener(input, EventType.INPUT, filter));
++			filter();
++			if (!input.value) {
++				rows[activeSignature]?.row.scrollIntoView({ block: 'nearest' });
++			}
++		} finally {
++			result.dispose();
++		}
++	}
++}
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/media/cppInsight.css
+@@ -0,0 +1,382 @@
++/* data-mode-id 在 Monaco 的宿主节点, 而非文档 URI 上. 语言切换、左右分栏及嵌套预览分别生效. */
++.monaco-workbench.cloud-islands-layout .part.editor:not(.modal-editor-part) :is([data-mode-id="cpp"], [data-mode-id="c"], [data-mode-id="cuda-cpp"], [data-mode-id="objective-cpp"]) > .monaco-editor {
++	/* 提示由动态样式注入. 仅区分参数、推导类型和普通注释, 保留字宽、光标停靠及可点击标签. */
++	--vscode-editorInlayHint-background: var(--islands-hover);
++	--vscode-editorInlayHint-foreground: var(--islands-muted);
++	--vscode-editorInlayHint-parameterBackground: var(--islands-inactive);
++	--vscode-editorInlayHint-parameterForeground: var(--islands-muted);
++	--vscode-editorInlayHint-typeBackground: var(--islands-tab);
++	--vscode-editorInlayHint-typeForeground: color-mix(in srgb, var(--islands-text) 65%, var(--islands-accent));
++
++	/* Lookup: 保证限定名与返回类型分列, 长模板参数优先截断. 不干预原生按详情适宽模式. */
++	& .suggest-widget:not(.fit-width-to-details) .monaco-list-row > .contents > .main {
++		& > .left {
++			min-width: 0;
++			flex: 1 1 auto;
++		}
++
++		& > .left > .signature-label {
++			flex: 0 1 auto;
++			min-width: 0;
++		}
++
++		& > .right {
++			flex: 0 0 auto;
++			max-width: 40%;
++			justify-content: flex-end;
++		}
++
++		& > .right > .details-label {
++			margin-inline-start: 8px;
++			text-align: end;
++			direction: ltr;
++			unicode-bidi: isolate;
++		}
++	}
++
++	& .suggest-widget .monaco-list-row > .contents > .main {
++		& > .suggest-icon:is(.codicon-symbol-method, .codicon-symbol-function, .codicon-symbol-constructor) {
++			color: var(--vscode-symbolIcon-methodForeground, var(--islands-accent));
++		}
++
++		& > .suggest-icon.codicon-symbol-keyword + .left .label-name {
++			font-weight: 600;
++		}
++
++		& .right.can-expand-details > .readMore:hover {
++			background: var(--islands-hover);
++			box-shadow: inset 0 0 0 1px var(--islands-tab-border);
++			border-radius: 4px;
++		}
++	}
++
++	/* 原生配置决定底栏是否存在及高度. 把逗号串改为紧凑的分隔操作, 不生成虚假快捷键. */
++	& .suggest-widget.with-status-bar .suggest-status-bar {
++		align-items: center;
++		--vscode-editorSuggestWidgetStatus-foreground: var(--islands-muted);
++
++		& .action-item:not(:last-of-type) .action-label::after {
++			content: '';
++			margin-inline: 0.4em;
++			box-shadow: 1px 0 var(--islands-line);
++			border-inline-end: 1px solid var(--islands-line);
++		}
++
++		& .action-item:not(.disabled) .action-label:is(:hover, :focus-visible) {
++			color: var(--islands-accent);
++			text-decoration: underline;
++			text-underline-offset: 2px;
++		}
++	}
++
++	/* 延迟展开的文档区: 声明保留缩进, 类型的断行尽量遵守单词边界, 示例与说明分层. */
++	& .suggest-details > .monaco-scrollable-element > .body > .header {
++		& > .type {
++			opacity: 1;
++			color: var(--islands-text);
++			box-shadow: inset 2px 0 var(--islands-accent);
++		}
++
++		& > .type.auto-wrap {
++			word-break: normal;
++			overflow-wrap: anywhere;
++		}
++
++		& > .codicon-close:hover {
++			background: var(--islands-selected);
++			border-radius: 3px;
++		}
++	}
++
++	& :is(.suggest-details, .monaco-resizable-hover, .parameter-hints-widget) {
++		& :is(.markdown-docs, .markdown-hover) :is(pre, .code) {
++			background: var(--islands-hover);
++			box-shadow: inset 2px 0 var(--islands-line);
++			white-space: pre-wrap;
++			overflow-wrap: anywhere;
++		}
++
++		& :is(.markdown-docs, .markdown-hover) a:hover {
++			text-underline-offset: 2px;
++			text-decoration: underline;
++		}
++	}
++
++	/* 参数信息: 声明、当前实参说明和多重签名计数彼此分开. 保留原生上下切换按钮. */
++	& .parameter-hints-widget {
++		& .signature .parameter.active {
++			box-shadow: inset 0 -2px var(--islands-accent);
++			box-decoration-break: clone;
++		}
++
++		& .docs > p:has(> .documentation) {
++			padding-inline-start: 8px;
++			box-shadow: inset 2px 0 var(--islands-accent);
++		}
++
++		& .docs > p:has(> .documentation) + :not(:empty) {
++			box-shadow: inset 0 1px var(--islands-line);
++		}
++
++		&.multiple .controls > .overloads {
++			color: var(--islands-accent);
++			cursor: pointer;
++			text-decoration: underline dotted;
++			text-underline-offset: 2px;
++		}
++
++		&.multiple .controls > .overloads:hover {
++			background: var(--islands-selected);
++			text-decoration-style: solid;
++		}
++	}
++
++	/* 诊断按消息、检查来源、关联调用点顺序排列. 链接、复制和快速修复仍使用原事件. */
++	& .monaco-resizable-hover > .monaco-hover {
++		& .marker-message {
++			overflow-wrap: anywhere;
++		}
++
++		& .marker-message > span + span {
++			display: block;
++			opacity: 1 !important;
++			padding-left: 0 !important;
++			font-family: var(--vscode-font-family, system-ui);
++			font-size: 0.9em;
++			color: var(--islands-muted);
++		}
++
++		& .marker-message > div:has(> a) {
++			padding-inline-start: 8px;
++			box-shadow: inset 2px 0 var(--islands-line);
++		}
++
++		& .marker-message > div > a {
++			display: block;
++			font-weight: 500;
++		}
++
++		& .hover-row.status-bar .actions {
++			flex-wrap: wrap;
++			row-gap: 2px;
++		}
++
++		& .hover-row-with-copy:focus-within .hover-copy-button,
++		& .verbosity-actions-inner .codicon.enabled:hover {
++			background: var(--islands-selected);
++		}
++	}
++
++	/* 修复灯泡的预览反馈同时适用于行内与 gutter, 不移动装饰锚点或扩展鼠标热区. */
++	& :is(.lightBulbWidget, .glyph-margin-widgets .cgmr[class*="codicon-gutter-lightbulb"]):hover {
++		background-color: var(--islands-tab);
++		box-shadow: inset 0 0 0 1px var(--islands-tab-border);
++		border-radius: 4px;
++	}
++
++	& .lightBulbWidget:is(.codicon-lightbulb-autofix, .codicon-lightbulb-sparkle-autofix)::after {
++		box-shadow: inset 0 -2px currentColor;
++		opacity: 0.8;
++	}
++
++	/* Code Action/重构选择器: 标题分隔线, 操作和绑定分列. 禁用项及其原因仍由原生列表控制. */
++	& .action-widget.editor-code-actions {
++		& .monaco-list-row.group-header {
++			display: flex;
++			align-items: center;
++			gap: 8px;
++		}
++
++		& .group-header::after {
++			content: '';
++			flex: 1;
++			height: 1px;
++			background: var(--islands-line);
++		}
++
++		& .monaco-list-row.action > .description {
++			margin-inline-start: auto;
++			color: var(--islands-muted);
++			font-variant-numeric: tabular-nums;
++		}
++
++		& .monaco-list-row.action.focused:not(.option-disabled) > .title {
++			text-decoration: underline;
++			text-decoration-color: var(--islands-tab-border);
++			text-underline-offset: 3px;
++		}
++
++		& .action-widget-action-bar .action-item:not(.disabled) .action-label:hover {
++			color: var(--islands-accent);
++			text-decoration: underline;
++		}
++	}
++
++	/* F8 内联检查保留行高和水平滚动宽度. 错误级别延用原生边框和图标. */
++	& .peekview-widget:has(> .body.marker-widget) {
++		box-shadow: inset 0 1px var(--islands-line), inset 0 -1px var(--islands-line);
++
++		& .peekview-title {
++			margin-inline-start: 10px;
++			gap: 5px;
++		}
++
++		& .peekview-title .meta {
++			font-variant-numeric: tabular-nums;
++		}
++
++		& .body.marker-widget {
++			background: var(--islands-surface) !important;
++			box-shadow: inset 3px 0 var(--islands-tab-border);
++		}
++
++		& .message .details :is(.source, .code, .code-link) {
++			color: var(--islands-muted);
++			background: var(--islands-inactive);
++			opacity: 1;
++		}
++
++		& .descriptioncontainer .filename:hover {
++			text-decoration: underline;
++			text-underline-offset: 2px;
++		}
++	}
++
++	/* 重命名: 预览快捷说明与候选区域独立, 不改变按原始文字宽度计算的输入框与行高. */
++	& .rename-box.preview:has(> .rename-input-with-button) {
++		& > .rename-label {
++			background: var(--islands-frame);
++			box-shadow: inset 0 1px var(--islands-line);
++			text-align: center;
++		}
++
++		& .rename-suggestions-button:focus-visible {
++			outline: 1px solid var(--islands-accent);
++			outline-offset: -1px;
++		}
++
++		& .rename-candidate-list-container .monaco-list-row.focused {
++			background-color: var(--islands-selected) !important;
++			color: var(--islands-text) !important;
++			box-shadow: inset 2px 0 var(--islands-accent);
++		}
++	}
++
++	/* Peek: 文件名与使用次数一行, 引用匹配和源码预览使用相同标记, 保留拖动分隔条. */
++	& .reference-zone-widget {
++		--vscode-peekViewEditor-background: var(--islands-surface);
++		--vscode-peekViewEditorGutter-background: var(--islands-frame);
++		--vscode-peekViewEditor-matchHighlightBackground: var(--islands-selected);
++		--vscode-peekViewEditor-matchHighlightBorder: var(--islands-tab-border);
++
++		& .ref-tree .reference-file {
++			align-items: center;
++			min-width: 0;
++		}
++
++		& .reference-file > .monaco-icon-label {
++			min-width: 0;
++			font-weight: 500;
++		}
++
++		& .reference-file .count {
++			flex-shrink: 0;
++			font-variant-numeric: tabular-nums;
++		}
++
++		& .referenceMatch .highlight {
++			box-shadow: inset 0 -2px var(--islands-accent);
++		}
++	}
++}
++
++.monaco-workbench.cloud-islands-layout > .quick-input-widget .islands-cpp-overloads {
++	box-sizing: border-box;
++	background: var(--islands-surface);
++	color: var(--islands-text);
++	border-radius: 8px;
++	overflow: hidden;
++	user-select: text;
++
++	& .overload-bar {
++		display: flex;
++		align-items: center;
++		gap: 10px;
++		padding: 8px 10px;
++		border-bottom: 1px solid var(--islands-line);
++		color: var(--islands-muted);
++		font-variant-numeric: tabular-nums;
++	}
++
++	& input {
++		min-width: 0;
++		flex: 1;
++		background: transparent;
++		color: var(--islands-text);
++		border: none;
++		font: inherit;
++	}
++
++	& .overload-bar button {
++		box-sizing: border-box;
++		width: 24px;
++		height: 24px;
++		border: none;
++		border-radius: 4px;
++		background: transparent;
++		color: inherit;
++		cursor: pointer;
++	}
++
++	& .overload-bar button:hover {
++		background: var(--islands-hover);
++	}
++
++	& :is(input, button, summary, .overload-list):focus-visible {
++		outline: 1px solid var(--islands-accent);
++		outline-offset: -1px;
++	}
++
++	& .overload-list {
++		max-height: min(420px, 48vh);
++		overflow: auto;
++		overscroll-behavior: contain;
++	}
++
++	& .overload-row {
++		padding: 8px 12px;
++		overflow-wrap: anywhere;
++		line-height: 1.5;
++	}
++
++	& .overload-row + .overload-row {
++		border-top: 1px solid var(--islands-line);
++	}
++
++	& .overload-row[aria-current="true"] {
++		background: var(--islands-tab);
++		box-shadow: inset 3px 0 var(--islands-accent);
++	}
++
++	& code {
++		font-family: var(--monaco-monospace-font);
++		white-space: pre-wrap;
++	}
++
++	& mark {
++		background: var(--islands-selected);
++		color: var(--islands-text);
++		box-shadow: inset 0 -2px var(--islands-accent);
++	}
++
++	& summary {
++		width: fit-content;
++		cursor: pointer;
++		color: var(--islands-accent);
++	}
++
++	& details > div {
++		white-space: pre-wrap;
++		color: var(--islands-muted);
++	}
++}
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsEditorPopups.ts
+@@ -0,0 +1,399 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import { $, addDisposableListener, append, EventHelper, EventType, getDomNodePagePosition, isHTMLElement, isHTMLInputElement, isHTMLTextAreaElement } from '../../../../base/browser/dom.js';
++import { IAction, SubmenuAction, toAction } from '../../../../base/common/actions.js';
++import { Disposable, DisposableMap, DisposableStore, toDisposable } from '../../../../base/common/lifecycle.js';
++import { hasKey } from '../../../../base/common/types.js';
++import { ICodeEditor, isCodeEditor, isDiffEditor } from '../../../../editor/browser/editorBrowser.js';
++import { EditorOption } from '../../../../editor/common/config/editorOptions.js';
++import { isModelDecorationVisible } from '../../../../editor/common/viewModel/viewModelDecoration.js';
++import { CommonFindController } from '../../../../editor/contrib/find/browser/findController.js';
++import { MATCHES_LIMIT } from '../../../../editor/contrib/find/browser/findModel.js';
++import { FindWidgetSearchHistory } from '../../../../editor/contrib/find/browser/findWidgetSearchHistory.js';
++import { ReplaceWidgetHistory } from '../../../../editor/contrib/find/browser/replaceWidgetHistory.js';
++import { getNLSLanguage, localize } from '../../../../nls.js';
++import { IContextViewService, IOpenContextView } from '../../../../platform/contextview/browser/contextView.js';
++import { IHoverService } from '../../../../platform/hover/browser/hover.js';
++import { IKeybindingService } from '../../../../platform/keybinding/common/keybinding.js';
++import { IStorageService } from '../../../../platform/storage/common/storage.js';
++import { IEditorGroup, IEditorGroupsService } from '../../../services/editor/common/editorGroupsService.js';
++import { IWorkbenchLayoutService } from '../../../services/layout/browser/layoutService.js';
++import { GutterActionsRegistry } from '../../codeEditor/browser/editorLineNumberMenu.js';
++import { cyclePopupFocus, toolTip } from './islandsControls.js';
++
++const chinese = getNLSLanguage() === 'zh-cn';
++const goToLine = chinese ? '转到行:列…' : localize('editorPopups.line', "Go to Line:Column…");
++const goToMatch = chinese ? '按序号转到匹配项…' : localize('editorPopups.match', "Go to Match Number…");
++
++// 只沿所属编辑器的直接子节点找查找栏, 不进入嵌套编辑器或其它浮层.
++function child(parent: HTMLElement | null | undefined, name: string): HTMLElement | undefined {
++	return parent ? Array.from(parent.children).find((item): item is HTMLElement => isHTMLElement(item) && item.classList.contains(name)) : undefined;
++}
++
++export class IslandsEditorPopups extends Disposable {
++	private readonly editors = this._register(new DisposableMap<ICodeEditor, DisposableStore>());
++	private popup: IOpenContextView | undefined;
++
++	constructor(
++		@IEditorGroupsService groups: IEditorGroupsService,
++		@IWorkbenchLayoutService layout: IWorkbenchLayoutService,
++		@IContextViewService private readonly views: IContextViewService,
++		@IStorageService private readonly storage: IStorageService,
++		@IHoverService private readonly hover: IHoverService,
++		@IKeybindingService private readonly keys: IKeybindingService
++	) {
++		super();
++		this._register(toDisposable(() => this.popup?.close()));
++		// 原生粘贴与拖放共用一个插入图标, 按 widgetId 显示各自的操作含义.
++		const style = layout.mainContainer.style;
++		for (const [key, value] of [
++			['--islands-paste-as', chinese ? '粘贴方式' : localize('editorPopups.paste', "Paste as")],
++			['--islands-drop-as', chinese ? '放置方式' : localize('editorPopups.drop', "Drop as")],
++			['--islands-original-color', chinese ? '原色' : localize('editorPopups.original', "Original")]
++		]) {
++			style.setProperty(key, JSON.stringify(value));
++			this._register(toDisposable(() => style.removeProperty(key)));
++		}
++
++		// 按主窗口各分组绑定, 对比视图两侧各自使用自己的查找控制器.
++		const sessions = this._register(new DisposableMap<IEditorGroup, DisposableStore>());
++		const bind = (group: IEditorGroup) => {
++			const session = new DisposableStore();
++			sessions.set(group, session);
++			const active = session.add(new DisposableStore());
++			const refresh = () => {
++				active.clear();
++				const pane = group.activeEditorPane;
++				if (!pane) {
++					return;
++				}
++				active.add(pane.onDidChangeControl(refresh));
++				const control = pane.getControl();
++				const editors = isCodeEditor(control) ? [control] : isDiffEditor(control) ? [control.getOriginalEditor(), control.getModifiedEditor()] : [];
++				for (const editor of editors) {
++					const store = new DisposableStore();
++					this.editors.set(editor, store);
++					active.add(toDisposable(() => this.editors.deleteAndDispose(editor)));
++					this.attachFind(editor, store);
++				}
++			};
++			session.add(group.onDidActiveEditorChange(refresh));
++			session.add(group.onWillDispose(() => sessions.deleteAndDispose(group)));
++			refresh();
++		};
++		groups.mainPart.groups.forEach(bind);
++		this._register(groups.mainPart.onDidAddGroup(bind));
++
++		this._register(GutterActionsRegistry.registerGutterActionsGenerator(({ editor, lineNumber }, result) => {
++			const model = editor.getModel();
++			const session = this.editors.get(editor);
++			if (!session || !model) {
++				return;
++			}
++			// 菜单打开后可能切换了文件或内容. 不用活动编辑器替代右击的目标.
++			const version = model.getVersionId();
++			const valid = () => !session.isDisposed && editor.getModel() === model && version === model.getVersionId();
++			result.push(toAction({ id: 'cloudStudio.gutter.line', label: goToLine, run: () => {
++				if (valid()) {
++					this.navigate(editor, session, lineNumber);
++				}
++			} }));
++			const folds: IAction[] = [];
++			for (const [id, label] of [
++				['editor.fold', chinese ? '折叠所在区域' : localize('editorPopups.fold', "Collapse Region")],
++				['editor.unfold', chinese ? '展开所在区域' : localize('editorPopups.unfold', "Expand Region")],
++				['editor.foldAll', chinese ? '全部折叠' : localize('editorPopups.foldAll', "Collapse All")],
++				['editor.unfoldAll', chinese ? '全部展开' : localize('editorPopups.unfoldAll', "Expand All")]
++			]) {
++				const action = editor.getAction(id);
++				if (action?.isSupported()) {
++					folds.push(toAction({ id, label, run: async () => {
++						if (valid() && action.isSupported()) {
++							await action.run({ selectionLines: [lineNumber - 1] });
++						}
++					} }));
++				}
++			}
++			if (folds.length) {
++				result.push(new SubmenuAction('cloudStudio.gutter.folding', chinese ? '代码折叠' : localize('editorPopups.folding', "Folding"), folds));
++			}
++
++			// 只列出 UnicodeHighlighter 实际标出的字符, 不复制其配置、忽略项或语言判定.
++			const marks: IAction[] = [];
++			for (const decoration of editor.getLineDecorations(lineNumber) ?? []) {
++				if (decoration.options.className !== 'unicode-highlight' || !isModelDecorationVisible(model, decoration)) {
++					continue;
++				}
++				const { range } = decoration;
++				const point = model.getValueInRange(range).codePointAt(0);
++				if (point !== undefined) {
++					const code = 'U+' + point.toString(16).toUpperCase().padStart(4, '0');
++					const label = chinese ? code + ' · 第 ' + range.startColumn + ' 列' : localize('editorPopups.code', "{0} · Column {1}", code, range.startColumn);
++					marks.push(toAction({ id: 'cloudStudio.unicode.' + range.startColumn, label, run: () => {
++						if (valid()) {
++							editor.setSelection(range);
++							editor.revealRangeInCenterIfOutsideViewport(range);
++							editor.focus();
++						}
++					} }));
++				}
++			}
++			if (marks.length) {
++				result.push(new SubmenuAction('cloudStudio.gutter.unicode', chinese ? '定位 Unicode 高亮' : localize('editorPopups.unicode', "Locate Highlighted Unicode"), marks));
++			}
++		}));
++	}
++
++	private attachFind(editor: ICodeEditor, store: DisposableStore): void {
++		const controller = CommonFindController.get(editor);
++		if (!controller) {
++			return;
++		}
++		const state = controller.getState();
++		const session = store.add(new DisposableStore());
++		const refresh = () => {
++			session.clear();
++			if (!state.isRevealed) {
++				return;
++			}
++			const overlay = child(child(editor.getDomNode(), 'overflow-guard'), 'overlayWidgets');
++			const widget = child(overlay, 'find-widget');
++			if (!widget) {
++				return;
++			}
++			// 保留打开查找栏时的选区. 用 Monaco 跟踪范围, 查找光标移动不再丢失初始范围.
++			const original = editor.createDecorationsCollection(editor.getSelections()?.filter(s => !s.isEmpty())
++				.map(range => ({ range, options: { description: 'islands-find-original-selection' } })));
++			session.add(toDisposable(() => original.clear()));
++			for (const replace of [false, true]) {
++				const part = child(widget, replace ? 'replace-part' : 'find-part');
++				const actions = child(part, replace ? 'replace-actions' : 'find-actions');
++				const input = part?.ownerDocument.createTreeWalker(part, NodeFilter.SHOW_ELEMENT, node =>
++					isHTMLTextAreaElement(node) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP).nextNode();
++				if (!isHTMLTextAreaElement(input) || !actions) {
++					continue;
++				}
++				const tools = append(actions, $('.islands-find-tools'));
++				session.add(toDisposable(() => tools.remove()));
++				const button = (icon: string, label: string, run: (anchor: HTMLButtonElement) => void) => {
++					const item = append(tools, $<HTMLButtonElement>('button', { type: 'button', 'aria-label': label }, $('span.codicon.codicon-' + icon, { 'aria-hidden': 'true' })));
++					session.add(toolTip(item, this.hover));
++					session.add(addDisposableListener(item, EventType.CLICK, () => run(item)));
++					return item;
++				};
++				// 仅改查找栏输入, 让原生 input 事件处理增量查找、历史、正则校验与多行尺寸.
++				const write = (value: string, insert = false) => {
++					input.focus();
++					input.setRangeText(value, insert ? input.selectionStart : 0, insert ? input.selectionEnd : input.value.length, 'end');
++					input.dispatchEvent(new Event('input', { bubbles: true }));
++				};
++				const options = editor.getOption(EditorOption.find);
++				if ((replace ? options.replaceHistory : options.history) === 'workspace') {
++					const label = replace ? (chinese ? '替换历史' : localize('editorPopups.replaceHistory', "Replace History"))
++						: (chinese ? '查找历史' : localize('editorPopups.history', "Search History"));
++					button(replace ? 'history' : 'search', label, anchor => {
++						const history = replace ? ReplaceWidgetHistory.getOrCreate(this.storage) : FindWidgetSearchHistory.getOrCreate(this.storage);
++						const values: string[] = [];
++						history.forEach(value => values.push(value));
++						this.history(tools, anchor, session, label, values.reverse(), write);
++					}).ariaHasPopup = 'dialog';
++				}
++				button('newline', chinese ? '插入换行' : localize('editorPopups.newline', "Insert New Line"), () => write('\n', true));
++				const clear = button('close', chinese ? '清空输入' : localize('editorPopups.clear', "Clear Field"), () => write(''));
++				const sync = () => clear.disabled = !input.value;
++				session.add(addDisposableListener(input, EventType.INPUT, sync));
++				session.add(state.onFindReplaceStateChange(sync));
++				sync();
++				if (replace) {
++					continue;
++				}
++
++				if (original.length) {
++					const restrict = button('selection', chinese ? '在初始选区中查找' : localize('editorPopups.scope', "Search in Original Selection"), () => {
++						input.focus();
++						const ranges = original.getRanges().filter(range => !range.isEmpty());
++						if (ranges.length) {
++							// 原生范围比较会忽略从一个非空选区直接切换到另一个的请求.
++							if (state.searchScope) {
++								state.change({ searchScope: null }, false);
++							}
++							state.change({ searchScope: ranges }, true);
++						}
++					});
++					restrict.classList.add('extended');
++				}
++				const jump = button('list-ordered', goToMatch, anchor => this.navigate(editor, session, 0, controller, anchor));
++				jump.ariaHasPopup = 'dialog';
++				const all = button('list-selection', chinese ? '选择全部匹配项' : localize('editorPopups.all', "Select All Occurrences"), () => controller.selectAllMatches());
++				all.classList.add('extended');
++				jump.classList.add('extended');
++				const update = () => all.disabled = jump.disabled = !state.matchesCount || state.isSearching || state.searchString !== input.value;
++				session.add(state.onFindReplaceStateChange(update));
++				session.add(addDisposableListener(input, EventType.INPUT, update));
++				update();
++			}
++		};
++		store.add(state.onFindReplaceStateChange(event => {
++			if (event.isRevealed) {
++				refresh();
++			}
++		}));
++		store.add(editor.onDidChangeModel(refresh));
++		store.add(editor.onDidChangeConfiguration(event => {
++			if (event.hasChanged(EditorOption.find)) {
++				refresh();
++			}
++		}));
++		refresh();
++	}
++
++	private show(owner: HTMLElement, scope: DisposableStore, content: HTMLElement, focus: HTMLElement, listeners: DisposableStore, anchor: HTMLElement | { x: number; y: number } = owner): void {
++		this.popup?.close();
++		let visible = true;
++		const cleanup = scope.add(toDisposable(() => {
++			if (visible) {
++				this.popup?.close();
++			}
++		}));
++		// ContextView 将内容放入宿主. 宿主用工具条而非按钮, 弹层内点击不再触发编辑器或外层操作.
++		listeners.add(addDisposableListener(content, EventType.CLICK, event => event.stopPropagation()));
++		listeners.add(cyclePopupFocus(content));
++		listeners.add(addDisposableListener(content, EventType.KEY_DOWN, event => {
++			if (event.isComposing || event.defaultPrevented || this.keys.inChordMode || event.ctrlKey || event.metaKey || event.altKey) {
++				return;
++			}
++			if (event.key === 'Escape') {
++				EventHelper.stop(event, true);
++				this.popup?.close();
++			}
++		}));
++		const view = this.views.showContextView({
++			hostAsPopover: true, getAnchor: () => anchor,
++			render: container => {
++				append(container, content);
++				return listeners;
++			},
++			focus: () => {
++				focus.focus();
++				if (isHTMLInputElement(focus)) {
++					focus.select();
++				}
++			},
++			onHide: () => {
++				visible = false;
++				this.popup = undefined;
++				scope.delete(cleanup);
++			}
++		}, owner);
++		if (visible) {
++			this.popup = view;
++		}
++	}
++
++	private history(tools: HTMLElement, anchor: HTMLElement, scope: DisposableStore, label: string, values: string[], write: (value: string) => void): void {
++		const listeners = new DisposableStore();
++		const body = $('.islands-editor-popup', { role: 'dialog', 'aria-label': label });
++		append(body, $('strong', undefined, label));
++		const rows = append(body, $('.editor-history-rows'));
++		const items = values.slice(0, 30).map(value => {
++			const item = append(rows, $<HTMLButtonElement>('button', { type: 'button' }, value.replace(/\r?\n/g, ' ↵ ')));
++			listeners.add(addDisposableListener(item, EventType.CLICK, () => {
++				this.popup?.close();
++				write(value);
++			}));
++			return item;
++		});
++		if (!items.length) {
++			append(rows, $('span', undefined, chinese ? '暂无历史记录' : localize('editorPopups.noHistory', "No history yet")));
++			body.tabIndex = -1;
++		}
++		listeners.add(addDisposableListener(rows, EventType.KEY_DOWN, event => {
++			if (event.isComposing || event.defaultPrevented || this.keys.inChordMode || event.altKey || event.ctrlKey || event.metaKey) {
++				return;
++			}
++			const index = items.findIndex(item => item === event.target);
++			if (index >= 0 && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
++				EventHelper.stop(event, true);
++				items[(index + (event.key === 'ArrowDown' ? 1 : items.length - 1)) % items.length].focus();
++			}
++		}));
++		this.show(tools, scope, body, items[0] ?? body, listeners, anchor);
++	}
++
++	private navigate(editor: ICodeEditor, scope: DisposableStore, line: number, controller?: CommonFindController, button?: HTMLElement): void {
++		const node = editor.getDomNode();
++		const model = editor.getModel();
++		if (!node || !model) {
++			return;
++		}
++		const state = controller?.getState();
++		const label = state ? goToMatch : goToLine;
++		const body = $('.islands-editor-popup', { role: 'dialog', 'aria-label': label });
++		const listeners = new DisposableStore();
++		append(body, $('strong', undefined, label));
++		const form = append(body, $<HTMLFormElement>('form'));
++		const input = append(form, $<HTMLInputElement>('input', { 'aria-label': label, spellcheck: 'false', autocomplete: 'off' }));
++		const ok = append(form, $<HTMLButtonElement>('button', { type: 'submit' }, chinese ? '转到' : localize('editorPopups.go', "Go")));
++		const hint = append(body, $('span', { role: 'status' }));
++		input.value = state ? String(state.matchesPosition || 1) : line + ':1';
++		const parse = (): { index: number } | { lineNumber: number; column: number } | undefined => {
++			if (state) {
++				const count = Math.min(state.matchesCount, MATCHES_LIMIT);
++				const index = /^-?\d+$/.test(input.value.trim()) ? Number(input.value) : 0;
++				// goToMatch 只索引已高亮项, 到达上限后不能据此推断全文匹配总数.
++				if (count >= MATCHES_LIMIT) {
++					hint.textContent = chinese ? '已达编号上限, 仅列出前 ' + count + ' 处匹配. -1 指第 ' + count + ' 处.'
++						: localize('editorPopups.limit', "Limited to the first {0} matches. -1 selects match {0}.", count);
++				} else {
++					hint.textContent = chinese ? '共 ' + count + ' 处, -1 表示最后一处' : localize('editorPopups.count', "{0} matches · -1 for last", count);
++				}
++				return index && Math.abs(index) <= count && !state.isSearching ? { index: index < 0 ? count + index : index - 1 } : undefined;
++			}
++			const parts = /^\s*(\d+)\s*(?:[:,]\s*(\d+))?\s*$/.exec(input.value);
++			const lineNumber = Number(parts?.[1]);
++			const column = Number(parts?.[2] ?? 1);
++			const rows = model.getLineCount();
++			const columns = lineNumber >= 1 && lineNumber <= rows ? model.getLineMaxColumn(lineNumber) : 0;
++			hint.textContent = (chinese ? '行 1–' : localize('editorPopups.lines', "Line 1–")) + rows
++				+ (columns ? (chinese ? ' · 列 1–' : localize('editorPopups.columns', " · Column 1–")) + columns : '');
++			return column >= 1 && column <= columns ? { lineNumber, column } : undefined;
++		};
++		const validate = () => {
++			ok.disabled = !parse();
++			input.ariaInvalid = String(ok.disabled);
++		};
++		validate();
++		if (state) {
++			listeners.add(state.onFindReplaceStateChange(validate));
++		}
++		listeners.add(addDisposableListener(input, EventType.INPUT, validate));
++		listeners.add(editor.onDidChangeModel(() => this.popup?.close()));
++		listeners.add(editor.onDidChangeModelContent(() => this.popup?.close()));
++		listeners.add(addDisposableListener(form, 'submit', event => {
++			EventHelper.stop(event, true);
++			const target = parse();
++			if (!target || editor.getModel() !== model) {
++				return;
++			}
++			this.popup?.close();
++			if (hasKey(target, { index: true })) {
++				controller?.goToMatch(target.index);
++				return;
++			}
++			editor.setPosition(target);
++			editor.revealPositionInCenter(target);
++			editor.focus();
++		}));
++		listeners.add(addDisposableListener(body, 'focusout', event => {
++			if (isHTMLElement(event.relatedTarget) && !body.contains(event.relatedTarget)) {
++				this.popup?.close();
++			}
++		}));
++		const rect = getDomNodePagePosition(node);
++		const position = editor.getScrolledVisiblePosition({ lineNumber: line || 1, column: 1 });
++		this.show(button?.parentElement ?? node, scope, body, input, listeners, button ?? { x: rect.left + 24, y: rect.top + (position?.top ?? 0) + (position?.height ?? 0) });
++	}
++}
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/media/editorPopups.css
+@@ -0,0 +1,216 @@
++/* 复用查找栏的容器测量. 空间不足时先让出附加导航, 不压缩原生选项和替换操作. */
++.monaco-workbench.cloud-islands-layout .monaco-editor .find-widget .islands-find-tools {
++	display: none;
++	flex: none;
++	align-items: center;
++	gap: 2px;
++	margin-inline-start: 6px;
++	padding-inline-start: 6px;
++	border-inline-start: 1px solid var(--islands-line);
++	height: 20px;
++	box-sizing: border-box;
++
++	& > button {
++		display: inline-flex;
++		align-items: center;
++		justify-content: center;
++		height: 22px;
++		width: 22px;
++		padding: 0;
++		box-sizing: border-box;
++		border: none;
++		background: transparent;
++		border-radius: 4px;
++		color: var(--islands-text);
++		cursor: pointer;
++	}
++	& > button:disabled { opacity: .45; cursor: default; }
++	& > button:enabled:hover { background: var(--islands-hover); }
++	& > button:focus-visible { outline: 2px solid var(--islands-accent); outline-offset: -2px; }
++	& > button:has(.codicon-search) {
++		width: 30px;
++		gap: 3px;
++		&::after {
++			content: '';
++			border: 3px solid transparent;
++			border-top: 4px solid currentColor;
++			margin-top: 4px;
++		}
++	}
++	@container islands-editor-find (min-width: 585px) {
++		display: inline-flex;
++	}
++	@container islands-editor-find (max-width: 699px) {
++		& > .extended { display: none; }
++	}
++}
++
++/* 行列定位、匹配编号和最近输入共用编辑器内的小弹窗, 不影响 Quick Input. */
++.monaco-workbench.cloud-islands-layout .islands-editor-popup {
++	box-sizing: border-box;
++	width: min(320px, 86vw);
++	display: flex;
++	flex-direction: column;
++	gap: 8px;
++	padding: 10px;
++	color: var(--islands-text);
++	background: var(--islands-popup, var(--islands-tool));
++	box-shadow: var(--islands-shadow, var(--vscode-shadow-xl));
++	border: 1px solid var(--islands-line);
++	border-radius: 8px;
++	font: 13px/20px var(--vscode-font-family);
++	text-align: left;
++
++	& strong { font-weight: 600; }
++	& span { font-size: 12px; color: var(--islands-muted); }
++	& form { display: flex; gap: 8px; margin: 0; }
++	& :is(input, button) {
++		box-sizing: border-box;
++		color: inherit;
++		font: inherit;
++		height: 28px;
++		padding: 0 8px;
++		border: none;
++		border-radius: 5px;
++	}
++	& input {
++		min-width: 0;
++		flex: 1;
++		background: var(--islands-surface);
++		box-shadow: inset 0 0 0 1px var(--islands-line);
++		font-family: var(--monaco-monospace-font);
++	}
++	& button { cursor: pointer; }
++	& form button {
++		min-width: 68px;
++		background: var(--vscode-button-background);
++		color: var(--vscode-button-foreground);
++	}
++	& form button:disabled { cursor: default; opacity: .55; }
++	& form button:enabled:hover { background: var(--vscode-button-hoverBackground); }
++	& :is(button, input):focus-visible { outline: 2px solid var(--islands-accent); outline-offset: -2px; }
++	& input[aria-invalid=true] { outline: 2px solid var(--vscode-errorForeground); outline-offset: -2px; }
++	& .editor-history-rows {
++		max-height: min(320px, 48vh);
++		overflow: auto;
++		scrollbar-width: thin;
++		overscroll-behavior: contain;
++	}
++	& .editor-history-rows button {
++		display: block;
++		width: 100%;
++		background: none;
++		white-space: pre;
++		overflow: hidden;
++		text-overflow: ellipsis;
++		text-align: start;
++		font: 12px/20px var(--monaco-monospace-font);
++	}
++	& .editor-history-rows button:hover { background: var(--islands-hover); }
++	& .editor-history-rows button:focus { background: var(--islands-selected); }
++}
++
++/* 图标不再混淆粘贴与拖放. 下拉入口仍由原生 PostEditWidget 管理, 不改变编辑会话. */
++.monaco-workbench.cloud-islands-layout .post-edit-widget:is([widgetid$=".pasteIntoEditor"], [widgetid$=".dropIntoEditor"]) {
++	--vscode-button-background: var(--islands-tool);
++	--vscode-button-hoverBackground: var(--islands-hover);
++	--vscode-button-foreground: var(--islands-text);
++	--vscode-widget-border: var(--islands-line);
++	box-shadow: var(--islands-shadow, var(--vscode-shadow-md));
++
++	& .monaco-button {
++		box-sizing: border-box;
++		gap: 5px;
++		padding: 3px 7px;
++		white-space: nowrap;
++		font: 12px/17px var(--vscode-font-family);
++	}
++	& .monaco-button::before { content: var(--islands-paste-as); }
++	&[widgetid$=".dropIntoEditor"] .monaco-button::before { content: var(--islands-drop-as); }
++	& .codicon { order: -1; }
++	& .monaco-button::after {
++		content: '';
++		width: 5px;
++		height: 5px;
++		border-bottom: 1px solid;
++		border-right: 1px solid;
++		transform: translateY(-1px) rotate(45deg);
++	}
++}
++
++/* 保持 Monaco 的 26px 横幅占位, 窄编辑组中完整消息可单独横向滚动, 操作和关闭键不移出视口. */
++.monaco-workbench.cloud-islands-layout .part.editor .editor-banner {
++	background: color-mix(in srgb, var(--vscode-editorWarning-foreground) 12%, var(--islands-surface));
++	border-inline-start: 3px solid var(--vscode-editorWarning-foreground);
++	color: var(--islands-text);
++	& .icon-container .codicon { color: var(--vscode-editorWarning-foreground); }
++	& .message-container {
++		flex: 1;
++		min-width: 0;
++		overflow-x: auto;
++		scrollbar-width: thin;
++		user-select: text;
++	}
++	& .message-actions-container {
++		flex: 0 1 auto;
++		white-space: nowrap;
++		overflow-x: auto;
++		scrollbar-width: thin;
++	}
++	& .message-actions-container .monaco-link {
++		color: var(--vscode-textLink-foreground);
++		text-decoration: none;
++		margin: 0 4px;
++	}
++	& .message-actions-container .monaco-link:hover { text-decoration: underline; }
++	& .action-container { flex: none; }
++}
++
++/* 折叠占位符仍由 Monaco 负责命中与展开. */
++.monaco-workbench.cloud-islands-layout .monaco-editor .inline-folded::after {
++	border-radius: 3px;
++	background: var(--islands-tool);
++	box-shadow: inset 0 0 0 1px var(--islands-line);
++	padding: 0 3px;
++}
++.monaco-workbench.cloud-islands-layout .monaco-editor .inline-folded:hover::after {
++	background: var(--islands-selected);
++	color: var(--islands-text);
++}
++
++/* 只改变独立取色器的对照栏, 不改颜色提供方、画布坐标和悬浮取色器. */
++.monaco-workbench.cloud-islands-layout .standalone-colorpicker-body {
++	background: var(--islands-popup, var(--islands-tool));
++	color: var(--islands-text);
++	border: 1px solid var(--islands-line);
++	border-radius: 8px;
++	box-shadow: var(--islands-shadow, var(--vscode-shadow-xl));
++	& .colorpicker-header {
++		border: none;
++		align-items: stretch;
++		& .original-color {
++			order: -1;
++			display: grid;
++			place-items: center;
++			box-shadow: inset -1px 0 var(--islands-line);
++			&::before {
++				content: var(--islands-original-color);
++				color: var(--islands-text);
++				background: var(--islands-surface);
++				border-radius: 3px;
++				padding: 0 4px;
++				font: 11px/16px var(--vscode-font-family);
++			}
++		}
++		& .picked-color-presentation {
++			font: 12px/20px var(--monaco-monospace-font);
++			overflow: hidden;
++			text-overflow: ellipsis;
++		}
++	}
++	& .colorpicker-body .saturation-selection {
++		box-shadow: 0 0 0 1px rgb(0 0 0 / 70%), inset 0 0 0 1px rgb(0 0 0 / 40%);
++	}
++	& .colorpicker-body .slider { height: 5px; border-radius: 2px; }
++	& .colorpicker-body .insert-button { border-radius: 4px; font: 12px/18px var(--vscode-font-family); }
++}
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsReviewWindows.ts
+@@ -0,0 +1,314 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import { Codicon } from '../../../../base/common/codicons.js';
++import { onUnexpectedError } from '../../../../base/common/errors.js';
++import { Event } from '../../../../base/common/event.js';
++import { escapeIcons } from '../../../../base/common/iconLabels.js';
++import { Disposable, DisposableStore, MutableDisposable } from '../../../../base/common/lifecycle.js';
++import { isEqual } from '../../../../base/common/resources.js';
++import { ThemeIcon } from '../../../../base/common/themables.js';
++import { URI } from '../../../../base/common/uri.js';
++import { getCodeEditor, isDiffEditor } from '../../../../editor/browser/editorBrowser.js';
++import { LineRange } from '../../../../editor/common/core/ranges/lineRange.js';
++import { CommentThreadState } from '../../../../editor/common/languages.js';
++import { ITextModel } from '../../../../editor/common/model.js';
++import { getNLSLanguage, localize } from '../../../../nls.js';
++import { MenuId, MenuRegistry } from '../../../../platform/actions/common/actions.js';
++import { CommandsRegistry } from '../../../../platform/commands/common/commands.js';
++import { ContextKeyExpr } from '../../../../platform/contextkey/common/contextkey.js';
++import { ILabelService } from '../../../../platform/label/common/label.js';
++import { IQuickInputService, IQuickPickItem } from '../../../../platform/quickinput/common/quickInput.js';
++import { TextResourceEditor } from '../../../browser/parts/editor/textResourceEditor.js';
++import { ActiveEditorContext, EditorPartModalVisibleContext, IsAuxiliaryWindowContext } from '../../../common/contextkeys.js';
++import { EditorResourceAccessor, IEditorPane, isEditorCommandsContext, SideBySideEditor, TEXT_DIFF_EDITOR_ID } from '../../../common/editor.js';
++import { IEditorGroupsService } from '../../../services/editor/common/editorGroupsService.js';
++import { IEditorService } from '../../../services/editor/common/editorService.js';
++import { IWorkbenchLayoutService } from '../../../services/layout/browser/layoutService.js';
++import { ICommentService } from '../../comments/browser/commentService.js';
++import { CommentWidgetFocus } from '../../comments/browser/commentThreadEditorWidget.js';
++import { CommentController } from '../../comments/browser/commentsController.js';
++import { CommentContextKeys } from '../../comments/common/commentContextKeys.js';
++import { TEXT_FILE_EDITOR_ID } from '../../files/common/files.js';
++import { LocalHistoryFileSystemProvider } from '../../localHistory/browser/localHistoryFileSystemProvider.js';
++import { MergeEditor } from '../../mergeEditor/browser/view/mergeEditor.js';
++import { MultiDiffEditor } from '../../multiDiffEditor/browser/multiDiffEditor.js';
++
++const zh = getNLSLanguage() === 'zh-cn';
++const titles = {
++	changes: zh ? '转到差异块…' : localize('review.changes', "Go to Difference..."),
++	files: zh ? '转到变更文件…' : localize('review.files', "Go to Changed File..."),
++	conflicts: zh ? '转到合并冲突…' : localize('review.conflicts', "Go to Merge Conflict..."),
++	threads: zh ? '浏览文件评论…' : localize('review.threads', "Browse File Discussions...")
++};
++type Review = keyof typeof titles;
++
++interface Destination extends IQuickPickItem {
++	readonly current?: boolean;
++	go(): void;
++}
++
++// 内联差异只有修改侧承载评论控件. 读取实际布局, 也覆盖按窗口宽度自动切换的情况.
++function commentEditors(pane: IEditorPane) {
++	const control = pane.getControl();
++	return isDiffEditor(control) && control.renderSideBySide
++		? [control.getOriginalEditor(), control.getModifiedEditor()]
++		: [getCodeEditor(control)];
++}
++
++// 不读取整块大文件. 空侧的起始行可能指向文件末尾之后.
++function excerpt(model: ITextModel, range: LineRange): string {
++	const end = Math.min(range.endLineNumberExclusive, model.getLineCount() + 1, range.startLineNumber + 5);
++	for (let line = range.startLineNumber; line < end; line += 1) {
++		const text = model.getLineContent(line).slice(0, 160).trim();
++		if (text) {
++			return escapeIcons(text);
++		}
++	}
++	return '…';
++}
++
++export class IslandsReviewWindows extends Disposable {
++	private readonly session = this._register(new MutableDisposable<DisposableStore>());
++
++	constructor(
++		@IEditorGroupsService private readonly groups: IEditorGroupsService,
++		@IWorkbenchLayoutService private readonly layout: IWorkbenchLayoutService,
++		@IEditorService private readonly editors: IEditorService,
++		@IQuickInputService private readonly quick: IQuickInputService,
++		@ILabelService private readonly labels: ILabelService,
++		@ICommentService private readonly comments: ICommentService
++	) {
++		super();
++		for (const [kind, icon, condition] of [
++			['changes', Codicon.listSelection, ActiveEditorContext.isEqualTo(TEXT_DIFF_EDITOR_ID)],
++			['files', Codicon.listTree, ActiveEditorContext.isEqualTo(MultiDiffEditor.ID)],
++			['conflicts', Codicon.gitMerge, ActiveEditorContext.isEqualTo(MergeEditor.ID)],
++			['threads', Codicon.commentDiscussion, ContextKeyExpr.and(CommentContextKeys.WorkspaceHasCommenting, CommentContextKeys.commentingEnabled,
++				ContextKeyExpr.or(ActiveEditorContext.isEqualTo(TEXT_FILE_EDITOR_ID), ActiveEditorContext.isEqualTo(TextResourceEditor.ID), ActiveEditorContext.isEqualTo(TEXT_DIFF_EDITOR_ID)))]
++		] as const) {
++			const id = 'cloudStudio.review.' + kind;
++			this._register(CommandsRegistry.registerCommand(id, (_accessor, ...args: unknown[]) => this.show(kind, args)));
++			this._register(MenuRegistry.appendMenuItem(MenuId.EditorTitle, {
++				command: { id, icon, title: titles[kind] }, group: kind === 'threads' ? '2_review' : 'navigation', order: 1.5,
++				when: ContextKeyExpr.and(ContextKeyExpr.has('cloudStudio.islandsEditor'), condition,
++					IsAuxiliaryWindowContext.toNegated(), EditorPartModalVisibleContext.toNegated())
++			}));
++		}
++	}
++
++	private show(kind: Review, args: unknown[]): void {
++		if (this.layout.activeContainer !== this.layout.mainContainer || !this.layout.mainContainer.matches('.monaco-workbench.cloud-islands-layout')) {
++			return;
++		}
++		// 标题操作属于发起它的分屏. 菜单打开后若输入已被替换, 不回退到另一组.
++		const context = args.find(isEditorCommandsContext);
++		const part = this.groups.mainPart;
++		const group = context ? part.getGroup(context.groupId) : part.activeGroup;
++		const pane = group?.activeEditorPane;
++		const input = pane?.input;
++		const uri = args.find(URI.isUri);
++		if (!group || !pane || !input || (context?.editorIndex !== undefined && group.getEditorByIndex(context.editorIndex) !== input)
++			|| (uri && !isEqual(uri, EditorResourceAccessor.getOriginalUri(input, { supportSideBySide: SideBySideEditor.PRIMARY })))) {
++			return;
++		}
++
++		const store = new DisposableStore();
++		this.session.value = store;
++		const picker = this.quick.createQuickPick<Destination>();
++		store.add(picker.onDidHide(() => this.session.clear()));
++		store.add(picker);
++		store.add(group.onDidActiveEditorChange(() => picker.hide()));
++		store.add(group.onWillDispose(() => picker.hide()));
++		picker.title = titles[kind];
++		picker.placeholder = zh ? '输入文字筛选，按 Enter 定位' : localize('review.filter', "Type to filter, press Enter to navigate");
++		picker.sortByLabel = false;
++		picker.matchOnDescription = true;
++		picker.matchOnDetail = true;
++		const refresh = () => {
++			const items = this.items(kind, pane);
++			picker.items = items;
++			picker.description = items.length ? undefined : zh ? '当前没有可定位的项目' : localize('review.empty', "No destinations available");
++			const current = items.find(item => item.current);
++			if (current && !picker.value) {
++				picker.activeItems = [current];
++			}
++		};
++		const control = pane.getControl();
++		if (isDiffEditor(control) && kind === 'changes') {
++			// 历史差异的原侧是只读快照. 单独查看该版本时使用原 URI, 不还原、不覆盖工作副本.
++			const snapshot = control.getModel()?.original;
++			if (snapshot?.uri.scheme === LocalHistoryFileSystemProvider.SCHEMA && snapshot.uri.query) {
++				picker.buttons = [{
++					iconClass: ThemeIcon.asClassName(Codicon.history),
++					tooltip: zh ? '单独打开左侧历史版本' : localize('review.snapshot', "Open Left Revision in Editor")
++				}];
++				store.add(picker.onDidTriggerButton(() => {
++					if (pane.input === input && control.getModel()?.original === snapshot) {
++						picker.hide();
++						this.editors.openEditor({ resource: snapshot.uri, options: { pinned: true } }, group.id).catch(onUnexpectedError);
++					}
++				}));
++			}
++			store.add(control.onDidUpdateDiff(refresh));
++			store.add(control.onDidChangeModel(() => picker.hide()));
++		}
++		// 多文件清单异步填充, 合并编辑器也可能正在重新计算冲突.
++		if (kind === 'files' && pane instanceof MultiDiffEditor && pane.viewModel) {
++			store.add(Event.fromObservableLight(pane.viewModel.items)(refresh));
++		}
++		if (kind === 'conflicts' && pane instanceof MergeEditor) {
++			const ready = pane.viewModel.map((vm, reader) => vm?.model.isUpToDate.read(reader));
++			store.add(Event.fromObservableLight(ready)(refresh));
++		}
++		if (kind === 'threads') {
++			if (isDiffEditor(control)) {
++				let sideBySide = control.renderSideBySide;
++				store.add(control.getModifiedEditor().onDidLayoutChange(() => {
++					if (sideBySide !== control.renderSideBySide) {
++						sideBySide = control.renderSideBySide;
++						refresh();
++					}
++				}));
++			}
++			store.add(this.comments.onDidUpdateCommentThreads(refresh));
++			store.add(this.comments.onDidSetAllCommentThreads(refresh));
++		}
++		store.add(picker.onDidAccept(() => {
++			const row = picker.selectedItems[0] ?? picker.activeItems[0];
++			if (row && picker.items.includes(row) && group.activeEditorPane === pane && pane.input === input) {
++				// 多文件视图优先取有焦点的文件. 先把焦点交给目标, 避免关闭选择器时恢复到旧文件.
++				if (kind === 'files') {
++					row.go();
++					picker.hide();
++				} else {
++					picker.hide();
++					row.go();
++				}
++			}
++		}));
++		refresh();
++		picker.show();
++	}
++
++	private items(kind: Review, pane: IEditorPane): Destination[] {
++		const control = pane.getControl();
++		if (kind === 'files' && pane instanceof MultiDiffEditor) {
++			const vm = pane.viewModel;
++			return (vm?.items.get() ?? []).map(item => {
++				const original = item.originalUri;
++				const modified = item.modifiedUri;
++				const file = (modified ?? original)!;
++				const renamed = original && modified && original.path !== modified.path;
++				const icon = !original ? Codicon.diffAdded : !modified ? Codicon.diffRemoved : renamed ? Codicon.arrowSwap : Codicon.diffModified;
++				return {
++					label: escapeIcons(this.labels.getUriBasenameLabel(file)), current: item.isActive.get(),
++					iconClass: ThemeIcon.asClassName(icon) + ' islands-review-item',
++					description: this.labels.getUriLabel(file, { relative: true }),
++					detail: renamed ? this.labels.getUriLabel(original, { relative: true }) + ' → ' + this.labels.getUriBasenameLabel(file) : undefined,
++					go: () => {
++						// 同路径可能对应不同的历史版本, 交给原生多文件视图按两侧 URI 定位.
++						if (pane.viewModel === vm && vm?.items.get().includes(item)) {
++							if (item.collapsed.get()) {
++								vm.expand(item);
++							}
++							pane.setOptions({ viewState: { revealData: { resource: { original, modified } } } });
++							// 由原生视图聚焦已绑定的文本编辑器或二进制占位控件.
++							if (item.isActive.get()) {
++								pane.focus();
++							}
++						}
++					}
++				};
++			});
++		}
++
++		if (kind === 'conflicts' && pane instanceof MergeEditor) {
++			const vm = pane.viewModel.get();
++			if (!vm || !vm.model.isUpToDate.get()) {
++				return [];
++			}
++			const model = vm.model;
++			return model.modifiedBaseRanges.get().filter(range => range.isConflicting).map(range => {
++				const handled = model.isHandled(range).get();
++				const state = handled ? (zh ? '已处理' : localize('review.handled', "Handled")) : (zh ? '未处理' : localize('review.pending', "Unresolved"));
++				return {
++					label: state + ' · ' + range.baseRange.startLineNumber,
++					description: excerpt(range.input1TextModel, range.input1Range),
++					detail: '↔ ' + excerpt(range.input2TextModel, range.input2Range),
++					current: vm.activeModifiedBaseRange.get() === range,
++					iconClass: ThemeIcon.asClassName(handled ? Codicon.check : Codicon.warning) + ' islands-review-item',
++					go: () => {
++						// 仅跳转, 从不接受、忽略或自动合并任何一侧.
++						if (pane.viewModel.get() === vm && model.isUpToDate.get() && model.modifiedBaseRanges.get().includes(range)) {
++							vm.goToNextModifiedBaseRange(candidate => candidate === range);
++						}
++					}
++				};
++			});
++		}
++
++		if (kind === 'changes' && isDiffEditor(control)) {
++			const model = control.getModel();
++			const result = control.getDiffComputationResult();
++			if (!model || !result) {
++				return [];
++			}
++			const originalVersion = model.original.getVersionId();
++			const modifiedVersion = model.modified.getVersionId();
++			const position = control.getModifiedEditor().getPosition();
++			return result.changes2.map(({ original, modified }) => {
++				const icon = original.isEmpty ? Codicon.diffAdded : modified.isEmpty ? Codicon.diffRemoved : Codicon.diffModified;
++				const before = excerpt(model.original, original);
++				const after = excerpt(model.modified, modified);
++				return {
++					label: modified.isEmpty ? before : after,
++					description: '−' + original.length + '  +' + modified.length + ' · ' + (modified.isEmpty ? original : modified).startLineNumber,
++					detail: !original.isEmpty && !modified.isEmpty ? '− ' + before : undefined,
++					iconClass: ThemeIcon.asClassName(icon) + ' islands-review-item',
++					current: !!position && (modified.contains(position.lineNumber) || modified.startLineNumber === position.lineNumber),
++					go: () => {
++						const live = control.getModel();
++						if (live?.original !== model.original || live.modified !== model.modified || model.original.getVersionId() !== originalVersion || model.modified.getVersionId() !== modifiedVersion) {
++							return;
++						}
++						// 纯删除在并排模式定位原侧, 内联模式定位删除区相邻的可见行.
++						const left = modified.isEmpty && control.renderSideBySide;
++						const editor = left ? control.getOriginalEditor() : control.getModifiedEditor();
++						const line = Math.min((left ? original : modified).startLineNumber, (left ? model.original : model.modified).getLineCount());
++						editor.setPosition({ lineNumber: line, column: 1 });
++						editor.revealLineInCenter(line);
++						editor.focus();
++					}
++				};
++			});
++		}
++
++		if (kind === 'threads' && this.comments.isCommentingEnabled) {
++			return commentEditors(pane).flatMap(editor => {
++				const model = editor?.getModel();
++				if (!editor || !model) {
++					return [];
++				}
++				const files = this.comments.commentsModel.resourceCommentThreads.filter(file => isEqual(file.resource, model.uri));
++				return files.flatMap(file => file.commentThreads.map(node => {
++					const text = node.comment.body;
++					return {
++						label: escapeIcons((typeof text === 'string' ? text : text.value).slice(0, 180).replace(/\s+/g, ' ')),
++						description: node.comment.userName + ' · ' + this.labels.getUriBasenameLabel(model.uri) + (node.range ? ':' + node.range.startLineNumber : ''),
++						iconClass: ThemeIcon.asClassName(node.threadState === CommentThreadState.Resolved ? Codicon.check : Codicon.commentDiscussion) + ' islands-review-item',
++						go: () => {
++							if (commentEditors(pane).includes(editor) && editor.getModel() === model
++								&& this.comments.commentsModel.resourceCommentThreads.includes(file) && file.commentThreads.includes(node)) {
++								CommentController.get(editor)?.revealCommentThread(node.threadId, node.comment.uniqueIdInThread, false, CommentWidgetFocus.Widget);
++							}
++						}
++					};
++				}));
++			});
++		}
++		return [];
++	}
++}
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/media/reviewWindows.css
+@@ -0,0 +1,176 @@
++/* 编辑区的原生比较器. 不改变行盒、分屏坐标、折叠区高度或虚拟列表行高. */
++.monaco-workbench.cloud-islands-layout .part.editor {
++	& .monaco-diff-editor .diff-hidden-lines {
++		& .center {
++			background: var(--islands-frame);
++			color: var(--islands-muted);
++			box-shadow: inset 0 1px var(--islands-line), inset 0 -1px var(--islands-line);
++		}
++		& .center .content-row {
++			min-width: 0;
++			justify-content: flex-start !important;
++			gap: 5px;
++		}
++		& :is(.default-control, .breadcrumb-item, .disclosure-toggle[role="button"]) {
++			color: var(--islands-accent);
++			border-radius: 4px;
++			&:hover, &:focus-visible { background: var(--islands-selected); }
++		}
++		& :is(.top, .bottom):hover { box-shadow: inset 0 0 0 1px var(--islands-accent); }
++	}
++
++	/* 多文件比较: 让状态紧跟展开开关, 文件名先于路径, 激活文件在滚动后仍可辨认. */
++	& .multiDiffEditor .multiDiffEntry {
++		& .header .header-content {
++			background: var(--islands-frame);
++			color: var(--islands-text);
++			& .file-path {
++				align-items: center;
++				& .title.modified { font-weight: 600; }
++				& .title.original, & .label-description { color: var(--islands-muted); opacity: 1; }
++				& .status:is(.added, .deleted, .renamed) {
++					order: -1;
++					flex: none;
++					margin-inline: 4px 7px;
++					min-width: 18px;
++					text-align: center;
++					font-size: 12px;
++					font-weight: 600;
++					opacity: 1;
++					border-radius: 4px;
++					background: color-mix(in srgb, currentColor 12%, transparent);
++					&.added { color: var(--vscode-gitDecoration-addedResourceForeground); }
++					&.deleted { color: var(--vscode-gitDecoration-deletedResourceForeground); }
++					&.renamed { color: var(--vscode-gitDecoration-modifiedResourceForeground); }
++				}
++			}
++			& .actions { box-shadow: inset 1px 0 var(--islands-line); }
++			& :is(.collapse-button a, .action-label):hover { background: var(--islands-hover); }
++		}
++		&.active .header .header-content { box-shadow: inset 3px 0 var(--islands-accent); }
++		&.active .header .header-content.shadow { box-shadow: inset 3px 0 var(--islands-accent), 0 3px 6px #0002; }
++	}
++
++	& .multi-diff-editor-with-file-list-files {
++		background: var(--islands-tool);
++		& .multi-diff-file-list-item {
++			& .multi-diff-file-list-item-status {
++				order: -1;
++				min-width: 16px;
++				margin-inline: 0 5px;
++				font-variant-numeric: tabular-nums;
++				text-align: center;
++			}
++			& .monaco-icon-label { overflow: hidden; }
++		}
++		& .monaco-list-row:is(.selected, .focused) .multi-diff-file-list-item { font-weight: 600; }
++	}
++
++	/* 三方合并: 两侧名称、来源和结果状态分层. 工具栏及剩余冲突入口不参与压缩. */
++	& .merge-editor .code-view > .header {
++		background: var(--islands-frame);
++		box-shadow: inset 0 -1px var(--islands-line);
++		align-items: center;
++		gap: 4px;
++		& > span.title { font-weight: 600; color: var(--islands-text); flex: 0 1 auto; min-width: 0; }
++		& > span.description { color: var(--islands-muted); min-width: 0; flex-shrink: 1; }
++		& > span.toolbar { flex: none; }
++		& .action-label:hover { background: var(--islands-hover); border-radius: 4px; }
++	}
++	& .merge-editor .code-view.input > .header > span.detail {
++		margin-inline-start: auto;
++		color: var(--islands-muted);
++		&::before { content: none; }
++	}
++	& .merge-editor .code-view.input > .header > span.toolbar { margin-inline-start: 0; }
++	& .merge-editor .code-view.result > .header {
++		& > .title { color: var(--islands-accent); }
++		& > .detail .action-label {
++			background: var(--islands-selected);
++			color: var(--islands-text);
++			border-radius: 5px;
++			padding-inline: 6px;
++		}
++	}
++	& .merge-editor .merge-editor-conflict-actions {
++		max-width: 100%;
++		overflow-x: auto;
++		overflow-y: hidden;
++		scrollbar-width: none;
++		& > a { color: var(--islands-accent); font-weight: 500; }
++		& > a:is(:hover, :focus-visible) { text-decoration: underline; background: var(--islands-selected); }
++	}
++
++	/* 讨论串: 作者、时间和待发布状态在同一区域, 右侧保留扩展动作. */
++	& .review-widget {
++		& .head {
++			background: var(--islands-frame);
++			align-items: center;
++			& .review-title { font-weight: 600; margin-inline-start: 12px; min-width: 0; }
++			& .review-actions { flex: none; margin-inline-start: auto; }
++		}
++		& .body .review-comment {
++			padding-inline: 12px;
++			& + .review-comment { box-shadow: inset 0 1px var(--islands-line); }
++			&:focus-within { background: var(--islands-hover); }
++			& .review-comment-contents { min-width: 0; }
++			& .comment-title { align-items: center; gap: 6px; }
++			& comment-header-info { display: flex; flex-wrap: wrap; align-items: baseline; gap: 5px; min-width: 0; }
++			& .comment-actions { flex: none; }
++			& .isPending:not(:empty) { background: var(--islands-selected); border-radius: 4px; padding-inline: 5px; }
++			& .comment-body { overflow-wrap: anywhere; }
++			& .comment-body pre { overflow-x: auto; background: var(--islands-frame); scrollbar-width: thin; }
++			& .comment-reactions .actions-container { flex-wrap: wrap; gap: 4px; }
++		}
++		& .body .comment-form-container .review-thread-reply-button {
++			font-family: var(--vscode-font-family);
++			background: var(--islands-frame);
++			border-radius: 5px;
++			box-shadow: inset 0 0 0 1px var(--islands-line);
++			&:focus-visible { outline-color: var(--islands-accent); }
++		}
++		& .body :is(.comment-form-container.expand, .edit-container) .form-actions {
++			display: flex;
++			align-items: center;
++			justify-content: space-between;
++			flex-wrap: wrap;
++			gap: 5px;
++			& .editor-actions { margin-inline-start: auto; }
++		}
++		& .validation-error { white-space: normal; overflow-wrap: anywhere; }
++	}
++}
++
++/* 修改预览保留原生树的 50px 操作区预算. 按钮顺序与键盘顺序一致. */
++.monaco-workbench.cloud-islands-layout .bulk-edit-panel {
++	& .content .buttons {
++		box-sizing: border-box;
++		height: 50px;
++		display: flex;
++		align-items: center;
++		justify-content: safe flex-end;
++		padding: 0 12px;
++		overflow-x: auto;
++		background: var(--islands-frame);
++		box-shadow: inset 0 1px var(--islands-line);
++		gap: 8px;
++		& > .monaco-button { flex: none; margin: 0; min-width: 74px; border-radius: 5px; }
++	}
++	& .monaco-tl-contents {
++		align-items: center;
++		&.category { font-weight: 600; }
++		& .edit-checkbox { margin-inline-end: 6px; }
++		& .details { margin-inline-start: auto; padding-inline-start: 8px; color: var(--islands-muted); opacity: 1; }
++		& .highlight.insert { text-decoration: underline; text-decoration-color: var(--vscode-editorGutter-addedBackground); }
++		& .highlight.remove { text-decoration-color: var(--vscode-editorGutter-deletedBackground); }
++	}
++	& .message { max-width: 48ch; margin-inline: auto; color: var(--islands-muted); text-align: center; }
++}
++
++.monaco-workbench.cloud-islands-layout > .quick-input-widget:has(.islands-review-item) .quick-input-list {
++	& .quick-input-list-icon { width: 16px; margin-inline-end: 6px; }
++	& .label-description { font-variant-numeric: tabular-nums; opacity: 1; }
++	& .codicon-diff-added { color: var(--vscode-gitDecoration-addedResourceForeground); }
++	& .codicon-diff-removed { color: var(--vscode-gitDecoration-deletedResourceForeground); }
++	& .codicon-diff-modified { color: var(--vscode-gitDecoration-modifiedResourceForeground); }
++}

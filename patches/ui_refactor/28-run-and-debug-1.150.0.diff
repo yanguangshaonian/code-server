@@ -1,0 +1,883 @@
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsTerminalConsole.ts
+@@ -0,0 +1,309 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import { getActiveElement } from '../../../../base/browser/dom.js';
++import { cancelOnDispose } from '../../../../base/common/cancellation.js';
++import { Codicon } from '../../../../base/common/codicons.js';
++import { safeIntl } from '../../../../base/common/date.js';
++import { escapeIcons } from '../../../../base/common/iconLabels.js';
++import { Disposable, DisposableStore } from '../../../../base/common/lifecycle.js';
++import { isEqual } from '../../../../base/common/resources.js';
++import { ThemeIcon } from '../../../../base/common/themables.js';
++import { ICodeEditorService } from '../../../../editor/browser/services/codeEditorService.js';
++import { Range } from '../../../../editor/common/core/range.js';
++import { getNLSLanguage, localize } from '../../../../nls.js';
++import { MenuId, MenuRegistry } from '../../../../platform/actions/common/actions.js';
++import { IClipboardService } from '../../../../platform/clipboard/common/clipboardService.js';
++import { CommandsRegistry, ICommandService } from '../../../../platform/commands/common/commands.js';
++import { ContextKeyExpr } from '../../../../platform/contextkey/common/contextkey.js';
++import { ILabelService } from '../../../../platform/label/common/label.js';
++import { MarkerSeverity } from '../../../../platform/markers/common/markers.js';
++import { INotificationService } from '../../../../platform/notification/common/notification.js';
++import { registerQuickInputListMenu } from '../../../../platform/quickinput/browser/quickInputList.js';
++import { IQuickInputService, IQuickPickItem, QuickPickInput } from '../../../../platform/quickinput/common/quickInput.js';
++import { TerminalCapability } from '../../../../platform/terminal/common/capabilities/capabilities.js';
++import { IsAuxiliaryWindowContext } from '../../../common/contextkeys.js';
++import { IViewDescriptorService, ViewContainerLocation } from '../../../common/views.js';
++import { IEditorService } from '../../../services/editor/common/editorService.js';
++import { IWorkbenchLayoutService } from '../../../services/layout/browser/layoutService.js';
++import { IOutputService, OUTPUT_VIEW_ID } from '../../../services/output/common/output.js';
++import { IViewsService } from '../../../services/views/common/viewsService.js';
++import type { Repl } from '../../debug/browser/repl.js';
++import { IDebugService, IReplElement, REPL_VIEW_ID, State } from '../../debug/common/debug.js';
++import { ReplEvaluationInput, ReplGroup, ReplOutputElement } from '../../debug/common/replModel.js';
++import type { Marker } from '../../markers/browser/markersModel.js';
++import type { MarkersView } from '../../markers/browser/markersView.js';
++import { Markers } from '../../markers/common/markers.js';
++import { ITerminalGroupService, ITerminalInstance } from '../../terminal/browser/terminal.js';
++import { TERMINAL_VIEW_ID } from '../../terminal/common/terminal.js';
++
++const zh = getNLSLanguage() === 'zh-cn';
++const problems = Markers.MARKERS_VIEW_ID;
++const sessions = zh ? '切换终端会话' : localize('console.sessions', "Switch Terminal Session");
++const commandsTitle = zh ? '跳转到历史命令' : localize('console.commands', "Jump to Command");
++const configurations = zh ? '按运行配置切换控制台' : localize('console.configurations', "Switch Console by Run Configuration");
++const expressions = zh ? '浏览表达式历史' : localize('console.history', "Browse Expression History");
++const sources = zh ? '跳转到控制台来源' : localize('console.sources', "Jump to Console Source");
++const inspections = zh ? '按检查项浏览项目问题' : localize('console.inspections', "Browse Project Problems by Inspection");
++
++interface Choice<T> extends IQuickPickItem {
++	readonly value: T;
++}
++
++export class IslandsTerminalConsole extends Disposable {
++	private readonly token = cancelOnDispose(this._store);
++
++	constructor(
++		@IWorkbenchLayoutService private readonly layout: IWorkbenchLayoutService,
++		@IViewDescriptorService private readonly descriptors: IViewDescriptorService,
++		@IViewsService private readonly views: IViewsService,
++		@IQuickInputService private readonly quick: IQuickInputService,
++		@INotificationService private readonly notifications: INotificationService,
++		@ITerminalGroupService private readonly groups: ITerminalGroupService,
++		@IDebugService private readonly debug: IDebugService,
++		@ICommandService private readonly commands: ICommandService,
++		@IClipboardService private readonly clipboard: IClipboardService,
++		@IEditorService private readonly editors: IEditorService,
++		@ILabelService private readonly labels: ILabelService,
++		@IOutputService private readonly output: IOutputService,
++		@ICodeEditorService private readonly codeEditors: ICodeEditorService
++	) {
++		super();
++		// 复用视图标题栏和溢出菜单. 视图移出面板时隐藏动作, 不接管编辑器终端或调试侧栏.
++		const add = (view: string, name: string, title: string, icon: ThemeIcon, order: number, run: () => Promise<void>, secondary = false) => {
++			const id = 'cloudStudio.console.' + name;
++			this._register(CommandsRegistry.registerCommand(id, () => this.active(view) ? run() : undefined));
++			this._register(MenuRegistry.appendMenuItem(MenuId.ViewTitle, {
++				command: { id, title, icon }, group: secondary ? '2_console' : 'navigation', order,
++				when: ContextKeyExpr.and(ContextKeyExpr.equals('view', view), ContextKeyExpr.equals('viewLocation', 'panel'), IsAuxiliaryWindowContext.toNegated())
++			}));
++		};
++		add(TERMINAL_VIEW_ID, 'sessions', sessions, Codicon.listSelection, 1, () => this.switchTerminal());
++		add(TERMINAL_VIEW_ID, 'commands', commandsTitle, Codicon.history, 2, () => this.jumpToCommand());
++		add(REPL_VIEW_ID, 'configurations', configurations, Codicon.layers, 21, () => this.switchConsole(), true);
++		add(REPL_VIEW_ID, 'expressions', expressions, Codicon.history, 22, () => this.browseConsole(true));
++		add(REPL_VIEW_ID, 'sources', sources, Codicon.goToFile, 23, () => this.browseConsole(false));
++		add(problems, 'inspections', inspections, Codicon.groupByRefType, 12, () => this.browseProblems());
++		add(OUTPUT_VIEW_ID, 'find', zh ? '在输出中查找' : localize('console.find', "Find in Output"), Codicon.search, 1.5, () => this.findOutput());
++	}
++
++	private active(view: string): boolean {
++		return !this.token.isCancellationRequested && this.layout.activeContainer === this.layout.mainContainer
++			&& this.layout.mainContainer.matches('.monaco-workbench.cloud-islands-layout')
++			&& this.descriptors.getViewLocationById(view) === ViewContainerLocation.Panel && this.views.isViewVisible(view);
++	}
++
++	private async pick<T>(view: string, items: QuickPickInput<Choice<T>>[], title: string, hint: string, active?: T): Promise<T | undefined> {
++		if (!items.length) {
++			this.notifications.info(title + ': ' + (zh ? '暂无可用记录。' : localize('console.empty', "No entries available.")));
++			return undefined;
++		}
++		const activeItem = items.find((item): item is Choice<T> => item.type !== 'separator' && item.value === active);
++		const result = await this.quick.pick<Choice<T>>(items, {
++			title, placeHolder: hint, activeItem, matchOnDescription: true, matchOnDetail: true, sortByLabel: false
++		}, this.token);
++		return this.active(view) ? result?.value : undefined;
++	}
++
++	private async switchTerminal(): Promise<void> {
++		const rows: QuickPickInput<Choice<ITerminalInstance>>[] = [];
++		for (const [index, group] of this.groups.groups.entries()) {
++			for (const instance of group.terminalInstances) {
++				const status = instance.statusList.primary;
++				const icon = status?.icon ?? instance.icon;
++				const split = group.terminalInstances.length > 1;
++				const groupName = split ? (zh ? '分屏组 ' + (index + 1) : localize('console.split', "Split Group {0}", index + 1)) : undefined;
++				rows.push({
++					value: instance, label: escapeIcons(instance.title || (zh ? '终端' : localize('console.terminal', "Terminal"))),
++					description: escapeIcons(['#' + instance.instanceId, groupName, instance.description, status?.tooltip].filter(Boolean).join(' · ')),
++					iconClass: ThemeIcon.asClassName(ThemeIcon.isThemeIcon(icon) ? icon : Codicon.terminal)
++				});
++			}
++		}
++		const target = await this.pick(TERMINAL_VIEW_ID, rows, sessions, zh ? '按标题、分屏组或状态筛选' : localize('console.sessionHint', "Filter by title, split group or status"), this.groups.activeInstance);
++		// 终端可能在选择期间关闭或移到编辑器. 不使用容易变化的标签索引.
++		if (target && this.groups.instances.includes(target)) {
++			this.groups.setActiveInstance(target);
++			await target.focusWhenReady();
++		}
++	}
++
++	private async jumpToCommand(): Promise<void> {
++		const instance = this.groups.activeInstance;
++		const detection = instance?.capabilities.get(TerminalCapability.CommandDetection);
++		if (!instance || !detection) {
++			this.notifications.info(zh ? '命令导航需要终端 Shell 集成。' : localize('console.integration', "Command navigation requires terminal shell integration."));
++			return;
++		}
++
++		// 只列当前缓冲区中可定位的命令. 不读取 Shell 历史文件, 不向终端回填或执行命令.
++		const clock = safeIntl.DateTimeFormat(getNLSLanguage(), { timeStyle: 'medium' }).value;
++		const rows = detection.commands.filter(c => c.command.trim() && c.marker && !c.marker.isDisposed && !c.markProperties?.hidden && !c.markProperties?.disableCommandStorage).reverse().map(command => {
++			// PowerShell 的 -1 只表示失败, 不是真实退出码. 时间用于区分重复执行的同一命令.
++			const exit = command.exitCode === -1 ? (zh ? '失败' : localize('console.failed', "Failed"))
++				: command.exitCode === undefined ? undefined : (zh ? '退出码 ' + command.exitCode : localize('console.exit', "Exit {0}", command.exitCode));
++			return {
++				value: command, label: escapeIcons(command.command),
++				description: escapeIcons([clock.format(command.timestamp), exit, command.cwd].filter(Boolean).join(' · ')),
++				iconClass: ThemeIcon.asClassName(command.exitCode ? Codicon.error : Codicon.terminal)
++			};
++		});
++		const selected = await this.pick(TERMINAL_VIEW_ID, rows, commandsTitle, zh ? '按命令、目录或退出码筛选，仅定位' : localize('console.commandHint', "Filter by command, directory or exit code. Jump only."));
++		if (selected && instance === this.groups.activeInstance && instance.capabilities.get(TerminalCapability.CommandDetection) === detection
++			&& detection.commands.includes(selected) && selected.marker && !selected.marker.isDisposed) {
++			instance.xterm?.markTracker.revealCommand(selected);
++			instance.focus();
++		}
++	}
++
++	private async switchConsole(): Promise<void> {
++		const repl = this.views.getActiveViewWithId<Repl>(REPL_VIEW_ID);
++		const available = () => this.debug.getModel().getSessions(true).filter(s => s.hasSeparateRepl() && (s.state !== State.Inactive || s.getReplElements().length));
++		const rows = available().map(session => ({
++			value: session, label: escapeIcons(session.configuration.name),
++			description: escapeIcons([session.name, session.root?.name, session.configuration.type].filter(Boolean).join(' · ')),
++			iconClass: ThemeIcon.asClassName(session.configuration.noDebug ? Codicon.play : Codicon.debugAlt)
++		}));
++		const selected = await this.pick(REPL_VIEW_ID, rows, configurations, zh ? '按运行配置、会话或项目筛选' : localize('console.configHint', "Filter by configuration, session or project"), repl?.getDebugSession());
++		// 仅切换已有控制台. 由原生选择命令同步复合会话及堆栈焦点, 不启动配置.
++		if (selected && available().includes(selected)) {
++			await this.commands.executeCommand('workbench.action.debug.selectRepl', selected);
++		}
++	}
++
++	private pickExpression(rows: Choice<IReplElement>[], hint: string): Promise<IReplElement | undefined> {
++		// quick.pick 在选择变化时就返回结果, 复制必须等到用户明确确认.
++		return new Promise(resolve => {
++			const store = new DisposableStore();
++			const picker = store.add(this.quick.createQuickPick<Choice<IReplElement>>());
++			picker.title = expressions;
++			picker.placeholder = hint;
++			picker.sortByLabel = false;
++			picker.items = rows;
++			let selected: IReplElement | undefined;
++			store.add(this.token.onCancellationRequested(() => picker.hide()));
++			store.add(picker.onDidHide(() => {
++				store.dispose();
++				resolve(selected);
++			}));
++			store.add(picker.onDidAccept(({ inBackground }) => {
++				// 中键不复制. 清空后台选择, 让随后左击同一行仍然触发确认.
++				if (inBackground) {
++					picker.selectedItems = [];
++					return;
++				}
++				selected = picker.selectedItems[0]?.value ?? picker.activeItems[0]?.value;
++				if (selected) {
++					picker.hide();
++				}
++			}));
++			picker.show();
++
++			// 原生列表在注册菜单后只聚焦右击行. 不能确认浮窗归属时不启用复制.
++			const widget = getActiveElement()?.closest<HTMLElement>('.quick-input-widget');
++			if (widget && this.quick.currentQuickInput === picker) {
++				store.add(registerQuickInputListMenu(widget, () => picker.focusOnInput()));
++			} else {
++				picker.hide();
++			}
++		});
++	}
++
++	private async browseConsole(history: boolean): Promise<void> {
++		const repl = this.views.getActiveViewWithId<Repl>(REPL_VIEW_ID);
++		const session = repl?.getDebugSession();
++		if (!session) {
++			this.notifications.info(zh ? '当前没有调试控制台会话。' : localize('console.noSession', "No active debug console session."));
++			return;
++		}
++
++		// 只展开已收集的输出组. 不调用变量的惰性求值或请求调试适配器读取子对象.
++		const collect = () => {
++			const pending = session.getReplElements().slice();
++			const items: IReplElement[] = [];
++			while (pending.length) {
++				const element = pending.pop()!;
++				if (element instanceof ReplGroup) {
++					pending.push(...element.getChildren());
++				}
++				items.push(element);
++			}
++			return items;
++		};
++		const rows: Choice<IReplElement>[] = [];
++		for (const element of collect()) {
++			const source = element.sourceData;
++			if (history && element instanceof ReplEvaluationInput) {
++				rows.push({ value: element, label: escapeIcons(element.value), iconClass: ThemeIcon.asClassName(Codicon.history) });
++			} else if (!history && source?.source.available) {
++				rows.push({
++					value: element, label: escapeIcons(source.source.name + ':' + source.lineNumber),
++					description: escapeIcons((element instanceof ReplOutputElement ? element.value : element.toString()).slice(0, 240))
++				});
++			}
++		}
++		const action = history ? (zh ? '选择表达式以复制，不执行' : localize('console.copyHint', "Select an expression to copy without evaluating"))
++			: (zh ? '按源文件或输出内容筛选' : localize('console.sourceHint', "Filter by source file or output"));
++		const element = history && rows.length > 0
++			? await this.pickExpression(rows, action)
++			: await this.pick(REPL_VIEW_ID, rows, history ? expressions : sources, action);
++		if (!element || !this.active(REPL_VIEW_ID) || repl?.getDebugSession() !== session || !collect().includes(element)) {
++			return;
++		}
++		if (history && element instanceof ReplEvaluationInput) {
++			await this.clipboard.writeText(element.value);
++		} else if (element.sourceData?.source.available) {
++			const { source, lineNumber, column } = element.sourceData;
++			await source.openInEditor(this.editors, new Range(lineNumber, column, lineNumber, column));
++		}
++	}
++
++	private async browseProblems(): Promise<void> {
++		const view = this.views.getActiveViewWithId<MarkersView>(problems);
++		if (!view) {
++			return;
++		}
++		// 独立按诊断来源和规则分组. 不改原面板的当前文件范围、树形模式或文字筛选.
++		const grouped = new Map<string, Marker[]>();
++		for (const file of view.getAllResourceMarkers()) {
++			for (const marker of file.markers) {
++				const { code, source, owner } = marker.marker;
++				const key = [source || owner, typeof code === 'string' ? code : code?.value].filter(Boolean).join(' · ');
++				const list = grouped.get(key) ?? [];
++				list.push(marker);
++				grouped.set(key, list);
++			}
++		}
++		const rows: QuickPickInput<Choice<Marker>>[] = [];
++		for (const [key, markers] of grouped) {
++			rows.push({ type: 'separator', label: key + ' (' + markers.length + ')' });
++			for (const marker of markers) {
++				const { severity, startLineNumber, startColumn } = marker.marker;
++				rows.push({
++					value: marker, label: escapeIcons(marker.lines[0]), description: escapeIcons(key),
++					detail: escapeIcons(this.labels.getUriLabel(marker.resource, { relative: true }) + ':' + startLineNumber + ':' + startColumn),
++					iconClass: ThemeIcon.asClassName(severity === MarkerSeverity.Error ? Codicon.error : severity === MarkerSeverity.Warning ? Codicon.warning : Codicon.info)
++				});
++			}
++		}
++		const target = await this.pick(problems, rows, inspections, zh ? '按检查项、问题描述或文件筛选' : localize('console.problemHint', "Filter by inspection, message or file"));
++		if (target && view.getAllResourceMarkers().some(file => file.markers.includes(target))) {
++			view.openFileAtElement(target, false, false, false);
++		}
++	}
++
++	private async findOutput(): Promise<void> {
++		// 在输出编辑器内查找, 不改变频道筛选或工作区编辑器的内容.
++		const channel = this.output.getActiveChannel();
++		const editor = channel && this.codeEditors.listCodeEditors().find(candidate =>
++			candidate.getDomNode()?.closest('.monaco-workbench.cloud-islands-layout .part.panel .output-view') && isEqual(candidate.getModel()?.uri, channel.uri));
++		if (editor) {
++			editor.focus();
++			if (editor.hasTextFocus()) {
++				await this.commands.executeCommand('actions.find');
++			}
++		}
++	}
++}
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/media/terminalConsole.css
+@@ -0,0 +1,110 @@
++/* 终端由 xterm 计算字格和装饰坐标. 只在命令边栏绘制状态轨道, 不改变标记的命中范围. */
++.monaco-workbench.cloud-islands-layout .part.panel .integrated-terminal {
++	& .terminal .terminal-command-decoration:not(.default, .hide) {
++		&::before {
++			box-sizing: border-box;
++			display: grid;
++			place-items: center;
++			width: 100%;
++			height: 100%;
++			border-radius: 4px;
++		}
++		&.error::before {
++			background: color-mix(in srgb, currentColor 14%, transparent);
++		}
++		&:hover::before {
++			box-shadow: inset 0 0 0 1px currentColor;
++			background: var(--islands-hover);
++		}
++	}
++
++	& .terminal-command-guide {
++		border: 0;
++		border-inline-start: 2px solid var(--islands-accent);
++		&:is(.top, .bottom)::before {
++			content: "";
++			position: absolute;
++			left: 0;
++			width: 5px;
++			height: 2px;
++			background: var(--islands-accent);
++		}
++		&.top::before { top: 0; }
++		&.bottom::before { bottom: 0; }
++	}
++
++	/* 粘性命令是可点击的跳转区域, 左侧标记与滚动区命令边栏对齐. */
++	& .terminal-sticky-scroll.visible {
++		box-shadow: 0 2px 4px #0002;
++		border-bottom-color: var(--islands-line);
++		& .hover-overlay {
++			box-shadow: inset 2px 0 var(--islands-muted);
++			&:hover {
++				box-shadow: inset 3px 0 var(--islands-accent);
++				background: color-mix(in srgb, var(--islands-accent) 8%, transparent);
++			}
++		}
++	}
++
++	/* 分屏收窄时将计数放到第二行, 保留输入、上一个、下一个及原生调整宽度手柄. */
++	& .simple-find-part-wrapper .simple-find-part {
++		gap: 2px;
++		& .matchesCount {
++			box-sizing: border-box;
++			padding: 0 4px;
++			white-space: nowrap;
++			text-overflow: ellipsis;
++			overflow: hidden;
++			&.no-results { color: var(--vscode-errorForeground); }
++		}
++		&.reduced-find-widget {
++			flex-wrap: wrap;
++			& .matchesCount:not(:empty) {
++				display: block;
++				order: 1;
++				min-width: 0;
++				max-width: none;
++				flex: 1 0 100%;
++				text-align: end;
++				line-height: 18px;
++			}
++		}
++		& .button:focus-visible {
++			outline: 2px solid var(--islands-accent);
++			outline-offset: -1px;
++		}
++	}
++}
++
++/* 仅调整对应工具窗口内的筛选条, 保留控件动态计算的右侧内边距和原生小尺寸状态. */
++.monaco-workbench.cloud-islands-layout .part.panel :is(.pane:has(.output-view, .repl, .markers-panel), .part.panel:has(.output-view, .repl, .markers-panel) > .title) .viewpane-filter-container > .viewpane-filter {
++	& .monaco-inputbox {
++		box-sizing: border-box;
++		min-width: 0;
++		border-radius: 5px;
++		&:focus-within { box-shadow: inset 0 0 0 1px var(--islands-accent); }
++	}
++	& .viewpane-filter-badge {
++		font-size: 11px;
++		font-variant-numeric: tabular-nums;
++		white-space: nowrap;
++	}
++}
++
++/* 不修改虚拟行高度或 ANSI 文本. 来源链接与重复次数在长输出中仍有独立位置. */
++.monaco-workbench.cloud-islands-layout .part.panel .repl .repl-tree {
++	& .output.expression.value-and-source .count-badge-wrapper {
++		flex: none;
++		font-variant-numeric: tabular-nums;
++	}
++	& :is(.output.expression.value-and-source, .group) .source:not(:empty) {
++		box-sizing: border-box;
++		flex: 0 0 auto;
++		max-width: min(36%, 40ch);
++		padding-inline: 6px;
++		font-size: .92em;
++		font-variant-numeric: tabular-nums;
++		border-inline-end: 1px solid var(--islands-line);
++		&:hover { background: var(--islands-hover); }
++	}
++}
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsDebugWindows.ts
+@@ -0,0 +1,273 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import { $, addDisposableListener, append, EventType, getActiveElement } from '../../../../base/browser/dom.js';
++import { Codicon } from '../../../../base/common/codicons.js';
++import { onUnexpectedError } from '../../../../base/common/errors.js';
++import { escapeIcons } from '../../../../base/common/iconLabels.js';
++import { Disposable, DisposableStore, toDisposable } from '../../../../base/common/lifecycle.js';
++import { basename } from '../../../../base/common/resources.js';
++import { ThemeIcon } from '../../../../base/common/themables.js';
++import { hasKey } from '../../../../base/common/types.js';
++import { getNLSLanguage, localize } from '../../../../nls.js';
++import { MenuId, MenuRegistry } from '../../../../platform/actions/common/actions.js';
++import { CommandsRegistry, ICommandService } from '../../../../platform/commands/common/commands.js';
++import { ContextKeyExpr } from '../../../../platform/contextkey/common/contextkey.js';
++import { ILabelService } from '../../../../platform/label/common/label.js';
++import { registerQuickInputListMenu } from '../../../../platform/quickinput/browser/quickInputList.js';
++import { IQuickInput, IQuickInputService, IQuickPickItem, QuickPickInput } from '../../../../platform/quickinput/common/quickInput.js';
++import { IEditorService } from '../../../services/editor/common/editorService.js';
++import { IWorkbenchLayoutService } from '../../../services/layout/browser/layoutService.js';
++import { openBreakpointSource } from '../../debug/browser/breakpointsView.js';
++import { BREAKPOINTS_VIEW_ID, CALLSTACK_VIEW_ID, CONTEXT_BREAKPOINTS_EXIST, CONTEXT_DEBUG_STATE, CONTEXT_MULTI_SESSION_DEBUG, CONTEXT_WATCH_EXPRESSIONS_EXIST, DEBUG_SCHEME, IDebugService, IExpression, State, VIEWLET_ID, WATCH_VIEW_ID } from '../../debug/common/debug.js';
++import { Testing } from '../../testing/common/constants.js';
++import { TestingContextKeys } from '../../testing/common/testingContextKeys.js';
++import { ITestResultService } from '../../testing/common/testResultService.js';
++import { TestResultState } from '../../testing/common/testTypes.js';
++
++const chinese = getNLSLanguage() === 'zh-cn';
++const frames = chinese ? '线程和栈帧' : localize('debugWindows.frames', "Threads and Frames");
++const breaks = chinese ? '查找行断点' : localize('debugWindows.breakpoints', "Find Line Breakpoints");
++const watches = chinese ? '查看观察值' : localize('debugWindows.watches', "Inspect Watches");
++const failures = chinese ? '查找失败的测试' : localize('debugWindows.failures', "Find Failed Tests");
++const sessions = chinese ? '切换调试会话' : localize('debugWindows.sessions', "Switch Debug Session");
++
++interface Target extends IQuickPickItem {
++	open(): unknown;
++}
++
++type Value = Pick<IExpression, 'name' | 'type' | 'value'>;
++
++// 快速选择器会解析图标. 调试适配器和测试提供方返回的内容按普通文本显示.
++function line(text: string): string {
++	return escapeIcons(text.replace(/[\r\n\t]+/g, ' '));
++}
++
++export class IslandsDebugWindows extends Disposable {
++	private current: IQuickInput | undefined;
++
++	constructor(
++		@IDebugService private readonly debug: IDebugService,
++		@IQuickInputService private readonly quick: IQuickInputService,
++		@IEditorService private readonly editors: IEditorService,
++		@ILabelService private readonly labels: ILabelService,
++		@ICommandService private readonly commands: ICommandService,
++		@ITestResultService private readonly tests: ITestResultService,
++		@IWorkbenchLayoutService layout: IWorkbenchLayoutService
++	) {
++		super();
++		this._register(toDisposable(() => this.current?.hide()));
++
++		// 只向原生标题和右键菜单贡献动作. 菜单、命令和当前弹窗随布局一起释放.
++		const register = (id: string, title: string, icon: ThemeIcon, run: (arg: unknown) => unknown) => {
++			this._register(CommandsRegistry.registerCommand(id, (_accessor, arg?: unknown) => {
++				if (layout.activeContainer === layout.mainContainer && layout.mainContainer.matches('.monaco-workbench.cloud-islands-layout')) {
++					return run(arg);
++				}
++				return undefined;
++			}));
++			return { id, title, icon };
++		};
++		const findFrames = register('cloudStudio.debug.frames', frames, Codicon.listTree, () => this.showFrames());
++		const findBreaks = register('cloudStudio.debug.breakpoints', breaks, Codicon.debugBreakpoint, () => this.showBreakpoints());
++		const findWatches = register('cloudStudio.debug.watches', watches, Codicon.search, () => this.showWatches());
++		const findFailures = register('cloudStudio.debug.failures', failures, Codicon.search, () => this.showFailures());
++		const findSession = register('cloudStudio.debug.sessions', sessions, Codicon.debugAlt, () => this.showSessions());
++		const stopped = CONTEXT_DEBUG_STATE.isEqualTo('stopped');
++		const sidebar = ContextKeyExpr.equals('viewLocation', 'sidebar');
++		this._register(MenuRegistry.appendMenuItem(MenuId.ViewContainerTitle, {
++			command: findSession, group: 'navigation', order: 3,
++			when: ContextKeyExpr.and(ContextKeyExpr.equals('viewContainer', VIEWLET_ID), ContextKeyExpr.equals('viewContainerLocation', 'sidebar'), CONTEXT_MULTI_SESSION_DEBUG)
++		}));
++		for (const [view, command, condition] of [
++			[CALLSTACK_VIEW_ID, findFrames, stopped],
++			[BREAKPOINTS_VIEW_ID, findBreaks, CONTEXT_BREAKPOINTS_EXIST],
++			[WATCH_VIEW_ID, findWatches, CONTEXT_WATCH_EXPRESSIONS_EXIST],
++			[Testing.ExplorerViewId, findFailures, TestingContextKeys.hasAnyResults]
++		] as const) {
++			this._register(MenuRegistry.appendMenuItem(MenuId.ViewTitle, {
++				command, group: 'navigation', order: 5, when: ContextKeyExpr.and(sidebar, ContextKeyExpr.equals('view', view), condition)
++			}));
++		}
++
++		// 工具栏自身会把动作复制到停靠模式. 限定 floating, 避免与侧栏重复.
++		const floating = ContextKeyExpr.equals('config.debug.toolBarLocation', 'floating');
++		this._register(MenuRegistry.appendMenuItem(MenuId.DebugToolBar, {
++			command: findBreaks, group: 'navigation', order: 80, when: ContextKeyExpr.and(floating, CONTEXT_BREAKPOINTS_EXIST)
++		}));
++
++		// Variables 传入 DAP 快照, Watch 传入表达式对象. 只读已显示的值, 不执行 evaluate.
++		const inspect = register('cloudStudio.debug.inspectValue', chinese ? '查看值…' : localize('debugWindows.inspect', "View Value…"), Codicon.eye, arg => {
++			const context = typeof arg === 'object' && arg ? arg as { variable: Value } | Value : undefined;
++			const value = context && (hasKey(context, { variable: true }) ? context.variable : context);
++			if (value && typeof value.value === 'string') {
++				this.showValue(value);
++			}
++		});
++		for (const menu of [MenuId.DebugVariablesContext, MenuId.DebugWatchContext]) {
++			this._register(MenuRegistry.appendMenuItem(menu, { command: inspect, group: '2_inspect', order: 1, when: stopped }));
++		}
++	}
++
++	private choose(title: string, items: QuickPickInput<Target>[], empty: string): void {
++		this.current?.hide();
++		const store = new DisposableStore();
++		const picker = store.add(this.quick.createQuickPick<Target>({ useSeparators: true }));
++		this.current = picker;
++		picker.title = title;
++		picker.placeholder = items.length ? (chinese ? '按名称或位置筛选' : localize('debugWindows.filter', "Filter by name or location")) : empty;
++		picker.matchOnDescription = picker.matchOnDetail = true;
++		picker.items = items;
++		store.add(picker.onDidAccept(({ inBackground }) => {
++			// 中键只聚焦. 清除后台选择, 让随后左击同一行仍能正常确认.
++			if (inBackground) {
++				picker.selectedItems = [];
++				return;
++			}
++			const item = picker.selectedItems[0] ?? picker.activeItems[0];
++			if (item) {
++				picker.hide();
++				void Promise.resolve(item.open()).catch(onUnexpectedError);
++			}
++		}));
++		store.add(picker.onDidHide(() => {
++			this.current = undefined;
++			store.dispose();
++		}));
++		picker.show();
++
++		// 原生列表已聚焦右击行. 仅在当前选择器显示期间接管菜单, 避免默认选中并确认.
++		const widget = getActiveElement()?.closest<HTMLElement>('.quick-input-widget');
++		if (widget && this.quick.currentQuickInput === picker) {
++			store.add(registerQuickInputListMenu(widget, () => picker.focusOnInput()));
++		}
++	}
++
++	private showSessions(): void {
++		const model = this.debug.getModel();
++		const items = model.getSessions().map(session => ({
++			label: line(session.name),
++			description: line(session.parentSession?.name ?? session.configuration.type),
++			detail: session.getAllThreads().find(t => t.stopped)?.stateLabel,
++			open: () => model.getSession(session.getId()) === session && this.debug.focusStackFrame(undefined, undefined, session, { explicit: true })
++		}));
++		this.choose(sessions, items, chinese ? '没有活动会话' : localize('debugWindows.noSessions', "No active sessions"));
++	}
++
++	private showFrames(): void {
++		const model = this.debug.getModel();
++		const items: QuickPickInput<Target>[] = [];
++		for (const session of model.getSessions()) {
++			for (const thread of session.getAllThreads()) {
++				if (!thread.stopped) {
++					continue;
++				}
++				const group = line(session.name + ' / ' + thread.name);
++				items.push({ type: 'separator', label: group });
++				const stack = thread.getCallStack();
++				// 不为填充选择器主动加载整个栈. 未展开的暂停线程仍可交给调试服务聚焦.
++				for (const frame of stack.length ? stack : [undefined]) {
++					items.push({
++						label: frame ? line(frame.name) : line(thread.name), detail: group,
++						description: frame?.source.available ? line(frame.source.name + ':' + frame.range.startLineNumber) : undefined,
++						open: () => {
++							// 继续执行或更换会话后旧的 frameId 可能被复用.
++							if (model.getSession(session.getId()) === session && session.getThread(thread.threadId) === thread
++								&& thread.stopped && (!frame || thread.getCallStack().includes(frame))) {
++								return this.debug.focusStackFrame(frame, thread, session, { explicit: true });
++							}
++							return undefined;
++						}
++					});
++				}
++			}
++		}
++		this.choose(frames, items, chinese ? '没有暂停的线程' : localize('debugWindows.noFrames', "No suspended threads"));
++	}
++
++	private showBreakpoints(): void {
++		const model = this.debug.getModel();
++		const items: QuickPickInput<Target>[] = [];
++		let previous: string | undefined;
++		for (const bp of model.getBreakpoints()) {
++			if (bp.uri.scheme === DEBUG_SCHEME && this.debug.state === State.Inactive) {
++				continue;
++			}
++			const path = line(this.labels.getUriLabel(bp.uri, { relative: true }));
++			if (path !== previous) {
++				items.push({ type: 'separator', label: path });
++				previous = path;
++			}
++			const disabled = !bp.enabled || !model.areBreakpointsActivated();
++			const status = disabled ? (chinese ? '已禁用' : localize('debugWindows.disabled', "Disabled")) : '';
++			items.push({
++				label: line(basename(bp.uri)) + ':' + bp.lineNumber + (bp.column ? ':' + bp.column : ''),
++				description: path,
++				detail: line([status, bp.condition, bp.hitCondition && '#' + bp.hitCondition, bp.logMessage].filter(Boolean).join(' · ')),
++				open: () => model.getBreakpoints().includes(bp) && openBreakpointSource(bp, false, false, false, this.debug, this.editors)
++			});
++		}
++		this.choose(breaks, items, chinese ? '没有行断点' : localize('debugWindows.noBreakpoints', "No line breakpoints"));
++	}
++
++	private showWatches(): void {
++		const model = this.debug.getModel();
++		const items = model.getWatchExpressions().filter(w => w.name).map(w => ({
++			label: line(w.name), description: w.type && line(w.type), detail: line(w.value).slice(0, 180),
++			open: () => model.getWatchExpressions().includes(w) && this.showValue(w)
++		}));
++		this.choose(watches, items, chinese ? '没有观察表达式' : localize('debugWindows.noWatches', "No watches"));
++	}
++
++	private showValue(value: Value): void {
++		this.current?.hide();
++		const store = new DisposableStore();
++		const widget = store.add(this.quick.createQuickWidget());
++		this.current = widget;
++		const popup = $('.islands-debug-value');
++		widget.widget = popup;
++		const title = append(popup, $('div', {}, $('strong', { title: value.name }, value.name), $('span', {}, value.type ?? '')));
++		const closeLabel = chinese ? '关闭' : localize('debugWindows.close', "Close");
++		const close = append(title, $('button.codicon.codicon-close', { type: 'button', title: closeLabel, 'aria-label': closeLabel }));
++		const text = append(popup, $<HTMLTextAreaElement>('textarea', { 'aria-label': value.name, spellcheck: 'false' }));
++		text.readOnly = true;
++		text.value = value.value;
++		store.add(addDisposableListener(close, EventType.CLICK, () => widget.hide()));
++		store.add(widget.onDidHide(() => {
++			this.current = undefined;
++			popup.remove();
++			store.dispose();
++		}));
++		widget.show();
++		text.focus();
++	}
++
++	private showFailures(): void {
++		const items: Target[] = [];
++		const result = this.tests.results[0];
++		// 仅列出自身失败的测试, 不重复列出由子项传播的套件状态.
++		if (result) {
++			for (const test of result.tests) {
++				if (test.ownComputedState !== TestResultState.Failed && test.ownComputedState !== TestResultState.Errored) {
++					continue;
++				}
++				const { extId, label, uri } = test.item;
++				items.push({
++					label: line(label), description: uri && line(this.labels.getUriLabel(uri, { relative: true })),
++					detail: test.ownDuration !== undefined ? test.ownDuration + ' ms' : undefined,
++					open: async () => {
++						if (this.tests.getStateById(extId)?.[0] !== result) {
++							return;
++						}
++						if (!await this.commands.executeCommand<boolean>('vscode.peekTestError', extId) && !this._store.isDisposed) {
++							await this.commands.executeCommand('_revealTestInExplorer', extId, true);
++						}
++					}
++				});
++			}
++		}
++		this.choose(failures, items, chinese ? '最近一次运行没有失败的测试' : localize('debugWindows.noFailures', "No failures in the latest run"));
++	}
++}
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/media/debugWindows.css
+@@ -0,0 +1,179 @@
++/* 标题保留原生下拉的搜索、方向键和启动条件. 用间隔分开选择配置和执行. */
++.monaco-workbench.cloud-islands-layout {
++	& .part.sidebar > .title.has-start-debug-action-item {
++		& > .title-actions { padding-inline-start: 4px; }
++		& .start-debug-action-item {
++			box-sizing: border-box;
++			gap: 4px;
++			background: none !important;
++			border: none !important;
++			& .configuration {
++				border: none !important;
++				border-radius: 4px;
++				background: var(--islands-inactive);
++				&:hover { background: var(--islands-hover); }
++			}
++			& .codicon-debug-start {
++				box-sizing: border-box;
++				width: 24px;
++				height: 24px;
++				padding: 2px;
++				border-radius: 4px;
++				&:hover { background: var(--islands-hover); }
++			}
++		}
++	}
++
++	/* 单步与重启/停止分组. 保留拖动把手、会话选择和停止按钮的下拉操作. */
++	& > .debug-toolbar .action-bar-container {
++		& .action-item:has(.codicon-debug-step-over, .codicon-debug-restart, .codicon-debug-breakpoint) {
++			border-inline-start: 1px solid var(--islands-line);
++			padding-inline-start: 5px;
++		}
++		& .action-item.select-container { max-width: min(24ch, 25vw); }
++		& .action-item .action-label:focus-visible {
++			outline: 1px solid var(--islands-accent);
++			outline-offset: -1px;
++		}
++	}
++
++	/* 不改变虚拟列表行高. 名称和值分别截断, 长类型或长函数名不再挤掉值与行号. */
++	& .part.sidebar .debug-pane {
++		& > .pane-header .title {
++			text-transform: none;
++			font-size: 12px;
++			font-weight: 600;
++		}
++		& :is(.debug-variables, .debug-watch) .expression {
++			min-width: 0;
++			align-items: center;
++			& > :is(.name, .type) {
++				max-width: 40%;
++				min-width: 0;
++				overflow: hidden;
++				white-space: nowrap;
++				text-overflow: ellipsis;
++			}
++			& > .type { max-width: 24%; color: var(--islands-muted); }
++			& > .value { min-width: 0; font-variant-numeric: tabular-nums; }
++			& > .value.changed {
++				font-weight: 600;
++				padding-inline: 3px;
++			}
++			& .inputBoxContainer {
++				min-width: 0;
++				& .monaco-inputbox { outline: 1px solid var(--islands-accent); outline-offset: -1px; }
++			}
++		}
++		& .debug-watch .expression > .name { font-weight: 600; }
++		& .debug-call-stack {
++			& .stack-frame:not(.label) > .label {
++				flex: 1 1 auto;
++				min-width: 0;
++				overflow: hidden;
++				text-overflow: ellipsis;
++				white-space: nowrap;
++			}
++			& .stack-frame > .file {
++				max-width: 52%;
++				flex: 0 0 auto;
++				& .line-number-wrapper { flex: none; }
++				& .file-name { margin: 0; }
++			}
++			& :is(.session, .thread) > .state.label {
++				max-width: 48%;
++				margin: 0 3px;
++				text-transform: none;
++				font-size: 11px;
++			}
++		}
++		& .debug-breakpoints .breakpoint {
++			min-width: 0;
++			padding-inline-end: 5px;
++			& > .name { min-width: 0; font-weight: 500; }
++			& > :is(.file-path, .condition, .access-type) {
++				min-width: 0;
++				margin-inline-start: 6px;
++			}
++			& > .condition { font-family: var(--monaco-monospace-font); }
++			& > .badge-container { margin-inline-start: auto; flex: none; }
++			& .line-number { font-variant-numeric: tabular-nums; }
++		}
++	}
++
++	/* 测试结果的状态、通过数、耗时和重新运行共用原来的 27px 摘要行. */
++	& .part.sidebar .test-explorer {
++		& .result-summary-container {
++			padding: 0 8px;
++			line-height: 25px;
++			border-bottom: 1px solid var(--islands-line);
++		}
++		& .result-summary {
++			gap: 4px;
++			& duration { color: var(--islands-muted); }
++			& > a { margin-inline-start: 5px; }
++		}
++		& .testing-stdtree-container {
++			& .computed-state { margin-inline-end: 6px; flex: none; }
++			&:has(.codicon-testing-failed-icon, .codicon-testing-error-icon) .label { font-weight: 600; }
++			& .monaco-action-bar { margin-inline-end: 4px; }
++		}
++	}
++
++	/* 文件、声明名称靠左, 覆盖条和百分比靠右对齐, 不改已有覆盖率计算和悬停详情. */
++	& .part.sidebar .test-coverage-list-item {
++		& > .monaco-icon-label { flex: 1; min-width: 0; }
++		& .test-coverage-bars {
++			order: 1;
++			flex: none;
++			margin-inline: 6px 8px;
++			font-variant-numeric: tabular-nums;
++		}
++		&.not-covered .label { font-weight: 600; }
++	}
++
++	/* 值由只读文本框展示, 允许键盘选择和复制, 不触发调试器二次求值. */
++	& .islands-debug-value {
++		box-sizing: border-box;
++		padding: 8px 12px 12px;
++		color: var(--islands-text);
++		& > div {
++			display: flex;
++			align-items: center;
++			gap: 10px;
++			margin-bottom: 6px;
++		}
++		& :is(strong, span) {
++			overflow: hidden;
++			white-space: nowrap;
++			text-overflow: ellipsis;
++		}
++		& span { color: var(--islands-muted); }
++		& button {
++			box-sizing: border-box;
++			flex: 0 0 24px;
++			height: 24px;
++			margin-left: auto;
++			border: none;
++			border-radius: 4px;
++			color: inherit;
++			background: none;
++			cursor: pointer;
++			&:hover { background: var(--islands-hover); }
++		}
++		& textarea {
++			box-sizing: border-box;
++			display: block;
++			width: 100%;
++			height: min(42vh, 340px);
++			resize: none;
++			padding: 8px;
++			color: inherit;
++			background: var(--islands-surface);
++			border: 1px solid var(--islands-line);
++			border-radius: 5px;
++			font: 13px/20px var(--monaco-monospace-font, monospace);
++		}
++		& :focus-visible { outline: 1px solid var(--islands-accent); outline-offset: -1px; }
++	}
++}

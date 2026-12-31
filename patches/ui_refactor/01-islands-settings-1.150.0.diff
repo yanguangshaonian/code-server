@@ -1,0 +1,105 @@
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/common/islands.ts
+@@ -0,0 +1,46 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++/* Cloud Studio: 只在窗口启动时读取一次设置, 不写入主题或布局首选项. */
++
++export const islandsSetting = 'cloudStudio.ui';
++
++export const islandsDefaults = {
++	enabled: false,
++	layout: true,
++	workbench: true,
++	fileIcons: true,
++	actionIcons: true,
++	sessions: true,
++	automations: true,
++	usage: true,
++	interactions: true
++};
++
++// 只有明确启用才接管外观. 缺失的子项使用默认值, 非布尔值不能误开某一项.
++export function readIslandsOptions(value: unknown): typeof islandsDefaults | undefined {
++	if (!value || typeof value !== 'object' || Array.isArray(value)) {
++		return undefined;
++	}
++
++	const input = value as Record<string, unknown>;
++	if (!Object.hasOwn(input, 'enabled') || input.enabled !== true) {
++		return undefined;
++	}
++
++	const options = { ...islandsDefaults };
++	for (const key of Object.keys(options) as (keyof typeof options)[]) {
++		if (Object.hasOwn(input, key)) {
++			options[key] = input[key] === true;
++		}
++	}
++	return options;
++}
++
++/** 窄窗口让出整条工具栏, 不挤占编辑和会话内容. */
++export function useIslandsLayout(width: number, height: number, zen: boolean, remainingWidth = width): boolean {
++	// 两条工具栏各 40px, 主编辑器至少留 220px. 纵向面板打开时按实际可用宽度判定.
++	return !zen && width >= 640 && height >= 360 && remainingWidth >= 300;
++}
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/test/common/islands.test.ts
+@@ -0,0 +1,53 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import assert from 'assert';
++import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../base/test/common/utils.js';
++import { islandsDefaults, readIslandsOptions, useIslandsLayout } from '../../common/islands.js';
++
++suite('Cloud Studio Islands settings', () => {
++	ensureNoDisposablesAreLeakedInTestSuite();
++
++	test('desktop mode keeps one toolbar on smaller laptops and yields in zen mode', () => {
++		assert.strictEqual(useIslandsLayout(639, 800, false), false);
++		assert.strictEqual(useIslandsLayout(1200, 359, false), false);
++		assert.strictEqual(useIslandsLayout(640, 360, false), true);
++		assert.strictEqual(useIslandsLayout(899, 800, false), true);
++		assert.strictEqual(useIslandsLayout(1200, 399, false), true);
++		assert.strictEqual(useIslandsLayout(900, 400, false), true);
++		assert.strictEqual(useIslandsLayout(1920, 1080, true), false);
++	});
++
++	test('vertical tool windows leave room for two strips and the main editor', () => {
++		// 700px 下侧栏 170px, 纵向面板 300px. 继续增加两条工具栏会挤出编辑器.
++		assert.strictEqual(useIslandsLayout(700, 600, false, 700 - 170 - 300), false);
++		assert.strictEqual(useIslandsLayout(770, 600, false, 770 - 170 - 300), true);
++		assert.strictEqual(useIslandsLayout(640, 360, false, 640 - 170 - 170), true);
++	});
++
++	test('absent, malformed and disabled settings keep the original UI', () => {
++		for (const input of [undefined, null, true, 1, [], {}, { workbench: true }, { enabled: 'true' }, { enabled: false, interactions: true }]) {
++			assert.strictEqual(readIslandsOptions(input), undefined);
++		}
++	});
++
++	test('one opt-in enables all surfaces without writing to settings', () => {
++		const input = Object.freeze({ enabled: true });
++		assert.deepStrictEqual(readIslandsOptions(input), {
++			enabled: true, layout: true, workbench: true, fileIcons: true, actionIcons: true,
++			sessions: true, automations: true, usage: true, interactions: true
++		});
++		assert.strictEqual(islandsDefaults.enabled, false);
++	});
++
++	test('each surface can be disabled independently, unknown keys do not create features', () => {
++		for (const key of ['layout', 'workbench', 'fileIcons', 'actionIcons', 'sessions', 'automations', 'usage', 'interactions']) {
++			const expected = { ...islandsDefaults, enabled: true, [key]: false };
++			for (const value of [false, null, 1, 'false']) {
++				assert.deepStrictEqual(readIslandsOptions({ enabled: true, [key]: value, extra: true }), expected);
++			}
++		}
++	});
++});

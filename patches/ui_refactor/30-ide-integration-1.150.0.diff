@@ -1,0 +1,150 @@
+--- a/lib/vscode/src/vs/workbench/contrib/islands/browser/islands.contribution.ts
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islands.contribution.ts
+@@ -36,6 +36,9 @@
+ import './media/bookmarks.css';
+ import './media/buildTasks.css';
+ import './media/gitLog.css';
++import './media/gitBranches.css';
++import './media/commit.css';
++import './media/commitMessage.css';
+ import './media/history.css';
+ import './media/locations.css';
+ import './media/runAnything.css';
+@@ -55,6 +58,14 @@
+ import './media/showUsages.css';
+ import './media/todoItems.css';
+ import './media/transformSelection.css';
++import './media/cppInsight.css';
++import './media/assistantWindows.css';
++import './media/editorPopups.css';
++import './media/terminalConsole.css';
++import './media/debugWindows.css';
++import './media/pluginManager.css';
++import './media/settingsWindows.css';
++import './media/reviewWindows.css';
+ 
+ // 上游语言包不包含定制设置, 与会话分组相同, 根据当前已加载的界面语言显示.
+ const chinese = getNLSLanguage() === 'zh-cn';
+--- a/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsFrame.ts
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsFrame.ts
+@@ -48,6 +48,15 @@
+ import { IslandsHeader } from './islandsHeader.js';
+ import { IslandsHistory } from './islandsHistory.js';
+ import { IslandsLocations } from './islandsLocations.js';
++import { IslandsBranches } from './islandsBranches.js';
++import { IslandsEditorPopups } from './islandsEditorPopups.js';
++import { IslandsTerminalConsole } from './islandsTerminalConsole.js';
++import { IslandsDebugWindows } from './islandsDebugWindows.js';
++import { IslandsPluginManager } from './islandsPluginManager.js';
++import { IslandsSettingsWindows } from './islandsSettingsWindows.js';
++import { IslandsReviewWindows } from './islandsReviewWindows.js';
++import { IslandsAssistantWindows } from './islandsAssistantWindows.js';
++import { IslandsCppInsight } from './islandsCppInsight.js';
+ import { IslandsLog } from './islandsLog.js';
+ import { IslandsPalette } from './islandsPalette.js';
+ import { IslandsPath } from './islandsPath.js';
+@@ -137,6 +146,7 @@
+ 						[IslandsSplits, 'cloudStudio.splitActions', '编辑器分屏', localize2('islands.command.splitActions', "Editor Splits")],
+ 						[IslandsBuild, 'cloudStudio.buildTasks', '构建任务', localize2('islands.command.buildTasks', "Build Tasks")],
+ 						[IslandsStructure, 'cloudStudio.fileStructure', '文件结构', localize2('islands.command.fileStructure', "File Structure")],
++						[IslandsBranches, 'cloudStudio.gitBranches', 'Git 分支', localize2('islands.command.gitBranches', "Git Branches")],
+ 						[IslandsLog, 'cloudStudio.gitLog', 'Git 日志', localize2('islands.command.gitLog', "Git Log")],
+ 						[IslandsStatus, 'cloudStudio.editorStatus', '编辑器状态', localize2('islands.command.editorStatus', "Editor Status")],
+ 						[IslandsHistory, 'cloudStudio.fileHistory', '本地历史', localize2('islands.command.fileHistory', "Local History")],
+@@ -166,6 +176,14 @@
+ 					parts.add(instantiation.createInstance(IslandsRail));
+ 					parts.add(instantiation.createInstance(IslandsEditor, hiddenTools));
+ 					parts.add(instantiation.createInstance(IslandsAssistant));
++					parts.add(instantiation.createInstance(IslandsCppInsight));
++					parts.add(instantiation.createInstance(IslandsAssistantWindows));
++					parts.add(instantiation.createInstance(IslandsEditorPopups));
++					parts.add(instantiation.createInstance(IslandsTerminalConsole));
++					parts.add(instantiation.createInstance(IslandsDebugWindows));
++					parts.add(instantiation.createInstance(IslandsPluginManager));
++					parts.add(instantiation.createInstance(IslandsSettingsWindows));
++					parts.add(instantiation.createInstance(IslandsReviewWindows));
+ 					if (root.classList.contains('cloud-islands-workbench')) {
+ 						parts.add(instantiation.createInstance(IslandsPalette));
+ 					}
+--- a/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsHeader.ts
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsHeader.ts
+@@ -166,9 +166,9 @@
+ 				const enabled = isGitEnabled(this.contextKeyService);
+ 				const hasRepository = enabled && Number(this.contextKeyService.getContextKeyValue('gitOpenRepositoryCount')) > 0;
+ 				return [
+-					...group(SCM_VIEW, 'cloudStudio.gitLog'),
+-					...hasRepository ? group('git.commit', 'git.pull', 'git.push', 'git.fetch') : [],
+-					...hasRepository ? group('git.checkout', 'git.branch', 'git.merge') : [],
++					...group('cloudStudio.commit', 'cloudStudio.gitBranches', 'cloudStudio.gitLog'),
++					...hasRepository ? group('git.pull', 'git.push', 'git.fetch') : [],
++					...hasRepository ? group('git.branch', 'git.merge') : [],
+ 					...enabled ? group('git.clone', 'git.openRepository') : []
+ 				];
+ 			}),
+@@ -371,43 +371,21 @@
+ 			const name = current?.name;
+ 			const root = name && provider?.providerId === 'git' ? provider.rootUri : undefined;
+ 			const busy = !!root && provider?.statusBarCommands.read(reader)?.[0]?.id === '';
+-			return { name, root, busy, history, current };
+-		});
+-		const branch = dropdown('branch', sourceControl, async token => {
+-			const { root, current, history } = activeBranch.get();
+-			const git = (...ids: string[]) => ids.flatMap(id => {
+-				const command = MenuRegistry.getCommand(id);
+-				return command ? [instantiation.createInstance(MenuItemAction, command, undefined, root ? { arg: root } : undefined, undefined, undefined)] : [];
+-			});
+-			const view = toAction({ id: SCM_VIEW, label: sourceControl, run: () => commands.executeCommand(SCM_VIEW) });
+-			if (!root || !history || !current) {
+-				const enabled = isGitEnabled(contextKeys);
+-				return Separator.join([view], enabled ? git('git.clone', 'git.openRepository') : []);
+-			}
+-
+-			// 只枚举本地分支. 完整检出入口仍处理远程跟踪、标签和搜索.
+-			const refs = await history.provideHistoryItemRefs(['refs/heads'], token).catch(onUnexpectedError);
+-			if (token.isCancellationRequested || activeBranch.get().current !== current) {
+-				return [];
+-			}
+-			const branches = (refs ?? []).filter(ref => ref.id.startsWith('refs/heads/') && ref.id !== current.id).slice(0, 10);
+-			const local = branches.map(ref => toAction({
+-				id: 'islands.checkoutBranch', label: unmnemonicLabel(ref.name),
+-				run: () => commands.executeCommand('git.checkout', root, ref.name)
+-			}));
+-			return [
+-				...section(current.name, git('git.branch', 'git.checkout', 'git.merge')),
+-				...section(chinese ? '本地分支' : localize('islands.localBranches', "Local Branches"), local),
+-				new Separator(), ...git('git.fetch', 'git.pull', 'git.push'), ...commandItems('cloudStudio.gitLog'), view
+-			];
+-		});
++			return { name, root, busy };
++		});
++		// 顶栏与提交工具窗口共用分支浏览器. 浏览分支和切换分支是两个独立动作.
++		const branch = button(widgets, 'branch', sourceControl, () => {
++			const { root } = activeBranch.get();
++			return root ? commands.executeCommand('cloudStudio.gitBranches', root) : commands.executeCommand(SCM_VIEW);
++		}, () => 'cloudStudio.gitBranches');
++		branch.ariaHasPopup = 'dialog';
+ 		icon(branch, Codicon.gitBranch);
+ 		const branchName = append(branch, $('span.islands-label'));
+ 		icon(branch, Codicon.chevronDown);
+ 		this._register(autorun(reader => {
+ 			const { name, root, busy } = activeBranch.read(reader);
+ 			branchName.textContent = name || sourceControl;
+-			branch.ariaLabel = root ? (chinese ? `切换分支: ${name}` : localize('islands.checkout', "Switch Branch: {0}", name)) : sourceControl;
++			branch.ariaLabel = root ? (chinese ? `Git 分支: ${name}` : localize('islands.checkout', "Git Branches: {0}", name)) : sourceControl;
+ 			branch.disabled = busy;
+ 		}));
+ 
+--- a/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsTools.ts
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsTools.ts
+@@ -196,7 +196,10 @@
+ 			return node;
+ 		};
+ 		tool('project-tool', FILES, project, true, PROJECT);
+-		tool('vcs-tool', VCS, chinese ? '版本控制' : localize('tools.vcs', "Version Control"));
++		const commit = chinese ? '提交' : localize('tools.vcs', "Commit");
++		tool('vcs-tool', VCS, commit);
++		this._register(CommandsRegistry.registerCommand('cloudStudio.commit', () => views.openViewContainer(VCS, true)));
++		this._register(MenuRegistry.addCommand({ id: 'cloudStudio.commit', title: { value: commit, original: 'Commit' } }));
+ 		tool('find-tool', search, chinese ? '在文件中查找' : localize('tools.find', "Find in Files"));
+ 		tool('structure-tool', outline, structure, true, 'outline.focus');
+ 		tool('terminal-tool', TERMINAL_VIEW_ID, chinese ? '终端' : localize('tools.terminal', "Terminal"), true, 'workbench.action.terminal.toggleTerminal');

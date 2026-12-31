@@ -1,0 +1,873 @@
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsLog.ts
+@@ -0,0 +1,413 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import { $, addDisposableListener, append, DisposableResizeObserver, EventHelper, EventType } from '../../../../base/browser/dom.js';
++import { StandardKeyboardEvent } from '../../../../base/browser/keyboardEvent.js';
++import { IListContextMenuEvent, IListRenderer } from '../../../../base/browser/ui/list/list.js';
++import { List } from '../../../../base/browser/ui/list/listWidget.js';
++import { IAction, toAction } from '../../../../base/common/actions.js';
++import { RunOnceScheduler } from '../../../../base/common/async.js';
++import { CancellationToken, cancelOnDispose } from '../../../../base/common/cancellation.js';
++import { safeIntl } from '../../../../base/common/date.js';
++import { onUnexpectedError } from '../../../../base/common/errors.js';
++import { Event } from '../../../../base/common/event.js';
++import { KeyCode } from '../../../../base/common/keyCodes.js';
++import { Disposable, DisposableStore, toDisposable } from '../../../../base/common/lifecycle.js';
++import { autorun, observableSignalFromEvent, observableValue } from '../../../../base/common/observable.js';
++import { basename, relativePath } from '../../../../base/common/resources.js';
++import { getNLSLanguage, localize } from '../../../../nls.js';
++import { IClipboardService } from '../../../../platform/clipboard/common/clipboardService.js';
++import { CommandsRegistry } from '../../../../platform/commands/common/commands.js';
++import { IContextKeyService } from '../../../../platform/contextkey/common/contextkey.js';
++import { IContextMenuService, IContextViewService } from '../../../../platform/contextview/browser/contextView.js';
++import { IDialogService } from '../../../../platform/dialogs/common/dialogs.js';
++import { IKeybindingService } from '../../../../platform/keybinding/common/keybinding.js';
++import { ResultKind } from '../../../../platform/keybinding/common/keybindingResolver.js';
++import { ILabelService } from '../../../../platform/label/common/label.js';
++import { IQuickInputService, IQuickWidget } from '../../../../platform/quickinput/common/quickInput.js';
++import { IEditorService } from '../../../services/editor/common/editorService.js';
++import { IWorkbenchLayoutService } from '../../../services/layout/browser/layoutService.js';
++import { ISCMHistoryItem, ISCMHistoryItemChange, ISCMHistoryProvider } from '../../scm/common/history.js';
++import { ISCMRepository, ISCMService, ISCMViewService } from '../../scm/common/scm.js';
++
++const chinese = getNLSLanguage() === 'zh-cn';
++const title = chinese ? 'Git 日志' : localize('log.title', "Git Log");
++const filesTitle = chinese ? '变更文件' : localize('log.files', "Changed Files");
++const copyTitle = chinese ? '复制提交 ID' : localize('log.copy', "Copy Commit ID");
++const diffTitle = chinese ? '显示差异' : localize('log.diff', "Show Diff");
++const loading = chinese ? '正在加载…' : localize('log.loading', "Loading...");
++const date = safeIntl.DateTimeFormat(getNLSLanguage(), { dateStyle: 'short', timeStyle: 'short' });
++const pageSize = 50;
++
++function shortId(item: ISCMHistoryItem): string {
++	return item.displayId || item.id.slice(0, 8);
++}
++
++function time(item: ISCMHistoryItem): string {
++	return item.timestamp === undefined ? '' : date.value.format(item.timestamp);
++}
++
++// 普通分页锚定本次打开的版本. Git 搜索会分别跳过作者和说明的命中再合并, 用扩大前缀避免跳项.
++async function readPage(history: ISCMHistoryProvider, revision: string, query: string, offset: number, token: CancellationToken) {
++	const skip = query ? 0 : offset;
++	const limit = offset - skip + pageSize + 1;
++	// Git 提供方把同一串分别交给作者的基本正则和说明的扩展正则. 例如反斜杠加 + 在前者是量词.
++	// 用单字符集合让两路都按字面匹配, 只有集合开头的 ^ 和反斜杠单独转义.
++	const filterText = query.replace(/[.^$*+?{}()|[\]\\]/g, ch => ch === '^' || ch === '\\' ? '\\' + ch : '[' + ch + ']');
++	const result = await history.provideHistoryItems({ historyItemRefs: [revision], limit, skip, filterText: filterText || undefined }, token);
++	if (!result || token.isCancellationRequested) {
++		return undefined;
++	}
++	return { items: result.slice(offset - skip, limit - 1), more: result.length >= limit };
++}
++
++// 两栏都复用原生虚拟列表的滚动、方向键和辅助功能. 描述和文件名只作为文本渲染.
++function logList<T>(store: DisposableStore, host: HTMLElement, name: string, label: (item: T) => string, render: (row: HTMLElement, item: T) => void): List<T> {
++	const renderer: IListRenderer<T, HTMLElement> = {
++		templateId: 'git-log',
++		renderTemplate: row => append(row, $('.log-row')),
++		renderElement: (item, index, row) => {
++			row.replaceChildren();
++			row.title = label(item);
++			render(row, item);
++		},
++		disposeTemplate: () => { }
++	};
++	const list = store.add(new List<T>('IslandsGitLog', host, {
++		getHeight: () => 26, getTemplateId: () => renderer.templateId
++	}, [renderer], {
++		multipleSelectionSupport: false,
++		accessibilityProvider: { getWidgetAriaLabel: () => name, getAriaLabel: label }
++	}));
++	const resize = store.add(new DisposableResizeObserver('IslandsGitLog', () => list.layout(host.clientHeight, host.clientWidth)));
++	store.add(resize.observe(host));
++	return list;
++}
++
++export class IslandsLog extends Disposable {
++	private current: IQuickWidget | undefined;
++
++	constructor(
++		@IWorkbenchLayoutService private readonly layout: IWorkbenchLayoutService,
++		@IDialogService dialogs: IDialogService,
++		@ISCMService private readonly scm: ISCMService,
++		@ISCMViewService private readonly views: ISCMViewService,
++		@IQuickInputService private readonly quick: IQuickInputService,
++		@IClipboardService private readonly clipboard: IClipboardService,
++		@IEditorService private readonly editors: IEditorService,
++		@ILabelService private readonly labels: ILabelService,
++		@IContextMenuService private readonly menus: IContextMenuService,
++		@IContextViewService private readonly contextView: IContextViewService,
++		@IContextKeyService private readonly context: IContextKeyService,
++		@IKeybindingService private readonly keys: IKeybindingService,
++	) {
++		super();
++		this._register(CommandsRegistry.registerCommand('cloudStudio.gitLog', () => {
++			if (!this.current && !dialogs.hasDialog && this.layout.activeContainer === this.layout.mainContainer
++				&& this.layout.mainContainer.matches('.monaco-workbench.cloud-islands-layout')) {
++				this.show();
++			}
++		}));
++		this._register(toDisposable(() => this.current?.hide()));
++	}
++
++	private show(): void {
++		const store = new DisposableStore();
++		const widget = this.current = store.add(this.quick.createQuickWidget());
++		const popup = $('.islands-git-log', { role: 'dialog', 'aria-label': title });
++		widget.widget = popup;
++		const bar = append(popup, $('.log-bar'));
++		append(bar, $('strong', undefined, title));
++		const button = (parent: HTMLElement, icon: string, label: string) => {
++			const node = append(parent, $<HTMLButtonElement>('button', { type: 'button', title: label, 'aria-label': label }));
++			append(node, $('span.codicon.codicon-' + icon, { 'aria-hidden': 'true' }));
++			return node;
++		};
++		const repo = button(bar, 'repo', chinese ? '选择仓库' : localize('log.repo', "Select Repository"));
++		repo.ariaHasPopup = 'menu';
++		const repoName = append(repo, $('span.log-name'));
++		append(repo, $('span.codicon.codicon-chevron-down', { 'aria-hidden': 'true' }));
++		const search = append(bar, $('.log-search'));
++		append(search, $('span.codicon.codicon-search', { 'aria-hidden': 'true' }));
++		const hint = chinese ? '提交说明或作者 (纯文本)' : localize('log.filter', "Message or author (plain text)");
++		const input = append(search, $<HTMLInputElement>('input', { type: 'search', placeholder: hint, 'aria-label': hint, spellcheck: 'false', autocomplete: 'off' }));
++		const refresh = button(bar, 'refresh', chinese ? '刷新' : localize('log.refresh', "Refresh"));
++		const close = button(bar, 'close', chinese ? '关闭' : localize('log.close', "Close"));
++
++		const split = append(popup, $('.log-split'));
++		const left = append(split, $('.log-main'));
++		const header = append(left, $('.log-row.log-header'));
++		for (const label of chinese ? ['提交说明', '作者', '时间', '哈希'] : [localize('log.subject', "Subject"), localize('log.author', "Author"), localize('log.date', "Date"), localize('log.hash', "Hash")]) {
++			append(header, $('span', undefined, label));
++		}
++		const commitHost = append(left, $('.log-list'));
++		const footer = append(left, $('.log-footer'));
++		const status = append(footer, $('span', { role: 'status' }));
++		const more = append(footer, $<HTMLButtonElement>('button', { type: 'button' }, chinese ? '加载更早的提交' : localize('log.more', "Load Earlier Commits")));
++		const right = append(split, $('.log-detail'));
++		const tools = append(right, $('.log-tools'));
++		const fileCount = append(tools, $('strong', undefined, filesTitle));
++		const diff = button(tools, 'diff', diffTitle);
++		const fileHost = append(right, $('.log-list'));
++		const info = append(right, $('.log-info'));
++		const meta = append(info, $('.log-meta'));
++		const copy = button(meta, 'copy', copyTitle);
++		const hash = append(copy, $('span'));
++		const author = append(meta, $('span.log-name'));
++		const timestamp = append(meta, $('time'));
++		const message = append(info, $('.log-message', { tabindex: 0 }));
++
++		// 仓库选择只属于这个弹层, 不改变 SCM 窗口焦点、固定仓库或分支.
++		let repository: ISCMRepository | undefined;
++		let provider: ISCMHistoryProvider | undefined;
++		let revision: string | undefined;
++		let repositories: ISCMRepository[] = [];
++		const selected = observableValue<ISCMRepository | undefined>(this, this.views.activeRepository.get()?.repository);
++		const commits = logList<ISCMHistoryItem>(store, commitHost, title,
++			item => [item.subject, item.author, time(item), item.id].filter(Boolean).join(' · '), (row, item) => {
++				const subject = append(row, $('span.log-subject'));
++				append(subject, $('span.codicon.codicon-git-commit', { 'aria-hidden': 'true' }));
++				append(subject, $('bdi', undefined, item.subject));
++				append(row, $('span', undefined, item.author ?? ''));
++				append(row, $('span', undefined, time(item)));
++				append(row, $('span.log-hash', undefined, shortId(item)));
++			});
++		const fileName = (file: ISCMHistoryItemChange) => {
++			const root = repository?.provider.rootUri;
++			return (root && relativePath(root, file.uri)) || file.uri.path;
++		};
++		const files = logList<ISCMHistoryItemChange>(store, fileHost, filesTitle, fileName, (row, file) => {
++			const icon = !file.originalUri ? 'diff-added' : !file.modifiedUri ? 'diff-removed' : file.originalUri.path !== file.modifiedUri.path ? 'diff-renamed' : 'diff-modified';
++			append(row, $('span.codicon.codicon-' + icon, { 'aria-hidden': 'true' }));
++			append(row, $('bdi', undefined, fileName(file)));
++		});
++
++		// 选择变化立即撤掉旧文件, 防止慢响应把上一个提交的差异放进当前提交.
++		const details = store.add(new DisposableStore());
++		const select = (item: ISCMHistoryItem | undefined) => {
++			details.clear();
++			files.splice(0, files.length, []);
++			files.scrollTop = 0;
++			diff.disabled = true;
++			info.hidden = !item;
++			fileCount.textContent = filesTitle;
++			const history = provider;
++			if (!item || !history) {
++				return;
++			}
++			hash.textContent = shortId(item);
++			copy.title = copyTitle + ': ' + item.id;
++			author.title = author.textContent = item.author ?? '';
++			timestamp.textContent = time(item);
++			message.textContent = item.message || item.subject;
++			message.scrollTop = 0;
++			fileCount.textContent = loading;
++			const token = cancelOnDispose(details);
++			const failed = () => {
++				if (!token.isCancellationRequested) {
++					fileCount.textContent = chinese ? '无法加载变更文件' : localize('log.filesError', "Could not load changed files");
++				}
++			};
++			// 合并提交与原生历史视图一样使用第一父提交. 根提交传 undefined, 由提供方处理空树.
++			const request = details.add(new RunOnceScheduler(() => {
++				void history.provideHistoryItemChanges(item.id, item.parentIds[0], token).then(changes => {
++					if (token.isCancellationRequested) {
++						return;
++					}
++					if (!changes) {
++						failed();
++						return;
++					}
++					files.splice(0, 0, changes);
++					fileCount.textContent = filesTitle + ' (' + changes.length + ')';
++					if (changes.length) {
++						files.setFocus([0]);
++					}
++				}, failed);
++			}, 100));
++			request.schedule();
++		};
++		store.add(commits.onDidChangeFocus(e => select(e.elements[0])));
++		store.add(files.onDidChangeFocus(e => {
++			const file = e.elements[0];
++			diff.disabled = !file?.originalUri && !file?.modifiedUri;
++		}));
++
++		const page = store.add(new DisposableStore());
++		const load = async (reset: boolean) => {
++			page.clear();
++			if (reset) {
++				commits.splice(0, commits.length, []);
++				commits.scrollTop = 0;
++				select(undefined);
++				more.hidden = true;
++			}
++			if (!provider || !revision) {
++				status.textContent = !provider
++					? chinese ? '没有提供历史记录的 Git 仓库' : localize('log.unavailable', "No Git repository with history available")
++					: chinese ? '当前仓库暂无提交' : localize('log.noHead', "No commits in this repository");
++				return;
++			}
++			status.textContent = loading;
++			more.disabled = true;
++			const offset = commits.length;
++			const token = cancelOnDispose(page);
++			const result = await readPage(provider, revision, input.value.trim(), offset, token).catch(() => undefined);
++			if (token.isCancellationRequested) {
++				return;
++			}
++			more.disabled = false;
++			if (!result) {
++				status.textContent = chinese ? '无法加载日志, 请刷新' : localize('log.error', "Could not load log. Refresh to retry.");
++				return;
++			}
++			commits.splice(offset, 0, result.items);
++			more.hidden = !result.more;
++			status.textContent = commits.length ? (chinese ? `已加载 ${commits.length} 个提交` : localize('log.count', "{0} commits loaded", commits.length))
++				: chinese ? '没有匹配的提交' : localize('log.empty', "No matching commits");
++			if (result.items.length) {
++				commits.setFocus([offset]);
++				commits.reveal(offset);
++			}
++		};
++		const filter = store.add(new RunOnceScheduler(() => void load(true), 260));
++		let composing = false;
++		store.add(addDisposableListener(input, 'compositionstart', () => {
++			composing = true;
++			filter.cancel();
++		}));
++		store.add(addDisposableListener(input, 'compositionend', () => {
++			composing = false;
++			filter.schedule();
++		}));
++		store.add(addDisposableListener(input, EventType.INPUT, () => {
++			page.clear();
++			more.disabled = true;
++			filter.cancel();
++			if (!composing) {
++				filter.schedule();
++			}
++		}));
++		store.add(addDisposableListener(more, EventType.CLICK, () => {
++			// 禁用分页按钮会使其失焦, 先把焦点交给列表, 避免弹层被当成失焦关闭.
++			commits.domFocus();
++			void load(false);
++		}));
++		store.add(addDisposableListener(close, EventType.CLICK, () => widget.hide()));
++		store.add(addDisposableListener(refresh, EventType.CLICK, () => {
++			filter.cancel();
++			void load(true);
++		}));
++
++		const changes = observableSignalFromEvent(this, Event.any(this.scm.onDidAddRepository, this.scm.onDidRemoveRepository));
++		store.add(autorun(reader => {
++			changes.read(reader);
++			repositories = Array.from(this.scm.repositories).filter(r => r.provider.providerId === 'git' && r.provider.historyProvider.read(reader));
++			const preferred = selected.read(reader);
++			repository = preferred && repositories.includes(preferred) ? preferred : repositories[0];
++			provider = repository?.provider.historyProvider.read(reader);
++			const ref = provider?.historyItemRef.read(reader);
++			revision = ref?.revision ?? ref?.id;
++			repo.disabled = repositories.length < 2;
++			repoName.textContent = [repository?.provider.name, ref?.name].filter(Boolean).join(' · ') || 'Git';
++			repo.title = repository?.provider.rootUri ? this.labels.getUriLabel(repository.provider.rootUri) : repoName.textContent;
++			filter.cancel();
++			void load(true);
++		}));
++
++		let menuOpen = false;
++		const menu = (anchor: IListContextMenuEvent<unknown>['anchor'], actions: IAction[]) => {
++			menuOpen = true;
++			this.menus.showContextMenu({
++				domForShadowRoot: popup, hostAsPopover: true, getAnchor: () => anchor, getActions: () => actions,
++				onHide: () => menuOpen = false
++			});
++		};
++		store.add(addDisposableListener(repo, EventType.CLICK, () => {
++			menu(repo, repositories.map(r => toAction({
++				id: 'cloudStudio.gitLog.repo.' + r.id, label: r.provider.rootUri ? this.labels.getUriLabel(r.provider.rootUri) : r.provider.name,
++				checked: r === repository, run: () => selected.set(r, undefined)
++			})));
++		}));
++		const copyId = async (item: ISCMHistoryItem) => {
++			if (store.isDisposed || commits.indexOf(item) < 0) {
++				return;
++			}
++			await this.clipboard.writeText(item.id);
++			if (!store.isDisposed && commits.getFocusedElements()[0] === item) {
++				status.textContent = chinese ? '已复制提交 ID' : localize('log.copied', "Commit ID copied");
++			}
++		};
++		store.add(addDisposableListener(copy, EventType.CLICK, () => {
++			const item = commits.getFocusedElements()[0];
++			if (item) {
++				void copyId(item).catch(onUnexpectedError);
++			}
++		}));
++		store.add(commits.onContextMenu(e => {
++			EventHelper.stop(e.browserEvent, true);
++			const item = e.element;
++			if (item) {
++				menu(e.anchor, [toAction({ id: 'cloudStudio.gitLog.copy', label: copyTitle, run: () => copyId(item) })]);
++			}
++		}));
++		const open = (file: ISCMHistoryItemChange | undefined) => {
++			const item = commits.getFocusedElements()[0];
++			if (!store.isDisposed && item && file && files.indexOf(file) >= 0 && (file.originalUri || file.modifiedUri)) {
++				widget.hide();
++				const label = basename(file.uri) + ' (' + shortId(item) + ')';
++				const original = { resource: file.originalUri };
++				const modified = { resource: file.modifiedUri };
++				// 单边文件使用原生多文件差异的空侧, 绝不拿工作区版本替代提交内容.
++				const input = file.originalUri && file.modifiedUri ? { label, original, modified }
++					: { label, resources: [{ original, modified }], isTransient: true, showFileList: false };
++				void this.editors.openEditor(input).catch(onUnexpectedError);
++			}
++		};
++		store.add(addDisposableListener(diff, EventType.CLICK, () => open(files.getFocusedElements()[0])));
++		store.add(files.onMouseDblClick(e => open(e.element)));
++		// List 的 Enter 处理会先阻止冒泡再触发选择事件. 在父容器捕获阶段决定按键归属.
++		store.add(addDisposableListener(fileHost, EventType.KEY_DOWN, key => {
++			const target = files.getHTMLElement();
++			if (key.target !== target || key.defaultPrevented || key.isComposing) {
++				return;
++			}
++			const event = new StandardKeyboardEvent(key);
++			if (event.keyCode !== KeyCode.Enter) {
++				return;
++			}
++
++			// 沿用工作台解析当前上下文和多段快捷键, 包括未命中时退出已有前缀. 只派发一次.
++			if (this.keys.inChordMode || this.keys.softDispatch(event, target).kind !== ResultKind.NoMatchingKb) {
++				key.stopPropagation();
++				if (this.keys.dispatchEvent(event, target)) {
++					key.preventDefault();
++				}
++				return;
++			}
++			if (event.equals(KeyCode.Enter) && this.context.getContextKeyValue<boolean>('cloudStudio.toolShortcuts')) {
++				EventHelper.stop(key, true);
++				open(files.getFocusedElements()[0]);
++			}
++		}, true));
++		store.add(files.onContextMenu(e => {
++			EventHelper.stop(e.browserEvent, true);
++			const file = e.element;
++			if (file && (file.originalUri || file.modifiedUri)) {
++				menu(e.anchor, [toAction({ id: 'cloudStudio.gitLog.diff', label: diffTitle, run: () => open(file) })]);
++			}
++		}));
++		store.add(widget.onDidHide(() => {
++			this.current = undefined;
++			if (menuOpen) {
++				this.contextView.hideContextView(true);
++			}
++			popup.remove();
++			store.dispose();
++		}));
++		widget.show();
++		input.focus();
++	}
++}
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/media/gitLog.css
+@@ -0,0 +1,162 @@
++/* 只接管日志自己的 QuickWidget, 不移动全局选择器. */
++.monaco-workbench.cloud-islands-layout > .quick-input-widget:has(> .quick-input-html-widget > .islands-git-log) {
++	--log-width: min(1080px, 94%);
++	box-sizing: border-box;
++	width: var(--log-width) !important;
++	left: calc((100% - var(--log-width)) / 2) !important;
++	top: clamp(38px, 10%, 130px) !important;
++	background: var(--islands-surface) !important;
++	color: var(--islands-text) !important;
++	border: 1px solid var(--islands-line) !important;
++	border-radius: 10px;
++	box-shadow: var(--islands-shadow, var(--vscode-shadow-xl));
++	overflow: hidden;
++	& > .quick-input-header { display: none; }
++}
++
++.monaco-workbench.cloud-islands-layout .islands-git-log {
++	container-type: inline-size;
++	display: flex;
++	flex-direction: column;
++	height: min(620px, 78vh);
++	font: var(--vscode-fontSize-body1)/20px var(--vscode-font-family);
++	& *, & { box-sizing: border-box; }
++	& :is(button, input) {
++		color: inherit;
++		font: inherit;
++		background: none;
++		border: 0;
++		padding: 0;
++		min-width: 0;
++	}
++	& button {
++		display: inline-flex;
++		align-items: center;
++		justify-content: center;
++		flex: none;
++		height: 26px;
++		min-width: 26px;
++		gap: 5px;
++		border-radius: 5px;
++		&:enabled:hover { background-color: var(--islands-hover); }
++		&:disabled { color: var(--islands-muted); }
++		&:focus-visible { outline: 2px solid var(--islands-accent); outline-offset: -2px; }
++	}
++	& :is(.log-bar, .log-tools, .log-footer, .log-meta, .log-search, .log-subject) {
++		display: flex;
++		align-items: center;
++		min-width: 0;
++		gap: 6px;
++	}
++	& :is(.log-name, .log-row > span, .log-row bdi, .log-footer span, .log-tools strong) {
++		white-space: nowrap;
++		overflow: hidden;
++		text-overflow: ellipsis;
++	}
++	& .log-bar {
++		flex: 0 0 40px;
++		padding: 0 10px;
++		background: var(--islands-frame);
++		border-bottom: 1px solid var(--islands-border);
++		& strong { white-space: nowrap; margin-inline-end: 6px; }
++		& button:first-of-type {
++			flex: 0 1 auto;
++			max-width: 44%;
++			padding-inline: 6px;
++			&:disabled .codicon-chevron-down { display: none; }
++		}
++	}
++	& .log-search {
++		margin-inline-start: auto;
++		height: 26px;
++		padding-inline: 6px;
++		flex: 0 1 310px;
++		border-radius: 5px;
++		background: var(--islands-surface);
++		box-shadow: inset 0 0 0 1px var(--islands-line);
++		&:focus-within { box-shadow: inset 0 0 0 2px var(--islands-accent); }
++		& input { flex: 1; outline: none !important; }
++	}
++	& .log-split {
++		display: grid;
++		grid-template-columns: minmax(0, 64fr) minmax(0, 36fr);
++		flex: 1;
++		min-height: 0;
++	}
++	& :is(.log-main, .log-detail) {
++		display: flex;
++		flex-direction: column;
++		min-height: 0;
++	}
++	& .log-detail { border-inline-start: 1px solid var(--islands-line); }
++	& .log-list { flex: 1; min-height: 0; overflow: hidden; }
++	& .monaco-list-row {
++		&:hover:not(.focused) { background: var(--islands-hover); }
++		&.focused { background: var(--islands-inactive); color: var(--islands-text); }
++	}
++	& .monaco-list:focus-within .monaco-list-row.focused {
++		background: var(--islands-selected);
++		color: var(--islands-text);
++	}
++	& .log-row {
++		height: 100%;
++		padding: 0 10px;
++		display: flex;
++		gap: 7px;
++		align-items: center;
++		& .codicon-git-commit { flex: none; color: var(--islands-accent); }
++		& .codicon-diff-added { color: var(--vscode-gitDecoration-addedResourceForeground); }
++		& .codicon-diff-removed { color: var(--vscode-gitDecoration-deletedResourceForeground); }
++		& .codicon-diff-modified { color: var(--vscode-gitDecoration-modifiedResourceForeground); }
++	}
++	& .log-main .log-row {
++		display: grid;
++		grid-template-columns: minmax(0, 1fr) 18% 142px 78px;
++		font-variant-numeric: tabular-nums;
++	}
++	& :is(.log-tools, .log-header) {
++		flex: 0 0 31px;
++		padding-inline: 10px;
++		border-bottom: 1px solid var(--islands-border);
++		background: var(--islands-tool);
++	}
++	& :is(.log-tools, .log-footer) { justify-content: space-between; }
++	& :is(.log-header, .log-hash, .log-meta, .log-footer, .log-search .codicon) { color: var(--islands-muted); }
++	& :is(.log-hash, .log-meta button) { font-family: var(--monaco-monospace-font); font-size: 12px; }
++	& .log-footer {
++		flex: 0 0 31px;
++		padding-inline: 10px;
++		border-top: 1px solid var(--islands-border);
++		& button { color: var(--islands-accent); padding-inline: 6px; }
++		& button[hidden] { display: none; }
++	}
++	& .log-info:not([hidden]) {
++		display: flex;
++		flex-direction: column;
++		border-top: 1px solid var(--islands-border);
++		padding: 4px 10px 8px;
++		height: 36%;
++		min-height: 92px;
++	}
++	& .log-meta {
++		flex: none;
++		flex-wrap: wrap;
++		row-gap: 0;
++		& .log-name { flex: 1 1 74px; }
++		& time { white-space: nowrap; font-variant-numeric: tabular-nums; }
++	}
++	& .log-message {
++		overflow: auto;
++		white-space: pre-wrap;
++		overflow-wrap: anywhere;
++		scrollbar-width: thin;
++		user-select: text;
++	}
++	@container (max-width: 870px) {
++		& .log-main .log-row {
++			grid-template-columns: minmax(0, 1fr) 24% 69px;
++			& > span:nth-child(3) { display: none; }
++		}
++		& .log-bar button:first-of-type { max-width: 33%; }
++	}
++}
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsHistory.ts
+@@ -0,0 +1,255 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import { cancelOnDispose } from '../../../../base/common/cancellation.js';
++import { Codicon } from '../../../../base/common/codicons.js';
++import { safeIntl } from '../../../../base/common/date.js';
++import { escapeIcons } from '../../../../base/common/iconLabels.js';
++import { Disposable, DisposableStore, MutableDisposable } from '../../../../base/common/lifecycle.js';
++import { language } from '../../../../base/common/platform.js';
++import { isEqual } from '../../../../base/common/resources.js';
++import { ThemeIcon } from '../../../../base/common/themables.js';
++import { URI } from '../../../../base/common/uri.js';
++import { getNLSLanguage, localize } from '../../../../nls.js';
++import { MenuId, MenuRegistry } from '../../../../platform/actions/common/actions.js';
++import { CommandsRegistry } from '../../../../platform/commands/common/commands.js';
++import { ContextKeyExpr } from '../../../../platform/contextkey/common/contextkey.js';
++import { FileOperationResult, IFileService, toFileOperationResult } from '../../../../platform/files/common/files.js';
++import { ILabelService } from '../../../../platform/label/common/label.js';
++import { INotificationService } from '../../../../platform/notification/common/notification.js';
++import { IQuickInputService, IQuickPickItem, IQuickPickSeparator, QuickInputButtonLocation } from '../../../../platform/quickinput/common/quickInput.js';
++import { IsAuxiliaryWindowContext, ResourceContextKey } from '../../../common/contextkeys.js';
++import { EditorResourceAccessor, SaveSourceRegistry, SideBySideEditor } from '../../../common/editor.js';
++import { IEditorService } from '../../../services/editor/common/editorService.js';
++import { IWorkbenchLayoutService } from '../../../services/layout/browser/layoutService.js';
++import { ITextFileService } from '../../../services/textfile/common/textfiles.js';
++import { IWorkingCopyHistoryEntry, IWorkingCopyHistoryService } from '../../../services/workingCopy/common/workingCopyHistory.js';
++import { IWorkingCopyService } from '../../../services/workingCopy/common/workingCopyService.js';
++import { ExplorerFolderContext } from '../../files/common/files.js';
++import { LocalHistoryFileSystemProvider } from '../../localHistory/browser/localHistoryFileSystemProvider.js';
++
++const chinese = getNLSLanguage() === 'zh-cn';
++const title = chinese ? '本地历史' : localize('history.title', "Local History");
++const comparePrevious = {
++	iconClass: ThemeIcon.asClassName(Codicon.compareChanges),
++	tooltip: chinese ? '与上一版本比较' : localize('history.previous', "Compare with Previous Revision")
++};
++const openRevision = {
++	iconClass: ThemeIcon.asClassName(Codicon.openPreview),
++	tooltip: chinese ? '打开只读版本' : localize('history.open', "Open Read-Only Revision")
++};
++const day = safeIntl.DateTimeFormat(language, { dateStyle: 'medium' });
++const time = safeIntl.DateTimeFormat(language, { timeStyle: 'medium' });
++
++interface Revision extends IQuickPickItem {
++	readonly entry: IWorkingCopyHistoryEntry;
++	readonly previous: IWorkingCopyHistoryEntry | undefined;
++}
++
++function revisions(entries: readonly IWorkingCopyHistoryEntry[], missing: ReadonlySet<string>): (Revision | IQuickPickSeparator)[] {
++	// 服务会在合并保存时原地修改条目. 固定显示时的时间和相邻关系, 筛选不改变比较对象.
++	const versions = entries.map(entry => ({ ...entry }));
++	const items: (Revision | IQuickPickSeparator)[] = [];
++	let group: string | undefined;
++	for (let index = versions.length - 1; index >= 0; index -= 1) {
++		const entry = versions[index];
++		if (missing.has(entry.id)) {
++			continue;
++		}
++		const older = versions[index - 1];
++		const previous = older && !missing.has(older.id) ? older : undefined;
++		const date = day.value.format(entry.timestamp);
++		if (group !== date) {
++			group = date;
++			items.push({ type: 'separator', label: date });
++		}
++
++		const source = SaveSourceRegistry.getSourceLabel(entry.source);
++		items.push({
++			entry, previous, label: escapeIcons(source),
++			description: entry.sourceDescription && escapeIcons(entry.sourceDescription),
++			detail: date + ' · ' + time.value.format(entry.timestamp),
++			iconClass: 'islands-history-revision ' + ThemeIcon.asClassName(Codicon.history),
++			buttons: previous ? [comparePrevious, openRevision] : [openRevision]
++		});
++	}
++	return items;
++}
++
++function sameRevision(current: IWorkingCopyHistoryEntry | undefined, shown: IWorkingCopyHistoryEntry): boolean {
++	return current?.id === shown.id && current.timestamp === shown.timestamp && isEqual(current.location, shown.location);
++}
++
++export class IslandsHistory extends Disposable {
++	private readonly session = this._register(new MutableDisposable<DisposableStore>());
++
++	constructor(
++		@IWorkbenchLayoutService layout: IWorkbenchLayoutService,
++		@IQuickInputService private readonly quick: IQuickInputService,
++		@IWorkingCopyHistoryService private readonly history: IWorkingCopyHistoryService,
++		@IWorkingCopyService private readonly copies: IWorkingCopyService,
++		@IFileService private readonly files: IFileService,
++		@ITextFileService private readonly textFiles: ITextFileService,
++		@IEditorService private readonly editors: IEditorService,
++		@ILabelService private readonly labels: ILabelService,
++		@INotificationService private readonly notifications: INotificationService
++	) {
++		super();
++		const id = 'cloudStudio.fileHistory';
++		const command = { id, title: chinese ? '显示本地历史' : localize('history.show', "Show Local History") };
++		this._register(CommandsRegistry.registerCommand(id, (_accessor, target?: URI) => {
++			if (layout.activeContainer !== layout.mainContainer || !layout.mainContainer.matches('.monaco-workbench.cloud-islands-layout')) {
++				return;
++			}
++			// 项目树和非活动标签都把右击目标作为首参. 只有无参入口取当前编辑器.
++			let resource = target ?? EditorResourceAccessor.getCanonicalUri(editors.activeEditor, { supportSideBySide: SideBySideEditor.PRIMARY });
++			if (resource?.scheme === LocalHistoryFileSystemProvider.SCHEMA) {
++				resource = LocalHistoryFileSystemProvider.fromLocalHistoryFileSystem(resource).associatedResource;
++			}
++			if (!URI.isUri(resource) || !files.hasProvider(resource)) {
++				notifications.info(chinese ? '请选择一个文件以查看本地历史。' : localize('history.select', "Select a file to view its local history."));
++				return;
++			}
++			return this.show(resource);
++		}));
++
++		const file = ContextKeyExpr.and(ResourceContextKey.IsFileSystemResource, IsAuxiliaryWindowContext.toNegated());
++		this._register(MenuRegistry.appendMenuItem(MenuId.ExplorerContext, {
++			command, group: '3_compare', order: 10, when: ContextKeyExpr.and(file, ExplorerFolderContext.toNegated())
++		}));
++		this._register(MenuRegistry.appendMenuItem(MenuId.EditorTitleContext, {
++			command, group: '2_files', order: 10, when: ContextKeyExpr.and(file, ContextKeyExpr.has('cloudStudio.islandsEditor'))
++		}));
++	}
++
++	private async resolveSnapshot(entry: IWorkingCopyHistoryEntry): Promise<URI | undefined> {
++		// 原生清理按完整 URI 查找编辑器, 不能给只读协议另加版本后缀.
++		const resource = LocalHistoryFileSystemProvider.toLocalHistoryFileSystem({ location: entry.location, associatedResource: entry.workingCopy.resource });
++		if (!this.textFiles.files.get(resource)) {
++			return await this.files.exists(entry.location) ? resource : undefined;
++		}
++
++		// 合并保存会复用同一位置, 只读提供方没有文件变化事件. 等缓存刷新后再核对时间和相邻关系.
++		try {
++			await this.textFiles.files.resolve(resource, { reload: { async: false }, forceReadFromFile: true });
++			return resource;
++		} catch (error) {
++			if (toFileOperationResult(error) === FileOperationResult.FILE_NOT_FOUND) {
++				return undefined;
++			}
++			throw error;
++		}
++	}
++
++	private async show(resource: URI): Promise<void> {
++		const store = new DisposableStore();
++		this.session.value = store;
++		const token = cancelOnDispose(store);
++		const missing = new Set<string>();
++		const picker = store.add(this.quick.createQuickPick<Revision>({ useSeparators: true }));
++		picker.title = title + ' · ' + this.labels.getUriLabel(resource, { relative: true });
++		picker.placeholder = chinese ? '按来源、日期或时间筛选版本' : localize('history.filter', "Filter revisions by source, date or time");
++		picker.ariaLabel = picker.title + ': ' + picker.placeholder;
++		picker.sortByLabel = false;
++		picker.matchOnDescription = true;
++		picker.matchOnDetail = true;
++		picker.okLabel = chinese ? '与当前文件比较' : localize('history.current', "Compare with Current File");
++		const clear = {
++			location: QuickInputButtonLocation.Inline, iconClass: ThemeIcon.asClassName(Codicon.clearAll),
++			tooltip: chinese ? '清空筛选' : localize('history.clear', "Clear Filter")
++		};
++		store.add(picker.onDidChangeValue(value => picker.buttons = value ? [clear] : []));
++		store.add(picker.onDidTriggerButton(() => {
++			picker.value = '';
++			picker.focusOnInput();
++		}));
++		store.add(picker.onDidHide(() => store.dispose()));
++
++		const open = async (item: Revision | undefined, action: 'current' | 'previous' | 'open') => {
++			if (!item || picker.busy) {
++				return;
++			}
++			picker.busy = true;
++			const { entry } = item;
++			let opening = false;
++			const previous = action === 'previous' ? item.previous : undefined;
++			try {
++				// 历史清理、合并保存或外部删除都可能发生在选择器打开期间.
++				const [selected, older, hasCurrent] = await Promise.all([
++					this.resolveSnapshot(entry),
++					previous && this.resolveSnapshot(previous),
++					action !== 'current' || this.copies.has(resource) || this.files.exists(resource)
++				]);
++				const entries = await this.history.getEntries(resource, token);
++				if (store.isDisposed) {
++					return;
++				}
++				const index = entries.findIndex(candidate => candidate.id === entry.id);
++				if (!selected || !sameRevision(entries[index], entry) || (previous && (!older || !sameRevision(entries[index - 1], previous)))) {
++					// 磁盘上失效的记录可能仍留在服务缓存中. 不跨过缺失版本做相邻比较.
++					if (!selected) {
++						missing.add(entry.id);
++					}
++					if (previous && !older) {
++						missing.add(previous.id);
++					}
++					picker.items = revisions(entries, missing);
++					picker.ok = picker.items.length > 0;
++					picker.validationMessage = chinese ? '版本已更改或过期，请重新选择。' : localize('history.expired', "The revision changed or expired. Select another revision.");
++					return;
++				}
++				if (!hasCurrent) {
++					picker.validationMessage = chinese ? '当前文件不存在，仍可打开只读版本。' : localize('history.missing', "The current file is missing. You can still open a read-only revision.");
++					return;
++				}
++
++				// 新旧版本始终从左到右排列. 与当前文件比较时保留工作副本中尚未保存的内容.
++				opening = true;
++				picker.hide();
++				const name = entry.workingCopy.name;
++				const stamp = (version: IWorkingCopyHistoryEntry) => day.value.format(version.timestamp).replace(/\//g, '-') + ' ' + time.value.format(version.timestamp);
++				if (action === 'open') {
++					await this.editors.openEditor({ resource: selected, label: name + ' (' + stamp(entry) + ')', options: { forceReload: true } });
++				} else {
++					const right = previous ? stamp(entry) : (chinese ? '当前' : localize('history.now', "Current"));
++					await this.editors.openEditor({
++						original: { resource: older ?? selected },
++						modified: { resource: previous ? selected : resource },
++						label: name + ' (' + stamp(previous ?? entry) + ' ↔ ' + right + ')'
++					});
++				}
++			} catch (error) {
++				if (this.session.value === store && (!store.isDisposed || opening)) {
++					this.notifications.error(error);
++				}
++			} finally {
++				if (!store.isDisposed) {
++					picker.selectedItems = [];
++					picker.busy = false;
++				}
++			}
++		};
++		store.add(picker.onDidAccept(() => open(picker.selectedItems[0], 'current')));
++		store.add(picker.onDidTriggerItemButton(({ item, button }) => open(item, button === comparePrevious ? 'previous' : 'open')));
++		picker.busy = true;
++		picker.show();
++		try {
++			const entries = await this.history.getEntries(resource, token);
++			if (!store.isDisposed) {
++				picker.items = revisions(entries, missing);
++				picker.ok = entries.length > 0;
++				picker.busy = false;
++				if (!entries.length) {
++					picker.validationMessage = chinese ? '此文件暂无本地历史。' : localize('history.empty', "No local history for this file.");
++				}
++			}
++		} catch (error) {
++			if (!store.isDisposed) {
++				picker.hide();
++				this.notifications.error(error);
++			}
++		}
++	}
++}
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/media/history.css
+@@ -0,0 +1,31 @@
++/* 保留 QuickPick 的虚拟行高、筛选高亮和操作栏焦点. 只调整历史记录的两行信息. */
++.monaco-workbench.cloud-islands-layout > .quick-input-widget .quick-input-list-entry:has(.islands-history-revision) {
++	& .quick-input-list-rows {
++		min-width: 0;
++		justify-content: center;
++	}
++
++	& .islands-history-revision {
++		box-sizing: border-box;
++		width: 24px;
++		padding-inline-end: 8px;
++		color: var(--islands-muted);
++	}
++
++	& .quick-input-list-row:first-child .monaco-icon-name-container {
++		font-weight: 500;
++	}
++
++	& .quick-input-list-label-meta {
++		box-sizing: border-box;
++		padding-inline-start: 24px;
++		font-variant-numeric: tabular-nums;
++		color: var(--islands-muted);
++		opacity: 1;
++	}
++
++	& .quick-input-list-entry-action-bar .action-label:focus-visible {
++		outline: 2px solid var(--islands-accent);
++		outline-offset: -1px;
++	}
++}

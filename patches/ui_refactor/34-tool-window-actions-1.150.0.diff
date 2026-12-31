@@ -1,0 +1,1555 @@
+--- a/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsAssistant.ts
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsAssistant.ts
+@@ -4,23 +4,26 @@
+  *--------------------------------------------------------------------------------------------*/
+ 
+ import { $, addDisposableListener, append, EventType, isHTMLButtonElement, isHTMLElement } from '../../../../base/browser/dom.js';
++import { StandardKeyboardEvent } from '../../../../base/browser/keyboardEvent.js';
+ import { cancelOnDispose } from '../../../../base/common/cancellation.js';
+ import { Codicon } from '../../../../base/common/codicons.js';
+-import { Event } from '../../../../base/common/event.js';
++import { Emitter, Event } from '../../../../base/common/event.js';
+ import { Disposable, DisposableStore, toDisposable } from '../../../../base/common/lifecycle.js';
+ import { Schemas } from '../../../../base/common/network.js';
+ import { autorun, observableFromEvent } from '../../../../base/common/observable.js';
+ import { basename, isEqual } from '../../../../base/common/resources.js';
+ import { ThemeIcon } from '../../../../base/common/themables.js';
+-import { getCodeEditor } from '../../../../editor/browser/editorBrowser.js';
++import { getCodeEditor, ICodeEditor, isDiffEditor } from '../../../../editor/browser/editorBrowser.js';
+ import { EditorOption } from '../../../../editor/common/config/editorOptions.js';
+ import { Range } from '../../../../editor/common/core/range.js';
+ import { getNLSLanguage, localize } from '../../../../nls.js';
+ import { MenuId, MenuRegistry } from '../../../../platform/actions/common/actions.js';
+ import { IClipboardService } from '../../../../platform/clipboard/common/clipboardService.js';
+ import { CommandsRegistry } from '../../../../platform/commands/common/commands.js';
+-import { ContextKeyExpr, RawContextKey } from '../../../../platform/contextkey/common/contextkey.js';
++import { ContextKeyExpr, IContextKeyService, RawContextKey } from '../../../../platform/contextkey/common/contextkey.js';
+ import { IInstantiationService } from '../../../../platform/instantiation/common/instantiation.js';
++import { IKeybindingService } from '../../../../platform/keybinding/common/keybinding.js';
++import { ResultKind } from '../../../../platform/keybinding/common/keybindingResolver.js';
+ import { IQuickInputService } from '../../../../platform/quickinput/common/quickInput.js';
+ import { IEditorService } from '../../../services/editor/common/editorService.js';
+ import { IWorkbenchLayoutService } from '../../../services/layout/browser/layoutService.js';
+@@ -76,12 +79,16 @@
+ 
+ export class IslandsAssistant extends Disposable {
+ 	private readonly lifetime = cancelOnDispose(this._store);
++	private readonly targetChanged = this._register(new Emitter<void>());
++	private lastSide: ICodeEditor | undefined;
+ 
+ 	constructor(
+ 		@IWorkbenchLayoutService layout: IWorkbenchLayoutService,
+ 		@IEditorService private readonly editors: IEditorService,
+ 		@IQuickInputService private readonly quick: IQuickInputService,
+ 		@IChatSessionsService private readonly sessions: IChatSessionsService,
++		@IContextKeyService private readonly context: IContextKeyService,
++		@IKeybindingService private readonly keys: IKeybindingService,
+ 	) {
+ 		super();
+ 		const root = layout.mainContainer;
+@@ -89,12 +96,13 @@
+ 			return;
+ 		}
+ 		if (root.classList.contains('cloud-islands-usage')) {
+-			this._register(addDisposableListener(root, EventType.KEY_DOWN, handlePanelKeys, true));
++			this._register(addDisposableListener(root, EventType.KEY_DOWN, event => handlePanelKeys(event, this.context, this.keys), true));
+ 		}
+ 		if (!root.classList.contains('cloud-islands-sessions')) {
+ 			return;
+ 		}
+ 
++		this.trackTarget();
+ 		const historyId = 'cloudStudio.islands.chatHistory';
+ 		const historyTitle = chinese ? '聊天历史记录' : localize('history', "Chat History");
+ 		this._register(CommandsRegistry.registerCommand(historyId, accessor => {
+@@ -159,6 +167,39 @@
+ 		this._register(chatWelcomeContentRegistry.register({ render: (container, context) => this.renderWelcome(container, context) }));
+ 	}
+ 
++	// 点击聊天时编辑器已经失焦. 只记当前差异的最后聚焦侧, 不缓存文件内容或选区.
++	private trackTarget(): void {
++		const active = this._register(new DisposableStore());
++		const track = () => {
++			active.clear();
++			this.lastSide = undefined;
++			const pane = this.editors.activeEditorPane;
++			if (pane) {
++				active.add(pane.onDidChangeControl(track));
++			}
++			const control = this.editors.activeTextEditorControl;
++			if (isDiffEditor(control)) {
++				for (const side of [control.getOriginalEditor(), control.getModifiedEditor()]) {
++					if (side.hasWidgetFocus()) {
++						this.lastSide = side;
++					}
++					active.add(side.onDidFocusEditorWidget(() => {
++						this.lastSide = side;
++						this.targetChanged.fire();
++					}));
++					active.add(side.onDidChangeModel(track));
++				}
++			}
++			this.targetChanged.fire();
++		};
++		this._register(Event.runAndSubscribe(this.editors.onDidActiveEditorChange, track));
++	}
++
++	private targetEditor(): ICodeEditor | null {
++		const control = this.editors.activeTextEditorControl;
++		return isDiffEditor(control) && this.lastSide === control.getOriginalEditor() ? this.lastSide : getCodeEditor(control);
++	}
++
+ 	private isTerminalDraft(widget: IChatWidget): boolean {
+ 		// 与原生输入框一致, 从当前会话类型而非上次选中的智能体读取命令前缀.
+ 		const resource = widget.viewModel?.model.sessionResource;
+@@ -173,7 +214,7 @@
+ 	}
+ 
+ 	private getTarget(widget: IChatWidget) {
+-		const editor = getCodeEditor(this.editors.activeTextEditorControl);
++		const editor = this.targetEditor();
+ 		const uri = editor?.getModel()?.uri;
+ 		if (!uri || !widget.attachmentCapabilities.supportsFileAttachments || ![Schemas.file, Schemas.vscodeRemote, Schemas.untitled].includes(uri.scheme)) {
+ 			return undefined;
+@@ -200,7 +241,8 @@
+ 			if (event.key !== 'ArrowDown' || event.defaultPrevented || event.isComposing || event.repeat
+ 				|| event.ctrlKey || event.metaKey || event.altKey || event.shiftKey || !isHTMLElement(target)
+ 				|| !target.matches('.chat-input-toolbar :is(.model-picker-name, .chat-mode-picker-item .action-label)')
+-				|| target.closest('.disabled, [aria-disabled="true"], [aria-expanded="true"]') || widget.input !== widget.inputPart) {
++				|| target.closest('.disabled, [aria-disabled="true"], [aria-expanded="true"]') || widget.input !== widget.inputPart
++				|| !canNavigate(event, target, this.context, this.keys)) {
+ 				return;
+ 			}
+ 			event.preventDefault();
+@@ -271,9 +313,9 @@
+ 			store.add(widget.onDidChangeViewModel(update));
+ 			store.add(widget.onDidChangeAgent(update));
+ 			const listeners = store.add(new DisposableStore());
+-			store.add(Event.runAndSubscribe(this.editors.onDidActiveEditorChange, () => {
++			store.add(Event.runAndSubscribe(this.targetChanged.event, () => {
+ 				listeners.clear();
+-				const editor = getCodeEditor(this.editors.activeTextEditorControl);
++				const editor = this.targetEditor();
+ 				if (editor) {
+ 					listeners.add(editor.onDidChangeCursorSelection(update));
+ 					listeners.add(editor.onDidChangeModel(update));
+@@ -331,8 +373,13 @@
+ 	}
+ }
+ 
++function canNavigate(event: KeyboardEvent, target: HTMLElement, context: IContextKeyService, keys: IKeybindingService): boolean {
++	return context.getContextKeyValue<boolean>('cloudStudio.toolShortcuts') === true && !keys.inChordMode
++		&& keys.softDispatch(new StandardKeyboardEvent(event), target).kind === ResultKind.NoMatchingKb;
++}
++
+ // 模型纵向移动, 表头和筛选组横向移动. 仅移动键盘焦点, 排序、筛选、日期网格仍交给原控件.
+-function handlePanelKeys(event: KeyboardEvent): void {
++function handlePanelKeys(event: KeyboardEvent, context: IContextKeyService, keys: IKeybindingService): void {
+ 	const target = event.target;
+ 	if (event.defaultPrevented || event.isComposing || event.altKey || event.shiftKey || event.ctrlKey || event.metaKey || !isHTMLButtonElement(target)) {
+ 		return;
+@@ -357,6 +404,9 @@
+ 	}
+ 
+ 	const index = buttons.indexOf(target);
++	if (index < 0 || !canNavigate(event, target, context, keys)) {
++		return;
++	}
+ 	const next = event.key === 'Home' ? 0 : event.key === 'End' ? buttons.length - 1 : index + (event.key === forward ? 1 : -1);
+ 	event.preventDefault();
+ 	event.stopPropagation();
+--- a/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsBranches.ts
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsBranches.ts
+@@ -46,10 +46,10 @@
+ 
+ type Ref = ISCMHistoryItemRef;
+ type Row = { key: string; label: string; icon: string; info: string; ref?: Ref; current?: boolean };
+-type Mode = 'browse' | 'create' | 'merge';
++type Mode = 'browse' | 'create' | 'merge' | 'checkout';
+ type Operation = 'cloudStudio.gitLog' | typeof mergeCommand | 'git.branch' | 'git.checkout' | 'git.checkoutDetached' | 'git.graph.checkout';
+ 
+-function checkoutCommand(ref: Ref, current: Ref | undefined): Operation | undefined {
++function checkoutCommand(ref: Ref, current: Ref | undefined, refs: readonly Ref[], upstream: Ref | undefined): Operation | 'chooseLocal' | undefined {
+ 	// git.checkout 接受短名而不是完整 ref. 不能把远程短名当本地分支或把选项传给 Git.
+ 	if (!ref.name || ref.id === current?.id || ref.name.startsWith('-') || ref.name === 'HEAD' || ref.name === '@') {
+ 		return undefined;
+@@ -58,7 +58,12 @@
+ 		return 'git.checkout';
+ 	}
+ 	if (ref.id === 'refs/remotes/' + ref.name && !ref.name.endsWith('/HEAD')) {
+-		return 'git.graph.checkout';
++		// Git 扩展会检出首个跟踪分支, 但历史服务只公开当前分支的上游.
++		// 有其它本地分支时让用户明确选择, 不按同名或相同提交猜测跟踪关系.
++		if (refs.some(candidate => candidate.id.startsWith('refs/heads/') && candidate.id !== current?.id)) {
++			return 'chooseLocal';
++		}
++		return upstream?.id === ref.id ? undefined : 'git.graph.checkout';
+ 	}
+ 	return ref.id === 'refs/tags/' + ref.name ? 'git.checkoutDetached' : undefined;
+ }
+@@ -188,6 +193,7 @@
+ 		let checking = false;
+ 		let sync = '';
+ 		let previousQuery = '';
++		let checkoutSource: Ref | undefined;
+ 
+ 		const live = () => !!repository && !!root && this.scm.getRepository(repository.id) === repository && resolveRepo() === repository
+ 			&& provider?.rootUri === root && provider?.historyProvider.get() === history && sameRef(head, history?.historyItemRef.get())
+@@ -206,12 +212,12 @@
+ 			setEnabled(create, canRun('git.branch', head));
+ 			setEnabled(chooseMerge, canRun(mergeCommand, head) && head?.id === 'refs/heads/' + head?.name);
+ 			setEnabled(branch, canRun('git.branch', selected));
+-			merge.hidden = mode === 'create' || !mergeSource(selected, head);
++			merge.hidden = mode === 'create' || mode === 'checkout' || !mergeSource(selected, head);
+ 			setEnabled(merge, !merge.hidden && canRun(mergeCommand, selected));
+ 			setEnabled(log, canRun('cloudStudio.gitLog', selected));
+-			const command = selected && checkoutCommand(selected, head);
+-			setEnabled(checkout, !!command && canRun(command, selected));
+-			checkout.hidden = !command || mode !== 'browse';
++			const command = selected && checkoutCommand(selected, head, refs, upstream);
++			setEnabled(checkout, !!command && canRun(command === 'chooseLocal' ? 'git.checkout' : command, selected));
++			checkout.hidden = !command || (mode !== 'browse' && mode !== 'checkout');
+ 		};
+ 
+ 		// 选择只进入分支操作页. 让返回按钮先获得焦点, 连按 Enter 也不会检出.
+@@ -224,20 +230,24 @@
+ 			back.hidden = !ref && mode === 'browse';
+ 			tools.hidden = mode !== 'browse';
+ 			scope.hidden = mode === 'browse';
+-			branch.hidden = mode === 'merge';
++			branch.hidden = mode === 'merge' || mode === 'checkout';
++			checkout.classList.toggle('branches-primary', mode === 'checkout');
+ 			branch.classList.toggle('branches-primary', mode === 'create');
+ 			merge.classList.toggle('branches-primary', mode === 'merge');
+-			const prompt = mode === 'create' ? (chinese ? '选择新分支的起点' : localize('branches.base', "Choose a Starting Point"))
++			const prompt = mode === 'checkout' ? (chinese ? '选择要切换到的本地分支' : localize('branches.selectLocal', "Select a Local Branch to Check Out"))
++				: mode === 'create' ? (chinese ? '选择新分支的起点' : localize('branches.base', "Choose a Starting Point"))
+ 				: (chinese ? '选择要合并的分支或标签' : localize('branches.mergeFrom', "Select a Branch or Tag to Merge"));
+ 			input.ariaLabel = input.placeholder = mode === 'browse' ? hint : prompt;
+-			scope.textContent = mode === 'create' ? createLabel : (chinese ? '合并到: ' + (head?.name ?? '') : localize('branches.into', "Merge into: {0}", head?.name ?? ''));
++			scope.textContent = mode === 'checkout' ? (chinese ? '本地分支 · 不更改跟踪关系' : localize('branches.localScope', "Local Branches · Tracking Unchanged"))
++				: mode === 'create' ? createLabel : (chinese ? '合并到: ' + (head?.name ?? '') : localize('branches.into', "Merge into: {0}", head?.name ?? ''));
+ 			scope.title = scope.textContent;
+ 			selection.title = selection.textContent = ref?.name ?? '';
+ 			if (ref) {
+ 				// 目标明确时将主操作移到摘要下一项, 保持视觉顺序和 Tab 顺序一致.
+-				summary.after(mode === 'create' ? branch : mode === 'merge' ? merge : log);
+-				const command = checkoutCommand(ref, head);
+-				const label = command === 'git.graph.checkout' ? (chinese ? '检出跟踪分支' : localize('branches.track', "Checkout Tracking Branch"))
++				summary.after(mode === 'create' ? branch : mode === 'merge' ? merge : mode === 'checkout' ? checkout : log);
++				const command = checkoutCommand(ref, head, refs, upstream);
++				const label = command === 'chooseLocal' ? (chinese ? '选择本地分支检出…' : localize('branches.chooseLocal', "Choose Local Branch to Check Out..."))
++					: command === 'git.graph.checkout' ? (chinese ? '检出跟踪分支' : localize('branches.track', "Checkout Tracking Branch"))
+ 					: command === 'git.checkoutDetached' ? (chinese ? '检出标签 (分离 HEAD)' : localize('branches.detach', "Checkout Tag (Detached HEAD)"))
+ 					: (chinese ? '切换到此分支' : localize('branches.switch', "Checkout Branch"));
+ 				checkout.title = checkout.ariaLabel = label;
+@@ -264,6 +274,7 @@
+ 			const previous = list.getFocusedElements()[0]?.key;
+ 			const query = input.value.toLowerCase().trim();
+ 			const matches = (ref: Ref) => (mode !== 'merge' || mergeSource(ref, head))
++				&& (mode !== 'checkout' || (ref.id.startsWith('refs/heads/') && checkoutCommand(ref, head, refs, upstream) === 'git.checkout'))
+ 				&& (!query || ref.name.toLowerCase().includes(query) || !!ref.revision?.toLowerCase().startsWith(query));
+ 			const rows: Row[] = [];
+ 			let count = 0;
+@@ -300,10 +311,14 @@
+ 				: count ? String(count) : (chinese ? '没有匹配的分支或标签' : localize('branches.empty', "No matching branches or tags"));
+ 		};
+ 
+-		// 选择起点和合并来源共用真实引用树. 返回管理页时恢复原搜索词.
+-		const choose = (next: 'create' | 'merge') => {
++		// 选择起点、合并来源和本地检出目标共用引用树. 返回时恢复原搜索词.
++		const choose = (next: Exclude<Mode, 'browse'>) => {
+ 			previousQuery = input.value;
++			checkoutSource = next === 'checkout' ? selected : undefined;
+ 			mode = next;
++			if (mode === 'checkout') {
++				collapsed.delete('refs/heads/');
++			}
+ 			input.value = '';
+ 			actions();
+ 			render();
+@@ -388,12 +403,14 @@
+ 				return;
+ 			}
+ 			const mergeTarget = id === mergeCommand ? target : undefined;
++			// 确认期间可能出现新的本地分支. 远程检出前再次核对所有可能的跟踪目标.
++			const patterns = mergeTarget ? [ref.id, mergeTarget.id] : id === 'git.graph.checkout' ? [ref.id, 'refs/heads'] : [ref.id];
+ 			const fresh = ref.id === ref.revision ? (sameRef(source.historyItemRef.get(), ref) ? [ref] : [])
+-				: await source.provideHistoryItemRefs(mergeTarget ? [ref.id, mergeTarget.id] : [ref.id], token).catch(() => undefined);
++				: await source.provideHistoryItemRefs(patterns, token).catch(() => undefined);
+ 			if (token.isCancellationRequested) {
+ 				return;
+ 			}
+-			const exact = id === mergeCommand || id === 'git.branch'
++			const exact = id !== 'cloudStudio.gitLog'
+ 				? await verifyRepository(this.commands, root, target, token).catch(() => false) : true;
+ 			if (token.isCancellationRequested) {
+ 				return;
+@@ -402,7 +419,8 @@
+ 			const matches = mergeTarget ? sameRef(mergeTarget, head) && verifyRefs(fresh, ref, mergeTarget) : fresh?.some(candidate => sameRef(candidate, ref));
+ 			if (!exact || !matches || !canRun(id, ref) || this.dialogs.hasDialog
+ 				|| (id === 'git.branch' && item?.id !== ref.revision)
+-				|| (id === 'git.graph.checkout' && (item?.id !== ref.revision || !item.references?.some(candidate => sameRef(candidate, ref))))) {
++				|| (id === 'git.graph.checkout' && (!fresh || checkoutCommand(ref, head, fresh, upstream) !== id
++					|| item?.id !== ref.revision || !item.references?.some(candidate => sameRef(candidate, ref))))) {
+ 				ready = false;
+ 				buttons();
+ 				status.textContent = stale;
+@@ -499,7 +517,14 @@
+ 			if (!selected) {
+ 				mode = 'browse';
+ 				input.value = previousQuery;
+-				void load();
++				// 从本地选择页返回原远程分支, 已更新或删除的引用不能继续使用.
++				const previous = checkoutSource;
++				checkoutSource = undefined;
++				if (previous && ready && refs.some(ref => sameRef(ref, previous))) {
++					actions(previous);
++				} else {
++					void load();
++				}
+ 			} else {
+ 				actions();
+ 				if (ready) {
+@@ -514,7 +539,10 @@
+ 		store.add(addDisposableListener(merge, EventType.CLICK, () => run(mergeCommand, selected).catch(onUnexpectedError)));
+ 		store.add(addDisposableListener(branch, EventType.CLICK, () => run('git.branch', selected).catch(onUnexpectedError)));
+ 		store.add(addDisposableListener(log, EventType.CLICK, () => run('cloudStudio.gitLog', selected).catch(onUnexpectedError)));
+-		store.add(addDisposableListener(checkout, EventType.CLICK, () => run(selected && checkoutCommand(selected, head), selected).catch(onUnexpectedError)));
++		store.add(addDisposableListener(checkout, EventType.CLICK, () => {
++			const command = selected && checkoutCommand(selected, head, refs, upstream);
++			return command === 'chooseLocal' ? choose('checkout') : run(command, selected).catch(onUnexpectedError);
++		}));
+ 		store.add(addDisposableListener(copy, EventType.CLICK, () => {
+ 			if (selected) {
+ 				const name = selected.name;
+--- a/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsCommit.ts
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsCommit.ts
+@@ -3,11 +3,10 @@
+  *  Licensed under the MIT License. See License.txt in the project root for license information.
+  *--------------------------------------------------------------------------------------------*/
+ 
+-import { $, addDisposableListener, append, DisposableResizeObserver, EventType, isHTMLElement, reset } from '../../../../base/browser/dom.js';
++import { $, addDisposableListener, append, DisposableResizeObserver, EventType, getActiveElement, isHTMLElement, reset } from '../../../../base/browser/dom.js';
+ import { IListRenderer } from '../../../../base/browser/ui/list/list.js';
+ import { List } from '../../../../base/browser/ui/list/listWidget.js';
+-import { Separator, SubmenuAction, toAction } from '../../../../base/common/actions.js';
+-import { cancelOnDispose } from '../../../../base/common/cancellation.js';
++import { ActionRunner, IAction, Separator, SubmenuAction, toAction } from '../../../../base/common/actions.js';
+ import { onUnexpectedError } from '../../../../base/common/errors.js';
+ import { Event } from '../../../../base/common/event.js';
+ import { Disposable, DisposableStore, toDisposable } from '../../../../base/common/lifecycle.js';
+@@ -23,6 +22,7 @@
+ import { IHoverService } from '../../../../platform/hover/browser/hover.js';
+ import { IInstantiationService } from '../../../../platform/instantiation/common/instantiation.js';
+ import { ILabelService } from '../../../../platform/label/common/label.js';
++import { registerQuickInputListMenu } from '../../../../platform/quickinput/browser/quickInputList.js';
+ import { IQuickInputService } from '../../../../platform/quickinput/common/quickInput.js';
+ import { API_OPEN_DIFF_EDITOR_COMMAND_ID, API_OPEN_EDITOR_COMMAND_ID } from '../../../browser/parts/editor/editorCommands.js';
+ import { IEditorService } from '../../../services/editor/common/editorService.js';
+@@ -135,20 +135,42 @@
+ 		const uri = provider.rootUri!;
+ 		const valid = () => !this._store.isDisposed && this.current === repo && this.scm.getRepository(repo.id) === repo;
+ 		const bar = append(this.root, $('.commit-bar'));
+-		const switchRepo = this.button(bar, 'repo', zh ? '选择仓库' : localize('commit.choose', "Select Repository"), async () => {
++		const switchRepo = this.button(bar, 'repo', zh ? '选择仓库' : localize('commit.choose', "Select Repository"), () => {
+ 			const choices = Array.from(this.scm.repositories).map(repository => ({
+ 				label: repository.provider.name, description: repository.provider.rootUri ? this.labels.getUriLabel(repository.provider.rootUri) : repository.provider.label, repository
+ 			}));
+-			const picked = await this.quick.pick(choices, { placeHolder: zh ? '选择提交仓库' : localize('commit.repo', "Select a repository to commit to") }, cancelOnDispose(store));
+-			if (picked && valid() && this.scm.getRepository(picked.repository.id) === picked.repository) {
+-				this.views.toggleVisibility(picked.repository, true);
++			const session = store.add(new DisposableStore());
++			const picker = session.add(this.quick.createQuickPick<typeof choices[number]>());
++			picker.placeholder = zh ? '选择提交仓库' : localize('commit.repo', "Select a repository to commit to");
++			picker.items = choices;
++			session.add(picker.onDidHide(() => store.delete(session)));
++			session.add(picker.onDidAccept(({ inBackground }) => {
++				// 中键不是切换仓库的确认. 清空选择, 保留下一次单击同一行的机会.
++				if (inBackground) {
++					picker.selectedItems = [];
++					return;
++				}
++				const picked = picker.selectedItems[0]?.repository;
++				picker.hide();
++				if (!picked || !valid() || this.scm.getRepository(picked.id) !== picked) {
++					return;
++				}
++				this.views.toggleVisibility(picked, true);
+ 				if (this.views.activeRepository.get()?.pinned) {
+-					this.views.pinActiveRepository(picked.repository);
+-				}
+-				this.views.focus(picked.repository);
++					this.views.pinActiveRepository(picked);
++				}
++				this.views.focus(picked);
+ 				if (!this._store.isDisposed) {
+-					this.update(picked.repository);
+-				}
++					this.update(picked);
++				}
++			}));
++			picker.show();
++			// 原生单选列表默认把右键当成确认. 仅在本选择器中改为聚焦, 不更改仓库.
++			const widget = getActiveElement()?.closest<HTMLElement>('.quick-input-widget');
++			if (widget && this.quick.currentQuickInput === picker) {
++				session.add(registerQuickInputListMenu(widget, () => picker.focusOnInput()));
++			} else {
++				picker.hide();
+ 			}
+ 		}, provider.name);
+ 		switchRepo.classList.add('commit-repository');
+@@ -331,14 +353,23 @@
+ 			// 保留插件为当前变更提供的操作, 不把其他资源或未选择的文件传给命令.
+ 			const menu = this.views.menus.getRepositoryMenus(provider).getResourceMenu(resource);
+ 			const extra = getFlatContextMenuActions(menu.getActions({ arg: resource })).filter(a => !['git.stage', 'git.unstage', 'git.openChange'].includes(a.id));
+-			this.menus.showContextMenu({ getAnchor: () => anchor, getActions: () => [
+-				toAction({ id: 'git.openChange', label: zh ? '显示差异' : localize('commit.diff', "Show Diff"), run: () => open(element) }),
++			// 菜单打开后资源可能已换组或被替换. 子菜单也走同一执行器, 避免扩展把旧句柄回退为活动文件.
++			const target = element;
++			const actionRunner = store.add(new class extends ActionRunner {
++				protected override async runAction(action: IAction, context?: unknown): Promise<void> {
++					if (live(target)) {
++						await super.runAction(action, context);
++					}
++				}
++			}());
++			this.menus.showContextMenu({ getAnchor: () => anchor, actionRunner, onHide: () => store.delete(actionRunner), getActions: () => [
++				toAction({ id: 'git.openChange', label: zh ? '显示差异' : localize('commit.diff', "Show Diff"), run: () => this.commands.executeCommand('git.openChange', resource) }),
+ 				toAction({ id: 'islands.jumpFile', label: zh ? '跳到源文件' : localize('commit.source', "Jump to Source"), enabled: !resource.decorations.strikeThrough,
+-					run: () => live(element) && this.editors.openEditor({ resource: resource.sourceUri }) }),
++					run: () => this.editors.openEditor({ resource: resource.sourceUri }) }),
+ 				toAction({ id: 'islands.index', label: element.group.id === 'index' ? unstage : stage, run: () => toggle(element) }),
+ 				...element.group.multiDiffEditorEnableViewChanges ? [toAction({
+ 					id: 'islands.reviewGroup', label: zh ? '从此文件开始审阅' : localize('commit.review', "Review Changes from Here"),
+-					run: () => live(element) && OpenScmGroupAction.openMultiFileDiffEditor(this.editors, element.group.label, uri, element.group.id,
++					run: () => OpenScmGroupAction.openMultiFileDiffEditor(this.editors, element.group.label, uri, element.group.id,
+ 						{ viewState: { revealData: { resource: { original: resource.multiDiffEditorOriginalUri, modified: resource.multiDiffEditorModifiedUri } } } })
+ 				})] : [],
+ 				...extra.length ? [new Separator(), new SubmenuAction('islands.extra', zh ? '更多操作' : localize('commit.more', "More Actions"), extra)] : []
+--- a/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsEditor.ts
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsEditor.ts
+@@ -4,12 +4,16 @@
+  *--------------------------------------------------------------------------------------------*/
+ 
+ import { $, addDisposableListener, append, DisposableResizeObserver, EventHelper, EventType, isHTMLElement } from '../../../../base/browser/dom.js';
++import { StandardKeyboardEvent } from '../../../../base/browser/keyboardEvent.js';
++import { EventType as TouchEventType, GestureEvent } from '../../../../base/browser/touch.js';
+ import { IAction, Separator, toAction } from '../../../../base/common/actions.js';
+ import { Codicon } from '../../../../base/common/codicons.js';
+ import { onUnexpectedError } from '../../../../base/common/errors.js';
+ import { Disposable, DisposableMap, DisposableStore, toDisposable } from '../../../../base/common/lifecycle.js';
+ import { isEqual } from '../../../../base/common/resources.js';
++import { URI } from '../../../../base/common/uri.js';
+ import { ICodeEditor, IDiffEditor, IOverlayWidget, isCodeEditor, isDiffEditor, OverlayWidgetPositionPreference } from '../../../../editor/browser/editorBrowser.js';
++import { DiffEditorWidget } from '../../../../editor/browser/widget/diffEditor/diffEditorWidget.js';
+ import { getNLSLanguage, localize } from '../../../../nls.js';
+ import { MenuId, MenuRegistry } from '../../../../platform/actions/common/actions.js';
+ import { CommandsRegistry, ICommandService } from '../../../../platform/commands/common/commands.js';
+@@ -18,12 +22,14 @@
+ import { IContextMenuService, IContextViewService } from '../../../../platform/contextview/browser/contextView.js';
+ import { IHoverService } from '../../../../platform/hover/browser/hover.js';
+ import { IKeybindingService } from '../../../../platform/keybinding/common/keybinding.js';
++import { ResultKind } from '../../../../platform/keybinding/common/keybindingResolver.js';
+ import { IMarkerService, MarkerSeverity } from '../../../../platform/markers/common/markers.js';
+ import { IWorkspaceContextService, WorkbenchState } from '../../../../platform/workspace/common/workspace.js';
+ import { IEditorGroupView } from '../../../browser/parts/editor/editor.js';
+ import { SHOW_EDITORS_IN_GROUP, TOGGLE_MAXIMIZE_EDITOR_GROUP } from '../../../browser/parts/editor/editorCommands.js';
+ import { AuxiliaryBarVisibleContext, EditorGroupEditorsCountContext, EditorPartMaximizedEditorGroupContext, EditorPartMultipleEditorGroupsContext, MultipleEditorsSelectedInGroupContext, PanelVisibleContext, SideBarVisibleContext } from '../../../common/contextkeys.js';
+-import { CloseDirection, isEditorCommandsContext } from '../../../common/editor.js';
++import { CloseDirection, EditorResourceAccessor, isEditorCommandsContext, SideBySideEditor } from '../../../common/editor.js';
++import { EditorInput } from '../../../common/editor/editorInput.js';
+ import { IEditorGroup, IEditorGroupsService } from '../../../services/editor/common/editorGroupsService.js';
+ import { IWorkbenchLayoutService, Parts } from '../../../services/layout/browser/layoutService.js';
+ import { IViewsService } from '../../../services/views/common/viewsService.js';
+@@ -36,6 +42,44 @@
+ const inEditor = new RawContextKey<boolean>('cloudStudio.islandsEditor', undefined, true);
+ const toolsHidden = new RawContextKey<boolean>('cloudStudio.editorToolsHidden', undefined, true);
+ const tools = [Parts.SIDEBAR_PART, Parts.AUXILIARYBAR_PART, Parts.PANEL_PART] as const;
++
++// 菜单持有的是打开时的索引. 同一文件的不同历史对比可共享主侧 URI, 还需核对实际标签实例.
++const tabTargets = new WeakMap<IEditorGroup, WeakRef<EditorInput>>();
++export function resolveTabTarget(group: IEditorGroup, index: number, resource: URI | undefined): EditorInput | undefined {
++	const editor = group.getEditorByIndex(index);
++	if (!editor || tabTargets.get(group)?.deref() !== editor) {
++		return undefined;
++	}
++	const original = EditorResourceAccessor.getOriginalUri(editor, { supportSideBySide: SideBySideEditor.PRIMARY });
++	return !resource || isEqual(resource, original) ? editor : undefined;
++}
++
++// 编辑后 Monaco 暂时保留上一次映射. 即使刚打开菜单, 也要等当前模型的计算完成.
++export function watchCurrentDiff(diff: IDiffEditor, store: DisposableStore, render: (ready: boolean) => void): void {
++	let initial = true;
++	store.add(toDisposable(() => { initial = false; }));
++	const invalidate = () => {
++		initial = false;
++		render(false);
++	};
++	store.add(diff.getOriginalEditor().onDidChangeModelContent(invalidate));
++	store.add(diff.getModifiedEditor().onDidChangeModelContent(invalidate));
++	store.add(diff.onDidChangeModel(invalidate));
++	store.add(diff.onDidUpdateDiff(() => {
++		initial = false;
++		render(true);
++	}));
++	if (diff instanceof DiffEditorWidget) {
++		render(false);
++		void diff.waitForDiff().then(() => {
++			if (initial && !store.isDisposed) {
++				render(true);
++			}
++		}).catch(onUnexpectedError);
++	} else {
++		render(true);
++	}
++}
+ 
+ export class IslandsEditor extends Disposable {
+ 	private readonly canRestoreTools;
+@@ -130,7 +174,7 @@
+ 				return;
+ 			}
+ 			const group = this.groups.mainPart.getGroup(context.groupId);
+-			const editor = group?.getEditorByIndex(context.editorIndex);
++			const editor = group && resolveTabTarget(group, context.editorIndex, args.find(URI.isUri));
+ 			if (group && editor && context.editorIndex > group.stickyCount && group.selectedEditors.length <= 1) {
+ 				return group.closeEditors({ direction: CloseDirection.LEFT, except: editor, excludeSticky: true });
+ 			}
+@@ -215,6 +259,32 @@
+ 		store.add(this.keys.onDidUpdateKeybindings(refresh));
+ 		refresh();
+ 
++		const tabInput = (tab: HTMLElement) => {
++			// 第二行使用独立的非固定标签模型, 行内下标需加上第一行的固定标签数.
++			const offset = title.classList.contains('two-tab-bars') && !tab.classList.contains('sticky') ? group.stickyCount : 0;
++			const index = Array.from(tab.parentElement!.children).indexOf(tab);
++			return group.getEditorByIndex(offset + index);
++		};
++		// 在原生标签菜单打开前记录目标. 鼠标、触摸和 Shift+F10 不依赖工具快捷键开关.
++		const remember = (target: EventTarget | null | undefined) => {
++			const tab = isHTMLElement(target) && target.closest<HTMLElement>('.tabs-container > .tab');
++			const editor = tab && tabInput(tab);
++			if (editor) {
++				tabTargets.set(group, new WeakRef(editor));
++			} else {
++				tabTargets.delete(group);
++			}
++		};
++		store.add(toDisposable(() => tabTargets.delete(group)));
++		store.add(addDisposableListener(title, EventType.CONTEXT_MENU, e => remember(e.target), true));
++		// 触摸手势会向标签和外层标签栏分别派发, 两次都按最初命中的节点解析.
++		store.add(addDisposableListener(title, TouchEventType.Contextmenu, (e: GestureEvent) => remember(e.initialTarget ?? e.target), true));
++		store.add(addDisposableListener(title, EventType.KEY_DOWN, e => {
++			if (e.key === 'F10' && e.shiftKey) {
++				remember(e.target);
++			}
++		}, true));
++
+ 		// Frame 只在交互开关启用时设置这个上下文, 否则保留原生单击和双击.
+ 		if (!group.scopedContextKeyService.getContextKeyValue<boolean>('cloudStudio.toolShortcuts')) {
+ 			return;
+@@ -222,6 +292,9 @@
+ 		// 仅在标签本身取得焦点时打开组内溢出列表, 不截获正文和工具栏按键.
+ 		store.add(addDisposableListener(title, EventType.KEY_DOWN, e => {
+ 			if (e.key === 'ArrowDown' && e.altKey && !e.shiftKey && !e.ctrlKey && !e.metaKey && group.count > 1 && isHTMLElement(e.target) && e.target.matches('.tabs-container > .tab')) {
++				if (e.isComposing || e.defaultPrevented || this.keys.inChordMode || this.keys.softDispatch(new StandardKeyboardEvent(e), e.target).kind !== ResultKind.NoMatchingKb) {
++					return;
++				}
+ 				EventHelper.stop(e, true);
+ 				void this.commands.executeCommand(SHOW_EDITORS_IN_GROUP, { groupId: group.id }).catch(onUnexpectedError);
+ 			}
+@@ -235,10 +308,7 @@
+ 			}
+ 			const tab = e.target.closest<HTMLElement>('.tabs-container > .tab');
+ 			if (tab) {
+-				// 第二行使用独立的非固定标签模型, 行内下标需加上第一行的固定标签数.
+-				const offset = title.classList.contains('two-tab-bars') && !tab.classList.contains('sticky') ? group.stickyCount : 0;
+-				const index = Array.from(tab.parentElement!.children).indexOf(tab);
+-				const editor = group.getEditorByIndex(offset + index);
++				const editor = tabInput(tab);
+ 				if (!editor) {
+ 					return;
+ 				}
+@@ -420,18 +490,15 @@
+ 					diff.goToDiff(direction);
+ 				}));
+ 			}
+-			const updateChanges = () => {
+-				const total = diff.getLineChanges()?.length ?? 0;
++			const updateChanges = (ready: boolean) => {
++				const total = ready ? diff.getLineChanges()?.length ?? 0 : 0;
+ 				changes.hidden = !total;
+ 				count.textContent = String(total);
+ 				changeLabel = total ? (chinese ? `${total} 处差异` : localize('diff.count', "Changes: {0}", total)) : '';
+ 				count.ariaLabel = changeLabel;
+ 				updateMenu();
+ 			};
+-			store.add(diff.onDidUpdateDiff(updateChanges));
+-			store.add(diff.onDidChangeModel(closeMenu));
+-			store.add(diff.onDidChangeModel(updateChanges));
+-			updateChanges();
++			watchCurrentDiff(diff, store, updateChanges);
+ 		}
+ 		const widget: IOverlayWidget = {
+ 			getId: () => 'cloudStudio.inspections',
+--- a/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsEditorPopups.ts
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsEditorPopups.ts
+@@ -6,6 +6,7 @@
+ import { $, addDisposableListener, append, EventHelper, EventType, getDomNodePagePosition, isHTMLElement, isHTMLInputElement, isHTMLTextAreaElement } from '../../../../base/browser/dom.js';
+ import { IAction, SubmenuAction, toAction } from '../../../../base/common/actions.js';
+ import { Disposable, DisposableMap, DisposableStore, toDisposable } from '../../../../base/common/lifecycle.js';
++import { autorun } from '../../../../base/common/observable.js';
+ import { hasKey } from '../../../../base/common/types.js';
+ import { ICodeEditor, isCodeEditor, isDiffEditor } from '../../../../editor/browser/editorBrowser.js';
+ import { EditorOption } from '../../../../editor/common/config/editorOptions.js';
+@@ -15,6 +16,7 @@
+ import { FindWidgetSearchHistory } from '../../../../editor/contrib/find/browser/findWidgetSearchHistory.js';
+ import { ReplaceWidgetHistory } from '../../../../editor/contrib/find/browser/replaceWidgetHistory.js';
+ import { getNLSLanguage, localize } from '../../../../nls.js';
++import { IContextKeyService } from '../../../../platform/contextkey/common/contextkey.js';
+ import { IContextViewService, IOpenContextView } from '../../../../platform/contextview/browser/contextView.js';
+ import { IHoverService } from '../../../../platform/hover/browser/hover.js';
+ import { IKeybindingService } from '../../../../platform/keybinding/common/keybinding.js';
+@@ -22,6 +24,7 @@
+ import { IEditorGroup, IEditorGroupsService } from '../../../services/editor/common/editorGroupsService.js';
+ import { IWorkbenchLayoutService } from '../../../services/layout/browser/layoutService.js';
+ import { GutterActionsRegistry } from '../../codeEditor/browser/editorLineNumberMenu.js';
++import { MergeEditor } from '../../mergeEditor/browser/view/mergeEditor.js';
+ import { cyclePopupFocus, toolTip } from './islandsControls.js';
+ 
+ const chinese = getNLSLanguage() === 'zh-cn';
+@@ -71,6 +74,22 @@
+ 					return;
+ 				}
+ 				active.add(pane.onDidChangeControl(refresh));
++				// 合并编辑器只向工作台暴露结果侧. 在输入和基线的局部上下文遮蔽无法解析目标的正文命令.
++				if (pane instanceof MergeEditor) {
++					active.add(autorun(reader => {
++						const model = pane.viewModel.read(reader);
++						if (!model) {
++							return;
++						}
++						for (const side of [model.inputCodeEditorView1, model.inputCodeEditorView2, model.baseCodeEditorView.read(reader)]) {
++							side?.editor.invokeWithinContext(accessor => {
++								const key = accessor.get(IContextKeyService).createKey<boolean>('cloudStudio.islandsEditor', undefined);
++								key.set(false);
++								reader.store.add(toDisposable(() => key.reset()));
++							});
++						}
++					}));
++				}
+ 				const control = pane.getControl();
+ 				const editors = isCodeEditor(control) ? [control] : isDiffEditor(control) ? [control.getOriginalEditor(), control.getModifiedEditor()] : [];
+ 				for (const editor of editors) {
+--- a/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsHeader.ts
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsHeader.ts
+@@ -3,7 +3,7 @@
+  *  Licensed under the MIT License. See License.txt in the project root for license information.
+  *--------------------------------------------------------------------------------------------*/
+ 
+-import { $, addDisposableListener, append, EventType, isActiveElement, isHTMLElement, prepend } from '../../../../base/browser/dom.js';
++import { $, addDisposableListener, append, EventType, getActiveElement, isActiveElement, isHTMLElement, ModifierKeyEmitter, prepend } from '../../../../base/browser/dom.js';
+ import { ActionBar } from '../../../../base/browser/ui/actionbar/actionbar.js';
+ import { AnchorAlignment } from '../../../../base/browser/ui/contextview/contextview.js';
+ import { HoverPosition } from '../../../../base/browser/ui/hover/hoverWidget.js';
+@@ -16,6 +16,7 @@
+ import { unmnemonicLabel } from '../../../../base/common/labels.js';
+ import { Disposable, DisposableStore, MutableDisposable, toDisposable } from '../../../../base/common/lifecycle.js';
+ import { autorun, derived } from '../../../../base/common/observable.js';
++import { isMacintosh } from '../../../../base/common/platform.js';
+ import { truncateMiddle } from '../../../../base/common/strings.js';
+ import { ThemeIcon } from '../../../../base/common/themables.js';
+ import { EditorExtensionsRegistry } from '../../../../editor/browser/editorExtensions.js';
+@@ -42,7 +43,7 @@
+ import { IHostService } from '../../../services/host/browser/host.js';
+ import { IWorkbenchLayoutService } from '../../../services/layout/browser/layoutService.js';
+ import { ADD_CONFIGURATION_ID, DEBUG_CONFIGURE_COMMAND_ID, DEBUG_CONFIGURE_LABEL, DEBUG_RUN_COMMAND_ID, DEBUG_RUN_LABEL, DEBUG_START_COMMAND_ID, DEBUG_START_LABEL, DISCONNECT_AND_SUSPEND_ID, DISCONNECT_ID, DISCONNECT_LABEL, FOCUS_SESSION_ID, RESTART_LABEL, RESTART_SESSION_ID, SELECT_DEBUG_SESSION_ID, SELECT_DEBUG_SESSION_LABEL, STOP_ID, STOP_LABEL } from '../../debug/browser/debugCommands.js';
+-import { CONTEXT_DEBUGGERS_AVAILABLE, CONTEXT_FOCUSED_SESSION_IS_ATTACH, IDebugService, State, VIEWLET_ID as DEBUG_VIEW } from '../../debug/common/debug.js';
++import { CONTEXT_DEBUGGERS_AVAILABLE, CONTEXT_FOCUSED_SESSION_IS_ATTACH, IDebugService, IDebugSession, State, VIEWLET_ID as DEBUG_VIEW } from '../../debug/common/debug.js';
+ import { ISCMViewService, VIEWLET_ID as SCM_VIEW } from '../../scm/common/scm.js';
+ import { branchMenuCommands } from './islandsBranchActions.js';
+ import { toolTip } from './islandsControls.js';
+@@ -65,7 +66,7 @@
+ 	private readonly editorKeys = new Set<string>();
+ 
+ 	// 菜单获得焦点后仍按当前编辑器的语言服务和只读状态判断可用性.
+-	trackEditor(editors: IEditorService): void {
++	trackEditor(editors: IEditorService, container: HTMLElement): void {
+ 		const listener = this._register(new MutableDisposable());
+ 		this._register(Event.runAndSubscribe(editors.onDidActiveEditorChange, () => {
+ 			this.editorContext = editors.activeEditorPane?.scopedContextKeyService;
+@@ -78,8 +79,18 @@
+ 		}));
+ 
+ 		// Git 扩展和仓库可能晚于工作台就绪.
+-		const keys = new Set(['config.git.enabled', 'git.missing', 'gitOpenRepositoryCount']);
+-		this._register(Event.filter(this.contextKeyService.onDidChangeContext, e => e.affectsSome(keys))(() => this.updateMenubar()));
++		const keys = new Set(['config.git.enabled', 'git.missing', 'gitOpenRepositoryCount', 'operationInProgress']);
++		this._register(Event.filter(this.contextKeyService.onDidChangeContext, e => e.affectsSome(keys))(() => {
++			// 原生菜单获得焦点后冻结动作快照. 先撤销旧快照, 再同步按扩展的前置条件更新.
++			const active = getActiveElement(container.ownerDocument);
++			// 仅在旧菜单可能仍允许执行失效操作时撤销. 忙态结束不抢走其他菜单的焦点.
++			const unavailable = this.contextKeyService.getContextKeyValue('operationInProgress')
++				|| !isGitEnabled(this.contextKeyService) || !Number(this.contextKeyService.getContextKeyValue('gitOpenRepositoryCount'));
++			if (unavailable && isHTMLElement(active) && container.contains(active)) {
++				active.blur();
++			}
++			this.doUpdateMenubar(false);
++		}));
+ 		this._register(Event.filter(MenuRegistry.onDidChangeMenu, e => e.has(MenuId.CommandPalette))(() => this.updateMenubar()));
+ 	}
+ 
+@@ -242,9 +253,14 @@
+ 		this._register(toDisposable(() => header.remove()));
+ 
+ 		// 下拉项收起文字后仍保留完整的读屏名称和快捷键提示.
++		const binding = (id: string) => keybindings.lookupKeybinding(id, contextKeys, true);
+ 		const button = (parent: HTMLElement, name: string, label: string, run: () => Promise<unknown>, command?: () => string) => {
+ 			const element = append(parent, $<HTMLButtonElement>(`button.islands-button.islands-${name}`, { type: 'button', 'aria-label': label }));
+-			this._register(toolTip(element, hover, keybindings, command));
++			this._register(toolTip(element, hover, keybindings, () => {
++				const id = command?.();
++				// 暂停时 F5 属于继续, 不能把未满足 when 的默认键标在启动按钮上.
++				return id && binding(id) ? id : undefined;
++			}));
+ 			this._register(addDisposableListener(element, EventType.CLICK, () => run().catch(onUnexpectedError)));
+ 			return element;
+ 		};
+@@ -252,7 +268,6 @@
+ 
+ 		// 汉堡键展开为同一行的真实菜单. 缩放溢出、子菜单、Alt+F10 和 Esc 由原生控制器处理.
+ 		const menubar = this._register(instantiation.createInstance(IslandsMenubar));
+-		menubar.trackEditor(editors);
+ 		const menu = button(header, 'menu', (chinese ? '主菜单' : localize('islands.mainMenu', "Main Menu")), async () => menubar.toggleFocus(), () => 'workbench.actions.menubar.focus');
+ 		icon(menu, Codicon.menu);
+ 		// 让原生菜单从编辑器接收焦点, Esc 和编辑命令才能回到原来的输入控件.
+@@ -264,11 +279,15 @@
+ 		menu.ariaHasPopup = 'menu';
+ 		menu.ariaExpanded = 'false';
+ 		this._register(menubar.onVisibilityChange(visible => menu.ariaExpanded = String(visible)));
+-		menubar.create(append(header, $('.menubar.islands-menubar')), true);
++		const menuContainer = append(header, $('.menubar.islands-menubar'));
++		menubar.trackEditor(editors, menuContainer);
++		menubar.create(menuContainer, true);
+ 		const widgets = append(header, $('.islands-widgets'));
+ 
+ 		// 使用工作台自带的分组标题, 读屏、方向键和首项定位会跳过标题.
+ 		const section = (title: string, items: IAction[]) => items.length ? [new Separator(title), ...items] : [];
++		const modifiers = ModifierKeyEmitter.getInstance();
++		let newProjectWindow = false;
+ 		const dropdown = (name: string, label: string, getActions: (token: CancellationToken) => IAction[] | Promise<IAction[]>) => {
+ 			const pending = this._register(new MutableDisposable<DisposableStore>());
+ 			const element: HTMLButtonElement = button(widgets, name, label, async () => {
+@@ -297,11 +316,19 @@
+ 				menus.showContextMenu({
+ 					getAnchor: () => element,
+ 					getActions: () => actions,
++					getKeyBinding: item => binding(item.id),
+ 					getMenuClassName: () => 'islands-header-popup',
+ 					anchorAlignment: name === 'project' || name === 'branch' ? AnchorAlignment.LEFT : AnchorAlignment.RIGHT,
+ 					getCheckedActionsRepresentation: () => name === 'config' ? 'radio' : 'checkbox',
+ 					autoSelectItem: selected >= 0 ? selected : true,
+-					onHide: () => element.ariaExpanded = 'false'
++					onHide: cancelled => {
++						element.ariaExpanded = 'false';
++						// ContextMenuService 在执行动作前关闭菜单并清空修饰键. 在清空前取本次选择的状态.
++						if (name === 'project' && !cancelled) {
++							const keys = modifiers.keyStatus;
++							newProjectWindow = isMacintosh ? keys.metaKey || keys.altKey : keys.ctrlKey || keys.shiftKey;
++						}
++					}
+ 				});
+ 			});
+ 			element.ariaHasPopup = 'menu';
+@@ -345,7 +372,7 @@
+ 				const label = item.label && !item.label.includes(path) ? `${item.label} — ${path}` : item.label || path;
+ 				return toAction({
+ 					id: 'islands.openProject', label: unmnemonicLabel(truncateMiddle(label, 64)), tooltip: label,
+-					run: () => host.openWindow([target], { remoteAuthority: item.remoteAuthority || null })
++					run: () => host.openWindow([target], { forceNewWindow: newProjectWindow, remoteAuthority: item.remoteAuthority || null })
+ 				});
+ 			});
+ 			const all = MenuRegistry.getCommand('workbench.action.openRecent')!;
+@@ -384,14 +411,16 @@
+ 		const branch = button(widgets, 'branch', sourceControl, () => {
+ 			const { root } = activeBranch.get();
+ 			return root ? commands.executeCommand('cloudStudio.gitBranches', root) : commands.executeCommand(SCM_VIEW);
+-		}, () => 'cloudStudio.gitBranches');
+-		branch.ariaHasPopup = 'dialog';
+-		icon(branch, Codicon.gitBranch);
++		}, () => activeBranch.get().root ? 'cloudStudio.gitBranches' : SCM_VIEW);
++		const branchIcon = icon(branch, Codicon.gitBranch);
+ 		const branchName = append(branch, $('span.islands-label'));
+-		icon(branch, Codicon.chevronDown);
++		const branchArrow = icon(branch, Codicon.chevronDown);
+ 		this._register(autorun(reader => {
+ 			const { name, root, busy } = activeBranch.read(reader);
+-			branchName.textContent = name || sourceControl;
++			branchName.textContent = root && name ? name : sourceControl;
++			branch.ariaHasPopup = root ? 'dialog' : 'false';
++			branchArrow.hidden = !root;
++			branchIcon.className = ThemeIcon.asClassName(root ? Codicon.gitBranch : Codicon.sourceControl);
+ 			branch.ariaLabel = root ? (chinese ? `Git 分支: ${name}` : localize('islands.checkout', "Git Branches: {0}", name)) : sourceControl;
+ 			branch.disabled = busy;
+ 		}));
+@@ -472,13 +501,21 @@
+ 		const stopIcon = icon(stop, Codicon.debugStop);
+ 		const model = debug.getViewModel();
+ 		const keys = new Set([CONTEXT_DEBUGGERS_AVAILABLE.key, CONTEXT_FOCUSED_SESSION_IS_ATTACH.key]);
++		// 子会话的终止和断开请求会沿托管链上传, 标签必须指向实际受影响的会话.
++		const stopTarget = (session: IDebugSession) => {
++			while (session.lifecycleManagedByParent && session.parentSession) {
++				session = session.parentSession;
++			}
++			return session;
++		};
+ 		const runChanged = Event.any(manager.onDidSelectConfiguration, debug.onDidChangeState, model.onDidFocusSession, Event.filter(contextKeys.onDidChangeContext, e => e.affectsSome(keys)));
+ 		this._register(Event.runAndSubscribe(runChanged, () => {
+ 			const { name, launch, type } = manager.selectedConfiguration;
+ 			const session = model.focusedSession;
+ 			const active = !!session && session.state !== State.Inactive && debug.state !== State.Inactive && !session.suppressDebugToolbar;
+ 			const matches = active && !!name && name === session.configuration.name && type === session.configuration.type
+-				&& launch?.workspace?.uri.toString() === session.root?.uri.toString();
++				// 工作区级和用户级配置都没有文件夹. 不能把两个缺失的根目录当成相同来源.
++				&& !!launch?.workspace && launch.workspace.uri.toString() === session.root?.uri.toString();
+ 			const rerun = matches && !!session.configuration.noDebug;
+ 			const restart = matches && !session.configuration.noDebug;
+ 			const attach = CONTEXT_FOCUSED_SESSION_IS_ATTACH.getValue(contextKeys);
+@@ -503,7 +540,7 @@
+ 			stop.hidden = !active;
+ 			stopId = attach ? DISCONNECT_ID : STOP_ID;
+ 			stopIcon.className = ThemeIcon.asClassName(attach ? Codicon.debugDisconnect : Codicon.debugStop);
+-			stop.ariaLabel = active ? `${attach ? DISCONNECT_LABEL.value : STOP_LABEL.value}: ${session.getLabel()}` : STOP_LABEL.value;
++			stop.ariaLabel = active ? `${attach ? DISCONNECT_LABEL.value : STOP_LABEL.value}: ${stopTarget(session).getLabel()}` : STOP_LABEL.value;
+ 		}));
+ 
+ 		// 下拉菜单与按钮共享当前动作及禁用状态, 包括重启和断开附加会话.
+@@ -527,10 +564,9 @@
+ 						return;
+ 					}
+ 					// 遵循原生命令对托管子会话的处理, 重启时清空对应的调试控制台.
+-					let target = session;
+-					const showChildren = configuration.getValue<boolean>('debug.showSubSessionsInToolBar');
+-					while (!showChildren && target.lifecycleManagedByParent && target.parentSession) {
+-						target = target.parentSession;
++					const target = id === RESTART_SESSION_ID && configuration.getValue<boolean>('debug.showSubSessionsInToolBar') ? session : stopTarget(session);
++					if (debug.getModel().getSession(target.getId()) !== target) {
++						return;
+ 					}
+ 					if (id === RESTART_SESSION_ID) {
+ 						target.removeReplExpressions();
+@@ -607,6 +643,13 @@
+ 			let primary: IAction[];
+ 			if (runGroup) {
+ 				primary = Separator.join(commandItems('cloudStudio.runAnything', 'cloudStudio.buildTasks'), runActions(true), configurationActions());
++			} else if (target.closest('.islands-branch')) {
++				// 右键只对打开时的仓库有效. 非 Git 提供方沿用版本控制入口.
++				const { root } = activeBranch.get();
++				primary = root ? commandItems('cloudStudio.gitBranches', 'cloudStudio.gitLog').map(item => toAction({
++					id: item.id, label: item.label, enabled: item.enabled,
++					run: () => activeBranch.get().root === root ? commands.executeCommand(item.id, root) : undefined
++				})) : [action(SCM_VIEW, sourceControl)];
+ 			} else if (target.closest('.islands-navigation')) {
+ 				primary = Separator.join(commandItems('cloudStudio.recentFiles', 'cloudStudio.recentLocations'),
+ 					commandItems('cloudStudio.fileStructure', 'cloudStudio.selectIn', 'cloudStudio.bookmarks', 'cloudStudio.favorites'));
+@@ -616,7 +659,7 @@
+ 			menus.showContextMenu({
+ 				getAnchor: () => ({ x: event.clientX, y: event.clientY }),
+ 				getActions: () => Separator.join(primary, settings, titleOptions),
+-				getKeyBinding: item => keybindings.lookupKeybinding(item.id),
++				getKeyBinding: item => binding(item.id),
+ 				onHide: () => headerMenu = undefined
+ 			});
+ 			headerMenu = runGroup ? 'run' : 'title';
+--- a/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsLocations.ts
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsLocations.ts
+@@ -4,6 +4,7 @@
+  *--------------------------------------------------------------------------------------------*/
+ 
+ import { $, addDisposableListener, append, clearNode, DisposableResizeObserver, EventHelper, EventType } from '../../../../base/browser/dom.js';
++import { StandardKeyboardEvent } from '../../../../base/browser/keyboardEvent.js';
+ import { IListRenderer } from '../../../../base/browser/ui/list/list.js';
+ import { List } from '../../../../base/browser/ui/list/listWidget.js';
+ import { onUnexpectedError } from '../../../../base/common/errors.js';
+@@ -24,6 +25,8 @@
+ import { IDialogService } from '../../../../platform/dialogs/common/dialogs.js';
+ import { TextEditorSelectionRevealType } from '../../../../platform/editor/common/editor.js';
+ import { FileChangeType, IFileService } from '../../../../platform/files/common/files.js';
++import { IKeybindingService } from '../../../../platform/keybinding/common/keybinding.js';
++import { ResultKind } from '../../../../platform/keybinding/common/keybindingResolver.js';
+ import { KeybindingsRegistry, KeybindingWeight } from '../../../../platform/keybinding/common/keybindingsRegistry.js';
+ import { ILabelService } from '../../../../platform/label/common/label.js';
+ import { InQuickInputContextKey } from '../../../../platform/quickinput/browser/quickInput.js';
+@@ -93,6 +96,7 @@
+ 		@IUriIdentityService private readonly identity: IUriIdentityService,
+ 		@ILabelService private readonly labels: ILabelService,
+ 		@IQuickInputService private readonly quick: IQuickInputService,
++		@IKeybindingService private readonly keys: IKeybindingService,
+ 		@IDialogService dialogs: IDialogService
+ 	) {
+ 		super();
+@@ -306,7 +310,9 @@
+ 			input.focus();
+ 		}));
+ 		store.add(addDisposableListener(popup, EventType.KEY_DOWN, event => {
+-			if (event.isComposing || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) {
++			// 组合键的下一段和已绑定按键交给工作台, 不把 Enter 当作确认.
++			if (event.isComposing || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey
++				|| this.keys.inChordMode || this.keys.softDispatch(new StandardKeyboardEvent(event), event.target as HTMLElement).kind !== ResultKind.NoMatchingKb) {
+ 				return;
+ 			}
+ 			if (event.key === 'Escape') {
+--- a/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsPluginManager.ts
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsPluginManager.ts
+@@ -3,11 +3,12 @@
+  *  Licensed under the MIT License. See License.txt in the project root for license information.
+  *--------------------------------------------------------------------------------------------*/
+ 
+-import { getActiveElement } from '../../../../base/browser/dom.js';
++import { getActiveElement, isHTMLButtonElement } from '../../../../base/browser/dom.js';
+ import { Codicon } from '../../../../base/common/codicons.js';
+ import { onUnexpectedError } from '../../../../base/common/errors.js';
+ import { escapeIcons } from '../../../../base/common/iconLabels.js';
+-import { Disposable, DisposableStore, MutableDisposable } from '../../../../base/common/lifecycle.js';
++import { Disposable, DisposableStore, MutableDisposable, toDisposable } from '../../../../base/common/lifecycle.js';
++import { ICodeEditorService } from '../../../../editor/browser/services/codeEditorService.js';
+ import { getNLSLanguage, localize } from '../../../../nls.js';
+ import { MenuId, MenuRegistry } from '../../../../platform/actions/common/actions.js';
+ import { CommandsRegistry, ICommandService } from '../../../../platform/commands/common/commands.js';
+@@ -74,9 +75,21 @@
+ 		@IViewsService private readonly views: IViewsService,
+ 		@ICommandService private readonly commands: ICommandService,
+ 		@IEditorGroupsService groups: IEditorGroupsService,
+-		@IUriIdentityService identity: IUriIdentityService
++		@IUriIdentityService identity: IUriIdentityService,
++		@ICodeEditorService code: ICodeEditorService
+ 	) {
+ 		super();
++		const scopes = this._register(new DisposableStore());
++		this._register(views.onDidChangeViewContainerVisibility(({ id, visible }) => {
++			if (id === VIEWLET_ID) {
++				scopes.clear();
++				if (visible) {
++					this.trackScopes(code, scopes);
++				}
++			}
++		}));
++		this.trackScopes(code, scopes);
++
+ 		const manageId = 'cloudStudio.plugins.manage';
+ 		const inspectId = 'cloudStudio.plugins.inspect';
+ 		this._register(CommandsRegistry.registerCommand(manageId, () => this.manage()));
+@@ -113,6 +126,49 @@
+ 			command, group: '2_manage', order: 1,
+ 			when: ContextKeyExpr.and(ContextKeyExpr.equals('extensionStatus', 'installed'), IsAuxiliaryWindowContext.toNegated())
+ 		}));
++	}
++
++	// 扩展列表优先按 ID 查询, 不再执行已安装或更新过滤. 仅锁定这个搜索框旁的范围按钮.
++	private trackScopes(code: ICodeEditorService, store: DisposableStore): void {
++		const input = code.listCodeEditors().find(editor => editor.getModel()?.uri.toString() === 'extensions:searchinput');
++		const model = input?.getModel();
++		const header = input?.getDomNode()?.closest('.extensions-viewlet > .header');
++		if (!model || !header || !this.layout.mainContainer.contains(header)) {
++			return;
++		}
++		const scopes = Array.from(header.children).find(child => child.classList.contains('islands-extension-scopes'));
++		if (!scopes) {
++			return;
++		}
++		const buttons = Array.from(scopes.children).filter(isHTMLButtonElement);
++		let previous: string | undefined;
++		let restore: (() => void) | undefined;
++		const update = () => {
++			// 与 SuggestEnabledInput 一致, 首尾空白变化不会触发原生按钮更新.
++			const value = model.getValue().trim();
++			if (value === previous) {
++				return;
++			}
++			previous = value;
++			restore = undefined;
++			if (/@id:[a-zA-Z0-9][a-zA-Z0-9-]*\.[a-zA-Z0-9][a-zA-Z0-9-]*/.test(value)) {
++				const states = buttons.map(button => ({ button, disabled: button.disabled, pressed: button.ariaPressed }));
++				restore = () => {
++					for (const { button, disabled, pressed } of states) {
++						button.disabled = disabled;
++						button.ariaPressed = pressed;
++					}
++				};
++				for (const button of buttons) {
++					button.disabled = true;
++					button.ariaPressed = 'false';
++				}
++			}
++		};
++		// 原生输入监听先更新范围, 换查询时沿用其结果, 只在退出时恢复当前查询的原始状态.
++		store.add(model.onDidChangeContent(update));
++		store.add(toDisposable(() => restore?.()));
++		update();
+ 	}
+ 
+ 	private pick(title: string, rows: Row[], back?: () => void): void {
+--- a/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsRecent.ts
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsRecent.ts
+@@ -5,6 +5,7 @@
+ 
+ import { asCSSUrl } from '../../../../base/browser/cssValue.js';
+ import { $, addDisposableListener, append, DisposableResizeObserver, EventHelper, EventType, isHTMLElement } from '../../../../base/browser/dom.js';
++import { StandardKeyboardEvent } from '../../../../base/browser/keyboardEvent.js';
+ import { IListContextMenuEvent, IListRenderer } from '../../../../base/browser/ui/list/list.js';
+ import { List } from '../../../../base/browser/ui/list/listWidget.js';
+ import { Separator, toAction } from '../../../../base/common/actions.js';
+@@ -25,6 +26,7 @@
+ import { IResourceEditorInput } from '../../../../platform/editor/common/editor.js';
+ import { IInstantiationService } from '../../../../platform/instantiation/common/instantiation.js';
+ import { IKeybindingService } from '../../../../platform/keybinding/common/keybinding.js';
++import { ResultKind } from '../../../../platform/keybinding/common/keybindingResolver.js';
+ import { ILabelService } from '../../../../platform/label/common/label.js';
+ import { IQuickInputService } from '../../../../platform/quickinput/common/quickInput.js';
+ import { IUriIdentityService } from '../../../../platform/uriIdentity/common/uriIdentity.js';
+@@ -325,7 +327,9 @@
+ 
+ 		// 输入框持有焦点, 上下键和翻页只移动候选项, 不抢占组合输入、光标移动或用户快捷键.
+ 		store.add(addDisposableListener(popup, EventType.KEY_DOWN, event => {
+-			if (menuOpen || event.isComposing || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) {
++			// 组合键的下一段和已绑定按键交给工作台, 不把 Enter 当作确认.
++			if (menuOpen || event.isComposing || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey
++				|| this.keys.inChordMode || this.keys.softDispatch(new StandardKeyboardEvent(event), event.target as HTMLElement).kind !== ResultKind.NoMatchingKb) {
+ 				return;
+ 			}
+ 			if (event.target === input && list.length && (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10'))) {
+--- a/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsReviewWindows.ts
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsReviewWindows.ts
+@@ -35,6 +35,7 @@
+ import { LocalHistoryFileSystemProvider } from '../../localHistory/browser/localHistoryFileSystemProvider.js';
+ import { MergeEditor } from '../../mergeEditor/browser/view/mergeEditor.js';
+ import { MultiDiffEditor } from '../../multiDiffEditor/browser/multiDiffEditor.js';
++import { watchCurrentDiff } from './islandsEditor.js';
+ 
+ const zh = getNLSLanguage() === 'zh-cn';
+ const titles = {
+@@ -127,7 +128,13 @@
+ 		picker.sortByLabel = false;
+ 		picker.matchOnDescription = true;
+ 		picker.matchOnDetail = true;
++		let readyForNavigation = true;
+ 		const refresh = () => {
++			if (!readyForNavigation) {
++				picker.items = [];
++				picker.description = zh ? '正在计算差异…' : localize('review.computing', "Computing differences…");
++				return;
++			}
+ 			const items = this.items(kind, pane);
+ 			picker.items = items;
+ 			picker.description = items.length ? undefined : zh ? '当前没有可定位的项目' : localize('review.empty', "No destinations available");
+@@ -152,7 +159,10 @@
+ 					}
+ 				}));
+ 			}
+-			store.add(control.onDidUpdateDiff(refresh));
++			watchCurrentDiff(control, store, ready => {
++				readyForNavigation = ready;
++				refresh();
++			});
+ 			store.add(control.onDidChangeModel(() => picker.hide()));
+ 		}
+ 		// 多文件清单异步填充, 合并编辑器也可能正在重新计算冲突.
+@@ -178,7 +188,7 @@
+ 		}
+ 		store.add(picker.onDidAccept(() => {
+ 			const row = picker.selectedItems[0] ?? picker.activeItems[0];
+-			if (row && picker.items.includes(row) && group.activeEditorPane === pane && pane.input === input) {
++			if (readyForNavigation && row && picker.items.includes(row) && group.activeEditorPane === pane && pane.input === input) {
+ 				// 多文件视图优先取有焦点的文件. 先把焦点交给目标, 避免关闭选择器时恢复到旧文件.
+ 				if (kind === 'files') {
+ 					row.go();
+--- a/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsSearch.ts
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsSearch.ts
+@@ -4,23 +4,27 @@
+  *--------------------------------------------------------------------------------------------*/
+ 
+ import { $, addDisposableListener, append, EventType, getWindow, isHTMLElement, isHTMLInputElement, prepend } from '../../../../base/browser/dom.js';
++import { StandardKeyboardEvent } from '../../../../base/browser/keyboardEvent.js';
+ import { toAction } from '../../../../base/common/actions.js';
+ import { RunOnceScheduler } from '../../../../base/common/async.js';
+ import { CancellationTokenSource } from '../../../../base/common/cancellation.js';
+ import { onUnexpectedError } from '../../../../base/common/errors.js';
+-import { Disposable, DisposableStore, isDisposable, toDisposable } from '../../../../base/common/lifecycle.js';
++import { Disposable, DisposableStore, isDisposable, MutableDisposable, toDisposable } from '../../../../base/common/lifecycle.js';
+ import { isUndefinedOrNull } from '../../../../base/common/types.js';
+ import { IModelService } from '../../../../editor/common/services/model.js';
++import { IGotoSymbolQuickPickItem } from '../../../../editor/contrib/quickAccess/browser/gotoSymbolQuickAccess.js';
+ import { getNLSLanguage, localize } from '../../../../nls.js';
+ import { IContextKeyService } from '../../../../platform/contextkey/common/contextkey.js';
+ import { IContextMenuService, IContextViewService } from '../../../../platform/contextview/browser/contextView.js';
+ import { IDialogService } from '../../../../platform/dialogs/common/dialogs.js';
+ import { IHoverService } from '../../../../platform/hover/browser/hover.js';
+ import { IInstantiationService } from '../../../../platform/instantiation/common/instantiation.js';
++import { IKeybindingService } from '../../../../platform/keybinding/common/keybinding.js';
++import { ResultKind } from '../../../../platform/keybinding/common/keybindingResolver.js';
+ import { ICommandQuickPick } from '../../../../platform/quickinput/browser/commandsQuickAccess.js';
+ import { registerQuickInputListMenu } from '../../../../platform/quickinput/browser/quickInputList.js';
+ import { DefaultQuickAccessFilterValue, Extensions, IQuickAccessProvider, IQuickAccessRegistry } from '../../../../platform/quickinput/common/quickAccess.js';
+-import { IQuickInputService, IQuickPick, QuickInputHideReason } from '../../../../platform/quickinput/common/quickInput.js';
++import { IQuickInputService, IQuickPick, QuickInputHideReason, QuickInputType } from '../../../../platform/quickinput/common/quickInput.js';
+ import { Registry } from '../../../../platform/registry/common/platform.js';
+ import { EditorPartModalVisibleContext } from '../../../common/contextkeys.js';
+ import { IEditorService } from '../../../services/editor/common/editorService.js';
+@@ -53,7 +57,7 @@
+ 	}
+ ];
+ 
+-type SearchItem = ISymbolQuickPickItem & Partial<Pick<ICommandQuickPick, 'commandId' | 'commandWhen' | 'commandAlias'>>;
++type SearchItem = ISymbolQuickPickItem & Pick<IGotoSymbolQuickPickItem, 'range'> & Partial<Pick<ICommandQuickPick, 'commandId' | 'commandWhen' | 'commandAlias'>>;
+ type SearchPicker = IQuickPick<SearchItem, { useSeparators: true }>;
+ 
+ interface FileContext {
+@@ -81,7 +85,8 @@
+ 		@IContextViewService private readonly views: IContextViewService,
+ 		@IPreferencesService private readonly preferences: IPreferencesService,
+ 		@IEditorService private readonly editors: IEditorService,
+-		@IHoverService private readonly hover: IHoverService
++		@IHoverService private readonly hover: IHoverService,
++		@IKeybindingService private readonly keys: IKeybindingService
+ 	) {
+ 		super();
+ 		const root = layout.mainContainer;
+@@ -91,6 +96,30 @@
+ 				void this.quick.cancel(QuickInputHideReason.Gesture);
+ 			}
+ 		}));
++		// 转到行等入口允许用户改写前缀. 保留原生提供方和参数, 只为对应结果接入相同的菜单和键盘保护.
++		const native = this._register(new MutableDisposable<DisposableStore>());
++		// 原生 Quick Access 会在 didHide 内释放选择器, 不能依赖排在它之后的监听. 直接替换时只有 onShow.
++		this._register(quick.onHide(() => native.clear()));
++		this._register(quick.onShow(() => {
++			native.clear();
++			const picker = quick.currentQuickInput;
++			if (picker?.type !== QuickInputType.QuickPick || picker.anchor || layout.activeContainer !== root
++				|| !['inCommandsPicker', 'inFilesPicker', 'inWorkspaceSymbolsPicker', 'inTextSearchPicker'].includes(picker.contextKey ?? '')) {
++				return;
++			}
++			// onShow 早于输入框聚焦和本组件的 current 赋值. 切换前缀时只绑定最后仍在显示的选择器.
++			queueMicrotask(() => {
++				if (this._store.isDisposed || picker !== quick.currentQuickInput || picker === this.current?.picker || !root.classList.contains('cloud-islands-layout')) {
++					return;
++				}
++				const widget = root.ownerDocument.activeElement?.closest<HTMLElement>('.quick-input-widget');
++				if (widget?.parentElement === root) {
++					const session = native.value = new DisposableStore();
++					this.bindResults(session, widget, picker as SearchPicker);
++				}
++			});
++		}));
++
+ 		let pressedAt = -Infinity;
+ 		let releasedAt = -Infinity;
+ 		let composing = false;
+@@ -105,8 +134,8 @@
+ 		this._register(dialogs.onWillShowDialog(reset));
+ 		const canTap = (e: KeyboardEvent) => e.key === 'Shift' && !e.repeat && !e.altKey && !e.ctrlKey && !e.metaKey
+ 			&& !e.defaultPrevented && !e.isComposing && !composing && !this.quick.currentQuickInput
+-			&& !dialogs.hasDialog && !EditorPartModalVisibleContext.getValue(context)
+-			&& isHTMLElement(e.target) && !e.target.closest('dialog, [role="dialog"], [role="alertdialog"], [aria-modal="true"]');
++			&& !this.keys.inChordMode && !dialogs.hasDialog && !EditorPartModalVisibleContext.getValue(context)
++			&& isHTMLElement(e.target) && !e.target.closest('dialog, [role="menu"], [role="dialog"], [role="alertdialog"], [aria-modal="true"]');
+ 		// 每一步都必须是单独的短按. 按住 Shift 选择或输入大写字母后不累计次数.
+ 		this._register(addDisposableListener(root, EventType.KEY_DOWN, e => {
+ 			if (!canTap(e) || pressedAt !== -Infinity) {
+@@ -125,7 +154,12 @@
+ 			}
+ 			if (releasedAt !== -Infinity) {
+ 				reset();
+-				void this.show();
++				// 单修饰键连按由工作台在 keyup 解析, softDispatch 看不到它.
++				const target = this.context.getContext(e.target as HTMLElement);
++				if (!this.keys.getKeybindings().some(key => key.chords.length === 2 && key.chords.every(chord => chord === 'shift')
++					&& (!key.when || key.when.evaluate(target)))) {
++					void this.show();
++				}
+ 			} else {
+ 				pressedAt = -Infinity;
+ 				releasedAt = e.timeStamp;
+@@ -238,13 +272,6 @@
+ 		picker.show();
+ 		picker.focusOnInput();
+ 
+-		// 只让本浮窗的 Ctrl+Shift+P 进入操作页, 仍保留 inFilesPicker 给扩展和 Ctrl+P 连按.
+-		if (!prefix) {
+-			const files = this.context.createKey<boolean>('cloudStudio.searchFiles', false);
+-			files.set(true);
+-			session.add(toDisposable(() => files.reset()));
+-		}
+-
+ 		const input = this.layout.mainContainer.ownerDocument.activeElement;
+ 		const filter = isHTMLInputElement(input) ? input.closest<HTMLElement>('.quick-input-filter') : null;
+ 		const header = filter?.closest<HTMLElement>('.quick-input-header');
+@@ -318,7 +345,7 @@
+ 
+ 		const canPreview = prefix === '' || prefix === '#';
+ 		const toggle = canPreview ? this.addPreview(session, picker, bar, footer) : undefined;
+-		const accept = prefix === '>' ? (chinese ? '执行' : localize('search.run', "Run")) : (chinese ? '打开' : localize('search.open', "Open"));
++		const accept = this.bindResults(session, widget, picker);
+ 		footer.append($('kbd', {}, '↑ ↓'), chinese ? '选择' : localize('search.navigate', "Navigate"),
+ 			$('kbd', {}, 'Enter'), accept, $('kbd', {}, 'Alt+1–4'), chinese ? '切换范围' : localize('search.switch', "Switch scope"),
+ 			$('kbd', {}, prefix === '>' ? 'Alt+Enter' : 'Esc'),
+@@ -327,6 +354,70 @@
+ 		// 搜索控件挂载后再恢复选区, 让首批同步结果也按搜索浮窗的实际尺寸布局.
+ 		picker.valueSelection = selection;
+ 
++		session.add(addDisposableListener(widget, EventType.KEY_DOWN, e => {
++			if (e.ctrlKey || e.metaKey || e.isComposing || e.defaultPrevented || this.keys.inChordMode
++				|| !isHTMLElement(e.target) || e.target.closest('.context-view, .monaco-menu, .quick-input-list-hover-host')) {
++				return;
++			}
++			// 只在首尾折返. 中间的结果操作栏、清空和预览按钮仍按原生 Tab 顺序访问.
++			if (!e.altKey && e.key === 'Tab' && this.keys.softDispatch(new StandardKeyboardEvent(e), e.target).kind === ResultKind.NoMatchingKb) {
++				const walker = widget.ownerDocument.createTreeWalker(widget, NodeFilter.SHOW_ELEMENT, node =>
++					isHTMLElement(node) && node.tabIndex >= 0 && !node.matches(':disabled, [aria-disabled="true"]')
++					&& node.getClientRects().length > 0 && !node.closest('.context-view, .quick-input-list-hover-host')
++						? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP);
++				const first = walker.nextNode();
++				let last = first;
++				while (walker.nextNode()) {
++					last = walker.currentNode;
++				}
++				const next = e.shiftKey ? last : first;
++				if (e.target === (e.shiftKey ? first : last) && isHTMLElement(next)) {
++					e.preventDefault();
++					e.stopPropagation();
++					next.focus();
++				}
++				return;
++			}
++			if (e.shiftKey) {
++				return;
++			}
++			// 让浏览器激活获得焦点的按钮, 不同时执行 QuickPick 的 Enter 或空格命令.
++			if (!e.altKey && (e.key === 'Enter' || e.key === ' ') && (bar.contains(e.target) || e.target === clear)) {
++				e.stopPropagation();
++				return;
++			}
++			let target = e.altKey ? scopes.findIndex((_, i) => e.code === 'Digit' + (i + 1)) : -1;
++			if (!e.altKey && tabs.contains(e.target) && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
++				target = (index + scopes.length + (e.key === 'ArrowLeft' ? -1 : 1)) % scopes.length;
++			}
++			// 数字键只覆盖工作台原有的按序打开编辑器, 用户绑定及组合键前缀优先.
++			if (target < 0 && !(toggle && e.altKey && e.code === 'KeyP')) {
++				return;
++			}
++			const binding = this.keys.softDispatch(new StandardKeyboardEvent(e), e.target);
++			if (binding.kind !== ResultKind.NoMatchingKb && !(binding.kind === ResultKind.KbFound && e.altKey && target >= 0
++				&& binding.commandId === 'workbench.action.openEditorAtIndex' + (target + 1))) {
++				return;
++			}
++			e.preventDefault();
++			e.stopPropagation();
++			if (target >= 0) {
++				void change(target);
++			} else {
++				toggle?.();
++			}
++		}, true));
++	}
++
++	private bindResults(session: DisposableStore, widget: HTMLElement, picker: SearchPicker): string {
++		// 只让文件搜索的 Ctrl+Shift+P 进入操作页, 仍保留 inFilesPicker 给扩展和 Ctrl+P 连按.
++		if (picker.contextKey === 'inFilesPicker') {
++			const files = this.context.createKey<boolean>('cloudStudio.searchFiles', false);
++			files.set(true);
++			session.add(toDisposable(() => files.reset()));
++		}
++
++		const accept = picker.contextKey === 'inCommandsPicker' ? (chinese ? '执行' : localize('search.run', "Run")) : (chinese ? '打开' : localize('search.open', "Open"));
+ 		// 右键和列表的键盘菜单只聚焦结果. 明确选择菜单项时再走原生接受或按钮事件,
+ 		// 保留提供方对打开方式、移除历史、搜索面板等操作的处理.
+ 		let menuOpen = false;
+@@ -335,8 +426,8 @@
+ 				return;
+ 			}
+ 			// 追加结果可能更新列表. 旧菜单不能误执行新焦点处的命令.
+-			const current = () => !session.isDisposed && picker.activeItems[0] === item;
+-			const actions = [toAction({ id: 'cloudStudio.search.accept', label: accept, run: () => current() && picker.accept() })];
++			const current = () => !session.isDisposed && this.quick.currentQuickInput === picker && picker.activeItems[0] === item;
++			const actions = [toAction({ id: 'cloudStudio.search.accept', label: accept, run: () => current() && this.quick.accept() })];
+ 			for (const [index, button] of (item.buttons ?? []).entries()) {
+ 				const label = button.label || button.tooltip;
+ 				if (label) {
+@@ -357,13 +448,17 @@
+ 			}
+ 		}));
+ 
+-		// Tab 和 Shift+Tab 留给原生焦点遍历, 包括结果操作栏和转到搜索面板的按钮.
+-		session.add(addDisposableListener(widget, EventType.KEY_DOWN, e => {
+-			if (menuOpen || e.ctrlKey || e.metaKey || e.shiftKey || e.isComposing || e.defaultPrevented) {
+-				return;
+-			}
+-			// 仅操作页替换 QuickPick 的 Alt+Enter 接受手势. 空结果也不执行.
+-			if (prefix === '>' && e.altKey && e.key === 'Enter') {
++		if (picker.contextKey === 'inCommandsPicker') {
++			session.add(addDisposableListener(widget, EventType.KEY_DOWN, e => {
++				// 只替换命令选择器的原生 Alt+Enter 确认, 不拦截用户改绑和菜单内按键.
++				if (menuOpen || e.key !== 'Enter' || !e.altKey || e.ctrlKey || e.metaKey || e.shiftKey
++					|| e.isComposing || e.defaultPrevented || this.keys.inChordMode || !isHTMLElement(e.target)) {
++					return;
++				}
++				const binding = this.keys.softDispatch(new StandardKeyboardEvent(e), e.target);
++				if (binding.kind !== ResultKind.KbFound || binding.commandId !== 'quickInput.accept') {
++					return;
++				}
+ 				e.preventDefault();
+ 				e.stopPropagation();
+ 				const [item] = picker.activeItems;
+@@ -371,27 +466,9 @@
+ 					picker.hide();
+ 					void this.assignShortcut(item.commandId, item.commandWhen).catch(onUnexpectedError);
+ 				}
+-				return;
+-			}
+-			// 让浏览器激活获得焦点的按钮, 不同时执行 QuickPick 的 Enter 或空格命令.
+-			if (!e.altKey && (e.key === 'Enter' || e.key === ' ') && (bar.contains(e.target as Node) || e.target === clear)) {
+-				e.stopPropagation();
+-				return;
+-			}
+-			let target = e.altKey ? scopes.findIndex((_, i) => e.code === 'Digit' + (i + 1)) : -1;
+-			if (!e.altKey && tabs.contains(e.target as Node) && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+-				target = (index + scopes.length + (e.key === 'ArrowLeft' ? -1 : 1)) % scopes.length;
+-			}
+-			if (target >= 0) {
+-				e.preventDefault();
+-				e.stopPropagation();
+-				void change(target);
+-			} else if (toggle && e.altKey && e.code === 'KeyP') {
+-				e.preventDefault();
+-				e.stopPropagation();
+-				toggle();
+-			}
+-		}, true));
++			}, true));
++		}
++		return accept;
+ 	}
+ 
+ 	private async assignShortcut(commandId: string, when?: string): Promise<void> {
+@@ -435,7 +512,9 @@
+ 			if (!item?.resource) {
+ 				return;
+ 			}
+-			const line = item.symbol?.location.range?.startLineNumber ?? 1;
++			// 文件内 @ 符号与工作区符号使用不同的定位字段, 预览和 Enter 必须指向同一行.
++			const range = item.range?.selection ?? item.symbol?.location.range;
++			const line = range?.startLineNumber ?? 1;
+ 			const start = Math.max(1, line - 3);
+ 			const model = this.models.getModel(item.resource);
+ 			let lines: string[];
+@@ -461,7 +540,7 @@
+ 			}
+ 			lines.forEach((text, offset) => {
+ 				const number = start + offset;
+-				append(pane, $(item.symbol && number === line ? 'div.current' : 'div', {}, $('span', {}, String(number)), text.slice(0, 500)));
++				append(pane, $(range && number === line ? 'div.current' : 'div', {}, $('span', {}, String(number)), text.slice(0, 500)));
+ 			});
+ 		}, 120));
+ 		const update = () => {
+--- a/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsShowUsages.ts
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsShowUsages.ts
+@@ -4,6 +4,7 @@
+  *--------------------------------------------------------------------------------------------*/
+ 
+ import { $, addDisposableListener, append, DisposableResizeObserver, EventHelper, EventType, reset } from '../../../../base/browser/dom.js';
++import { StandardKeyboardEvent } from '../../../../base/browser/keyboardEvent.js';
+ import { IListRenderer } from '../../../../base/browser/ui/list/list.js';
+ import { List } from '../../../../base/browser/ui/list/listWidget.js';
+ import { RunOnceScheduler } from '../../../../base/common/async.js';
+@@ -28,6 +29,8 @@
+ import { ContextKeyExpr } from '../../../../platform/contextkey/common/contextkey.js';
+ import { TextEditorSelectionRevealType } from '../../../../platform/editor/common/editor.js';
+ import { FileChangesEvent, IFileService } from '../../../../platform/files/common/files.js';
++import { IKeybindingService } from '../../../../platform/keybinding/common/keybinding.js';
++import { ResultKind } from '../../../../platform/keybinding/common/keybindingResolver.js';
+ import { KeybindingsRegistry, KeybindingWeight } from '../../../../platform/keybinding/common/keybindingsRegistry.js';
+ import { ILabelService } from '../../../../platform/label/common/label.js';
+ import { InQuickInputContextKey } from '../../../../platform/quickinput/browser/quickInput.js';
+@@ -96,6 +99,7 @@
+ 		@IWorkspaceContextService private readonly workspace: IWorkspaceContextService,
+ 		@ILanguageFeaturesService private readonly languages: ILanguageFeaturesService,
+ 		@IUriIdentityService private readonly identity: IUriIdentityService,
++		@IKeybindingService private readonly keys: IKeybindingService,
+ 		@ILabelService private readonly labels: ILabelService
+ 	) {
+ 		super();
+@@ -375,7 +379,15 @@
+ 				const index = list.getFocus()[0] ?? 0;
+ 				const step = Math.max(1, Math.floor(list.renderHeight / 26) - 1);
+ 				switch (event.key) {
+-					case 'Enter': open(list.element(index).usage); break;
++					case 'Enter': {
++						// 和弦或用户绑定交回工作台, 普通 Enter 仍是列表自己的确认操作.
++						const key = new StandardKeyboardEvent(event);
++						if (this.keys.inChordMode || this.keys.softDispatch(key, key.target).kind !== ResultKind.NoMatchingKb) {
++							return;
++						}
++						open(list.element(index).usage);
++						break;
++					}
+ 					case 'ArrowDown': select((index + 1) % list.length, true); break;
+ 					case 'ArrowUp': select((index + list.length - 1) % list.length, true); break;
+ 					case 'PageDown': select(Math.min(list.length - 1, index + step), true); break;
+--- a/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsSplits.ts
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsSplits.ts
+@@ -8,7 +8,6 @@
+ import { Codicon } from '../../../../base/common/codicons.js';
+ import { onUnexpectedError } from '../../../../base/common/errors.js';
+ import { Disposable, DisposableStore, MutableDisposable, toDisposable } from '../../../../base/common/lifecycle.js';
+-import { isEqual } from '../../../../base/common/resources.js';
+ import { ThemeIcon } from '../../../../base/common/themables.js';
+ import { URI } from '../../../../base/common/uri.js';
+ import { getNLSLanguage, localize } from '../../../../nls.js';
+@@ -19,10 +18,11 @@
+ import { IDialogService } from '../../../../platform/dialogs/common/dialogs.js';
+ import { IEditorGroupView } from '../../../browser/parts/editor/editor.js';
+ import { getEditorsTransferVeto, getGroupTransferVeto, showEditorTransferVeto } from '../../../browser/parts/editor/editorTransferVeto.js';
+-import { EditorInputCapabilities, EditorResourceAccessor, isEditorCommandsContext, SideBySideEditor } from '../../../common/editor.js';
++import { EditorInputCapabilities, isEditorCommandsContext } from '../../../common/editor.js';
+ import { EditorInput } from '../../../common/editor/editorInput.js';
+ import { GroupDirection, GroupLayoutArgument, GroupsOrder, IEditorGroup, IEditorGroupsService, IEditorPart } from '../../../services/editor/common/editorGroupsService.js';
+ import { IWorkbenchLayoutService } from '../../../services/layout/browser/layoutService.js';
++import { resolveTabTarget } from './islandsEditor.js';
+ 
+ const chinese = getNLSLanguage() === 'zh-cn';
+ const command = 'cloudStudio.splitActions';
+@@ -83,14 +83,9 @@
+ 			if (!source) {
+ 				return;
+ 			}
+-			const editor = context?.editorIndex === undefined ? source.activeEditor : source.getEditorByIndex(context.editorIndex);
+-			if (context?.editorIndex !== undefined) {
+-				// 菜单打开期间前面的标签可能被关闭. 用标签菜单传入的主侧原始 URI 核对索引, 不操作补位的文件.
+-				const resource = args.find(URI.isUri);
+-				const original = EditorResourceAccessor.getOriginalUri(editor, { supportSideBySide: SideBySideEditor.PRIMARY });
+-				if (!editor || (resource && !isEqual(resource, original))) {
+-					return;
+-				}
++			const editor = context?.editorIndex === undefined ? source.activeEditor : resolveTabTarget(source, context.editorIndex, args.find(URI.isUri));
++			if (context?.editorIndex !== undefined && !editor) {
++				return;
+ 			}
+ 			this.show(part, source, editor ?? undefined);
+ 		}));
+--- a/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsTools.ts
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsTools.ts
+@@ -283,7 +283,7 @@
+ 			], ...openActions, manage));
+ 		});
+ 		onContext(rail, target => {
+-			const item = Array.from(items.values()).find(t => t.node === target);
++			const item = Array.from(items.values()).find(t => t.node === target || (isHTMLElement(target) && t.node.contains(target)));
+ 			if (!item) {
+ 				more.click();
+ 				return;
+@@ -418,33 +418,26 @@
+ 		}
+ 
+ 		const panel = titleOf(Parts.PANEL_PART);
+-		const panelPicker = panel && dropdown(panel, 'panel-picker', '', anchor => {
+-			const list = descriptors.getViewContainersByLocation(ViewContainerLocation.Panel).filter(c => views.isViewContainerActive(c.id));
+-			pop(anchor, list.map(c => {
+-				const model = descriptors.getViewContainerModel(c);
+-				return toAction({
+-					id: model.keybindingId ?? c.id, label: model.title, checked: views.isViewContainerVisible(c.id),
+-					run: () => views.openViewContainer(c.id, true)
+-				});
+-			}));
+-		});
+-		if (panelPicker) {
+-			this._register(toDisposable(() => panelPicker.remove()));
+-			onContext(panelPicker, () => {
++		// 标题只标识当前工具窗口. 跨窗口切换由工具条及其“更多”菜单统一提供.
++		const panelTitle = panel && append(panel, $('h2.islands-panel-title', { tabIndex: 0 }));
++		if (panelTitle) {
++			this._register(toDisposable(() => panelTitle.remove()));
++			onContext(panelTitle, () => {
+ 				const current = views.getVisibleViewContainer(ViewContainerLocation.Panel);
+ 				if (current) {
+ 					const item = Array.from(items.values()).find(t => containerOf(t.id, t.view) === current.id);
+-					pop(panelPicker, [...(item ? [pinAction(item)] : []), toAction({ id: 'islands.hide', label: hide, run: () => views.closeViewContainer(current.id) })]);
++					pop(panelTitle, [...(item ? [pinAction(item)] : []), toAction({ id: 'islands.hide', label: hide, run: () => views.closeViewContainer(current.id) })]);
+ 				}
+ 			});
+ 		}
+ 
+ 		const update = () => {
+-			if (panelPicker) {
++			if (panelTitle) {
+ 				const current = views.getVisibleViewContainer(ViewContainerLocation.Panel);
+-				panelPicker.hidden = !current;
+-				if (current) {
+-					setTitle(panelPicker, descriptors.getViewContainerModel(current).title);
++				panelTitle.hidden = !current;
++				const label = current ? descriptors.getViewContainerModel(current).title : '';
++				if (panelTitle.textContent !== label) {
++					panelTitle.textContent = label;
+ 				}
+ 			}
+ 			const focused = views.getFocusedView()?.id;
+--- a/lib/vscode/src/vs/workbench/contrib/islands/browser/media/tools.css
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/media/tools.css
+@@ -144,7 +144,7 @@
+ 	@container islands-project (width < 100px) {
+ 		& .islands-project-actions > .islands-create { display: none; }
+ 	}
+-	& :is(.islands-project-picker, .islands-panel-picker) > span {
++	& .islands-project-picker > span {
+ 		min-width: 0;
+ 		overflow: hidden;
+ 		text-overflow: ellipsis;
+@@ -207,35 +207,25 @@
+ 	}
+ }
+ 
+-.monaco-workbench.cloud-islands-layout .part.panel > .composite.title:has(> .islands-panel-picker:not([hidden])) {
++.monaco-workbench.cloud-islands-layout .part.panel > .composite.title:has(> .islands-panel-title:not([hidden])) {
+ 	& > :is(.composite-bar-container, .title-label) { display: none !important; }
+-	& > .islands-panel-picker {
++	& > .islands-panel-title {
+ 		order: -1;
+ 		box-sizing: border-box;
+-		display: flex;
+-		align-items: center;
+-		gap: 6px;
+-		flex: 0 0 auto;
+-		max-width: min(40%, max(42px, 100% - 150px));
++		flex: 0 1 auto;
++		min-width: 0;
++		max-width: 40%;
+ 		overflow: hidden;
++		text-overflow: ellipsis;
+ 		white-space: nowrap;
+-		padding: 0 6px;
+-		margin: 0 auto 0 4px;
+-		height: 24px;
+-		font: 600 13px/20px "Cloud Studio Inter", var(--vscode-font-family, system-ui), sans-serif;
++		margin: 0 auto 0 10px;
++		font: 600 13px/24px "Cloud Studio Inter", var(--vscode-font-family, system-ui), sans-serif;
+ 		color: var(--islands-text);
+-		border: 0;
+-		border-radius: 4px;
+-		background: none;
+-		cursor: pointer;
+-		&:hover, &[aria-expanded="true"] { background: var(--islands-hover); }
+-		&:focus-visible { outline: 2px solid var(--islands-accent); }
+-		&::after {
+-			content: "";
+-			flex: 0 0 12px;
+-			height: 12px;
+-			mask: url("./actions/general/chevronDownLarge.svg") center / contain no-repeat;
+-			background-color: var(--islands-muted);
++		cursor: default;
++		&:focus-visible {
++			outline: 1px solid var(--islands-accent);
++			outline-offset: -1px;
++			border-radius: 3px;
+ 		}
+ 	}
+ 	& > .title-actions {

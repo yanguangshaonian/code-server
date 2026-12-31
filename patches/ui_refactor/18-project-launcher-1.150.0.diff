@@ -1,0 +1,624 @@
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsWelcome.ts
+@@ -0,0 +1,389 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import * as dom from '../../../../base/browser/dom.js';
++import { StandardKeyboardEvent } from '../../../../base/browser/keyboardEvent.js';
++import { HighlightedLabel } from '../../../../base/browser/ui/highlightedlabel/highlightedLabel.js';
++import { IListContextMenuEvent, IListRenderer } from '../../../../base/browser/ui/list/list.js';
++import { List } from '../../../../base/browser/ui/list/listWidget.js';
++import { toAction } from '../../../../base/common/actions.js';
++import { Codicon } from '../../../../base/common/codicons.js';
++import { Event } from '../../../../base/common/event.js';
++import { matchesContiguousSubString } from '../../../../base/common/filters.js';
++import { hash } from '../../../../base/common/hash.js';
++import { splitRecentLabel } from '../../../../base/common/labels.js';
++import { Disposable, DisposableStore, MutableDisposable, toDisposable } from '../../../../base/common/lifecycle.js';
++import { Schemas } from '../../../../base/common/network.js';
++import { isWeb } from '../../../../base/common/platform.js';
++import { ThemeIcon } from '../../../../base/common/themables.js';
++import { getNLSLanguage, localize } from '../../../../nls.js';
++import { MenuId, MenuRegistry } from '../../../../platform/actions/common/actions.js';
++import { CommandsRegistry, ICommandService } from '../../../../platform/commands/common/commands.js';
++import { IContextKeyService } from '../../../../platform/contextkey/common/contextkey.js';
++import { IContextMenuService, IContextViewService } from '../../../../platform/contextview/browser/contextView.js';
++import { IDialogService } from '../../../../platform/dialogs/common/dialogs.js';
++import { IKeybindingService } from '../../../../platform/keybinding/common/keybinding.js';
++import { ResultKind } from '../../../../platform/keybinding/common/keybindingResolver.js';
++import { ILabelService, Verbosity } from '../../../../platform/label/common/label.js';
++import { INotificationService } from '../../../../platform/notification/common/notification.js';
++import { IProductService } from '../../../../platform/product/common/productService.js';
++import { IQuickInputService, IQuickWidget } from '../../../../platform/quickinput/common/quickInput.js';
++import { IWorkspaceContextService, WorkbenchState } from '../../../../platform/workspace/common/workspace.js';
++import { IRecentFolder, IRecentWorkspace, isRecentFolder, IWorkspacesService } from '../../../../platform/workspaces/common/workspaces.js';
++import { IEditorGroupView } from '../../../browser/parts/editor/editor.js';
++import { IEditorGroupsService } from '../../../services/editor/common/editorGroupsService.js';
++import { IEditorService } from '../../../services/editor/common/editorService.js';
++import { IHostService } from '../../../services/host/browser/host.js';
++import { IWorkbenchLayoutService, Parts } from '../../../services/layout/browser/layoutService.js';
++
++const { $, append, addDisposableListener, EventType } = dom;
++const chinese = getNLSLanguage() === 'zh-cn';
++const projectsTitle = chinese ? '项目' : localize('welcome.projects', "Projects");
++const openHere = chinese ? '在当前窗口打开' : localize('welcome.here', "Open in Current Window");
++const openNew = chinese ? '在新窗口打开' : localize('welcome.new', "Open in New Window");
++
++interface Project {
++	readonly id: string;
++	readonly recent: IRecentFolder | IRecentWorkspace;
++	readonly name: string;
++	readonly path: string;
++}
++
++interface ProjectRow {
++	readonly badge: HTMLElement;
++	readonly name: HighlightedLabel;
++	readonly path: HighlightedLabel;
++}
++
++export class IslandsWelcome extends Disposable {
++	private popup: IQuickWidget | undefined;
++	private landing: HTMLInputElement | undefined;
++
++	constructor(
++		@IWorkbenchLayoutService private readonly layout: IWorkbenchLayoutService,
++		@IWorkspaceContextService workspace: IWorkspaceContextService,
++		@IEditorGroupsService groups: IEditorGroupsService,
++		@IEditorService editors: IEditorService,
++		@IWorkspacesService private readonly history: IWorkspacesService,
++		@ILabelService private readonly labels: ILabelService,
++		@IHostService private readonly host: IHostService,
++		@IProductService private readonly product: IProductService,
++		@IQuickInputService private readonly quick: IQuickInputService,
++		@IDialogService dialogs: IDialogService,
++		@ICommandService private readonly commands: ICommandService,
++		@IContextKeyService private readonly context: IContextKeyService,
++		@IKeybindingService private readonly keys: IKeybindingService,
++		@IContextMenuService private readonly menus: IContextMenuService,
++		@IContextViewService private readonly contextView: IContextViewService,
++		@INotificationService private readonly notifications: INotificationService
++	) {
++		super();
++		const part = groups.mainPart;
++		const landing = this._register(new MutableDisposable<DisposableStore>());
++
++		// 只占用唯一空组的水印区. 原生启动页、恢复的文件及零目录工作区都有自己的内容.
++		const update = () => {
++			const group = part.activeGroup as IEditorGroupView;
++			const empty = workspace.getWorkbenchState() === WorkbenchState.EMPTY && part.count === 1 && group.isEmpty;
++			if (empty && this.landing && group.element.contains(this.landing)) {
++				return;
++			}
++			landing.clear();
++			this.landing = undefined;
++			if (empty && this.enabled) {
++				const wrapper = Array.from(group.element.children).filter(dom.isHTMLElement).find(child => child.classList.contains('editor-group-watermark-wrapper'));
++				if (wrapper) {
++					const page = append(wrapper, $('.islands-welcome'));
++					const store = landing.value = new DisposableStore();
++					this.landing = this.render(page, store);
++				}
++			}
++		};
++		this._register(Event.any(workspace.onDidChangeWorkbenchState, editors.onDidEditorsChange, part.onDidAddGroup, part.onDidRemoveGroup, part.onDidChangeActiveGroup)(update));
++		update();
++
++		this._register(CommandsRegistry.registerCommand('cloudStudio.welcome', () => {
++			if (!this.enabled || layout.activeContainer !== layout.mainContainer || dialogs.hasDialog || this.popup) {
++				return;
++			}
++			if (this.landing && layout.isVisible(Parts.EDITOR_PART, dom.getWindow(layout.mainContainer)) && this.landing.getClientRects().length) {
++				this.landing.focus();
++				this.landing.select();
++			} else {
++				this.show();
++			}
++		}));
++		this._register(toDisposable(() => this.popup?.hide()));
++	}
++
++	private get enabled(): boolean {
++		return this.layout.mainContainer.matches('.monaco-workbench.cloud-islands-layout');
++	}
++
++	private show(): void {
++		// 手动打开时借用 QuickWidget 的关闭和焦点恢复, 不替换当前编辑器.
++		const store = new DisposableStore();
++		const widget = this.popup = store.add(this.quick.createQuickWidget());
++		const page = $('.islands-welcome', { role: 'dialog', 'aria-label': projectsTitle });
++		widget.widget = page;
++		store.add(widget.onDidHide(() => {
++			this.popup = undefined;
++			store.dispose();
++		}));
++		widget.show();
++		this.render(page, store, widget).focus();
++	}
++
++	private render(page: HTMLElement, store: DisposableStore, widget?: IQuickWidget): HTMLInputElement {
++		store.add(toDisposable(() => page.remove()));
++		// 避免点击项目时同时触发空组的双击新建, 文件拖放仍交给工作台.
++		store.add(addDisposableListener(page, EventType.DBLCLICK, event => event.stopPropagation()));
++		const side = append(page, $('.welcome-sidebar'));
++		const brand = append(side, $('.welcome-brand'));
++		append(brand, $('strong', {}, this.product.nameShort));
++		append(brand, $('span', {}, this.product.version));
++		const main = append(page, $('.welcome-main'));
++		const header = append(main, $('.welcome-header'));
++		const search = append(header, $('.welcome-search'));
++		append(search, $('span.codicon.codicon-search', { 'aria-hidden': 'true' }));
++		const hint = chinese ? '按项目名称或路径搜索' : localize('welcome.search', "Search projects by name or path");
++		const input = append(search, $<HTMLInputElement>('input', {
++			role: 'combobox', 'aria-label': hint, placeholder: hint, 'aria-expanded': 'true', 'aria-autocomplete': 'list', autocomplete: 'off', spellcheck: 'false'
++		}));
++		const clear = append(search, $<HTMLButtonElement>('button.codicon.codicon-close', {
++			type: 'button', 'aria-label': chinese ? '清空搜索' : localize('welcome.clear', "Clear Search")
++		}));
++		clear.hidden = true;
++
++		const button = (parent: HTMLElement, icon: ThemeIcon, label: string, run: () => void) => {
++			const element = append(parent, $<HTMLButtonElement>('button', { type: 'button', title: label, 'aria-label': label }));
++			append(element, $('span' + ThemeIcon.asCSSSelector(icon), { 'aria-hidden': 'true' }));
++			append(element, $('span.caption', {}, label));
++			store.add(addDisposableListener(element, EventType.CLICK, e => {
++				if (this.enabled && e.detail < 2) {
++					run();
++				}
++			}));
++			return element;
++		};
++		button(side, Codicon.project, projectsTitle, () => input.focus()).setAttribute('aria-current', 'page');
++
++		// Git 可以晚于启动页注册. 仅提供原生可用的入口, 不自行拼接路径或执行 Git 操作.
++		const command = (parent: HTMLElement, icon: ThemeIcon, label: string, ...ids: string[]) => {
++			const available = () => ids.find(id => {
++				const action = MenuRegistry.getCommand(id);
++				if (!action) {
++					return id === 'workbench.action.files.newUntitledFile' && !!CommandsRegistry.getCommand(id);
++				}
++				return this.context.contextMatchesRules(action.precondition) &&
++					(id !== 'git.clone' || (this.context.getContextKeyValue('config.git.enabled') && !this.context.getContextKeyValue('git.missing')));
++			});
++			const element = button(parent, icon, label, () => {
++				const id = available();
++				if (id) {
++					widget?.hide();
++					void this.commands.executeCommand(id).catch(error => this.notifications.error(error));
++				}
++			});
++			return () => element.hidden = !available();
++		};
++		const actions = [
++			command(header, Codicon.folderOpened, chinese ? '打开文件夹' : localize('welcome.folder', "Open Folder"), 'workbench.action.files.openFolder', 'workbench.action.files.openFolderViaWorkspace'),
++			command(header, Codicon.repoClone, chinese ? '从版本控制获取' : localize('welcome.clone', "Get from VCS"), 'git.clone'),
++			command(side, Codicon.folderLibrary, chinese ? '打开工作区文件' : localize('welcome.workspace', "Open Workspace File"), 'workbench.action.openWorkspace'),
++			command(side, Codicon.goToFile, chinese ? '打开文件' : localize('welcome.file', "Open File"), 'workbench.action.files.openFile'),
++			command(side, Codicon.fileAdd, chinese ? '新建文件' : localize('welcome.untitled', "New File"), 'workbench.action.files.newUntitledFile')
++		];
++		const updateActions = () => actions.forEach(refresh => refresh());
++		const relevant = new Set(['config.git.enabled', 'git.missing', 'operationInProgress', 'openFolderWorkspaceSupport', 'enterMultiRootWorkspaceSupport', 'workbenchState']);
++		store.add(Event.filter(this.context.onDidChangeContext, e => e.affectsSome(relevant))(updateActions));
++		store.add(Event.filter(MenuRegistry.onDidChangeMenu, e => e.has(MenuId.CommandPalette))(updateActions));
++		updateActions();
++
++		const title = chinese ? '最近的项目' : localize('welcome.recent', "Recent Projects");
++		append(main, $('.welcome-heading', {}, title));
++		const body = append(main, $('.welcome-list'));
++		const message = append(body, $('.welcome-empty', { role: 'status' }));
++		const more = chinese ? '项目操作' : localize('welcome.more', "Project Actions");
++		let query = '';
++		const renderer: IListRenderer<Project, ProjectRow> = {
++			templateId: 'welcomeProject',
++			renderTemplate: row => {
++				const badge = append(row, $('span.welcome-badge', { 'aria-hidden': 'true' }));
++				const text = append(row, $('.welcome-text'));
++				const name = new HighlightedLabel(append(text, $('bdi.welcome-name')));
++				const path = new HighlightedLabel(append(text, $('bdi.welcome-path')));
++				append(row, $('span.welcome-more.codicon.codicon-more', { title: more, 'aria-hidden': 'true' }));
++				return { badge, name, path };
++			},
++			renderElement: (item, index, row) => {
++				const initials = item.name.split(/[\s._-]+/u).filter(Boolean).slice(0, 2).map(word => Array.from(word)[0]).join('');
++				row.badge.textContent = (initials || Array.from(item.name)[0] || '?').toUpperCase();
++				row.badge.style.setProperty('--welcome-hue', String(Math.abs(hash(item.path)) % 360));
++				row.name.set(item.name, query ? matchesContiguousSubString(query, item.name) ?? [] : [], item.name, true);
++				row.path.set(item.path, query ? matchesContiguousSubString(query, item.path) ?? [] : [], item.path, true);
++			},
++			disposeTemplate: row => { row.name.dispose(); row.path.dispose(); }
++		};
++		const list = store.add(new List<Project>('IslandsWelcome', body, {
++			getHeight: () => 54, getTemplateId: () => renderer.templateId
++		}, [renderer], {
++			identityProvider: { getId: item => item.id },
++			multipleSelectionSupport: false, keyboardSupport: false, mouseSupport: false,
++			accessibilityProvider: {
++				getWidgetRole: () => 'listbox', getRole: () => 'option',
++				getWidgetAriaLabel: () => title, getAriaLabel: item => item.name + ', ' + item.path
++			}
++		}));
++		list.getHTMLElement().tabIndex = -1;
++		list.getHTMLElement().id = list.domId;
++		input.setAttribute('aria-controls', list.domId);
++		const resize = store.add(new dom.DisposableResizeObserver('IslandsWelcome', () => list.layout(body.clientHeight, body.clientWidth)));
++		store.add(resize.observe(body));
++
++		// 浏览器本地目录只能在临时工作区内替换目录. 宿主不会为它打开新窗口.
++		const canOpenNew = (item: Project) => !isWeb || !isRecentFolder(item.recent) || item.recent.folderUri.scheme !== Schemas.file;
++		// 只从历史条目恢复打开目标, 不把显示名称、远程标签或搜索文本当作路径.
++		const open = (item: Project, newWindow: boolean) => {
++			if (store.isDisposed || !this.enabled || (newWindow && !canOpenNew(item))) {
++				return;
++			}
++			const recent = item.recent;
++			const target = isRecentFolder(recent) ? { folderUri: recent.folderUri } : { workspaceUri: recent.workspace.configPath };
++			widget?.hide();
++			void this.host.openWindow([target], {
++				forceReuseWindow: !newWindow, forceNewWindow: newWindow, remoteAuthority: recent.remoteAuthority || null
++			}).catch(error => this.notifications.error(error));
++		};
++		const footer = append(main, $('.welcome-footer'));
++		const current = () => list.element(list.getFocus()[0] ?? 0);
++		button(footer, Codicon.window, openHere, () => open(current(), false));
++		const newWindowButton = button(footer, Codicon.linkExternal, openNew, () => open(current(), true));
++		footer.hidden = true;
++		const select = (index: number) => {
++			newWindowButton.hidden = !canOpenNew(list.element(index));
++			list.setFocus([index]);
++			list.reveal(index);
++			input.setAttribute('aria-activedescendant', list.getElementID(index));
++		};
++
++		let projects: Project[] = [];
++		const filter = () => {
++			const previousQuery = query;
++			query = input.value.trim();
++			clear.hidden = !input.value;
++			const entries = query ? projects.filter(item => matchesContiguousSubString(query, item.name) || matchesContiguousSubString(query, item.path)) : projects;
++			list.splice(0, list.length, entries);
++			// 历史或标签刷新时沿用列表按项目标识恢复的焦点. 换查询或原项目消失才回到首项.
++			const focus = previousQuery === query ? list.getFocus()[0] : undefined;
++			if (focus === undefined) {
++				list.scrollTop = 0;
++			}
++			footer.hidden = !entries.length;
++			message.hidden = !!entries.length;
++			if (entries.length) {
++				select(focus ?? 0);
++			} else {
++				input.removeAttribute('aria-activedescendant');
++				message.textContent = query ? (chinese ? '没有匹配的项目' : localize('welcome.noMatch', "No matching projects"))
++					: chinese ? '暂无最近项目。打开文件夹或工作区即可开始。' : localize('welcome.empty', "No recent projects. Open a folder or workspace to get started.");
++			}
++		};
++		store.add(addDisposableListener(input, EventType.INPUT, filter));
++		store.add(addDisposableListener(clear, EventType.CLICK, () => {
++			input.value = '';
++			input.focus();
++			filter();
++		}));
++
++		// 菜单固定在点击时的项目上. 弹层内的菜单使用同一个焦点边界.
++		let menuOpen = false;
++		const showMenu = (index: number, anchor: IListContextMenuEvent<Project>['anchor']) => {
++			select(index);
++			const item = list.element(index);
++			menuOpen = true;
++			this.menus.showContextMenu({
++				domForShadowRoot: page, hostAsPopover: true, getAnchor: () => anchor,
++				getActions: () => [
++					toAction({ id: 'islands.welcome.here', label: openHere, run: () => open(item, false) }),
++					toAction({ id: 'islands.welcome.new', label: openNew, enabled: canOpenNew(item), run: () => open(item, true) })
++				],
++				autoSelectItem: dom.isHTMLElement(anchor),
++				onHide: () => menuOpen = false
++			});
++		};
++		store.add(toDisposable(() => {
++			if (menuOpen) {
++				this.contextView.hideContextView(true);
++			}
++		}));
++		store.add(list.onContextMenu(e => {
++			dom.EventHelper.stop(e.browserEvent, true);
++			if (e.index !== undefined) {
++				showMenu(e.index, e.anchor);
++			}
++		}));
++		store.add(list.onMouseDown(e => {
++			e.browserEvent.preventDefault();
++			input.focus();
++		}));
++		store.add(list.onMouseClick(({ element, index, browserEvent }) => {
++			if (!menuOpen && element && index !== undefined && browserEvent.button === 0 && browserEvent.detail < 2) {
++				const target = browserEvent.target;
++				if (dom.isHTMLElement(target) && target.classList.contains('welcome-more')) {
++					showMenu(index, target);
++				} else {
++					open(element, false);
++				}
++			}
++		}));
++
++		// 只处理搜索框内的候选导航. 用户绑定、组合键前缀和输入法优先, Escape 归 QuickWidget.
++		store.add(addDisposableListener(input, EventType.KEY_DOWN, event => {
++			if (!['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Enter'].includes(event.key) || !list.length || menuOpen
++				|| (event.key === 'Enter' && event.repeat) || event.defaultPrevented || event.isComposing || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey
++				|| !this.enabled
++				|| this.keys.softDispatch(new StandardKeyboardEvent(event), input).kind !== ResultKind.NoMatchingKb) {
++				return;
++			}
++			const index = list.getFocus()[0] ?? 0;
++			const step = Math.max(1, Math.floor(list.renderHeight / 54));
++			switch (event.key) {
++				case 'Enter': open(current(), false); break;
++				case 'ArrowDown': select((index + 1) % list.length); break;
++				case 'ArrowUp': select((index + list.length - 1) % list.length); break;
++				case 'PageDown': select(Math.min(list.length - 1, index + step)); break;
++				case 'PageUp': select(Math.max(0, index - step)); break;
++			}
++			dom.EventHelper.stop(event, true);
++		}));
++
++		// 刷新期间保留搜索文本. 关闭页面或后一次刷新完成后丢弃旧请求.
++		let pending: ReturnType<IWorkspacesService['getRecentlyOpened']>;
++		const refresh = async () => {
++			const request = pending = this.history.getRecentlyOpened();
++			const recent = await request;
++			if (store.isDisposed || pending !== request) {
++				return;
++			}
++			projects = recent.workspaces.map(item => {
++				const uri = isRecentFolder(item) ? item.folderUri : item.workspace.configPath;
++				const path = this.labels.getUriLabel(uri, { noPrefix: true, appendWorkspaceSuffix: true });
++				const name = item.label ? splitRecentLabel(item.label).name : this.labels.getWorkspaceLabel(isRecentFolder(item) ? uri : item.workspace, { verbose: Verbosity.SHORT });
++				const id = JSON.stringify([isRecentFolder(item), uri.toString(), item.remoteAuthority || null]);
++				return { id, recent: item, name: name || path, path };
++			});
++			filter();
++		};
++		store.add(Event.runAndSubscribe(Event.any(this.history.onDidChangeRecentlyOpened, this.labels.onDidChangeFormatters), () => {
++			void refresh().catch(error => {
++				if (!store.isDisposed) {
++					this.notifications.error(error);
++				}
++			});
++		}));
++		return input;
++	}
++}
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/media/welcome.css
+@@ -0,0 +1,229 @@
++/* 项目页复用空组的水印区域. 顶部仍留给原生编辑组工具栏. */
++.monaco-workbench.cloud-islands-layout .part.editor .editor-group-watermark-wrapper:has(> .islands-welcome) {
++	& > :is(.editor-group-watermark, .islands-editor-empty) { display: none !important; }
++	& > .islands-welcome {
++		position: absolute;
++		inset: 35px 0 0;
++		max-width: 1000px;
++		max-height: 660px;
++		margin: auto;
++		border: 1px solid var(--islands-border);
++		border-radius: 10px;
++	}
++}
++
++/* 仅手动打开时使用 QuickWidget, 不改变其他选择器的位置或大小. */
++.monaco-workbench.cloud-islands-layout > .quick-input-widget:has(> .quick-input-html-widget > .islands-welcome) {
++	--welcome-width: min(890px, 90%);
++	box-sizing: border-box;
++	width: var(--welcome-width) !important;
++	left: calc((100% - var(--welcome-width)) / 2) !important;
++	top: clamp(44px, 12%, 150px) !important;
++	background: var(--islands-surface) !important;
++	border: 1px solid var(--islands-line) !important;
++	border-radius: 10px;
++	box-shadow: var(--islands-shadow, var(--vscode-shadow-xl));
++	overflow: hidden;
++	animation: none !important;
++	& > .quick-input-header { display: none; }
++	& > .quick-input-html-widget > .islands-welcome { height: min(560px, 75vh); }
++}
++
++.monaco-workbench.cloud-islands-layout .islands-welcome {
++	container: welcome / size;
++	display: flex;
++	box-sizing: border-box;
++	overflow: hidden;
++	background: var(--islands-surface);
++	color: var(--islands-text);
++	font: 13px/18px var(--vscode-font-family);
++	& [hidden] { display: none !important; }
++	& :is(button, input, .welcome-sidebar, .welcome-search, .monaco-list-row) {
++		box-sizing: border-box;
++	}
++	& :is(input, button) {
++		color: inherit;
++		padding: 0;
++		border: 0;
++		background: none;
++		&:not(.codicon) { font: inherit; }
++	}
++	& button {
++		display: flex;
++		flex: none;
++		align-items: center;
++		justify-content: center;
++		gap: 7px;
++		height: 28px;
++		padding: 0 9px;
++		border-radius: 5px;
++		white-space: nowrap;
++		cursor: default;
++		&:hover { background: var(--islands-hover); }
++		&:focus-visible { outline: 2px solid var(--islands-accent); outline-offset: -2px; }
++		& .codicon { color: var(--islands-glyph); }
++	}
++	& .welcome-sidebar {
++		width: clamp(184px, 25%, 224px);
++		flex: none;
++		padding: 24px 10px 10px;
++		background: var(--islands-tool);
++		border-inline-end: 1px solid var(--islands-border);
++		overflow-y: auto;
++		scrollbar-width: thin;
++		& button {
++			justify-content: flex-start;
++			height: 34px;
++			width: 100%;
++			&[aria-current] { background: var(--islands-selected); }
++		}
++	}
++	& .welcome-brand {
++		display: flex;
++		flex-direction: column;
++		padding: 0 9px 24px;
++		gap: 3px;
++		& strong { font-size: 16px; line-height: 22px; overflow-wrap: anywhere; }
++		& span { color: var(--islands-muted); font-size: 12px; }
++	}
++	& .welcome-main {
++		display: flex;
++		flex-direction: column;
++		flex: 1;
++		min-width: 0;
++		padding: 0 12px;
++	}
++	& :is(.welcome-header, .welcome-footer) {
++		flex: none;
++		display: flex;
++		align-items: center;
++		gap: 8px;
++		padding: 12px 4px;
++		& > button { box-shadow: inset 0 0 0 1px var(--islands-line); }
++	}
++	& .welcome-header { border-bottom: 1px solid var(--islands-border); }
++	& .welcome-footer {
++		justify-content: flex-end;
++		border-top: 1px solid var(--islands-border);
++		& > button:first-child {
++			color: white;
++			background: var(--islands-focus);
++			box-shadow: none;
++			& .codicon { color: inherit; }
++			&:hover { background: color-mix(in srgb, var(--islands-focus) 90%, black); }
++			&:focus-visible { outline-color: white; outline-offset: -4px; }
++		}
++	}
++	& .welcome-search {
++		flex: 1;
++		min-width: 0;
++		height: 28px;
++		display: flex;
++		align-items: center;
++		gap: 6px;
++		padding: 0 4px 0 7px;
++		border-radius: 5px;
++		box-shadow: inset 0 0 0 1px var(--islands-line);
++		&:focus-within { box-shadow: inset 0 0 0 2px var(--islands-accent); }
++		& .codicon { font-size: 14px; color: var(--islands-muted); }
++		& input {
++			flex: 1;
++			min-width: 0;
++			outline: none !important;
++			&::placeholder { color: var(--islands-muted); }
++		}
++		& button { width: 20px; height: 20px; padding: 0; }
++	}
++	& .welcome-heading {
++		padding: 12px 8px 6px;
++		font-size: 12px;
++		font-weight: 600;
++		color: var(--islands-muted);
++	}
++	& .welcome-list {
++		position: relative;
++		flex: 1;
++		min-height: 0;
++		margin-bottom: 8px;
++		& .monaco-list-row {
++			display: flex;
++			align-items: center;
++			gap: 12px;
++			padding: 0 8px;
++			border-radius: 6px;
++			&:hover { background: var(--islands-hover); }
++			&.focused {
++				background: color-mix(in srgb, var(--islands-selected) 70%, var(--islands-surface)) !important;
++				color: var(--islands-text) !important;
++			}
++			&:is(:hover, .focused) .welcome-more { visibility: visible; }
++		}
++	}
++	& .welcome-empty {
++		position: absolute;
++		inset: 0;
++		display: grid;
++		place-items: center;
++		padding: 0 8px;
++		text-align: center;
++		color: var(--islands-muted);
++	}
++	& .welcome-badge {
++		flex: none;
++		width: 32px;
++		height: 32px;
++		display: grid;
++		place-items: center;
++		border-radius: 7px;
++		background: hsl(var(--welcome-hue) 47% 40%);
++		color: white;
++		font-weight: 600;
++		overflow: hidden;
++	}
++	& .welcome-text {
++		flex: 1;
++		min-width: 0;
++		display: flex;
++		flex-direction: column;
++		line-height: 18px;
++		gap: 2px;
++		& bdi {
++			white-space: nowrap;
++			text-overflow: ellipsis;
++			overflow: hidden;
++		}
++		& .welcome-path { color: var(--islands-muted); font-size: 12px; }
++		& .highlight { color: var(--islands-accent); font-weight: 600; }
++	}
++	& .welcome-more {
++		flex: none;
++		visibility: hidden;
++		padding: 4px;
++		border-radius: 4px;
++		&:hover { background: var(--islands-hover); }
++	}
++
++	/* 以编辑组的实际尺寸收纳. 图标按钮继续保留可访问名称及原生提示. */
++	@container welcome (width < 740px) {
++		& .welcome-header > button { padding: 0 6px; }
++		& .welcome-header .caption { display: none; }
++	}
++	@container welcome (width < 610px) {
++		& .welcome-sidebar {
++			width: 48px;
++			padding: 9px 6px;
++			& button { justify-content: center; }
++			& :is(.welcome-brand, .caption) { display: none; }
++		}
++		& .welcome-main { padding: 0 6px; }
++	}
++	@container welcome (width < 480px) {
++		& .welcome-footer .caption { display: none; }
++		& .welcome-list .monaco-list-row { gap: 6px; padding: 0 4px; }
++	}
++	@container welcome (height < 240px) {
++		& :is(.welcome-heading, .welcome-brand) { display: none; }
++		& :is(.welcome-header, .welcome-footer) { padding: 5px 0; }
++		& .welcome-list { margin: 4px 0; }
++	}
++}

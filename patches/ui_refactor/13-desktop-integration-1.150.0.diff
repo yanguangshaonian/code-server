@@ -1,0 +1,503 @@
+--- a/lib/vscode/src/vs/workbench/contrib/islands/browser/islands.contribution.ts
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islands.contribution.ts
+@@ -21,7 +21,18 @@
+ import './media/islands.css';
+ import './media/files.css';
+ import './media/actions.css';
++import './media/controls.css';
+ import './media/editor.css';
++import './media/menus.css';
++import './media/pickers.css';
++import './media/recent.css';
++import './media/dialogs.css';
++import './media/codeWidgets.css';
++import './media/project.css';
++import './media/preferences.css';
++import './media/runTools.css';
++import './media/services.css';
++import './media/hunks.css';
+ 
+ // 上游语言包不包含定制设置, 与会话分组相同, 根据当前已加载的界面语言显示.
+ const chinese = getNLSLanguage() === 'zh-cn';
+--- a/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsFrame.ts
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsFrame.ts
+@@ -4,6 +4,8 @@
+  *--------------------------------------------------------------------------------------------*/
+ 
+ import { $, addDisposableListener, append, EventType } from '../../../../base/browser/dom.js';
++import { AnchorAxisAlignment } from '../../../../base/browser/ui/contextview/contextview.js';
++import { Separator, toAction } from '../../../../base/common/actions.js';
+ import { decodeBase64 } from '../../../../base/common/buffer.js';
+ import { onUnexpectedError } from '../../../../base/common/errors.js';
+ import { KeyCode, KeyMod } from '../../../../base/common/keyCodes.js';
+@@ -15,7 +17,10 @@
+ import { IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
+ import { ContextKeyExpr, IContextKeyService, RawContextKey } from '../../../../platform/contextkey/common/contextkey.js';
+ import { InputFocusedContext } from '../../../../platform/contextkey/common/contextkeys.js';
++import { IContextMenuService, IContextViewService } from '../../../../platform/contextview/browser/contextView.js';
++import { IHoverService } from '../../../../platform/hover/browser/hover.js';
+ import { IInstantiationService } from '../../../../platform/instantiation/common/instantiation.js';
++import { IKeybindingService } from '../../../../platform/keybinding/common/keybinding.js';
+ import { KeybindingsRegistry, KeybindingWeight } from '../../../../platform/keybinding/common/keybindingsRegistry.js';
+ import { InQuickInputContextKey } from '../../../../platform/quickinput/browser/quickInput.js';
+ import { IThemeService } from '../../../../platform/theme/common/themeService.js';
+@@ -30,10 +35,12 @@
+ import { manageWorkbenchAutomations } from '../../sessions/browser/automations/sessionAutomationIndicator.js';
+ import { TerminalContextKeys } from '../../terminal/common/terminalContextKey.js';
+ import { IslandsAssistant } from './islandsAssistant.js';
++import { railNavigation, toolTip } from './islandsControls.js';
+ import { IslandsEditor } from './islandsEditor.js';
+ import { IslandsHeader } from './islandsHeader.js';
+ import { IslandsPalette } from './islandsPalette.js';
+ import { IslandsPath } from './islandsPath.js';
++import { IslandsRecent } from './islandsRecent.js';
+ import { IslandsTools } from './islandsTools.js';
+ import './media/frame.css';
+ 
+@@ -54,8 +61,9 @@
+ 	});
+ }
+ KeybindingsRegistry.registerKeybindingRule({
+-	id: 'workbench.action.showAllEditorsByMostRecentlyUsed', primary: KeyMod.CtrlCmd | KeyCode.KeyE,
+-	when: inWorkbench, weight: KeybindingWeight.WorkbenchContrib + 10
++	id: 'cloudStudio.recentFiles', primary: KeyMod.CtrlCmd | KeyCode.KeyE,
++	when: ContextKeyExpr.or(inWorkbench, ContextKeyExpr.and(toolShortcuts, ContextKeyExpr.has('cloudStudio.inRecentFiles'))),
++	weight: KeybindingWeight.WorkbenchContrib + 10
+ });
+ // 先让列表、菜单及输入控件处理 Escape, 剩余情况才回到编辑器.
+ KeybindingsRegistry.registerKeybindingRule({
+@@ -94,6 +102,7 @@
+ 						active.set(true);
+ 						parts.add(toDisposable(() => active.reset()));
+ 					}
++					parts.add(instantiation.createInstance(IslandsRecent));
+ 					parts.add(instantiation.createInstance(IslandsHeader));
+ 					parts.add(instantiation.createInstance(IslandsTools));
+ 					parts.add(instantiation.createInstance(IslandsPath));
+@@ -163,6 +172,10 @@
+ 		@ICommandService commands: ICommandService,
+ 		@IContextKeyService context: IContextKeyService,
+ 		@IViewsService views: IViewsService,
++		@IHoverService hover: IHoverService,
++		@IKeybindingService keys: IKeybindingService,
++		@IContextMenuService menus: IContextMenuService,
++		@IContextViewService contextView: IContextViewService,
+ 		@IConfigurationService configuration: IConfigurationService
+ 	) {
+ 		super();
+@@ -172,8 +185,11 @@
+ 		rail.setAttribute('aria-label', chinese ? '工作台工具' : localize('rail.label', "Workbench Tools"));
+ 
+ 		// 不复制聊天、用量或调度逻辑, 入口都调用现有的工作台命令.
++		const tools: { button: HTMLButtonElement; command: string; label: string }[] = [];
+ 		const add = (icon: string, label: string, command: string) => {
+-			const button = append(rail, $('button.islands-rail-action', { type: 'button', title: label, 'aria-label': label }));
++			const button = append(rail, $<HTMLButtonElement>('button.islands-rail-action', { type: 'button', 'aria-label': label }));
++			tools.push({ button, command, label });
++			this._register(toolTip(button, hover, keys, () => command));
+ 			button.classList.add('islands-' + icon);
+ 			this._register(addDisposableListener(button, EventType.CLICK, () => {
+ 				void commands.executeCommand(command).catch(onUnexpectedError);
+@@ -185,6 +201,45 @@
+ 		const agents = add('agents', chinese ? '打开智能体窗口' : localize('rail.agents', "Open Agents Window"), OPEN_AGENTS_WINDOW_COMMAND_ID);
+ 		const automations = add('calendar', chinese ? '管理自动化' : localize('rail.automations', "Manage Automations"), manageWorkbenchAutomations);
+ 		const usage = add('statistics', chinese ? '用量统计' : localize('rail.usage', "Token Usage"), 'workbench.action.chat.tokenUsage');
++
++		// 右键与键盘仅列出可见入口. 操作执行时重新检查, 避免已关闭的功能从旧菜单打开.
++		this._register(railNavigation(rail));
++		let menuOpen = false;
++		const popup = (e: MouseEvent | KeyboardEvent) => {
++			e.stopPropagation();
++			e.preventDefault();
++			const anchor = tools.find(item => item.button === e.target)?.button ?? bell;
++			const visible = tools.filter(item => !item.button.hidden);
++			const actions = visible.map(({ command, label, button }) => toAction({
++				id: command, label, checked: button.ariaPressed === 'true',
++				run: () => { if (!button.hidden) { button.click(); } }
++			}));
++			const mute = 'notifications.toggleDoNotDisturbMode';
++			const quiet = toAction({
++				id: mute, label: chinese ? '勿扰模式' : localize('rail.silent', "Do Not Disturb"),
++				checked: bell.classList.contains('is-muted'), run: () => commands.executeCommand(mute)
++			});
++			anchor.focus();
++			menus.showContextMenu({
++				getAnchor: () => anchor, getActions: () => Separator.join(actions, [quiet]),
++				getKeyBinding: action => keys.lookupKeybinding(action.id),
++				anchorAxisAlignment: AnchorAxisAlignment.HORIZONTAL,
++				autoSelectItem: visible.findIndex(item => item.button === anchor),
++				onHide: () => menuOpen = false
++			});
++			menuOpen = true;
++		};
++		this._register(addDisposableListener(rail, EventType.CONTEXT_MENU, popup));
++		this._register(addDisposableListener(rail, EventType.KEY_DOWN, e => {
++			if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) {
++				popup(e);
++			}
++		}));
++		this._register(toDisposable(() => {
++			if (menuOpen) {
++				contextView.hideContextView(true);
++			}
++		}));
+ 
+ 		// 视图可能被移到其他位置. 跟踪真实的聊天视图, 而非仅看右侧栏是否打开.
+ 		const updateChat = () => {
+@@ -213,9 +268,9 @@
+ 			usage.hidden = !available;
+ 			automations.hidden = !available || !ChatAutomationsEnabledContext.getValue(context) || configuration.getValue(modalSetting) !== true;
+ 		};
+-		const keys = new Set([NotificationAttentionContext.key, NotificationsCenterVisibleContext.key, ChatContextKeys.enabled.key, ChatAutomationsEnabledContext.key]);
++		const watchedKeys = new Set([NotificationAttentionContext.key, NotificationsCenterVisibleContext.key, ChatContextKeys.enabled.key, ChatAutomationsEnabledContext.key]);
+ 		this._register(context.onDidChangeContext(e => {
+-			if (e.affectsSome(keys)) {
++			if (e.affectsSome(watchedKeys)) {
+ 				updateVisibility();
+ 			}
+ 		}));
+--- a/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsHeader.ts
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsHeader.ts
+@@ -3,11 +3,11 @@
+  *  Licensed under the MIT License. See License.txt in the project root for license information.
+  *--------------------------------------------------------------------------------------------*/
+ 
+-import { $, addDisposableListener, append, EventType, isActiveElement, prepend } from '../../../../base/browser/dom.js';
++import { $, addDisposableListener, append, EventType, isActiveElement, isHTMLElement, prepend } from '../../../../base/browser/dom.js';
+ import { ActionBar } from '../../../../base/browser/ui/actionbar/actionbar.js';
+ import { AnchorAlignment } from '../../../../base/browser/ui/contextview/contextview.js';
+ import { HoverPosition } from '../../../../base/browser/ui/hover/hoverWidget.js';
+-import { IAction, Separator, toAction } from '../../../../base/common/actions.js';
++import { IAction, Separator, SubmenuAction, toAction } from '../../../../base/common/actions.js';
+ import { cancelOnDispose, CancellationToken } from '../../../../base/common/cancellation.js';
+ import { Codicon } from '../../../../base/common/codicons.js';
+ import { onUnexpectedError } from '../../../../base/common/errors.js';
+@@ -44,6 +44,7 @@
+ import { ADD_CONFIGURATION_ID, DEBUG_CONFIGURE_COMMAND_ID, DEBUG_CONFIGURE_LABEL, DEBUG_RUN_COMMAND_ID, DEBUG_RUN_LABEL, DEBUG_START_COMMAND_ID, DEBUG_START_LABEL, DISCONNECT_AND_SUSPEND_ID, DISCONNECT_ID, DISCONNECT_LABEL, FOCUS_SESSION_ID, RESTART_LABEL, RESTART_SESSION_ID, SELECT_DEBUG_SESSION_ID, SELECT_DEBUG_SESSION_LABEL, STOP_ID, STOP_LABEL } from '../../debug/browser/debugCommands.js';
+ import { CONTEXT_DEBUGGERS_AVAILABLE, CONTEXT_FOCUSED_SESSION_IS_ATTACH, IDebugService, State, VIEWLET_ID as DEBUG_VIEW } from '../../debug/common/debug.js';
+ import { ISCMViewService, VIEWLET_ID as SCM_VIEW } from '../../scm/common/scm.js';
++import { toolTip } from './islandsControls.js';
+ import { IslandsSearch } from './islandsSearch.js';
+ import './media/header.css';
+ 
+@@ -222,7 +223,7 @@
+ 		// 下拉项收起文字后仍保留完整的读屏名称和快捷键提示.
+ 		const button = (parent: HTMLElement, name: string, label: string, run: () => Promise<unknown>, command?: () => string) => {
+ 			const element = append(parent, $<HTMLButtonElement>(`button.islands-button.islands-${name}`, { type: 'button', 'aria-label': label }));
+-			this._register(hover.setupDelayedHover(element, () => ({ content: keybindings.appendKeybinding(element.ariaLabel ?? label, command?.()) })));
++			this._register(toolTip(element, hover, keybindings, command));
+ 			this._register(addDisposableListener(element, EventType.CLICK, () => run().catch(onUnexpectedError)));
+ 			return element;
+ 		};
+@@ -537,9 +538,10 @@
+ 		});
+ 		icon(more, Codicon.kebabVertical);
+ 
+-		// 原生单步和扩展操作同样依赖焦点. 上下文变化时只关闭这两个运行菜单.
+-		this._register(Event.any(runChanged, debug.onDidEndSession, debug.onDidNewSession)(() => {
+-			if (config.ariaExpanded === 'true' || more.ariaExpanded === 'true') {
++		// 单步跟随焦点线程执行. 会话、线程和配置变化时关闭对应菜单, 不让旧操作落到新目标上.
++		let headerMenu: 'run' | 'title' | undefined;
++		this._register(Event.any(runChanged, debug.onDidEndSession, debug.onDidNewSession, model.onDidFocusThread, model.onDidFocusStackFrame)(() => {
++			if (config.ariaExpanded === 'true' || more.ariaExpanded === 'true' || headerMenu === 'run') {
+ 				contextView.hideContextView(true);
+ 			}
+ 		}));
+@@ -559,12 +561,44 @@
+ 			}
+ 		}));
+ 		const everywhere = this._register(instantiation.createInstance(IslandsSearch));
+-		this._register(CommandsRegistry.registerCommand('cloudStudio.searchEverywhere', () => everywhere.show()));
++		this._register(CommandsRegistry.registerCommand('cloudStudio.searchEverywhere', (_accessor, prefix?: string) => everywhere.show(prefix)));
+ 		const search = toAction({
+ 			id: 'cloudStudio.searchEverywhere', label: (chinese ? '全局搜索 (双击 Shift)' : localize('islands.search', "Search Everywhere (Double Shift)")),
+ 			class: `islands-search ${ThemeIcon.asClassName(Codicon.search)}`,
+ 			run: () => everywhere.show()
+ 		});
++		// 标题栏右键优先提供当前工具组的操作. 账户和管理按钮保留各自的上下文.
++		this._register(addDisposableListener(header, EventType.CONTEXT_MENU, event => {
++			const target = event.target;
++			if (event.defaultPrevented || !isHTMLElement(target) || target.closest('.islands-actions, .islands-menubar')) {
++				return;
++			}
++			event.preventDefault();
++			event.stopPropagation();
++			const actions = getFlatContextMenuActions(menuService.getMenuActions(MenuId.TitleBarContext, contextKeys));
++			const titleOptions = actions.length ? [new SubmenuAction('islands.titleBarOptions', chinese ? '标题栏选项' : localize('islands.titleOptions', "Title Bar Options"), actions)] : [];
++			const action = (id: string, label: string) => toAction({ id, label, run: () => commands.executeCommand(id) });
++			const settings = [
++				action('workbench.action.openSettings', chinese ? '设置…' : localize('islands.settings', "Settings…")),
++				action('workbench.action.openGlobalKeybindings', chinese ? '快捷键…' : localize('islands.keymap', "Keymap…"))
++			];
++			const runGroup = target.closest('.islands-config, .islands-run, .islands-debug, .islands-stop, .islands-run-more');
++			const primary = runGroup ? Separator.join(runActions(true), configurationActions()) : [
++				search, action('workbench.action.openRecent', chinese ? '打开最近项目…' : localize('islands.openRecent', "Open Recent…"))
++			];
++			menus.showContextMenu({
++				getAnchor: () => ({ x: event.clientX, y: event.clientY }),
++				getActions: () => Separator.join(primary, settings, titleOptions),
++				getKeyBinding: item => keybindings.lookupKeybinding(item.id),
++				onHide: () => headerMenu = undefined
++			});
++			headerMenu = runGroup ? 'run' : 'title';
++		}));
++		this._register(toDisposable(() => {
++			if (headerMenu) {
++				contextView.hideContextView(true);
++			}
++		}));
+ 		const accountsChanged = storage.onDidChangeValue(StorageScope.PROFILE, AccountsActivityActionViewItem.ACCOUNTS_VISIBILITY_PREFERENCE_KEY, this._store);
+ 		this._register(Event.runAndSubscribe(accountsChanged, () => {
+ 			const actions = [search, GLOBAL_ACTIVITY_TITLE_ACTION];
+--- a/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsPath.ts
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsPath.ts
+@@ -19,9 +19,11 @@
+ import { URI } from '../../../../base/common/uri.js';
+ import { getCodeEditor } from '../../../../editor/browser/editorBrowser.js';
+ import { getNLSLanguage, localize } from '../../../../nls.js';
++import { IClipboardService } from '../../../../platform/clipboard/common/clipboardService.js';
+ import { ICommandService } from '../../../../platform/commands/common/commands.js';
+ import { IContextMenuService, IContextViewService, IOpenContextView } from '../../../../platform/contextview/browser/contextView.js';
+ import { FileKind, IFileService, IFileStat } from '../../../../platform/files/common/files.js';
++import { IHoverService } from '../../../../platform/hover/browser/hover.js';
+ import { IInstantiationService } from '../../../../platform/instantiation/common/instantiation.js';
+ import { IKeybindingService } from '../../../../platform/keybinding/common/keybinding.js';
+ import { ResultKind } from '../../../../platform/keybinding/common/keybindingResolver.js';
+@@ -35,6 +37,7 @@
+ import { IWorkbenchLayoutService, Parts } from '../../../services/layout/browser/layoutService.js';
+ import { IStatusbarService } from '../../../services/statusbar/browser/statusbar.js';
+ import { REVEAL_IN_EXPLORER_COMMAND_ID } from '../../files/browser/fileConstants.js';
++import { toolTip } from './islandsControls.js';
+ import './media/path.css';
+ 
+ const chinese = getNLSLanguage() === 'zh-cn';
+@@ -54,8 +57,10 @@
+ 		@IUriIdentityService private readonly identity: IUriIdentityService,
+ 		@ILabelService private readonly labelService: ILabelService,
+ 		@ICommandService private readonly commands: ICommandService,
++		@IClipboardService clipboard: IClipboardService,
+ 		@IContextMenuService menus: IContextMenuService,
+ 		@IContextViewService private readonly contextView: IContextViewService,
++		@IHoverService private readonly hover: IHoverService,
+ 		@IKeybindingService keybindings: IKeybindingService,
+ 		@IStatusbarService status: IStatusbarService
+ 	) {
+@@ -72,7 +77,7 @@
+ 			'aria-label': (chinese ? '导航栏' : localize('path.label', "Navigation Bar"))
+ 		}));
+ 		this._register(toDisposable(() => path.remove()));
+-		this._register(bindWidgets(statusbar, status, this.editors));
++		this._register(bindWidgets(statusbar, status, this.editors, hover));
+ 		const labels = this._register(instantiation.createInstance(ResourceLabels, DEFAULT_LABELS_CONTAINER));
+ 		const current = this._register(new DisposableStore());
+ 		const activeResource = () => EditorResourceAccessor.getCanonicalUri(this.editors.activeEditor, { supportSideBySide: SideBySideEditor.PRIMARY });
+@@ -93,11 +98,11 @@
+ 			let menuOpen = false;
+ 			const menu = (anchor: HTMLElement, items: IAction[]) => {
+ 				anchor.focus();
+-				menuOpen = true;
+ 				menus.showContextMenu({
+ 					getAnchor: () => anchor, getActions: () => items, autoSelectItem: true,
+ 					onHide: () => menuOpen = false
+ 				});
++				menuOpen = true;
+ 			};
+ 			current.add(toDisposable(() => {
+ 				this.picker?.close();
+@@ -113,6 +118,34 @@
+ 				actions.push(button);
+ 				button.classList.toggle('islands-root', fileKind === FileKind.ROOT_FOLDER);
+ 				labels.create(button).setFile(uri, { fileKind, hideIcon: fileKind !== FileKind.FILE, hidePath: true, title, labelEscapeNewLines: true });
++
++				// 只复制用户右击的路径段. 项目树、活动编辑器或其他窗口的选区与此无关.
++				const showMenu = (event: MouseEvent | KeyboardEvent) => {
++					EventHelper.stop(event, true);
++					const items: IAction[] = [
++						toAction({ id: 'islands.path.copy', label: chinese ? '复制绝对路径' : localize('path.copy', "Copy Absolute Path"), run: () => clipboard.writeText(title) }),
++						toAction({ id: 'islands.path.name', label: chinese ? '复制名称' : localize('path.name', "Copy Name"), run: () => clipboard.writeText(basename(uri)) })
++					];
++					if (folder) {
++						if (fileKind !== FileKind.ROOT_FOLDER) {
++							items.splice(1, 0, toAction({
++								id: 'islands.path.relative', label: chinese ? '复制相对路径' : localize('path.relative', "Copy Relative Path"),
++								run: () => clipboard.writeText(labelService.getUriLabel(uri, { relative: true, noPrefix: true }))
++							}));
++						}
++						items.push(toAction({ id: REVEAL_IN_EXPLORER_COMMAND_ID, label: chinese ? '在项目中定位' : localize('path.reveal', "Reveal in Project"), run: () => this.reveal(uri) }));
++						if (fileKind === FileKind.FOLDER) {
++							items.push(toAction({ id: 'islands.path.siblings', label: chinese ? '显示同级项目' : localize('path.siblings', "Show Siblings"), run: () => this.browse(button, folder.uri, dirname(uri), uri) }));
++						}
++					}
++					menu(button, items);
++				};
++				current.add(addDisposableListener(button, EventType.CONTEXT_MENU, showMenu));
++				current.add(addDisposableListener(button, EventType.KEY_DOWN, event => {
++					if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
++						showMenu(event);
++					}
++				}));
+ 
+ 				// 工作区外的资源不推测可浏览的目录范围, 仍然返回现有编辑器.
+ 				if (!folder) {
+@@ -152,14 +185,7 @@
+ 						}
+ 					}
+ 				}));
+-				current.add(addDisposableListener(button, EventType.CONTEXT_MENU, event => {
+-					EventHelper.stop(event, true);
+-					const items = [toAction({ id: REVEAL_IN_EXPLORER_COMMAND_ID, label: (chinese ? '在项目中定位' : localize('path.reveal', "Reveal in Explorer")), run: () => this.reveal(uri) })];
+-					if (fileKind === FileKind.FOLDER) {
+-						items.push(toAction({ id: 'islands.path.siblings', label: (chinese ? '显示同级项目' : localize('path.siblings', "Show Siblings")), run: siblings }));
+-					}
+-					menu(button, items);
+-				}));
++
+ 				return item;
+ 			};
+ 
+@@ -178,7 +204,8 @@
+ 			const root = add(folder.uri, FileKind.ROOT_FOLDER, segments[1]?.uri ?? resource);
+ 			const more = append(path, $('span.islands-path-item'));
+ 			const moreLabel = (chinese ? '显示省略的目录' : localize('path.more', "Show Hidden Folders"));
+-			const button = append(more, $('button', { type: 'button', 'aria-label': moreLabel, 'aria-haspopup': 'menu', title: moreLabel }, '…'));
++			const button = append(more, $('button', { type: 'button', 'aria-label': moreLabel, 'aria-haspopup': 'menu' }, '…'));
++			current.add(toolTip(button, hover));
+ 			actions.push(button);
+ 			const items = segments.map((dir, index) => index === 0 ? root : add(dir.uri, FileKind.FOLDER, segments[index + 1]?.uri ?? resource));
+ 			const file = add(resource, FileKind.FILE);
+@@ -267,6 +294,7 @@
+ 		const store = new DisposableStore();
+ 		const popup = append(container, $('.islands-path-popup.show-file-icons'));
+ 		const back = append(popup, $<HTMLButtonElement>('button.islands-path-back', { type: 'button', tabindex: -1 }));
++		store.add(toolTip(back, this.hover));
+ 		const message = append(popup, $('.islands-path-message', { role: 'status' }));
+ 		const body = append(popup, $('.islands-path-list'));
+ 
+@@ -304,7 +332,7 @@
+ 			directory = uri;
+ 			back.disabled = extUri.isEqual(uri, root) || !extUri.isEqualOrParent(dirname(uri), root);
+ 			back.textContent = basename(uri) || this.labelService.getUriLabel(uri);
+-			back.title = back.disabled ? this.labelService.getUriLabel(uri) : (chinese ? `上级目录: ${this.labelService.getUriLabel(dirname(uri))}` : localize('path.parent', "Go to Parent Folder: {0}", this.labelService.getUriLabel(dirname(uri))));
++			back.ariaLabel = back.disabled ? this.labelService.getUriLabel(uri) : (chinese ? `上级目录: ${this.labelService.getUriLabel(dirname(uri))}` : localize('path.parent', "Go to Parent Folder: {0}", this.labelService.getUriLabel(dirname(uri))));
+ 			list.ariaLabel = this.labelService.getUriLabel(uri);
+ 			list.splice(0, list.length);
+ 			body.style.height = '0px';
+@@ -401,14 +429,15 @@
+ }
+ 
+ /** 只改原生条目的显示文本, 保留各自的命令、提示、读屏标签和用户显隐设置. */
+-function bindWidgets(statusbar: HTMLElement, status: IStatusbarService, editors: IEditorService): DisposableStore {
++function bindWidgets(statusbar: HTMLElement, status: IStatusbarService, editors: IEditorService, hover: IHoverService): DisposableStore {
+ 	const store = new DisposableStore();
+ 	const part = status.getPart(statusbar);
+ 	const moreLabel = (chinese ? '更多状态栏控件' : localize('path.widgets', "More Status Bar Widgets"));
+ 	const more = append(statusbar, $('button.islands-status-more.codicon.codicon-ellipsis', {
+-		type: 'button', 'aria-label': moreLabel, title: moreLabel, 'aria-expanded': 'false'
++		type: 'button', 'aria-label': moreLabel, 'aria-expanded': 'false'
+ 	}));
+ 	store.add(toDisposable(() => more.remove()));
++	store.add(toolTip(more, hover));
+ 	store.add(addDisposableListener(more, EventType.CLICK, () => more.ariaExpanded = String(more.ariaExpanded !== 'true')));
+ 	store.add(addDisposableListener(statusbar, EventType.KEY_DOWN, event => {
+ 		if (event.key === 'Escape' && more.ariaExpanded === 'true') {
+--- a/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsTools.ts
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsTools.ts
+@@ -16,6 +16,7 @@
+ import { getNLSLanguage, localize } from '../../../../nls.js';
+ import { CommandsRegistry, ICommandService } from '../../../../platform/commands/common/commands.js';
+ import { IContextMenuService, IContextViewService } from '../../../../platform/contextview/browser/contextView.js';
++import { IHoverService } from '../../../../platform/hover/browser/hover.js';
+ import { IKeybindingService } from '../../../../platform/keybinding/common/keybinding.js';
+ import { IStorageService, StorageScope, StorageTarget } from '../../../../platform/storage/common/storage.js';
+ import { IWorkspaceContextService } from '../../../../platform/workspace/common/workspace.js';
+@@ -33,6 +34,7 @@
+ import { Markers } from '../../markers/common/markers.js';
+ import { VIEWLET_ID as VCS } from '../../scm/common/scm.js';
+ import { TERMINAL_VIEW_ID } from '../../terminal/common/terminal.js';
++import { railNavigation, toolTip } from './islandsControls.js';
+ import './media/tools.css';
+ 
+ const chinese = getNLSLanguage() === 'zh-cn';
+@@ -73,6 +75,7 @@
+ 		@IViewDescriptorService descriptors: IViewDescriptorService,
+ 		@IContextMenuService menus: IContextMenuService,
+ 		@ICommandService commands: ICommandService,
++		@IHoverService hover: IHoverService,
+ 		@IKeybindingService keys: IKeybindingService,
+ 		@IStorageService storage: IStorageService,
+ 		@IActivityService activity: IActivityService,
+@@ -91,8 +94,8 @@
+ 		}
+ 		this._register(toDisposable(() => rail.remove()));
+ 		const button = (parent: HTMLElement, name: string, label: string, run: () => unknown, commandId?: string, store = this._store) => {
+-			const title = commandId ? keys.appendKeybinding(label, commandId) : label;
+-			const node = append(parent, $<HTMLButtonElement>('button.islands-' + name, { type: 'button', title, 'aria-label': label }));
++			const node = append(parent, $<HTMLButtonElement>('button.islands-' + name, { type: 'button', 'aria-label': label }));
++			store.add(toolTip(node, hover, keys, () => commandId));
+ 			store.add(addDisposableListener(node, EventType.CLICK, () => {
+ 				void Promise.resolve(run()).catch(onUnexpectedError);
+ 			}));
+@@ -307,9 +310,8 @@
+ 		const toolbar = title && append(title, $('.islands-project-bar'));
+ 		const currentView = () => projectViews().find(d => views.isViewVisible(d.id));
+ 		const setTitle = (node: HTMLButtonElement, label: string) => {
+-			if (node.title !== label) {
++			if (node.ariaLabel !== label) {
+ 				node.replaceChildren($('span', undefined, label));
+-				node.title = label;
+ 				node.ariaLabel = label;
+ 			}
+ 		};
+@@ -421,7 +423,7 @@
+ 			divider.hidden = true;
+ 			let hasTool = false;
+ 			for (const item of items.values()) {
+-				const { id, node, view, label, command } = item;
++				const { id, node, view, label } = item;
+ 				const index = pins.indexOf(id);
+ 				node.hidden = index < 0 || !isAvailable(item);
+ 				if (node.hidden) {
+@@ -441,8 +443,6 @@
+ 				const badges = id !== outline && descriptors.getViewContainerBadgeEnablementState(container) ? activity.getViewContainerActivities(container) : [];
+ 				const badge = badges.find(entry => entry.badge instanceof NumberBadge)?.badge ?? badges[0]?.badge;
+ 				node.classList.toggle('islands-badged', !!badge);
+-				const title = keys.appendKeybinding(label, command);
+-				node.title = badge ? title + ' — ' + badge.getDescription() : title;
+ 				node.ariaLabel = badge ? label + ', ' + badge.getDescription() : label;
+ 			}
+ 			spacer.hidden = !hasTool;
+@@ -494,19 +494,6 @@
+ 		this._register(activity.onDidChangeActivity(update));
+ 		refresh();
+ 
+-		this._register(addDisposableListener(rail, EventType.KEY_DOWN, e => {
+-			if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) {
+-				return;
+-			}
+-			const tools = Array.from(rail.children).filter((child): child is HTMLButtonElement => isHTMLButtonElement(child) && !child.hidden);
+-			tools.sort((a, b) => Number(a.style.order) - Number(b.style.order));
+-			const index = tools.findIndex(tool => tool === e.target);
+-			if (index !== -1) {
+-				e.preventDefault();
+-				e.stopPropagation();
+-				const next = (index + (e.key === 'ArrowDown' ? 1 : -1) + tools.length) % tools.length;
+-				tools[e.key === 'Home' ? 0 : e.key === 'End' ? tools.length - 1 : next].focus();
+-			}
+-		}));
++		this._register(railNavigation(rail));
+ 	}
+ }
+--- a/lib/vscode/src/vs/workbench/contrib/islands/browser/media/header.css
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/media/header.css
+@@ -308,11 +308,6 @@
+ .monaco-workbench.cloud-islands-layout .islands-header-popup .monaco-menu .monaco-action-bar.vertical {
+ 	min-width: 240px;
+ 
+-	& .action-item .action-menu-item {
+-		min-height: 26px;
+-		padding-inline-end: 6px;
+-	}
+-
+ 	& .action-label:not(.separator),
+ 	& .menu-header-title > span {
+ 		max-width: min(480px, 60vw);

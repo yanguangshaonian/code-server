@@ -13,7 +13,14 @@ import { authenticated, ensureAuthenticated, ensureOrigin, redirect, replaceTemp
 import { SocketProxyProvider } from "../socket"
 import { isFile } from "../util"
 import { type WebsocketRequest, Router as WsRouter } from "../wsRouter"
-import { bridgeMobile, mobileCallback, MobileConnection, requireMobileProxy } from "./mobile"
+import {
+  bridgeMobile,
+  mobileCallback,
+  MobileConnection,
+  mobileFiles,
+  requireMobileHttp,
+  requireMobileProxy,
+} from "./mobile"
 
 export const router = express.Router()
 
@@ -268,10 +275,13 @@ router.post("/mint-key", ensureAuthenticated, async (req, res) => {
   res.end(key)
 })
 
+// loadVSCode 会清理代理环境变量. 两个入口在加载宿主之前绑定同一凭据.
+const mobileToken = process.env.CODE_SERVER_IOS_PROXY_TOKEN
 router.post("/api/ios/callback", mobileCallback)
+router.all("/api/agent-host/files", requireMobileHttp(mobileToken), ensureOrigin, ensureAuthenticated, mobileFiles)
 wsRouter.ws(
   "/api/agent-host",
-  requireMobileProxy(process.env.CODE_SERVER_IOS_PROXY_TOKEN),
+  requireMobileProxy(mobileToken),
   ensureOrigin,
   ensureAuthenticated,
   ensureVSCodeLoaded,

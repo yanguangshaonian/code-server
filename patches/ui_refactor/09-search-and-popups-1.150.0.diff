@@ -1,0 +1,2278 @@
+--- a/lib/vscode/src/vs/base/browser/ui/menu/menu.ts
++++ b/lib/vscode/src/vs/base/browser/ui/menu/menu.ts
+@@ -3,9 +3,10 @@
+  *  Licensed under the MIT License. See License.txt in the project root for license information.
+  *--------------------------------------------------------------------------------------------*/
+ 
++import { getNLSLanguage, localize } from '../../../../nls.js';
+ import { getVisibleWCOTitlebarAreaRect, isFirefox } from '../../browser.js';
+ import { EventType as TouchEventType, Gesture } from '../../touch.js';
+-import { $, addDisposableListener, append, clearNode, Dimension, EventHelper, EventLike, EventType, getActiveElement, getDomNodeZoomLevel, getWindow, IDomNodePagePosition, isAncestor, isHTMLElement, isInShadowDOM, ModifierKeyEmitter } from '../../dom.js';
++import { $, addDisposableListener, append, clearNode, Dimension, EventHelper, EventLike, EventType, getActiveElement, getDomNodeZoomLevel, getWindow, IDomNodePagePosition, isAncestor, isHTMLElement, isInShadowDOM, ModifierKeyEmitter, sharedMutationObserver } from '../../dom.js';
+ import { createStyleSheet } from '../../domStylesheets.js';
+ import { StandardKeyboardEvent } from '../../keyboardEvent.js';
+ import { StandardMouseEvent } from '../../mouseEvent.js';
+@@ -127,6 +128,7 @@
+ 	actionViewItemProvider?: IActionViewItemProvider;
+ 	actionRunner?: IActionRunner;
+ 	getKeyBinding?: (action: IAction) => ResolvedKeybinding | undefined;
++	getCheckedActionsRepresentation?: (action: IAction) => 'radio' | 'checkbox';
+ 	/**
+ 	 * Returns the title of the group an action belongs to. The menu shows the title of a group's
+ 	 * first action as a header above the group, unless a separator with a label introduces it.
+@@ -205,6 +207,7 @@
+ interface ISubMenuData {
+ 	parent: Menu;
+ 	submenu?: Menu | IMenuContent;
++	owner?: SubmenuMenuActionViewItem;
+ }
+ 
+ export class Menu extends ActionBar {
+@@ -219,7 +222,10 @@
+ 	override get onDidCancel(): Event<void> { return Event.any(super.onDidCancel, this._onDidRequestClose.event); }
+ 
+ 	constructor(container: HTMLElement, actions: ReadonlyArray<IAction>, options: IMenuOptions, private readonly menuStyles: IMenuStyles, private readonly parentMenu?: Menu) {
++		const islandsRoot = container.closest('.monaco-workbench.cloud-islands-layout');
++		const itemOptions = { ...options, islands: !!islandsRoot };
+ 		container.classList.add('monaco-menu-container');
++		container.classList.toggle('islands-menu-popup', !!islandsRoot);
+ 		container.setAttribute('role', 'presentation');
+ 		const menuElement = document.createElement('div');
+ 		menuElement.classList.add('monaco-menu');
+@@ -227,7 +233,7 @@
+ 
+ 		super(menuElement, {
+ 			orientation: ActionsOrientation.VERTICAL,
+-			actionViewItemProvider: action => this.doGetActionViewItem(action, options, this.parentData),
++			actionViewItemProvider: action => this.doGetActionViewItem(action, itemOptions, this.parentData),
+ 			context: options.context,
+ 			actionRunner: options.actionRunner,
+ 			ariaLabel: options.ariaLabel,
+@@ -256,6 +262,27 @@
+ 				e.preventDefault();
+ 			}
+ 		}, true));
++
++		if (islandsRoot) {
++			// 切回原生布局时关闭当前弹层, 下次重新按宿主的布局和焦点规则创建.
++			if (!parentMenu) {
++				this._register(sharedMutationObserver.observe(islandsRoot, this._store, { attributes: true, attributeFilter: ['class'] })(() => {
++					if (!islandsRoot.classList.contains('cloud-islands-layout')) {
++						this.close();
++					}
++				}));
++			}
++			// 先让显式助记键处理, 其余字母只在当前层循环定位, 不执行命令.
++			this._register(addDisposableListener(menuElement, EventType.KEY_DOWN, e => {
++				if (e.defaultPrevented || e.isComposing || e.ctrlKey || e.altKey || e.metaKey || !/^[\p{L}\p{N}]$/u.test(e.key)
++					|| !isHTMLElement(e.target) || e.target.closest('.monaco-menu') !== menuElement || this.mnemonics.has(e.key.toLocaleLowerCase())) {
++					return;
++				}
++				if (this.focusByInitial(e.key)) {
++					EventHelper.stop(e, true);
++				}
++			}));
++		}
+ 
+ 		if (options.enableMnemonics) {
+ 			this._register(addDisposableListener(menuElement, EventType.KEY_DOWN, (e) => {
+@@ -358,7 +385,9 @@
+ 			}
+ 			const from = travelOrigin;
+ 			const to = { x: e.clientX, y: e.clientY };
+-			const content = this.getOpenContentElement();
++			// 斜向移入普通子菜单时也复用原有三角区, 避免途经的行抢走焦点.
++			const submenu = this.parentData.submenu;
++			const content = islandsRoot && submenu instanceof Menu ? submenu.getContainer().parentElement : this.getOpenContentElement();
+ 			const target = resolveActionItem(e.target);
+ 			if (content && target && from && content.parentElement !== target && isPointerMovingToward(from, to, content.getBoundingClientRect())) {
+ 				// The row is crossed on the way to the content; it takes the hover only if the pointer rests on it
+@@ -541,6 +570,15 @@
+ 
+ 	override getContainer(): HTMLElement {
+ 		return this.scrollableElement.getDomNode();
++	}
++
++	override dispose(): void {
++		// 恢复焦点可能已在同一 ContextView 打开新菜单. 只清理仍挂着本次滚动节点的容器.
++		const container = this.getContainer().parentElement;
++		if (container?.classList.contains('islands-menu-popup')) {
++			container.classList.remove('islands-menu-popup', 'islands-header-popup');
++		}
++		super.dispose();
+ 	}
+ 
+ 	get onScroll(): Event<ScrollEvent> {
+@@ -606,6 +644,20 @@
+ 		return this.viewItems.findIndex(item => (item instanceof BaseActionViewItem ? item._action : item.action) === action);
+ 	}
+ 
++	private focusByInitial(key: string): boolean {
++		const initial = key.toLocaleLowerCase();
++		const start = (this.focusedItem ?? -1) + 1;
++		for (let offset = 0; offset < this.viewItems.length; offset += 1) {
++			const index = (start + offset) % this.viewItems.length;
++			const item = this.viewItems[index];
++			if (item instanceof BaseMenuActionViewItem && item.action.enabled && cleanMnemonic(stripIcons(item.displayLabel)).trimStart().toLocaleLowerCase().startsWith(initial)) {
++				this.focus(index);
++				return true;
++			}
++		}
++		return false;
++	}
++
+ 	private focusItemByElement(element: HTMLElement) {
+ 		const lastFocusedItem = this.focusedItem;
+ 		this.setFocusedItem(element);
+@@ -638,7 +690,7 @@
+ 		}
+ 	}
+ 
+-	private doGetActionViewItem(action: IAction, options: IMenuOptions, parentData: ISubMenuData): BaseActionViewItem {
++	private doGetActionViewItem(action: IAction, options: IMenuOptions & { islands: boolean }, parentData: ISubMenuData): BaseActionViewItem {
+ 		if (action instanceof Separator) {
+ 			return new MenuSeparatorActionViewItem(options.context, action, { icon: true }, this.menuStyles);
+ 		} else if (action instanceof SubmenuAction || action instanceof MenuContentAction) {
+@@ -651,9 +703,11 @@
+ 			return menuActionViewItem;
+ 		} else {
+ 			const menuItemOptions: IMenuItemOptions = {
++				islands: options.islands,
+ 				enableMnemonics: options.enableMnemonics,
+ 				useEventAsContext: options.useEventAsContext,
+ 				getKeyBinding: options.getKeyBinding,
++				getCheckedActionsRepresentation: options.getCheckedActionsRepresentation,
+ 			};
+ 
+ 			const menuActionViewItem = new BaseMenuActionViewItem(options.context, action, menuItemOptions, this.menuStyles);
+@@ -680,8 +734,10 @@
+ }
+ 
+ interface IMenuItemOptions extends IActionViewItemOptions {
++	readonly islands?: boolean;
+ 	readonly enableMnemonics?: boolean;
+ 	readonly getKeyBinding?: IMenuOptions['getKeyBinding'];
++	readonly getCheckedActionsRepresentation?: IMenuOptions['getCheckedActionsRepresentation'];
+ }
+ 
+ class BaseMenuActionViewItem extends BaseActionViewItem {
+@@ -701,6 +757,27 @@
+ 
+ 	override get action(): IAction {
+ 		return this._displayedAction;
++	}
++
++	// 主菜单、右键和各级子菜单共用显示名. 不改动作对象, 执行和快捷键仍按原命令解析.
++	get displayLabel(): string {
++		const { id, label } = this.action;
++		if (!this.options.islands || (id !== 'workbench.action.showCommands' && id !== 'workbench.action.quickOpen')) {
++			return label;
++		}
++		const chinese = getNLSLanguage() === 'zh-cn';
++		const title = id === 'workbench.action.showCommands'
++			? (chinese ? '查找操作…' : localize('islands.findAction', "Find Action…"))
++			: (chinese ? '转到文件…' : localize('islands.goToFile', "Go to File…"));
++
++		// 顶栏原有的助记键随文案移动. 译文不含该字母时沿用括号表示法.
++		const match = this.options.enableMnemonics ? MENU_MNEMONIC_REGEX.exec(label) : null;
++		const key = match?.[1] || match?.[3];
++		if (!key) {
++			return title;
++		}
++		const index = title.toLocaleLowerCase().indexOf(key.toLocaleLowerCase());
++		return index < 0 ? `${title}(&${key})` : `${title.slice(0, index)}&${title.slice(index)}`;
+ 	}
+ 
+ 	constructor(ctx: unknown, action: IAction, options: IMenuItemOptions, protected readonly menuStyle: IMenuStyles) {
+@@ -718,7 +795,7 @@
+ 
+ 		// Set mnemonic
+ 		if (this.options.label && options.enableMnemonics) {
+-			const label = this.action.label;
++			const label = this.displayLabel;
+ 			if (label) {
+ 				const matches = MENU_MNEMONIC_REGEX.exec(label);
+ 				if (matches) {
+@@ -869,7 +946,7 @@
+ 				this._keybinding.hidden = !keybinding;
+ 			}
+ 
+-			let label = stripIcons(this.action.label);
++			let label = stripIcons(this.displayLabel);
+ 			if (label) {
+ 				const cleanLabel = cleanMnemonic(label);
+ 				if (!this.options.enableMnemonics) {
+@@ -918,6 +995,13 @@
+ 	}
+ 
+ 	protected override updateClass(): void {
++		// 只读取命令提供的图标名, 不把插件的任意 class 套到菜单上. Alt 切换时同步刷新.
++		if (this.options.islands && this.check) {
++			const icon = this.action.class?.match(/(?:^|\s)codicon (codicon-[\w-]+)(?=\s|$)/)?.[1];
++			this.check.className = icon ? `menu-item-check codicon ${icon}` : 'menu-item-check codicon';
++			this.check.dataset.command = icon ? '' : this.action.id;
++			this.check.setAttribute('aria-hidden', 'true');
++		}
+ 		if (this.cssClass && this.label) {
+ 			this.label.classList.remove(...this.cssClass.split(' '));
+ 		}
+@@ -966,7 +1050,10 @@
+ 		const checked = this.action.checked;
+ 		this.item.classList.toggle('checked', !!checked);
+ 		if (checked !== undefined) {
+-			this.item.setAttribute('role', 'menuitemcheckbox');
++			// 仅对明确声明了勾选状态的动作查询委托, 包括未选中的配置. 子菜单入口不是选项.
++			const isRadio = this.options.islands && !(this.action instanceof SubmenuAction)
++				&& this.options.getCheckedActionsRepresentation?.(this.action) === 'radio';
++			this.item.setAttribute('role', isRadio ? 'menuitemradio' : 'menuitemcheckbox');
+ 			this.item.setAttribute('aria-checked', checked ? 'true' : 'false');
+ 		} else {
+ 			this.item.setAttribute('role', 'menuitem');
+@@ -1058,7 +1145,12 @@
+ 			if (this.isOpenKey(event)) {
+ 				EventHelper.stop(e, true);
+ 
+-				this.createSubmenu(true);
++				// 鼠标可能刚从另一行移来, 先收起旧行的子菜单再展开当前行.
++				if (this.options.islands) {
++					this.open(true);
++				} else {
++					this.createSubmenu(true);
++				}
+ 			}
+ 		}));
+ 
+@@ -1066,6 +1158,11 @@
+ 			const event = new StandardKeyboardEvent(e);
+ 
+ 			if (getActiveElement() === this.item) {
++				// 按下时就取消悬停, 避免长按或切到相邻行后延迟展开抢回焦点.
++				if (this.options.islands) {
++					this.showScheduler.cancel();
++					this.mouseOver = false;
++				}
+ 				if (this.isOpenKey(event)) {
+ 					EventHelper.stop(e, true);
+ 				}
+@@ -1077,7 +1174,8 @@
+ 				return;
+ 			}
+ 
+-			if (!this.mouseOver) {
++			// 子菜单内的移动也会冒泡到父行, 已展开的行不再排队抢焦点.
++			if (!this.mouseOver && this.parentData.owner !== this) {
+ 				this.mouseOver = true;
+ 
+ 				this.showScheduler.schedule();
+@@ -1140,6 +1238,19 @@
+ 
+ 	private cleanupExistingSubmenu(force: boolean): void {
+ 		if (this.parentData.submenu && (force || (this.parentData.submenu !== this.mysubmenu))) {
++
++			// 切换相邻子菜单时, 由实际展开的行释放监听器、容器和 aria-expanded.
++			const owner = this.parentData.owner;
++			if (owner && owner !== this) {
++				owner.cleanupExistingSubmenu(true);
++				return;
++			}
++			if (owner) {
++				this.hideScheduler.cancel();
++				this.parentData.owner = undefined;
++				this.submenuContainer?.remove();
++				this.mysubmenu = null;
++			}
+ 
+ 			// disposal may throw if the submenu has already been removed
+ 			try {
+@@ -1297,6 +1408,9 @@
+ 
+ 			const submenu = new Menu(this.submenuContainer, this.submenuActions.length ? this.submenuActions : [new EmptySubmenuAction()], this.submenuOptions, this.menuStyle, this.parentData.parent);
+ 			this.parentData.submenu = submenu;
++			if (this.options.islands) {
++				this.parentData.owner = this;
++			}
+ 
+ 			this._layoutSubmenu();
+ 
+@@ -1330,7 +1444,7 @@
+ 			this.mysubmenu = this.parentData.submenu;
+ 		} else {
+ 			if (this.parentData.submenu instanceof Menu) {
+-				this.parentData.submenu.focus(false);
++				this.parentData.submenu.focus(this.options.islands ? selectFirstItem : false);
+ 			} else {
+ 				this.parentData.submenu.focus();
+ 			}
+@@ -1390,6 +1504,9 @@
+ 			this.submenuContainer.style.maxHeight = layoutResult.maxHeight !== undefined ? `${layoutResult.maxHeight / submenuZoom}px` : '';
+ 			this.submenuContainer.style.overflow = 'auto';
+ 		}
++		if (this.options.islands) {
++			this.submenuIndicator?.classList.toggle('opens-left', left < entryBox.left);
++		}
+ 		this.submenuContainer.style.left = `${(left - viewBox.left) / submenuZoom}px`;
+ 		this.submenuContainer.style.top = `${(top - viewBox.top) / submenuZoom}px`;
+ 		if (this.contentAction && this.mysubmenu && !(this.mysubmenu instanceof Menu)) {
+--- a/lib/vscode/src/vs/base/browser/ui/menu/menubar.ts
++++ b/lib/vscode/src/vs/base/browser/ui/menu/menubar.ts
+@@ -1067,6 +1067,14 @@
+ 		};
+ 
+ 		const menuWidget = this.menuDisposables.add(new Menu(menuHolder, customMenu.actions, menuOptions, this.menuStyle));
++		// 右侧标题下拉时保留菜单原宽, 按实际缩放后的右缘向左回收.
++		if (!this.isCompact && menuHolder.closest('.monaco-workbench.cloud-islands-layout')) {
++			const bounds = menuHolder.getBoundingClientRect();
++			const overflow = bounds.right - DOM.getWindow(this.container).innerWidth + 6;
++			if (overflow > 0) {
++				menuHolder.style.left = `${Math.max(0, titleBoundingRect.left - overflow) / menuHolderZoom}px`;
++			}
++		}
+ 		// Round the edge that meets the title to the device pixel the title's edge is painted at, so the menu neither covers the title nor leaves a gap
+ 		DOM.alignToDevicePixels(menuHolder, {
+ 			horizontal: this.options.compactMode?.horizontal === HorizontalDirection.Left ? 'nearestEnd' : 'nearest',
+--- a/lib/vscode/src/vs/base/test/browser/ui/menu/menu.test.ts
++++ b/lib/vscode/src/vs/base/test/browser/ui/menu/menu.test.ts
+@@ -40,6 +40,21 @@
+ 	teardown(() => {
+ 		sinon.restore();
+ 		ModifierKeyEmitter.getInstance().resetKeyStatus();
++	});
++
++	test('Islands action label is scoped to the active workbench', () => {
++		const root = append(document.body, $('.monaco-workbench.cloud-islands-layout'));
++		disposables.add(toDisposable(() => root.remove()));
++		const action = toAction({ id: 'workbench.action.showCommands', label: 'Command Palette...', run: () => undefined });
++		const first = append(root, $('div'));
++		const second = append(document.body, $('div'));
++		disposables.add(toDisposable(() => second.remove()));
++
++		disposables.add(new Menu(first, [action], {}, unthemedMenuStyles));
++		disposables.add(new Menu(second, [action], {}, unthemedMenuStyles));
++		assert.notStrictEqual(first.querySelector('.action-label')!.textContent, action.label);
++		assert.strictEqual(second.querySelector('.action-label')!.textContent, action.label);
++		assert.strictEqual(action.label, 'Command Palette...');
+ 	});
+ 
+ 	test('custom content keeps text editing, Tab and pointer activity inside the menu boundary', async () => {
+--- a/lib/vscode/src/vs/platform/contextview/browser/contextMenuHandler.ts
++++ b/lib/vscode/src/vs/platform/contextview/browser/contextMenuHandler.ts
+@@ -53,6 +53,9 @@
+ 		let menu: Menu | undefined;
+ 
+ 		const shadowRootElement = isHTMLElement(delegate.domForShadowRoot) ? delegate.domForShadowRoot : undefined;
++		// 编辑器和输入框原本使用独立 ShadowRoot. 保留所属节点及 popover 焦点边界,
++		// 仅在 Islands 工作台让菜单进入同一棵样式树, 与项目树共用菜单行.
++		const useShadowRoot = !!shadowRootElement && !shadowRootElement.closest('.monaco-workbench.cloud-islands-layout');
+ 		this.contextViewService.showContextView({
+ 			getAnchor: () => delegate.getAnchor(),
+ 			canRelayout: false,
+@@ -96,6 +99,7 @@
+ 					context: delegate.getActionsContext ? delegate.getActionsContext() : null,
+ 					actionRunner,
+ 					getKeyBinding: delegate.getKeyBinding ? delegate.getKeyBinding : action => this.keybindingService.lookupKeybinding(action.id),
++					getCheckedActionsRepresentation: delegate.getCheckedActionsRepresentation?.bind(delegate),
+ 					getGroupTitle: getMenuActionGroupTitle,
+ 				},
+ 					defaultMenuStyles
+@@ -166,7 +170,7 @@
+ 				this.lastContainer = null;
+ 				this.lastHostedAsPopover = false;
+ 			}
+-		}, shadowRootElement, !!shadowRootElement, delegate.useWindowContainerForShadowRoot);
++		}, shadowRootElement, useShadowRoot, delegate.useWindowContainerForShadowRoot);
+ 		return true;
+ 	}
+ 
+--- a/lib/vscode/src/vs/platform/quickinput/browser/quickInputController.ts
++++ b/lib/vscode/src/vs/platform/quickinput/browser/quickInputController.ts
+@@ -5,6 +5,7 @@
+ 
+ import * as dom from '../../../base/browser/dom.js';
+ import * as domStylesheetsJs from '../../../base/browser/domStylesheets.js';
++import { StandardKeyboardEvent } from '../../../base/browser/keyboardEvent.js';
+ import { ToolBar } from '../../../base/browser/ui/toolbar/toolbar.js';
+ import { Button } from '../../../base/browser/ui/button/button.js';
+ import { CountBadge } from '../../../base/browser/ui/countBadge/countBadge.js';
+@@ -16,13 +17,15 @@
+ import Severity from '../../../base/common/severity.js';
+ import { isString } from '../../../base/common/types.js';
+ import { isModifierKey } from '../../../base/common/keyCodes.js';
+-import { localize } from '../../../nls.js';
++import { getNLSLanguage, localize } from '../../../nls.js';
+ import { IInputBox, IInputOptions, IKeyMods, IPickOptions, IQuickInput, IQuickInputButton, IQuickNavigateConfiguration, IQuickPick, IQuickPickItem, IQuickWidget, QuickInputHideReason, QuickPickInput, QuickPickFocus, QuickInputType, IQuickTree, IQuickTreeItem, QuickInputAlignment } from '../common/quickInput.js';
+ import { QuickInputBox } from './quickInputBox.js';
+ import { QuickInputUI, Writeable, IQuickInputStyles, IQuickInputOptions, QuickPick, backButton, InputBox, Visibilities, QuickWidget, InQuickInputContextKey, QuickInputTypeContextKey, EndOfQuickInputBoxContextKey, QuickInputAlignmentContextKey } from './quickInput.js';
+ import { ILayoutService } from '../../layout/browser/layoutService.js';
+ import { mainWindow } from '../../../base/browser/window.js';
+ import { IInstantiationService } from '../../instantiation/common/instantiation.js';
++import { IKeybindingService } from '../../keybinding/common/keybinding.js';
++import { ResultKind } from '../../keybinding/common/keybindingResolver.js';
+ import { IContextMenuService } from '../../contextview/browser/contextView.js';
+ import { QuickInputList } from './quickInputList.js';
+ import { IContextKey, IContextKeyService } from '../../contextkey/common/contextkey.js';
+@@ -43,6 +46,7 @@
+ 
+ const $ = dom.$;
+ 
++const ISLANDS_PICKER = '.monaco-workbench.cloud-islands-layout > .quick-input-widget[data-islands-picker]:not(:has(> .islands-search-bar))';
+ const VIEWSTATE_STORAGE_KEY = 'workbench.quickInput.viewState';
+ const QUICK_INPUT_MOTION_CLOSING_CLASS = 'quick-input-widget-closing';
+ const QUICK_INPUT_MOTION_SETTLED_CLASS = 'quick-input-widget-motion-settled';
+@@ -114,9 +118,10 @@
+ 		private options: IQuickInputOptions,
+ 		@ILayoutService private readonly layoutService: ILayoutService,
+ 		@IInstantiationService private readonly instantiationService: IInstantiationService,
+-		@IContextKeyService contextKeyService: IContextKeyService,
++		@IContextKeyService private readonly contextKeyService: IContextKeyService,
+ 		@IStorageService private readonly storageService: IStorageService,
+-		@IContextMenuService private readonly contextMenuService: IContextMenuService
++		@IContextMenuService private readonly contextMenuService: IContextMenuService,
++		@IKeybindingService private readonly keybindingService: IKeybindingService
+ 	) {
+ 		super();
+ 
+@@ -146,6 +151,14 @@
+ 			}
+ 		}));
+ 		this.viewState = this.loadViewState();
++
++		// 文件对话框在 show() 返回后才激活此上下文.
++		const fileDialog = new Set(['remoteFileDialogVisible']);
++		this._register(contextKeyService.onDidChangeContext(event => {
++			if (this.ui && this.controller && event.affectsSome(fileDialog)) {
++				this.updateIslandsPicker(this.ui);
++			}
++		}));
+ 	}
+ 
+ 	private registerKeyModsListeners(window: Window, disposables: DisposableStore): void {
+@@ -260,6 +273,14 @@
+ 		this._register(customButton.onDidClick(e => {
+ 			this.onDidCustomEmitter.fire();
+ 		}));
++
++		// Button 自身会在 Escape 时先失焦. 在此之前交给控制器关闭, 由原生逻辑归还焦点.
++		this._register(Event.any(ok.onDidEscape, customButton.onDidEscape)(() => {
++			if (container.matches(ISLANDS_PICKER)) {
++				this.hide(QuickInputHideReason.Gesture);
++			}
++		}));
++		this._register(dom.addDisposableListener(container, dom.EventType.KEY_DOWN, event => this.handlePickerTab(event, container)));
+ 
+ 		const message = dom.append(inputContainer, $(`#${this.idPrefix}message.quick-input-message`));
+ 
+@@ -1042,8 +1063,70 @@
+ 		this.updateLayout();
+ 	}
+ 
++	// 共享浮窗会在选择器之间直接复用. 不改原生标题、锚点、拖动坐标或插件提供的值.
++	private updateIslandsPicker(ui: QuickInputUI): void {
++		const picker = this.controller;
++		const data = ui.container.dataset;
++		if (!picker || picker.anchor || !(picker instanceof QuickPick || picker instanceof InputBox)
++			|| !this._container.matches('.monaco-workbench.cloud-islands-layout') || ui.container.matches(':has(> .islands-search-bar)')) {
++			if (data.islandsPicker) {
++				delete data.islandsPicker;
++				delete ui.titleBar.dataset.islandsCaption;
++				ui.container.removeAttribute('data-islands-default-position');
++				ui.container.removeAttribute('data-islands-actions');
++			}
++			return;
++		}
++
++		// 通过工作台上下文识别最近项目和文件路径, 不依赖本地化的占位文本.
++		const recent = picker.contextKey === 'inRecentFilesPicker';
++		const path = picker instanceof QuickPick && !picker.matchOnLabel && this.contextKeyService.getContextKeyValue<boolean>('remoteFileDialogVisible');
++		const kind = recent ? 'recent' : path ? 'path' : picker instanceof InputBox ? 'input' : 'pick';
++		if (data.islandsPicker !== kind) {
++			data.islandsPicker = kind;
++		}
++		ui.container.toggleAttribute('data-islands-default-position', this.viewState?.top === undefined);
++		ui.container.toggleAttribute('data-islands-actions', ui.okContainer.style.display !== 'none' || ui.customButtonContainer.style.display !== 'none');
++		if (!picker.title && !picker.step && (recent || path)) {
++			const chinese = getNLSLanguage() === 'zh-cn';
++			ui.titleBar.dataset.islandsCaption = recent
++				? (chinese ? '最近的项目' : localize('islands.recent', "Recent Projects"))
++				: (chinese ? '路径' : localize('islands.path', "Path"));
++		} else {
++			delete ui.titleBar.dataset.islandsCaption;
++		}
++	}
++
++	// 仅按下 Tab 时读取当前可见控件. 跟随实际视觉顺序, 不把虚拟列表的每个复选框变成停靠点.
++	private handlePickerTab(event: KeyboardEvent, container: HTMLElement): void {
++		if (event.key !== 'Tab' || event.defaultPrevented || event.isComposing || event.ctrlKey || event.altKey || event.metaKey
++			|| !container.matches(ISLANDS_PICKER) || !dom.isHTMLElement(event.target)
++			|| event.target.closest('.quick-input-list-hover-host, .context-view, .monaco-menu')) {
++			return;
++		}
++		// 已绑定的 Tab 和组合键前缀交给工作台处理, 仅在未命中时循环焦点.
++		if (this.keybindingService.softDispatch(new StandardKeyboardEvent(event), event.target).kind !== ResultKind.NoMatchingKb) {
++			return;
++		}
++
++		// 操作栏由扩展动态提供, 只取其当前可 Tab 的入口.
++		// eslint-disable-next-line eslint-js/no-restricted-syntax
++		const controls = Array.from(container.querySelectorAll<HTMLElement>('input, button, a[href], [tabindex]')).filter(element =>
++			element.tabIndex >= 0 && !element.matches(':disabled, [aria-disabled="true"]') && element.getClientRects().length
++			&& !element.closest('.quick-input-list-hover-host, .context-view, .monaco-menu'));
++		const ui = this.getUI();
++		const order = (element: HTMLElement) => element === ui.ok.element ? 2 : element === ui.customButton.element ? 1 : 0;
++		controls.sort((a, b) => order(a) - order(b));
++		const index = controls.indexOf(event.target);
++		if (index !== -1) {
++			dom.EventHelper.stop(event, true);
++			controls[(index + (event.shiftKey ? controls.length - 1 : 1)) % controls.length].focus();
++		}
++	}
++
+ 	private updateLayout() {
+ 		if (this.ui && this.isVisible()) {
++			this.updateIslandsPicker(this.ui);
+ 			const style = this.ui.container.style;
+ 			let width = Math.min(this.dimension!.width * 0.62 /* golden cut */, QuickInputController.MAX_WIDTH);
+ 			style.width = width + 'px';
+@@ -1148,7 +1231,7 @@
+ 				this.alignOverlayInput(overlayAnchor);
+ 			}
+ 			this.ui.inputBox.layout();
+-			this.ui.list.layout(listHeight);
++			this.ui.list.layout(listHeight, this.ui.container.dataset.islandsPicker === 'recent');
+ 			this.ui.tree.layout(listHeight);
+ 		}
+ 	}
+--- a/lib/vscode/src/vs/platform/quickinput/browser/quickInputList.ts
++++ b/lib/vscode/src/vs/platform/quickinput/browser/quickInputList.ts
+@@ -17,7 +17,7 @@
+ import { IListAccessibilityProvider, IListStyles } from '../../../base/browser/ui/list/listWidget.js';
+ import { Checkbox, createToggleActionViewItemProvider, IToggleStyles } from '../../../base/browser/ui/toggle/toggle.js';
+ import { RenderIndentGuides } from '../../../base/browser/ui/tree/abstractTree.js';
+-import { IObjectTreeElement, ITreeNode, ITreeRenderer, TreeVisibility } from '../../../base/browser/ui/tree/tree.js';
++import { IObjectTreeElement, ITreeContextMenuEvent, ITreeNode, ITreeRenderer, TreeVisibility } from '../../../base/browser/ui/tree/tree.js';
+ import { equals } from '../../../base/common/arrays.js';
+ import { disposableTimeout, ThrottledDelayer } from '../../../base/common/async.js';
+ import { compareAnything } from '../../../base/common/comparers.js';
+@@ -29,7 +29,7 @@
+ import { IMarkdownString } from '../../../base/common/htmlContent.js';
+ import { IParsedLabelWithIcons, getCodiconAriaLabel, matchesFuzzyIconAware, parseLabelWithIcons } from '../../../base/common/iconLabels.js';
+ import { Lazy } from '../../../base/common/lazy.js';
+-import { Disposable, DisposableStore, MutableDisposable } from '../../../base/common/lifecycle.js';
++import { Disposable, DisposableStore, IDisposable, MutableDisposable, toDisposable } from '../../../base/common/lifecycle.js';
+ import { observableValue, observableValueOpts, transaction } from '../../../base/common/observable.js';
+ import { OS } from '../../../base/common/platform.js';
+ import { escape, ltrim } from '../../../base/common/strings.js';
+@@ -43,7 +43,7 @@
+ import { isDark } from '../../theme/common/theme.js';
+ import { IThemeService } from '../../theme/common/themeService.js';
+ import { asCssVariable } from '../../theme/common/colorUtils.js';
+-import { IQuickPickItem, IQuickPickItemButtonEvent, IQuickPickSeparator, IQuickPickSeparatorButtonEvent, QuickPickFocus, QuickPickItem } from '../common/quickInput.js';
++import { IQuickInputButton, IQuickPickItem, IQuickPickItemButtonEvent, IQuickPickSeparator, IQuickPickSeparatorButtonEvent, QuickPickFocus, QuickPickItem } from '../common/quickInput.js';
+ import { IQuickInputStyles } from './quickInput.js';
+ import { quickInputButtonsToActionArrays } from './quickInputUtils.js';
+ 
+@@ -274,12 +274,14 @@
+ }
+ 
+ class QuickInputItemDelegate implements IListVirtualDelegate<IQuickPickElement> {
++	showPathBelow = false;
++
+ 	getHeight(element: IQuickPickElement): number {
+ 
+ 		if (element instanceof QuickPickSeparatorElement) {
+ 			return 30;
+ 		}
+-		return element.saneDetail ? 44 : 22;
++		return element.saneDetail || (this.showPathBelow && element.saneDescription) ? 44 : 22;
+ 	}
+ 
+ 	getTemplateId(element: IQuickPickElement): string {
+@@ -706,6 +708,15 @@
+ 	}
+ }
+ 
++type QuickInputListMenu = (anchor: ITreeContextMenuEvent<unknown>['anchor'], item: IQuickPickItem, trigger: (button: IQuickInputButton) => void) => void;
++const listMenus = new WeakMap<HTMLElement, QuickInputListMenu>();
++
++/** 同一容器会被不同选择器复用. 菜单只在当前选择器显示期间注册. */
++export function registerQuickInputListMenu(widget: HTMLElement, menu: QuickInputListMenu): IDisposable {
++	listMenus.set(widget, menu);
++	return toDisposable(() => listMenus.delete(widget));
++}
++
+ export class QuickInputList extends Disposable {
+ 
+ 	//#region QuickInputList Events
+@@ -755,6 +766,7 @@
+ 
+ 	private readonly _container: HTMLElement;
+ 	private readonly _tree: WorkbenchObjectTree<IQuickPickElement, void>;
++	private readonly _itemDelegate = new QuickInputItemDelegate();
+ 	private readonly _separatorRenderer: QuickPickSeparatorElementRenderer;
+ 	private readonly _itemRenderer: QuickPickItemElementRenderer;
+ 	private _inputElements = new Array<QuickPickItem>();
+@@ -788,7 +800,7 @@
+ 			WorkbenchObjectTree<IQuickPickElement, void>,
+ 			'QuickInput',
+ 			this._container,
+-			new QuickInputItemDelegate(),
++			this._itemDelegate,
+ 			[this._itemRenderer, this._separatorRenderer],
+ 			{
+ 				filter: {
+@@ -984,6 +996,18 @@
+ 		this._register(this._tree.onContextMenu(e => {
+ 			if (e.element) {
+ 				e.browserEvent.preventDefault();
++
++				// 有菜单时仅聚焦实际命中的条目. 选中会触发单选 QuickPick 的接受事件.
++				const menu = listMenus.get(this.parent);
++				if (menu) {
++					e.browserEvent.stopPropagation();
++					const element = e.element;
++					if (element instanceof QuickPickItemElement) {
++						this._tree.setFocus([element]);
++						menu(e.anchor, element.item, button => element.fireButtonTriggered({ item: element.item, button }));
++					}
++					return;
++				}
+ 
+ 				// we want to treat a context menu event as
+ 				// a gesture to open the item at the index
+@@ -1386,7 +1410,16 @@
+ 		this._tree.domFocus();
+ 	}
+ 
+-	layout(maxHeight?: number): void {
++	layout(maxHeight?: number, showPathBelow = false): void {
++		// 最近项目的路径另起一行. 打开期间切换布局时同步虚拟行高, 不替换条目或清空焦点.
++		if (this._itemDelegate.showPathBelow !== showPathBelow) {
++			this._itemDelegate.showPathBelow = showPathBelow;
++			for (const item of this._itemElements) {
++				if (item.saneDescription && !item.hidden && this._tree.hasElement(item)) {
++					this._tree.updateElementHeight(item, this._itemDelegate.getHeight(item));
++				}
++			}
++		}
+ 		this._tree.getHTMLElement().style.maxHeight = maxHeight ? `${
+ 			// Make sure height aligns with list item heights
+ 			Math.floor(maxHeight / 44) * 44
+--- a/lib/vscode/src/vs/platform/quickinput/test/browser/quickinput.test.ts
++++ b/lib/vscode/src/vs/platform/quickinput/test/browser/quickinput.test.ts
+@@ -18,6 +18,7 @@
+ import { unthemedKeybindingLabelOptions } from '../../../../base/browser/ui/keybindingLabel/keybindingLabel.js';
+ import { unthemedProgressBarOptions } from '../../../../base/browser/ui/progressbar/progressbar.js';
+ import { QuickInputController } from '../../browser/quickInputController.js';
++import { registerQuickInputListMenu } from '../../browser/quickInputList.js';
+ import { QuickInputService } from '../../browser/quickInputService.js';
+ import { TestThemeService } from '../../../theme/test/common/testThemeService.js';
+ import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../base/test/common/utils.js';
+@@ -163,6 +164,32 @@
+ 
+ 	teardown(() => {
+ 		sinon.restore();
++	});
++
++	test('Islands result menu focuses the clicked item without accepting it and releases the picker', () => {
++		controller.layout({ height: 600, width: 900 }, 0);
++		const picker = store.add(controller.createQuickPick());
++		const items = [{ label: 'One' }, { label: 'Two' }];
++		picker.items = items;
++		let accepted = 0;
++		store.add(picker.onDidAccept(() => { accepted += 1; }));
++		picker.show();
++
++		const container = fixture.querySelector<HTMLElement>('.quick-input-widget')!;
++		const row = container.querySelectorAll<HTMLElement>('.quick-input-list .monaco-list-row')[1];
++		const opened: string[] = [];
++		const menu = store.add(registerQuickInputListMenu(container, (_, item) => opened.push(item.label)));
++		const rightClick = () => row.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2 }));
++		rightClick();
++		assert.deepStrictEqual(opened, ['Two']);
++		assert.strictEqual(picker.activeItems[0], items[1]);
++		assert.strictEqual(accepted, 0);
++
++		// 其它选择器复用这个容器时恢复原生右键确认, 不残留全局搜索的菜单.
++		menu.dispose();
++		rightClick();
++		assert.strictEqual(accepted, 1);
++		assert.deepStrictEqual(opened, ['Two']);
+ 	});
+ 
+ 	test('Quick Input service keeps selected tree rows in the picker palette while keyboard focus moves', () => {
+--- a/lib/vscode/src/vs/workbench/browser/actions/quickAccessActions.ts
++++ b/lib/vscode/src/vs/workbench/browser/actions/quickAccessActions.ts
+@@ -11,6 +11,8 @@
+ import { IKeybindingService } from '../../../platform/keybinding/common/keybinding.js';
+ import { CommandsRegistry, ICommandService } from '../../../platform/commands/common/commands.js';
+ import { IConfigurationService } from '../../../platform/configuration/common/configuration.js';
++import { ContextKeyExpr } from '../../../platform/contextkey/common/contextkey.js';
++import { IWorkbenchLayoutService } from '../../services/layout/browser/layoutService.js';
+ import { ChatAIDisabledSettingId } from '../../../platform/chat/common/chatSettings.js';
+ import { ServicesAccessor } from '../../../platform/instantiation/common/instantiation.js';
+ import { inQuickPickContext, defaultQuickAccessContext, getQuickNavigateHandler } from '../quickaccess.js';
+@@ -88,13 +90,18 @@
+ 	id: quickAccessNavigatePreviousInFilePickerId,
+ 	weight: KeybindingWeight.WorkbenchContrib + 50,
+ 	handler: getQuickNavigateHandler(quickAccessNavigatePreviousInFilePickerId, false),
++	when: ContextKeyExpr.and(defaultQuickAccessContext, ContextKeyExpr.not('cloudStudio.searchFiles')),
++	primary: globalQuickAccessKeybinding.primary | KeyMod.Shift,
++	mac: { primary: globalQuickAccessKeybinding.mac.primary | KeyMod.Shift }
++});
++
++// 只让出 Ctrl+Shift+P. 文件搜索原有的 Ctrl+Shift+E 仍可向上导航.
++KeybindingsRegistry.registerKeybindingRule({
++	id: quickAccessNavigatePreviousInFilePickerId,
++	weight: KeybindingWeight.WorkbenchContrib + 50,
+ 	when: defaultQuickAccessContext,
+-	primary: globalQuickAccessKeybinding.primary | KeyMod.Shift,
+ 	secondary: [globalQuickAccessKeybinding.secondary[0] | KeyMod.Shift],
+-	mac: {
+-		primary: globalQuickAccessKeybinding.mac.primary | KeyMod.Shift,
+-		secondary: undefined
+-	}
++	mac: { primary: 0 }
+ });
+ 
+ KeybindingsRegistry.registerCommandAndKeybindingRule({
+@@ -146,7 +153,11 @@
+ 		});
+ 	}
+ 
+-	run(accessor: ServicesAccessor, prefix: undefined): void {
++	run(accessor: ServicesAccessor, prefix?: string): void | Promise<void> {
++		// 带前缀的调用由 Quick Access 自行选择提供方, 包括行号、符号和扩展入口.
++		if ((typeof prefix !== 'string' || !prefix) && CommandsRegistry.getCommand('cloudStudio.searchEverywhere') && accessor.get(IWorkbenchLayoutService).activeContainer.classList.contains('cloud-islands-layout')) {
++			return accessor.get(ICommandService).executeCommand<void>('cloudStudio.searchEverywhere', typeof prefix === 'string' ? prefix : undefined);
++		}
+ 		const quickInputService = accessor.get(IQuickInputService);
+ 		quickInputService.quickAccess.show(typeof prefix === 'string' ? prefix : undefined, { preserveValue: typeof prefix === 'string' /* preserve as is if provided */ });
+ 	}
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsControls.ts
+@@ -0,0 +1,39 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import { $, addDisposableListener, append, EventType, isHTMLButtonElement } from '../../../../base/browser/dom.js';
++import { IHoverService } from '../../../../platform/hover/browser/hover.js';
++import { IKeybindingService } from '../../../../platform/keybinding/common/keybinding.js';
++
++// 打开时再读取标签和当前键位, 不缓存旧的运行目标、未读计数和用户快捷键.
++export function toolTip(button: HTMLElement, hover: IHoverService, keys?: IKeybindingService, command?: () => string | undefined) {
++	return hover.setupDelayedHover(button, () => {
++		const id = command?.();
++		const shortcut = id ? keys?.lookupKeybinding(id)?.getLabel() : button.ariaKeyShortcuts;
++		const content = $('span.islands-tooltip', undefined, $('span', undefined, button.ariaLabel ?? ''));
++		if (shortcut) {
++			append(content, $('kbd', undefined, shortcut));
++		}
++		return { content, persistence: { hideOnHover: true } };
++	});
++}
++
++// 左右工具条共享视觉顺序, 跳过隐藏和不可用项.
++export function railNavigation(rail: HTMLElement) {
++	return addDisposableListener(rail, EventType.KEY_DOWN, e => {
++		if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey || !['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) {
++			return;
++		}
++		const tools = Array.from(rail.children).filter((child): child is HTMLButtonElement => isHTMLButtonElement(child) && !child.disabled && child.getClientRects().length > 0);
++		tools.sort((a, b) => Number(a.style.order) - Number(b.style.order));
++		const index = tools.findIndex(tool => tool === e.target);
++		if (index !== -1) {
++			e.preventDefault();
++			e.stopPropagation();
++			const next = (index + (e.key === 'ArrowDown' ? 1 : -1) + tools.length) % tools.length;
++			tools[e.key === 'Home' ? 0 : e.key === 'End' ? tools.length - 1 : next].focus();
++		}
++	});
++}
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsRecent.ts
+@@ -0,0 +1,377 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import { asCSSUrl } from '../../../../base/browser/cssValue.js';
++import { $, addDisposableListener, append, DisposableResizeObserver, EventHelper, EventType, isHTMLElement } from '../../../../base/browser/dom.js';
++import { IListContextMenuEvent, IListRenderer } from '../../../../base/browser/ui/list/list.js';
++import { List } from '../../../../base/browser/ui/list/listWidget.js';
++import { Separator, toAction } from '../../../../base/common/actions.js';
++import { Codicon } from '../../../../base/common/codicons.js';
++import { onUnexpectedError } from '../../../../base/common/errors.js';
++import { IMatch, matchesContiguousSubString, matchesFuzzy2 } from '../../../../base/common/filters.js';
++import { Disposable, DisposableStore, toDisposable } from '../../../../base/common/lifecycle.js';
++import { LRUCache } from '../../../../base/common/map.js';
++import { dirname } from '../../../../base/common/resources.js';
++import { ThemeIcon } from '../../../../base/common/themables.js';
++import { URI } from '../../../../base/common/uri.js';
++import { ITextModelService } from '../../../../editor/common/services/resolverService.js';
++import { getNLSLanguage, localize } from '../../../../nls.js';
++import { IClipboardService } from '../../../../platform/clipboard/common/clipboardService.js';
++import { CommandsRegistry } from '../../../../platform/commands/common/commands.js';
++import { IContextMenuService, IContextViewService } from '../../../../platform/contextview/browser/contextView.js';
++import { IDialogService } from '../../../../platform/dialogs/common/dialogs.js';
++import { IResourceEditorInput } from '../../../../platform/editor/common/editor.js';
++import { IInstantiationService } from '../../../../platform/instantiation/common/instantiation.js';
++import { IKeybindingService } from '../../../../platform/keybinding/common/keybinding.js';
++import { ILabelService } from '../../../../platform/label/common/label.js';
++import { IQuickInputService } from '../../../../platform/quickinput/common/quickInput.js';
++import { IUriIdentityService } from '../../../../platform/uriIdentity/common/uriIdentity.js';
++import { DEFAULT_LABELS_CONTAINER, IResourceLabel, ResourceLabels } from '../../../browser/labels.js';
++import { EditorResourceAccessor, isEditorInput, SideBySideEditor } from '../../../common/editor.js';
++import { EditorInput } from '../../../common/editor/editorInput.js';
++import { IViewDescriptorService } from '../../../common/views.js';
++import { IEditorService } from '../../../services/editor/common/editorService.js';
++import { IHistoryService } from '../../../services/history/common/history.js';
++import { IWorkbenchLayoutService } from '../../../services/layout/browser/layoutService.js';
++import { IViewsService } from '../../../services/views/common/viewsService.js';
++import { IWorkingCopyService } from '../../../services/workingCopy/common/workingCopyService.js';
++import { ChatViewId } from '../../chat/browser/chat.js';
++import { VIEWLET_ID as DEBUG } from '../../debug/common/debug.js';
++import { VIEWLET_ID as PROJECT } from '../../files/common/files.js';
++import { Markers } from '../../markers/common/markers.js';
++import { VIEWLET_ID as VCS } from '../../scm/common/scm.js';
++import { TERMINAL_VIEW_ID } from '../../terminal/common/terminal.js';
++import { railNavigation } from './islandsControls.js';
++
++const chinese = getNLSLanguage() === 'zh-cn';
++const recentTitle = chinese ? '最近的文件' : localize('recent.title', "Recent Files");
++const editedTitle = chinese ? '最近编辑的文件' : localize('recent.edited', "Recently Edited Files");
++
++// 使用与工作台工具条相同的命令和图标, 不把原生容器的默认键位当成工具快捷键.
++const toolsByContainer = new Map([
++	[PROJECT, { name: 'project-tool', label: chinese ? '项目' : localize('recent.project', "Project") }],
++	[VCS, { name: 'vcs-tool', label: chinese ? '版本控制' : localize('recent.vcs', "Version Control") }],
++	['workbench.view.search', { name: 'find-tool', label: chinese ? '在文件中查找' : localize('recent.find', "Find in Files") }],
++	[DEBUG, { name: 'debug-tool', label: chinese ? '运行与调试' : localize('recent.debug', "Run and Debug") }]
++]);
++const toolsByView = new Map([
++	[TERMINAL_VIEW_ID, { name: 'terminal-tool', label: chinese ? '终端' : localize('recent.terminal', "Terminal") }],
++	[Markers.MARKERS_VIEW_ID, { name: 'problems-tool', label: chinese ? '问题' : localize('recent.problems', "Problems") }],
++	['outline', { name: 'structure-tool', label: chinese ? '结构' : localize('recent.structure', "Structure") }]
++]);
++
++interface RecentFile {
++	readonly input: EditorInput | IResourceEditorInput;
++	readonly resource: URI;
++	readonly name: string;
++	readonly folder: string;
++	readonly path: string;
++	readonly current: boolean;
++	readonly edited: boolean;
++	matches?: IMatch[];
++}
++
++/** 复用工作台弹层的排他显示、失焦关闭和焦点恢复, 不接管 Quick Access 提供方. */
++export class IslandsRecent extends Disposable {
++	private current: { hide(): void; toggle(): void } | undefined;
++	// 与原生文件历史的上限一致. 只记本次布局内的编辑, 保存或关闭文件后仍可筛选.
++	private readonly edited = new LRUCache<string, boolean>(200);
++
++	constructor(
++		@IWorkbenchLayoutService private readonly layout: IWorkbenchLayoutService,
++		@IQuickInputService private readonly quick: IQuickInputService,
++		@IDialogService private readonly dialogs: IDialogService,
++		@IHistoryService private readonly history: IHistoryService,
++		@IEditorService private readonly editors: IEditorService,
++		@ITextModelService private readonly models: ITextModelService,
++		@IUriIdentityService private readonly identity: IUriIdentityService,
++		@ILabelService private readonly labels: ILabelService,
++		@IInstantiationService private readonly instantiation: IInstantiationService,
++		@IViewDescriptorService private readonly descriptors: IViewDescriptorService,
++		@IViewsService private readonly views: IViewsService,
++		@IKeybindingService private readonly keys: IKeybindingService,
++		@IContextMenuService private readonly menus: IContextMenuService,
++		@IContextViewService private readonly contextView: IContextViewService,
++		@IClipboardService private readonly clipboard: IClipboardService,
++		@IWorkingCopyService copies: IWorkingCopyService
++	) {
++		super();
++		// 只记录进入脏状态的工作副本, 不把磁盘刷新或打开文件当作编辑.
++		const remember = (resource: URI) => this.edited.set(identity.extUri.getComparisonKey(resource), true);
++		for (const copy of copies.dirtyWorkingCopies) {
++			remember(copy.resource);
++		}
++		this._register(copies.onDidChangeDirty(copy => {
++			if (copy.isDirty()) {
++				remember(copy.resource);
++			}
++		}));
++		this._register(CommandsRegistry.registerCommand('cloudStudio.recentFiles', () => {
++			if (layout.activeContainer !== layout.mainContainer || !layout.mainContainer.matches('.monaco-workbench.cloud-islands-layout') || this.dialogs.hasDialog) {
++				return;
++			}
++			if (this.current) {
++				this.current.toggle();
++			} else {
++				this.show();
++			}
++		}));
++		this._register(toDisposable(() => this.current?.hide()));
++	}
++
++	/** 保留历史条目的编辑器类型和打开选项. 同一 URI 在多个组出现时只列最近的一次. */
++	private files(): RecentFile[] {
++		const active = EditorResourceAccessor.getOriginalUri(this.editors.activeEditor, { supportSideBySide: SideBySideEditor.PRIMARY });
++		const seen = new Set<string>();
++		const files: RecentFile[] = [];
++		for (const input of this.history.getHistory()) {
++			const resource = EditorResourceAccessor.getOriginalUri(input);
++			if (!resource || !this.models.canHandleResource(resource)) {
++				continue;
++			}
++			const key = this.identity.extUri.getComparisonKey(resource);
++			if (seen.has(key)) {
++				continue;
++			}
++			seen.add(key);
++			const name = isEditorInput(input) ? input.getName() : this.labels.getUriBasenameLabel(resource);
++			const folder = this.labels.getUriLabel(dirname(resource), { relative: true });
++			files.push({
++				input, resource, name, folder: folder === '.' ? '' : folder, path: this.labels.getUriLabel(resource),
++				current: this.identity.extUri.isEqual(active, resource), edited: this.edited.has(key)
++			});
++		}
++		return files;
++	}
++
++	private show(): void {
++		const store = new DisposableStore();
++		const widget = store.add(this.quick.createQuickWidget());
++		widget.contextKey = 'cloudStudio.inRecentFiles';
++		const popup = $('.islands-recent', { role: 'dialog', 'aria-label': recentTitle });
++		widget.widget = popup;
++		const header = append(popup, $('.islands-recent-header'));
++		const title = append(header, $('strong', undefined, recentTitle));
++		const search = append(header, $('.islands-recent-search'));
++		append(search, $('span.codicon.codicon-search', { 'aria-hidden': 'true' }));
++		const hint = chinese ? '文件名或路径' : localize('recent.filter', "File name or path");
++		const input = append(search, $<HTMLInputElement>('input', {
++			role: 'combobox', 'aria-label': hint, 'aria-expanded': 'true', 'aria-autocomplete': 'list',
++			placeholder: hint, autocomplete: 'off', spellcheck: 'false'
++		}));
++		const clear = append(search, $<HTMLButtonElement>('button.islands-recent-clear', {
++			type: 'button', 'aria-label': chinese ? '清空搜索' : localize('recent.clear', "Clear Search")
++		}));
++		append(clear, $('span.codicon.codicon-close', { 'aria-hidden': 'true' }));
++		const filter = append(header, $('label'));
++		const edited = append(filter, $<HTMLInputElement>('input', { type: 'checkbox' }));
++		append(filter, $('span', undefined, chinese ? '仅显示编辑过的文件' : localize('recent.only', "Show edited only")));
++
++		const columns = append(popup, $('.islands-recent-columns'));
++		const tools = append(columns, $('.islands-recent-tools', {
++			role: 'toolbar', 'aria-orientation': 'vertical', 'aria-label': chinese ? '工具窗口' : localize('recent.tools', "Tool Windows")
++		}));
++		const body = append(columns, $('.islands-recent-files'));
++		const empty = append(body, $('.islands-recent-empty', { role: 'status' }));
++		const path = append(popup, $('bdi.islands-recent-path'));
++
++		// 左栏只列当前工作区可用的容器, 包括扩展提供的工具. 打开而非切换, 避免关闭已显示的窗口.
++		for (const container of this.descriptors.viewContainers) {
++			const model = this.descriptors.getViewContainerModel(container);
++			if (!model.activeViewDescriptors.length) {
++				continue;
++			}
++			const button = append(tools, $<HTMLButtonElement>('button', { type: 'button', tabindex: tools.childElementCount ? -1 : 0 }));
++			const view = model.activeViewDescriptors.length === 1 ? model.activeViewDescriptors[0].id : undefined;
++			const tool = toolsByContainer.get(container.id) ?? (view ? toolsByView.get(view) : undefined);
++			const label = tool?.label ?? (view === ChatViewId ? (chinese ? 'AI 助手' : localize('recent.assistant', "AI Assistant")) : model.title);
++			const icon = model.icon ?? Codicon.extensions;
++			if (tool) {
++				append(button, $('span.islands-recent-icon.islands-' + tool.name, { 'aria-hidden': 'true' }));
++			} else if (ThemeIcon.isThemeIcon(icon)) {
++				append(button, $('span' + ThemeIcon.asCSSSelector(icon), { 'aria-hidden': 'true' }));
++			} else {
++				append(button, $('span.islands-recent-icon')).style.maskImage = asCSSUrl(icon);
++			}
++			append(button, $('span.islands-recent-name', undefined, label));
++			// 在弹层取得焦点前按调用处的上下文校验, 用户已解绑或关闭交互时留空.
++			const command = tool ? 'cloudStudio.tools.' + tool.name : model.keybindingId ?? container.id;
++			const shortcut = CommandsRegistry.getCommand(command) && this.keys.lookupKeybinding(command, undefined, true)?.getLabel();
++			if (shortcut) {
++				append(button, $('kbd', undefined, shortcut));
++			}
++			store.add(addDisposableListener(button, EventType.CLICK, () => {
++				widget.hide();
++				void this.views.openViewContainer(container.id, true).catch(onUnexpectedError);
++			}));
++		}
++		store.add(railNavigation(tools));
++
++		// 使用工作台虚拟列表, 长历史只渲染可见行, 文件图标和 Git 装饰仍由原生标签服务提供.
++		const labels = store.add(this.instantiation.createInstance(ResourceLabels, DEFAULT_LABELS_CONTAINER));
++		const renderer: IListRenderer<RecentFile, IResourceLabel> = {
++			templateId: 'recent',
++			renderTemplate: row => labels.create(row, { supportHighlights: true }),
++			renderElement: (file, index, label) => label.setResource({ resource: file.resource, name: file.name, description: file.folder }, {
++				matches: file.matches, italic: file.current, labelEscapeNewLines: true, fileDecorations: { colors: true, badges: true },
++				icon: isEditorInput(file.input) ? file.input.getIcon() : undefined
++			}),
++			disposeTemplate: label => label.dispose()
++		};
++		const height = this.layout.mainContainer.classList.contains('modern-ui-compact') ? 22 : 24;
++		const list = store.add(new List<RecentFile>('IslandsRecent', body, {
++			getHeight: () => height, getTemplateId: () => renderer.templateId
++		}, [renderer], {
++			multipleSelectionSupport: false, keyboardSupport: false, mouseSupport: false,
++			accessibilityProvider: {
++				getWidgetRole: () => 'listbox', getRole: () => 'option',
++				getWidgetAriaLabel: () => title.textContent ?? recentTitle, getAriaLabel: file => file.path
++			}
++		}));
++		list.getHTMLElement().tabIndex = -1;
++		list.getHTMLElement().id = list.domId;
++		input.setAttribute('aria-controls', list.domId);
++		const files = this.files();
++		const select = (index: number) => {
++			list.setFocus([index]);
++			list.reveal(index);
++			input.setAttribute('aria-activedescendant', list.getElementID(index));
++			path.title = path.textContent = list.element(index).path;
++		};
++		const update = () => {
++			const query = input.value.trim();
++			clear.hidden = !input.value;
++			title.textContent = edited.checked ? editedTitle : recentTitle;
++			popup.ariaLabel = title.textContent;
++			const entries = files.filter(file => {
++				if (edited.checked && !file.edited) {
++					return false;
++				}
++				file.matches = query ? matchesFuzzy2(query, file.name) ?? undefined : undefined;
++				return !query || !!file.matches || !!matchesContiguousSubString(query, file.path);
++			});
++			// 短历史最多为工具预留七行, 更多工具和长历史分别滚动.
++			const rows = Math.max(3, Math.min(7, tools.childElementCount), entries.length);
++			columns.style.height = `${rows * height + 12}px`;
++			list.splice(0, list.length, entries);
++			list.scrollTop = 0;
++			empty.hidden = !!entries.length;
++			if (entries.length) {
++				// 无查询时默认回到上一个文件, 搜索后从第一个匹配项开始.
++				select(!query && entries.length > 1 && entries[0].current ? 1 : 0);
++			} else {
++				input.removeAttribute('aria-activedescendant');
++				path.title = path.textContent = '';
++				empty.textContent = query ? (chinese ? '没有匹配的文件' : localize('recent.noMatch', "No matching files"))
++					: edited.checked ? (chinese ? '本次尚未编辑文件' : localize('recent.noEdits', "No files edited this session"))
++						: (chinese ? '没有最近打开的文件' : localize('recent.empty', "No recent files"));
++			}
++		};
++
++		const open = (file: RecentFile) => {
++			widget.hide();
++			const options = { revealIfOpened: true, pinned: true, preserveFocus: false };
++			const result = isEditorInput(file.input) ? this.editors.openEditor(file.input, options)
++				: this.editors.openEditor({ ...file.input, options: { ...file.input.options, ...options } });
++			void result.catch(onUnexpectedError);
++		};
++		// 菜单挂在弹层自己的顶层 popover 内, 不让焦点切换关闭历史. 动作始终绑定右击的条目.
++		let menuOpen = false;
++		const showMenu = (index: number, anchor: IListContextMenuEvent<RecentFile>['anchor']) => {
++			select(index);
++			const file = list.element(index);
++			menuOpen = true;
++			this.menus.showContextMenu({
++				domForShadowRoot: popup, hostAsPopover: true,
++				getAnchor: () => anchor,
++				getActions: () => [
++					toAction({ id: 'islands.recent.open', label: chinese ? '打开' : localize('recent.open', "Open"), run: () => open(file) }),
++					new Separator(),
++					toAction({ id: 'islands.recent.path', label: chinese ? '复制路径' : localize('recent.copy', "Copy Path"), run: () => this.clipboard.writeText(file.path) }),
++					toAction({ id: 'islands.recent.name', label: chinese ? '复制文件名' : localize('recent.name', "Copy File Name"), run: () => this.clipboard.writeText(file.name) })
++				],
++				autoSelectItem: isHTMLElement(anchor),
++				onHide: () => menuOpen = false
++			});
++		};
++		store.add(list.onContextMenu(({ index, anchor, browserEvent }) => {
++			EventHelper.stop(browserEvent, true);
++			if (index !== undefined) {
++				showMenu(index, anchor);
++			}
++		}));
++		// 文件列表是搜索框的候选区. 点击空白处不能清掉候选焦点或让后续键入失效.
++		store.add(list.onMouseDown(({ browserEvent }) => {
++			browserEvent.preventDefault();
++			input.focus();
++		}));
++		store.add(list.onMouseClick(({ element, browserEvent }) => {
++			if (!menuOpen && element && browserEvent.button === 0) {
++				open(element);
++			}
++		}));
++		store.add(addDisposableListener(input, EventType.INPUT, update));
++		store.add(addDisposableListener(clear, EventType.CLICK, () => {
++			input.value = '';
++			input.focus();
++			update();
++		}));
++		store.add(addDisposableListener(edited, EventType.CHANGE, () => {
++			input.focus();
++			update();
++		}));
++
++		// 输入框持有焦点, 上下键和翻页只移动候选项, 不抢占组合输入、光标移动或用户快捷键.
++		store.add(addDisposableListener(popup, EventType.KEY_DOWN, event => {
++			if (menuOpen || event.isComposing || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) {
++				return;
++			}
++			if (event.target === input && list.length && (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10'))) {
++				EventHelper.stop(event, true);
++				const index = list.getFocus()[0] ?? 0;
++				showMenu(index, input);
++			} else if (event.key === 'Escape') {
++				EventHelper.stop(event, true);
++				widget.hide();
++			} else if (event.key === 'Tab') {
++				const stops: HTMLElement[] = clear.hidden ? [input, edited] : [input, clear, edited];
++				if (isHTMLElement(tools.firstElementChild)) {
++					stops.push(tools.firstElementChild);
++				}
++				const target = isHTMLElement(event.target) ? event.target : input;
++				const index = tools.contains(target) ? stops.length - 1 : stops.indexOf(target);
++				EventHelper.stop(event, true);
++				stops[(index + (event.shiftKey ? -1 : 1) + stops.length) % stops.length].focus();
++			} else if (event.target === input && list.length && !event.shiftKey) {
++				const index = list.getFocus()[0] ?? 0;
++				const page = Math.max(1, Math.floor(list.renderHeight / height) - 1);
++				switch (event.key) {
++					case 'Enter': open(list.element(index)); break;
++					case 'ArrowUp': select((index + list.length - 1) % list.length); break;
++					case 'ArrowDown': select((index + 1) % list.length); break;
++					case 'PageUp': select(Math.max(0, index - page)); break;
++					case 'PageDown': select(Math.min(list.length - 1, index + page)); break;
++					default: return;
++				}
++				EventHelper.stop(event, true);
++			}
++		}));
++		store.add(widget.onDidHide(() => {
++			this.current = undefined;
++			if (menuOpen) {
++				this.contextView.hideContextView(true);
++			}
++			popup.remove();
++			store.dispose();
++		}));
++		this.current = { hide: () => widget.hide(), toggle: () => edited.click() };
++		widget.show();
++		list.layout(body.clientHeight, body.clientWidth);
++		const resize = store.add(new DisposableResizeObserver('IslandsRecent', () => list.layout(body.clientHeight, body.clientWidth)));
++		store.add(resize.observe(body));
++		update();
++		input.focus();
++	}
++}
+--- a/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsSearch.ts
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsSearch.ts
+@@ -3,20 +3,34 @@
+  *  Licensed under the MIT License. See License.txt in the project root for license information.
+  *--------------------------------------------------------------------------------------------*/
+ 
+-import { $, addDisposableListener, append, EventType, isHTMLInputElement, prepend } from '../../../../base/browser/dom.js';
++import { $, addDisposableListener, append, EventType, getWindow, isHTMLElement, isHTMLInputElement, prepend } from '../../../../base/browser/dom.js';
++import { toAction } from '../../../../base/common/actions.js';
+ import { RunOnceScheduler } from '../../../../base/common/async.js';
+ import { CancellationTokenSource } from '../../../../base/common/cancellation.js';
++import { onUnexpectedError } from '../../../../base/common/errors.js';
+ import { Disposable, DisposableStore, isDisposable, toDisposable } from '../../../../base/common/lifecycle.js';
++import { isUndefinedOrNull } from '../../../../base/common/types.js';
+ import { IModelService } from '../../../../editor/common/services/model.js';
+ import { getNLSLanguage, localize } from '../../../../nls.js';
+ import { IContextKeyService } from '../../../../platform/contextkey/common/contextkey.js';
++import { IContextMenuService, IContextViewService } from '../../../../platform/contextview/browser/contextView.js';
++import { IDialogService } from '../../../../platform/dialogs/common/dialogs.js';
++import { IHoverService } from '../../../../platform/hover/browser/hover.js';
+ import { IInstantiationService } from '../../../../platform/instantiation/common/instantiation.js';
+-import { Extensions, IQuickAccessProvider, IQuickAccessRegistry } from '../../../../platform/quickinput/common/quickAccess.js';
++import { ICommandQuickPick } from '../../../../platform/quickinput/browser/commandsQuickAccess.js';
++import { registerQuickInputListMenu } from '../../../../platform/quickinput/browser/quickInputList.js';
++import { DefaultQuickAccessFilterValue, Extensions, IQuickAccessProvider, IQuickAccessRegistry } from '../../../../platform/quickinput/common/quickAccess.js';
+ import { IQuickInputService, IQuickPick, QuickInputHideReason } from '../../../../platform/quickinput/common/quickInput.js';
+ import { Registry } from '../../../../platform/registry/common/platform.js';
++import { EditorPartModalVisibleContext } from '../../../common/contextkeys.js';
++import { IEditorService } from '../../../services/editor/common/editorService.js';
+ import { IWorkbenchLayoutService } from '../../../services/layout/browser/layoutService.js';
++import { KeybindingsEditorInput } from '../../../services/preferences/browser/keybindingsEditorInput.js';
++import { createKeybindingCommandQuery } from '../../../services/preferences/browser/keybindingsEditorModel.js';
++import { IKeybindingsEditorPane, IPreferencesService } from '../../../services/preferences/common/preferences.js';
+ import { ITextFileService } from '../../../services/textfile/common/textfiles.js';
+ import { ISymbolQuickPickItem } from '../../search/browser/symbolsQuickAccess.js';
++import { toolTip } from './islandsControls.js';
+ import './media/search.css';
+ 
+ const chinese = getNLSLanguage() === 'zh-cn';
+@@ -39,7 +53,8 @@
+ 	}
+ ];
+ 
+-type SearchPicker = IQuickPick<ISymbolQuickPickItem, { useSeparators: true }>;
++type SearchItem = ISymbolQuickPickItem & Partial<Pick<ICommandQuickPick, 'commandId' | 'commandWhen'>>;
++type SearchPicker = IQuickPick<SearchItem, { useSeparators: true }>;
+ 
+ interface FileContext {
+ 	readonly filter: string;
+@@ -47,10 +62,11 @@
+ 	readonly active: ISymbolQuickPickItem;
+ }
+ 
+-/** 独立的选择器沿用 Quick Access 的提供方, 不接管 Ctrl+P 的控制器或输入历史. */
++/** 独立的选择器沿用 Quick Access 的提供方, 通过工作台命令进入, 不替换普通选择器的控制器. */
+ export class IslandsSearch extends Disposable {
+ 	private readonly providers = new Map<string, IQuickAccessProvider>();
+-	private current: SearchPicker | undefined;
++	private readonly lastAccepted = new Map<string, string>();
++	private current: { picker: SearchPicker; change: (target: number) => Promise<void> } | undefined;
+ 	private preview = false;
+ 
+ 	constructor(
+@@ -59,50 +75,82 @@
+ 		@IInstantiationService private readonly instantiation: IInstantiationService,
+ 		@IContextKeyService private readonly context: IContextKeyService,
+ 		@IModelService private readonly models: IModelService,
+-		@ITextFileService private readonly textFiles: ITextFileService
++		@ITextFileService private readonly textFiles: ITextFileService,
++		@IDialogService private readonly dialogs: IDialogService,
++		@IContextMenuService private readonly menus: IContextMenuService,
++		@IContextViewService private readonly views: IContextViewService,
++		@IPreferencesService private readonly preferences: IPreferencesService,
++		@IEditorService private readonly editors: IEditorService,
++		@IHoverService private readonly hover: IHoverService
+ 	) {
+ 		super();
+ 		const root = layout.mainContainer;
+ 		// 缩小窗口或退出模式时, 只取消本组件仍在显示的选择器.
+ 		this._register(toDisposable(() => {
+-			if (this.current && this.quick.currentQuickInput === this.current) {
++			if (this.current && this.quick.currentQuickInput === this.current.picker) {
+ 				void this.quick.cancel(QuickInputHideReason.Gesture);
+ 			}
+ 		}));
+-		let pressed = false;
+-		let lastTap = -Infinity;
+-		const reset = () => { pressed = false; lastTap = -Infinity; };
+-		// 只有连续两次单独轻按 Shift 生效. 大写输入、选择文本、鼠标多选都不能触发.
++		let pressedAt = -Infinity;
++		let releasedAt = -Infinity;
++		let composing = false;
++		const reset = () => { pressedAt = releasedAt = -Infinity; };
++		const interrupt = () => { composing = false; reset(); };
++		// 不跨焦点、模态窗口和输入法组合会话拼接两次 Shift.
+ 		this._register(addDisposableListener(root, EventType.POINTER_DOWN, reset, true));
++		this._register(addDisposableListener(root, EventType.FOCUS_OUT, interrupt, true));
++		this._register(addDisposableListener(getWindow(root), EventType.BLUR, interrupt));
++		this._register(addDisposableListener(root, 'compositionstart', () => { composing = true; reset(); }, true));
++		this._register(addDisposableListener(root, 'compositionend', interrupt, true));
++		this._register(dialogs.onWillShowDialog(reset));
++		const canTap = (e: KeyboardEvent) => e.key === 'Shift' && !e.repeat && !e.altKey && !e.ctrlKey && !e.metaKey
++			&& !e.defaultPrevented && !e.isComposing && !composing && !this.quick.currentQuickInput
++			&& !dialogs.hasDialog && !EditorPartModalVisibleContext.getValue(context)
++			&& isHTMLElement(e.target) && !e.target.closest('dialog, [role="dialog"], [role="alertdialog"], [aria-modal="true"]');
++		// 每一步都必须是单独的短按. 按住 Shift 选择或输入大写字母后不累计次数.
+ 		this._register(addDisposableListener(root, EventType.KEY_DOWN, e => {
+-			if (e.key !== 'Shift' || e.repeat || e.altKey || e.ctrlKey || e.metaKey || e.isComposing) {
++			if (!canTap(e) || pressedAt !== -Infinity) {
+ 				reset();
+-			} else {
+-				pressed = true;
+-			}
++				return;
++			}
++			if (e.timeStamp - releasedAt > 300) {
++				reset();
++			}
++			pressedAt = e.timeStamp;
+ 		}, true));
+ 		this._register(addDisposableListener(root, EventType.KEY_UP, e => {
+-			if (e.key !== 'Shift' || !pressed || e.defaultPrevented || this.quick.currentQuickInput) {
++			if (!canTap(e) || e.timeStamp - pressedAt > 300) {
+ 				reset();
+ 				return;
+ 			}
+-			pressed = false;
+-			if (e.timeStamp - lastTap <= 400) {
++			if (releasedAt !== -Infinity) {
+ 				reset();
+-				this.show();
++				void this.show();
+ 			} else {
+-				lastTap = e.timeStamp;
++				pressedAt = -Infinity;
++				releasedAt = e.timeStamp;
+ 			}
+ 		}, true));
+ 	}
+ 
+-	show(): void {
+-		if (!this.quick.currentQuickInput && this.layout.mainContainer.classList.contains('cloud-islands-layout')) {
+-			this.open(0, '', [0, 0]);
+-		}
+-	}
+-
+-	private open(index: number, query: string, selection: readonly [number, number] | undefined, file?: FileContext): void {
++	show(prefix?: string): void | Promise<void> {
++		const root = this.layout.mainContainer;
++		if (this.layout.activeContainer !== root || !root.classList.contains('cloud-islands-layout') || this.dialogs.hasDialog) {
++			return;
++		}
++		const index = scopes.findIndex(scope => scope.prefix === (prefix ?? ''));
++		if (index < 0) {
++			return;
++		}
++		// 命令和标签使用同一条切换路径. 从普通 QuickPick 进入时不复制其输入或选区.
++		if (this.current) {
++			return this.current.change(index);
++		}
++		// 显式传入空字符串表示从最近文件开始, 不恢复上一次输入.
++		this.open(index, prefix === '' ? '' : undefined);
++	}
++
++	private open(index: number, query?: string, selection?: readonly [number, number], file?: FileContext): void {
+ 		const { prefix, name, hint } = scopes[index];
+ 		const descriptor = Registry.as<IQuickAccessRegistry>(Extensions.Quickaccess).getQuickAccessProvider(prefix, this.context);
+ 		// 注册表找不到专用提供方时会返回文件搜索, 不能把文件结果当成另一种范围.
+@@ -119,7 +167,15 @@
+ 		}
+ 
+ 		const session = new DisposableStore();
+-		const picker = this.quick.createQuickPick<ISymbolQuickPickItem>({ useSeparators: true });
++		const picker = this.quick.createQuickPick<SearchItem>({ useSeparators: true });
++		// 初次进入时遵循原生保留输入偏好. 切换范围已经传入当前查询和选区, 不替换.
++		if (query === undefined) {
++			query = provider.defaultFilterValue === DefaultQuickAccessFilterValue.LAST ? this.lastAccepted.get(prefix) ?? '' : '';
++			selection = [0, query.length];
++		}
++		if (!prefix || prefix === '>') {
++			session.add(picker.onDidAccept(() => this.lastAccepted.set(prefix, picker.value)));
++		}
+ 		// 文件内的 @ 查询依赖追加符号前的候选列表和选中文件. 直接粘贴含 @ 的路径仍按文件名处理.
+ 		const resume = !prefix && file && query.startsWith(file.filter + '@') ? file : undefined;
+ 		picker.value = resume?.filter ?? query;
+@@ -155,7 +211,6 @@
+ 			picker.activeItems = [resume.active];
+ 			picker.value = query;
+ 		}
+-		picker.valueSelection = selection;
+ 		// 其他选择器接管时只发 didHide. 等提供方完成预览清理, 再释放本次搜索.
+ 		session.add(picker.onDidHide(() => {
+ 			this.current = undefined;
+@@ -164,8 +219,14 @@
+ 			picker.dispose();
+ 		}));
+ 		picker.show();
+-		this.current = picker;
+ 		picker.focusOnInput();
++
++		// 只让本浮窗的 Ctrl+Shift+P 进入操作页, 仍保留 inFilesPicker 给扩展和 Ctrl+P 连按.
++		if (!prefix) {
++			const files = this.context.createKey<boolean>('cloudStudio.searchFiles', false);
++			files.set(true);
++			session.add(toDisposable(() => files.reset()));
++		}
+ 
+ 		const input = this.layout.mainContainer.ownerDocument.activeElement;
+ 		const filter = isHTMLInputElement(input) ? input.closest<HTMLElement>('.quick-input-filter') : null;
+@@ -195,10 +256,9 @@
+ 			role: 'tablist', 'aria-label': chinese ? '搜索范围' : localize('search.scopes', "Search Scope")
+ 		}));
+ 		const icon = prepend(filter, $('span.islands-search-icon', { 'aria-hidden': 'true' }));
+-		const clearLabel = chinese ? '清空搜索' : localize('search.clear', "Clear search");
+-		const clear = append(filter, $('button.islands-search-clear.codicon.codicon-close', {
+-			type: 'button', title: clearLabel, 'aria-label': clearLabel
+-		}));
++		const clear = append(filter, $('button.islands-search-clear.codicon.codicon-close', { type: 'button' }));
++		clear.ariaLabel = chinese ? '清空搜索' : localize('search.clear', "Clear search");
++		session.add(toolTip(clear, this.hover));
+ 		const footer = append(widget, $('.islands-search-footer'));
+ 		session.add(toDisposable(() => {
+ 			bar.remove();
+@@ -219,12 +279,14 @@
+ 				this.open(target, value, valueSelection, file);
+ 			}
+ 		};
++		this.current = { picker, change };
+ 		scopes.forEach(({ name }, position) => {
+-			const shortcut = 'Alt+' + (position + 1);
+ 			const button = append(tabs, $('button', {
+-				type: 'button', role: 'tab', 'aria-selected': String(position === index), tabIndex: position === index ? 0 : -1,
+-				'aria-keyshortcuts': shortcut, title: name + ' (' + shortcut + ')'
++				type: 'button', role: 'tab', 'aria-selected': String(position === index), tabIndex: position === index ? 0 : -1
+ 			}, name));
++			button.ariaLabel = name;
++			button.ariaKeyShortcuts = 'Alt+' + (position + 1);
++			session.add(toolTip(button, this.hover));
+ 			session.add(addDisposableListener(button, EventType.CLICK, () => change(position)));
+ 		});
+ 		session.add(addDisposableListener(bar, EventType.MOUSE_DOWN, e => e.preventDefault()));
+@@ -242,11 +304,56 @@
+ 		const accept = prefix === '>' ? (chinese ? '执行' : localize('search.run', "Run")) : (chinese ? '打开' : localize('search.open', "Open"));
+ 		footer.append($('kbd', {}, '↑ ↓'), chinese ? '选择' : localize('search.navigate', "Navigate"),
+ 			$('kbd', {}, 'Enter'), accept, $('kbd', {}, 'Alt+1–4'), chinese ? '切换范围' : localize('search.switch', "Switch scope"),
+-			$('kbd', {}, 'Esc'), chinese ? '关闭' : localize('search.close', "Close"));
++			$('kbd', {}, prefix === '>' ? 'Alt+Enter' : 'Esc'),
++			prefix === '>' ? (chinese ? '分配快捷键' : localize('search.assignShortcut', "Assign shortcut")) : (chinese ? '关闭' : localize('search.close', "Close")));
++
++		// 搜索控件挂载后再恢复选区, 让首批同步结果也按搜索浮窗的实际尺寸布局.
++		picker.valueSelection = selection;
++
++		// 右键和列表的键盘菜单只聚焦结果. 明确选择菜单项时再走原生接受或按钮事件,
++		// 保留提供方对打开方式、移除历史、搜索面板等操作的处理.
++		let menuOpen = false;
++		session.add(registerQuickInputListMenu(widget, (anchor, item, trigger) => {
++			if (!picker.activeItems[0]?.accept || picker.activeItems[0] !== item) {
++				return;
++			}
++			// 追加结果可能更新列表. 旧菜单不能误执行新焦点处的命令.
++			const current = () => !session.isDisposed && picker.activeItems[0] === item;
++			const actions = [toAction({ id: 'cloudStudio.search.accept', label: accept, run: () => current() && picker.accept() })];
++			for (const [index, button] of (item.buttons ?? []).entries()) {
++				const label = button.label || button.tooltip;
++				if (label) {
++					actions.push(toAction({ id: 'cloudStudio.search.button.' + index, label, run: () => current() && trigger(button) }));
++				}
++			}
++			// 菜单挂在浮窗内, 避免失焦关闭搜索. 取消菜单回到输入框.
++			picker.focusOnInput();
++			this.menus.showContextMenu({
++				getAnchor: () => anchor, getActions: () => actions, domForShadowRoot: widget, hostAsPopover: true,
++				onHide: () => { menuOpen = false; }
++			});
++			menuOpen = true;
++		}));
++		session.add(toDisposable(() => {
++			if (menuOpen) {
++				this.views.hideContextView(true);
++			}
++		}));
+ 
+ 		// Tab 和 Shift+Tab 留给原生焦点遍历, 包括结果操作栏和转到搜索面板的按钮.
+ 		session.add(addDisposableListener(widget, EventType.KEY_DOWN, e => {
+-			if (e.ctrlKey || e.metaKey || e.shiftKey || e.isComposing || e.defaultPrevented) {
++			if (menuOpen || e.ctrlKey || e.metaKey || e.shiftKey || e.isComposing || e.defaultPrevented) {
++				return;
++			}
++			// 仅操作页替换 QuickPick 的 Alt+Enter 接受手势. 空结果也不执行.
++			if (prefix === '>' && e.altKey && e.key === 'Enter') {
++				e.preventDefault();
++				e.stopPropagation();
++				const [item] = picker.activeItems;
++				if (item?.commandId) {
++					picker.hide();
++					void this.assignShortcut(item.commandId, item.commandWhen).catch(onUnexpectedError);
++				}
+ 				return;
+ 			}
+ 			// 让浏览器激活获得焦点的按钮, 不同时执行 QuickPick 的 Enter 或空格命令.
+@@ -270,10 +377,37 @@
+ 		}, true));
+ 	}
+ 
++	private async assignShortcut(commandId: string, when?: string): Promise<void> {
++		// 使用与命令齿轮相同的精确查询. 编辑器的搜索框延迟刷新, 不能取当前表格焦点行.
++		const query = createKeybindingCommandQuery(commandId, when);
++		await this.preferences.openGlobalKeybindingSettings(false);
++		const editor = this.editors.activeEditorPane;
++		if (this._store.isDisposed || !(editor?.input instanceof KeybindingsEditorInput)) {
++			return;
++		}
++
++		const pane = editor as typeof editor & IKeybindingsEditorPane;
++		const entries = editor.input.keybindingsModel.fetch(query);
++		// 多个不同上下文或带参数的绑定不能任意挑选. 保留查询结果供用户自行选择.
++		const entry = entries.find(({ keybindingItem }) => keybindingItem.command === commandId
++			&& (entries.length === 1 || keybindingItem.when === (when ?? ''))
++			&& isUndefinedOrNull(keybindingItem.keybindingItem.commandArgs));
++		if (entry) {
++			// true 走新增绑定, 由原生录制框确认后才写入. 推迟过滤以免刷新列表打断录制.
++			await pane.defineKeybinding(entry, true);
++		}
++		if (!this._store.isDisposed && this.editors.activeEditorPane === editor) {
++			pane.search(query);
++		}
++	}
++
+ 	private addPreview(session: DisposableStore, picker: SearchPicker, bar: HTMLElement, footer: HTMLElement): () => void {
+ 		const label = chinese ? '预览' : localize('search.preview', "Preview");
+-		const button = append(bar, $('button.islands-search-toggle', { type: 'button', title: label + ' (Alt+P)' },
++		const button = append(bar, $('button.islands-search-toggle', { type: 'button' },
+ 			$('span.codicon.codicon-split-horizontal', { 'aria-hidden': 'true' }), label));
++		button.ariaLabel = label;
++		button.ariaKeyShortcuts = 'Alt+P';
++		session.add(toolTip(button, this.hover));
+ 		const pane = $('pre.islands-search-preview', { 'aria-label': label });
+ 		footer.before(pane);
+ 		session.add(toDisposable(() => pane.remove()));
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/media/controls.css
+@@ -0,0 +1,93 @@
++/* 桌面公共控件. 使用组件现有的测量尺寸, 避免改变虚拟列表和输入区的高度. */
++.monaco-workbench.cloud-islands-layout.cloud-islands-workbench {
++	--islands-popup: #fff;
++	--islands-shadow: 0 4px 14px #0002, 0 1px 3px #0001;
++	--vscode-input-background: var(--islands-surface);
++	--vscode-input-foreground: var(--islands-text);
++	--vscode-input-placeholderForeground: var(--islands-muted);
++	--vscode-input-border: var(--islands-line);
++	--vscode-dropdown-background: var(--islands-tool);
++	--vscode-dropdown-border: var(--islands-line);
++	--vscode-dropdown-foreground: var(--islands-text);
++	--vscode-checkbox-border: var(--islands-muted);
++	--vscode-checkbox-background: var(--islands-surface);
++	--vscode-button-background: #315fbd;
++	--vscode-button-hoverBackground: #2e55a3;
++	--vscode-button-foreground: #fff;
++	--vscode-button-secondaryBackground: var(--islands-tool);
++	--vscode-button-secondaryForeground: var(--islands-text);
++	--vscode-button-secondaryHoverBackground: var(--islands-inactive);
++	--vscode-keybindingLabel-background: var(--islands-inactive);
++	--vscode-keybindingLabel-foreground: var(--islands-muted);
++	--vscode-keybindingLabel-border: transparent;
++	--vscode-keybindingLabel-bottomBorder: transparent;
++
++	&.vs-dark {
++		--islands-popup: #2b2d30;
++		--islands-shadow: 0 6px 18px #0006, 0 1px 4px #0003;
++	}
++
++	& :where(.monaco-inputbox, .monaco-select-box, .monaco-button, .monaco-custom-toggle) {
++		border-radius: 5px;
++	}
++
++	& :where(.monaco-button.secondary):not(.disabled) {
++		box-shadow: inset 0 0 0 1px var(--islands-line);
++	}
++
++	/* 错误、警告沿用原语义色. */
++	& .monaco-inputbox.idle:focus-within,
++	& .monaco-select-box:focus-visible {
++		outline: 2px solid var(--islands-accent);
++		outline-offset: -1px;
++	}
++
++	& .monaco-checkbox[aria-checked="true"]:not(.disabled) {
++		background-color: #3574f0 !important;
++		color: white !important;
++		border-color: transparent !important;
++	}
++
++	& .monaco-select-box-dropdown-container {
++		background: var(--islands-popup);
++		box-shadow: var(--islands-shadow);
++		border-radius: 7px;
++		overflow: hidden;
++		--vscode-dropdown-listBackground: var(--islands-popup);
++		--vscode-list-focusBackground: var(--islands-selected);
++		--vscode-list-focusForeground: var(--islands-text);
++		& .monaco-list-row { border-radius: 4px; }
++		& .select-box-details-pane { color: var(--islands-muted); }
++	}
++
++	& .monaco-scrollable-element > .scrollbar > .slider {
++		border-radius: 8px;
++		background-clip: padding-box;
++		box-sizing: border-box;
++	}
++	& .monaco-scrollable-element > .scrollbar.vertical > .slider { border-inline: 2px solid transparent; }
++	& .monaco-scrollable-element > .scrollbar.horizontal > .slider { border-block: 2px solid transparent; }
++
++	& .monaco-hover.workbench-hover {
++		--vscode-editorHoverWidget-background: var(--islands-popup);
++		--vscode-editorHoverWidget-foreground: var(--islands-text);
++		--vscode-editorHoverWidget-border: var(--islands-line);
++		border-radius: 6px;
++		box-shadow: var(--islands-shadow);
++		font-family: "Cloud Studio Inter", system-ui, sans-serif;
++	}
++}
++
++.monaco-workbench.cloud-islands-layout .islands-tooltip {
++	display: flex;
++	align-items: baseline;
++	gap: 12px;
++	line-height: 18px;
++	overflow-wrap: anywhere;
++	white-space: normal;
++	& kbd {
++		font: inherit;
++		color: var(--islands-muted);
++		white-space: nowrap;
++	}
++}
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/media/menus.css
+@@ -0,0 +1,202 @@
++/* 顶栏、项目树、编辑器和输入框使用同一套原生菜单. 滚动条及子菜单仍由 Menu 定位. */
++.monaco-workbench.cloud-islands-layout .monaco-menu-container.islands-menu-popup {
++	--vscode-menu-background: var(--islands-tool);
++	--vscode-menu-foreground: var(--islands-text);
++	--vscode-menu-border: var(--islands-line);
++	--vscode-cornerRadius-large: 9px;
++	font: 13px/1.4 "Cloud Studio Inter", system-ui, sans-serif;
++	border-radius: var(--vscode-cornerRadius-large);
++	box-shadow: 0 3px 12px #0002, 0 10px 28px #0002;
++
++	/* 限制菜单本身, 不裁切固定定位的下一级. */
++	& > .monaco-scrollable-element > .monaco-menu {
++		box-sizing: border-box;
++		width: max-content;
++		min-width: 192px;
++		max-width: min(480px, 100vw - 16px);
++		scroll-padding-block: 6px;
++		border: 1px solid var(--vscode-menu-border);
++		border-radius: inherit;
++		background: var(--vscode-menu-background);
++	}
++
++	&.islands-header-popup > .monaco-scrollable-element > .monaco-menu {
++		max-width: min(620px, 100vw - 16px);
++	}
++
++	& > .monaco-scrollable-element > .monaco-menu > .monaco-action-bar.vertical {
++		padding: 6px 0;
++
++		& > .actions-container > .action-item {
++			min-width: 0;
++			height: auto;
++			line-height: normal;
++
++			& > .action-menu-item {
++				box-sizing: border-box;
++				min-width: 0;
++				height: 24px;
++				margin: 0 6px;
++				padding: 0 8px 0 6px;
++				gap: 6px;
++				border-radius: 5px;
++				color: var(--vscode-menu-foreground);
++			}
++
++			& > .action-menu-item > .action-label:not(.separator),
++			& > .menu-header-title > span {
++				min-width: 0;
++				padding: 0;
++				line-height: 18px;
++				overflow: hidden;
++				white-space: nowrap;
++				text-overflow: ellipsis;
++			}
++
++			/* 勾选覆盖命令图标, 无图标时仍占同一列. */
++			& > .action-menu-item > .menu-item-check {
++				position: static;
++				display: flex;
++				flex: 0 0 16px;
++				justify-content: center;
++				width: 16px;
++				height: 16px;
++				font-size: 16px;
++				visibility: visible;
++			}
++
++			& > .action-menu-item.checked[role="menuitemcheckbox"] > .menu-item-check::before {
++				content: var(--vscode-icon-menu-selection-content);
++				font-family: var(--vscode-icon-menu-selection-font-family);
++			}
++
++			/* 单选圆环与勾选共用图标列, 选中时只填充圆心. */
++			& > .action-menu-item[role="menuitemradio"] > .menu-item-check::before {
++				content: "";
++				box-sizing: border-box;
++				width: 12px;
++				height: 12px;
++				padding: 2px;
++				border: var(--vscode-strokeThickness, 1px) solid currentColor;
++				border-radius: 50%;
++				background-clip: content-box;
++			}
++
++			& > .action-menu-item[role="menuitemradio"][aria-checked="true"] > .menu-item-check::before {
++				background-color: currentColor;
++			}
++
++			& > .action-menu-item > .keybinding {
++				box-sizing: border-box;
++				flex: 0 0 auto;
++				max-width: 50%;
++				margin-inline-start: 12px;
++				padding: 0 6px;
++				border-radius: var(--vscode-cornerRadius-small);
++				background: color-mix(in srgb, currentColor 9%, transparent);
++				font-size: var(--vscode-fontSize-label1);
++				line-height: 18px;
++				color: color-mix(in srgb, var(--vscode-menu-foreground) 72%, var(--vscode-menu-background));
++				opacity: 1;
++				overflow: hidden;
++				text-overflow: ellipsis;
++				white-space: nowrap;
++
++				&[hidden] { display: none; }
++			}
++
++			& > .action-menu-item > .submenu-indicator.codicon {
++				flex: 0 0 14px;
++				padding: 0;
++				justify-content: center;
++				color: color-mix(in srgb, var(--vscode-menu-foreground) 72%, var(--vscode-menu-background));
++				&::before { margin: 0; }
++			}
++
++			& > .action-menu-item[aria-expanded="true"] > .submenu-indicator.opens-left {
++				transform: scaleX(-1);
++			}
++
++			& > .action-label.separator {
++				width: auto;
++				margin: 4px 14px !important;
++				padding: 0;
++			}
++
++			& > .menu-header-title {
++				box-sizing: border-box;
++				height: 24px;
++				padding: 0 14px 0 34px;
++				margin: 0;
++				color: color-mix(in srgb, var(--vscode-menu-foreground) 72%, var(--vscode-menu-background));
++
++				& > span { font-size: var(--vscode-fontSize-label1); font-weight: var(--vscode-fontWeight-semiBold); }
++			}
++
++			&.disabled > .action-menu-item {
++				opacity: 0.58;
++				& > .action-label { color: inherit; }
++			}
++
++			&.focused:not(.disabled) > .action-menu-item,
++			& > .action-menu-item[aria-expanded="true"] {
++				background-color: var(--vscode-menu-selectionBackground) !important;
++				& > .keybinding { color: inherit; }
++			}
++		}
++	}
++
++	& > .monaco-scrollable-element > .monaco-menu.keyboard-navigation > .monaco-action-bar.vertical > .actions-container > .action-item.focused > .action-menu-item {
++		box-shadow: inset 0 0 0 1px var(--vscode-focusBorder);
++	}
++}
++
++/* 仅为没有注册图标的常用命令补字形. 依据命令 ID 匹配, 不依赖界面语言或标题. */
++.monaco-workbench.cloud-islands-layout .islands-menu-popup .menu-item-check {
++	&[data-command="explorer.newFile"]::before,
++	&[data-command="workbench.action.files.newUntitledFile"]::before { content: var(--vscode-icon-new-file-content); font-family: var(--vscode-icon-new-file-font-family); }
++	&[data-command="explorer.newFolder"]::before { content: var(--vscode-icon-new-folder-content); font-family: var(--vscode-icon-new-folder-font-family); }
++	&[data-command="islands.openProject"]::before,
++	&[data-command="workbench.action.files.openFolder"]::before { content: var(--vscode-icon-folder-opened-content); font-family: var(--vscode-icon-folder-opened-font-family); }
++	&[data-command="workbench.action.files.save"]::before { content: var(--vscode-icon-save-content); font-family: var(--vscode-icon-save-font-family); }
++	&[data-command="renameFile"]::before,
++	&[data-command="editor.action.rename"]::before { content: var(--vscode-icon-rename-content); font-family: var(--vscode-icon-rename-font-family); }
++	&[data-command="deleteFile"]::before,
++	&[data-command="moveFileToTrash"]::before { content: var(--vscode-icon-trash-content); font-family: var(--vscode-icon-trash-font-family); }
++	&[data-command="filesExplorer.copy"]::before,
++	&[data-command="copyFilePath"]::before,
++	&[data-command="editor.action.clipboardCopyAction"]::before { content: var(--vscode-icon-copy-content); font-family: var(--vscode-icon-copy-font-family); }
++	&[data-command="filesExplorer.paste"]::before,
++	&[data-command="editor.action.clipboardPasteAction"]::before { content: var(--vscode-icon-clippy-content); font-family: var(--vscode-icon-clippy-font-family); }
++	&[data-command="editor.action.revealDefinition"]::before { content: var(--vscode-icon-go-to-file-content); font-family: var(--vscode-icon-go-to-file-font-family); }
++	&[data-command="editor.action.goToReferences"]::before { content: var(--vscode-icon-references-content); font-family: var(--vscode-icon-references-font-family); }
++	&[data-command="editor.action.formatDocument"]::before { content: var(--vscode-icon-file-code-content); font-family: var(--vscode-icon-file-code-font-family); }
++	&[data-command="workbench.action.openSettings"]::before { content: var(--vscode-icon-settings-gear-content); font-family: var(--vscode-icon-settings-gear-font-family); }
++	&[data-command="islands.checkoutBranch"]::before { content: var(--vscode-icon-git-branch-content); font-family: var(--vscode-icon-git-branch-font-family); }
++	&[data-command="islands.selectConfiguration"]::before,
++	&[data-command="islands.recentConfiguration"]::before,
++	&[data-command="workbench.action.debug.run"]::before { content: var(--vscode-icon-run-content); font-family: var(--vscode-icon-run-font-family); }
++	&[data-command="workbench.action.debug.start"]::before { content: var(--vscode-icon-debug-alt-content); font-family: var(--vscode-icon-debug-alt-font-family); }
++	&[data-command="workbench.action.debug.restart"]::before { content: var(--vscode-icon-debug-restart-content); font-family: var(--vscode-icon-debug-restart-font-family); }
++	&[data-command="workbench.action.debug.stop"]::before { content: var(--vscode-icon-debug-stop-content); font-family: var(--vscode-icon-debug-stop-font-family); }
++}
++
++/* 常用命令与顶栏共用图标. 未映射命令用对应图标主题的字体, 不让 Inter 渲染私有区字形. */
++.monaco-workbench.cloud-islands-layout.cloud-islands-actions .islands-menu-popup .action-menu-item:not(.checked) > .menu-item-check {
++	&[data-command="explorer.newFile"]::before,
++	&[data-command="workbench.action.files.newUntitledFile"]::before { content: ""; width: 16px; height: 16px; background: currentColor; mask: url("./actions/actions/addFile.svg") center / contain no-repeat; }
++	&[data-command="explorer.newFolder"]::before { content: ""; width: 16px; height: 16px; background: currentColor; mask: url("./actions/actions/addDirectory.svg") center / contain no-repeat; }
++	&[data-command="workbench.action.files.save"]::before { content: ""; width: 16px; height: 16px; background: currentColor; mask: url("./actions/general/save.svg") center / contain no-repeat; }
++	&[data-command="renameFile"]::before,
++	&[data-command="editor.action.rename"]::before { content: ""; width: 16px; height: 16px; background: currentColor; mask: url("./actions/general/edit.svg") center / contain no-repeat; }
++	&[data-command="deleteFile"]::before,
++	&[data-command="moveFileToTrash"]::before { content: ""; width: 16px; height: 16px; background: currentColor; mask: url("./actions/general/delete.svg") center / contain no-repeat; }
++	&[data-command="filesExplorer.copy"]::before,
++	&[data-command="copyFilePath"]::before,
++	&[data-command="editor.action.clipboardCopyAction"]::before { content: ""; width: 16px; height: 16px; background: currentColor; mask: url("./actions/general/copy.svg") center / contain no-repeat; }
++	&[data-command="workbench.action.openSettings"]::before { content: ""; width: 16px; height: 16px; background: currentColor; mask: url("./actions/general/settings.svg") center / contain no-repeat; }
++	&[data-command="islands.checkoutBranch"]::before { content: ""; width: 16px; height: 16px; background: currentColor; mask: url("./actions/general/vcs.svg") center / contain no-repeat; }
++	&[data-command="filesExplorer.findInFolder"]::before,
++	&[data-command="workbench.action.showCommands"]::before,
++	&[data-command="workbench.action.quickOpen"]::before { content: ""; width: 16px; height: 16px; background: currentColor; mask: url("./actions/general/search.svg") center / contain no-repeat; }
++}
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/media/pickers.css
+@@ -0,0 +1,233 @@
++/* 独立的桌面选择器. 搜索、锚定菜单、QuickWidget 都使用各自的原生布局. */
++.monaco-workbench.cloud-islands-layout > .quick-input-widget[data-islands-picker]:not(:has(> .islands-search-bar)) {
++	--vscode-quickInput-background: var(--islands-tool);
++	--vscode-quickInputList-focusBackground: var(--islands-selected);
++	--vscode-quickInputList-focusForeground: var(--islands-text);
++	--vscode-quickInputList-focusIconForeground: var(--islands-text);
++	--vscode-list-hoverBackground: var(--islands-hover);
++	--vscode-list-hoverForeground: var(--islands-text);
++	--vscode-quickInputList-focusHighlightForeground: var(--islands-accent);
++	--vscode-list-highlightForeground: var(--islands-accent);
++	--vscode-input-background: var(--islands-surface);
++	--vscode-input-foreground: var(--islands-text);
++	--vscode-input-placeholderForeground: var(--islands-muted);
++	--vscode-checkbox-background: var(--islands-surface);
++	--vscode-checkbox-border: var(--islands-muted);
++	--vscode-checkbox-foreground: var(--islands-text);
++	box-sizing: border-box;
++	display: flex;
++	flex-direction: column;
++	max-height: 80%;
++	overflow-y: auto;
++	scrollbar-width: thin;
++	background: var(--islands-tool) !important;
++	color: var(--islands-text) !important;
++	border: 1px solid var(--islands-line) !important;
++	border-radius: 12px;
++	box-shadow: 0 10px 38px #0004, 0 2px 6px #0002;
++	font: 13px/20px var(--vscode-font-family);
++
++	/* 拖动后立即恢复控制器自己的坐标, 不覆盖已保存位置. */
++	&[data-islands-default-position] {
++		top: clamp(48px, 12%, 140px) !important;
++	}
++
++	& > * { flex-shrink: 0; }
++	& > .quick-input-titlebar {
++		min-height: 32px;
++		padding: 4px 8px 0;
++		background: transparent !important;
++		gap: 6px;
++		& .quick-input-title {
++			text-align: start;
++			font-weight: 600;
++			white-space: nowrap;
++		}
++		& .quick-input-left-action-bar { margin: 0; }
++		& .action-label { border-radius: 5px; }
++		&[data-islands-caption] {
++			display: flex !important;
++			padding-inline-start: 14px;
++			&::before { content: attr(data-islands-caption); font-weight: 600; }
++		}
++	}
++
++	& > .quick-input-description {
++		order: -1;
++		margin: 4px 14px 0;
++		color: var(--islands-muted);
++		overflow-wrap: anywhere;
++		&:empty { display: none; }
++	}
++	& > .quick-input-titlebar { order: -2; }
++	& > .quick-input-header {
++		padding: 10px 12px;
++		align-items: flex-start;
++		& > .monaco-checkbox { margin: 7px 8px 0 0; }
++		& .quick-input-box, & .quick-input-message { margin-left: 0; min-width: 0; }
++		& .quick-input-filter { gap: 8px; align-items: center; }
++		& .quick-input-count {
++			position: static;
++			flex: none;
++			& .monaco-count-badge {
++				color: var(--islands-text) !important;
++				background: var(--islands-selected) !important;
++				border-radius: 5px;
++				white-space: nowrap;
++			}
++		}
++		& .monaco-inputbox {
++			border-radius: 6px;
++			&:not(.error, .warning, .info) {
++				border: 1px solid var(--islands-line) !important;
++				&:focus-within {
++					outline: 1px solid var(--islands-accent);
++					outline-offset: 0;
++					border-color: var(--islands-accent) !important;
++				}
++			}
++			& input.input {
++				height: 28px;
++				padding-inline-start: 8px;
++				outline: none;
++			}
++			& .monaco-action-bar { top: 3px; }
++		}
++		& .quick-input-message {
++			margin: 6px 0 0;
++			padding: 4px 6px;
++			border-radius: 5px;
++			font-size: 12px;
++			line-height: 17px;
++			overflow-wrap: anywhere;
++			&:empty { display: none; }
++		}
++		& .quick-input-inline-action-bar { margin-top: 2px; }
++	}
++
++	/* 只在可搜索的列表中显示放大镜. 路径输入保持原生补全和文本选区. */
++	&:is([data-islands-picker="pick"], [data-islands-picker="recent"]) > .quick-input-header .monaco-inputbox {
++		&::before {
++			content: "";
++			position: absolute;
++			inset: 6px auto auto 7px;
++			width: 16px;
++			height: 16px;
++			pointer-events: none;
++			background: var(--islands-muted);
++			mask: url('./actions/general/search.svg') center / contain no-repeat;
++		}
++		& input.input { padding-inline-start: 29px; }
++	}
++
++	&[data-islands-picker="path"] .quick-input-filter input.input {
++		font: 13px/20px "Cloud Studio Mono", monospace;
++	}
++
++	/* 让确认和自定义按钮在结果下方独占一行. 控件留在原 DOM, 不重建事件和焦点. */
++	&[data-islands-actions] {
++		display: grid;
++		grid-template-columns: auto minmax(0, 1fr) auto auto;
++		align-items: start;
++		& > .quick-input-titlebar { grid-area: 1 / 1 / 2 / -1; }
++		& > .quick-input-description { grid-area: 2 / 1 / 3 / -1; }
++		& > .quick-input-header {
++			display: contents;
++			& > .monaco-checkbox { grid-area: 3 / 1; margin: 17px 0 0 12px; }
++			& > :is(.quick-input-description, .quick-input-and-message) {
++				grid-area: 3 / 2 / 4 / -1;
++				margin: 10px 12px;
++			}
++			&:has(.quick-input-inline-action-bar .action-item) > .quick-input-and-message { grid-column-end: 4; }
++			& > .quick-input-inline-action-bar { grid-area: 3 / 4; justify-self: end; margin: 12px 12px 0 0; }
++			& > .quick-input-action {
++				grid-area: 7 / 4;
++				margin: 10px 12px 12px 0;
++				&:last-child { grid-column: 3; margin-right: 8px; }
++				& .monaco-button {
++					box-sizing: border-box;
++					min-width: 76px;
++					min-height: 28px;
++					padding: 4px 14px;
++					border-radius: 6px;
++					white-space: nowrap;
++					&:not(.secondary) { background-color: var(--islands-focus) !important; color: white !important; }
++					&:hover:not(.disabled) { filter: brightness(1.1); }
++				}
++			}
++		}
++		& > .quick-input-progress { grid-area: 4 / 1 / 5 / -1; }
++		& > .quick-input-html-widget { grid-area: 5 / 1 / 6 / -1; }
++		& > .quick-input-list { grid-area: 6 / 1 / 7 / -1; }
++		&::after {
++			content: "";
++			grid-area: 7 / 1 / 8 / -1;
++			border-top: 1px solid var(--islands-border);
++			pointer-events: none;
++		}
++	}
++
++	/* 复用原生 22/44px 虚拟行和滚动条, 只调整行内列、分隔与状态. */
++	& > .quick-input-list {
++		--vscode-quickInput-background: var(--islands-surface);
++		min-width: 0;
++		border-top: 1px solid var(--islands-border);
++		padding-top: 5px;
++		background: var(--islands-surface);
++		& .monaco-list-row {
++			border-radius: 5px;
++			&.focused { background: var(--islands-selected) !important; color: var(--islands-text) !important; }
++		}
++		& .quick-input-list-entry { padding-inline: 6px; }
++		& .quick-input-list-separator-border { border-top-color: var(--islands-border); }
++		& :is(.quick-input-list-separator, .quick-input-list-separator-as-item) {
++			font-size: 12px;
++			color: var(--islands-muted);
++			font-weight: 600;
++		}
++		& .quick-input-list-row + .quick-input-list-row,
++		& .label-description {
++			font-size: 12px;
++			color: var(--islands-muted);
++		}
++		& .monaco-highlighted-label .highlight { font-weight: 600; }
++		& .quick-input-list-entry-action-bar .action-label { border-radius: 4px; }
++		& .monaco-list-row.focused .quick-input-list-entry-action-bar .action-label.codicon {
++			color: var(--islands-text) !important;
++		}
++		& .quick-input-list-entry-action-bar .action-label:hover { background: var(--islands-hover); }
++		& .monaco-list:focus .monaco-list-row.focused {
++			outline: 1px solid var(--islands-accent) !important;
++			outline-offset: -1px;
++		}
++	}
++
++	&[data-islands-picker="recent"] > .quick-input-list {
++		& .quick-input-list-rows { justify-content: center; }
++		& .monaco-icon-label { align-items: center; }
++		& .monaco-icon-label-container { line-height: 19px; }
++		& .monaco-icon-name-container { font-weight: 500; }
++		& :is(.monaco-icon-name-container, .monaco-icon-description-container) {
++			display: block;
++			min-width: 0;
++			overflow: hidden;
++			text-overflow: ellipsis;
++			white-space: nowrap;
++		}
++		& .monaco-icon-description-container > .label-description { opacity: 1; margin: 0; }
++	}
++
++	& .monaco-checkbox {
++		border-radius: 4px;
++		&:is([aria-checked="true"], [aria-checked="mixed"]) {
++			background: var(--islands-focus) !important;
++			border-color: var(--islands-focus) !important;
++			color: white !important;
++		}
++	}
++
++	& :is(.monaco-checkbox, .monaco-button, .action-label, .quick-input-message a):focus-visible {
++		outline: 2px solid var(--islands-accent) !important;
++		outline-offset: -1px;
++	}
++}
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/media/recent.css
+@@ -0,0 +1,153 @@
++/* 只在自己的 QuickWidget 挂载期间改变外壳, 不覆盖普通选择器及其保存的坐标. */
++.monaco-workbench.cloud-islands-layout > .quick-input-widget:has(> .quick-input-html-widget > .islands-recent) {
++	--recent-width: min(720px, 84%);
++	box-sizing: border-box;
++	width: var(--recent-width) !important;
++	left: calc((100% - var(--recent-width)) / 2) !important;
++	top: clamp(44px, 13%, 150px) !important;
++	background: var(--islands-popup, var(--islands-tool)) !important;
++	color: var(--islands-text) !important;
++	border: var(--vscode-strokeThickness) solid var(--islands-line) !important;
++	border-radius: var(--vscode-cornerRadius-xLarge);
++	box-shadow: var(--islands-shadow, var(--vscode-shadow-xl));
++	overflow: hidden;
++	animation: none !important;
++	will-change: auto;
++	& > .quick-input-header { display: none; }
++}
++
++.monaco-workbench.cloud-islands-layout .islands-recent {
++	font: var(--vscode-fontSize-body1)/20px var(--vscode-font-family);
++	& :is(button, input, label, .islands-recent-search, .islands-recent-tools, .monaco-list-row) {
++		box-sizing: border-box;
++	}
++	& :is(button, input) {
++		border: 0;
++		padding: 0;
++		color: inherit;
++		background: none;
++		&:not(.codicon) { font: inherit; }
++	}
++	& button:not([hidden]) {
++		display: flex;
++		align-items: center;
++		justify-content: center;
++		border-radius: var(--vscode-cornerRadius-small);
++		cursor: default;
++		&:hover { background: var(--islands-hover); }
++		&:focus-visible { outline: 2px solid var(--islands-accent); outline-offset: -2px; }
++	}
++	& .islands-recent-header {
++		display: flex;
++		align-items: center;
++		gap: 12px;
++		height: 40px;
++		padding: 0 12px 0 16px;
++		border-bottom: var(--vscode-strokeThickness) solid var(--islands-border);
++		background: var(--islands-frame);
++		white-space: nowrap;
++		& strong { font-weight: var(--vscode-fontWeight-semiBold); }
++		& label { display: flex; gap: 6px; align-items: center; }
++		& input[type="checkbox"] {
++			margin: 0;
++			width: 14px;
++			height: 14px;
++			accent-color: var(--islands-focus);
++			&:focus-visible { outline: 2px solid var(--islands-accent); outline-offset: 1px; }
++		}
++	}
++	& .islands-recent-search {
++		margin-inline-start: auto;
++		flex: 0 1 240px;
++		min-width: 0;
++		height: 26px;
++		display: flex;
++		align-items: center;
++		gap: 6px;
++		padding: 0 4px 0 6px;
++		border-radius: var(--vscode-cornerRadius-small);
++		background: var(--islands-surface);
++		box-shadow: inset 0 0 0 1px var(--islands-line);
++		&:focus-within { box-shadow: inset 0 0 0 1px var(--islands-accent); }
++		& input {
++			min-width: 0;
++			flex: 1;
++			outline: none !important;
++			&::placeholder { color: var(--islands-muted); }
++		}
++		& .codicon { color: var(--islands-muted); font-size: var(--vscode-codiconFontSize-compact); }
++		& .islands-recent-clear { width: 20px; height: 20px; }
++		& .islands-recent-clear[hidden] { display: none; }
++	}
++
++	/* 左侧工具和右侧历史独立滚动, 用户缩放时标题和完整路径始终留在视口内. */
++	& .islands-recent-columns {
++		display: flex;
++		max-height: min(440px, 58vh);
++	}
++	& .islands-recent-tools {
++		flex: none;
++		width: clamp(160px, 32%, 230px);
++		padding: 6px;
++		border-inline-end: var(--vscode-strokeThickness) solid var(--islands-border);
++		overflow-y: auto;
++		scrollbar-width: thin;
++		&:empty { display: none; }
++		& button {
++			width: 100%;
++			height: 24px;
++			gap: 8px;
++			padding: 0 6px;
++			&:focus { background: var(--islands-selected); }
++		}
++		& .islands-recent-icon {
++			flex: none;
++			width: 16px;
++			height: 16px;
++			mask: var(--jb-icon, none) center / contain no-repeat;
++			background: var(--islands-glyph);
++		}
++		& .islands-recent-name { flex: 1; text-align: start; }
++		& kbd { font-family: inherit; }
++	}
++	& .islands-recent-files {
++		flex: 1;
++		position: relative;
++		min-width: 0;
++		margin: 6px;
++		& .monaco-list-row {
++			display: flex;
++			align-items: center;
++			padding: 0 8px;
++			border-radius: var(--vscode-cornerRadius-small);
++			&.focused { background: var(--islands-selected) !important; color: var(--islands-text) !important; }
++			&:hover:not(.focused) { background: var(--islands-hover); }
++			& .monaco-icon-label { min-width: 0; flex: 1; }
++			& .highlight { color: var(--islands-accent); font-weight: var(--vscode-fontWeight-semiBold); }
++		}
++	}
++	& .islands-recent-empty:not([hidden]) {
++		display: grid;
++		place-items: center;
++		position: absolute;
++		inset: 0;
++		color: var(--islands-muted);
++	}
++	& :is(.islands-recent-path, .islands-recent-name, kbd) {
++		white-space: nowrap;
++		overflow: hidden;
++		text-overflow: ellipsis;
++	}
++	& :is(.islands-recent-path, kbd) {
++		font-size: var(--vscode-fontSize-label1);
++		color: var(--islands-muted);
++	}
++	& .islands-recent-path {
++		display: block;
++		height: 28px;
++		line-height: 28px;
++		padding: 0 12px;
++		border-top: var(--vscode-strokeThickness) solid var(--islands-border);
++		background: var(--islands-frame);
++	}
++}
+--- a/lib/vscode/src/vs/workbench/contrib/islands/browser/media/search.css
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/media/search.css
+@@ -1,7 +1,9 @@
+ /* 仅本次搜索挂载的工具条决定浮窗布局, 不覆盖 Quick Input 保存的坐标. */
+ .monaco-workbench.cloud-islands-layout .quick-input-widget:has(> .islands-search-bar) {
+-	--search-width: min(720px, 100% - 48px);
++	--search-width: min(750px, 80%);
+ 	--vscode-quickInput-background: var(--islands-surface);
++	--vscode-quickInputList-focusIconForeground: var(--islands-text);
++	--vscode-quickInputList-focusHighlightForeground: color-mix(in srgb, var(--islands-accent) 75%, var(--islands-text));
+ 	box-sizing: border-box;
+ 	top: clamp(48px, 13%, 160px) !important;
+ 	left: calc((100% - var(--search-width)) / 2) !important;
+@@ -19,7 +21,7 @@
+ 
+ 	/* 预览和原生结果同排, 不移动列表或改写它的高度和滚动位置. */
+ 	&:has(> .islands-search-preview:not([hidden])) {
+-		--search-width: min(960px, 100% - 32px);
++		--search-width: min(960px, 80%);
+ 		display: grid;
+ 		grid-template-columns: minmax(0, 56fr) minmax(0, 44fr);
+ 		& > :not(.quick-input-list, .islands-search-preview) { grid-column: 1 / -1; }
+@@ -108,6 +110,10 @@
+ 		padding: 5px 0 0;
+ 		min-height: min(24vh, 180px);
+ 		& .monaco-list-row { border-radius: 5px; }
++		/* 原生选中态的白色图标和键帽适合深蓝底, 浅蓝底应使用本行文字色. */
++		& .monaco-list-row.focused :is(.monaco-keybinding, .monaco-keybinding-key, .action-label.codicon) {
++			color: var(--islands-text) !important;
++		}
+ 		& .quick-input-list-separator { color: var(--islands-muted); }
+ 	}
+ 
+@@ -151,3 +157,11 @@
+ 		}
+ 	}
+ }
++
++/* QuickInputList 在整行高度外额外留 6px 提示可滚动. 只将搜索栏同级列表的这段空间
++   用作下边框, 让虚拟列表的可见高度与实际裁切位置一致, 避免页脚上方露出半行. */
++.monaco-workbench.cloud-islands-layout .quick-input-widget > .islands-search-bar ~ .quick-input-list > .monaco-list {
++	box-sizing: border-box;
++	padding-bottom: 0;
++	border-bottom: 6px solid transparent;
++}
+--- a/lib/vscode/src/vs/workbench/contrib/quickaccess/browser/commandsQuickAccess.ts
++++ b/lib/vscode/src/vs/workbench/contrib/quickaccess/browser/commandsQuickAccess.ts
+@@ -17,7 +17,7 @@
+ import { isLocalizedString } from '../../../../platform/action/common/action.js';
+ import { Action2, MenuId } from '../../../../platform/actions/common/actions.js';
+ import { getEnabledMenuItems } from '../../../../platform/actions/common/menuService.js';
+-import { ICommandService } from '../../../../platform/commands/common/commands.js';
++import { CommandsRegistry, ICommandService } from '../../../../platform/commands/common/commands.js';
+ import { IConfigurationChangeEvent, IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
+ import { IDialogService } from '../../../../platform/dialogs/common/dialogs.js';
+ import { IInstantiationService, ServicesAccessor } from '../../../../platform/instantiation/common/instantiation.js';
+@@ -35,6 +35,7 @@
+ import { IEditorGroupsService } from '../../../services/editor/common/editorGroupsService.js';
+ import { IEditorService } from '../../../services/editor/common/editorService.js';
+ import { IExtensionService } from '../../../services/extensions/common/extensions.js';
++import { IWorkbenchLayoutService } from '../../../services/layout/browser/layoutService.js';
+ import { createKeybindingCommandQuery } from '../../../services/preferences/browser/keybindingsEditorModel.js';
+ import { IPreferencesService } from '../../../services/preferences/common/preferences.js';
+ import { CHAT_OPEN_ACTION_ID } from '../../chat/browser/actions/chatActions.js';
+@@ -286,6 +287,10 @@
+ 	}
+ 
+ 	async run(accessor: ServicesAccessor): Promise<void> {
++		// F1、菜单、命令及用户绑定都从此处进入, 不在 DOM 层拦截快捷键.
++		if (CommandsRegistry.getCommand('cloudStudio.searchEverywhere') && accessor.get(IWorkbenchLayoutService).activeContainer.classList.contains('cloud-islands-layout')) {
++			return accessor.get(ICommandService).executeCommand<void>('cloudStudio.searchEverywhere', CommandsQuickAccessProvider.PREFIX);
++		}
+ 		accessor.get(IQuickInputService).quickAccess.show(CommandsQuickAccessProvider.PREFIX);
+ 	}
+ }

@@ -1,0 +1,1100 @@
+--- a/lib/vscode/src/vs/workbench/contrib/tasks/browser/abstractTaskService.ts
++++ b/lib/vscode/src/vs/workbench/contrib/tasks/browser/abstractTaskService.ts
+@@ -47,7 +47,7 @@
+ import { ITerminalGroupService, ITerminalService } from '../../terminal/browser/terminal.js';
+ import { ITerminalProfileResolverService } from '../../terminal/common/terminal.js';
+ 
+-import { CommandString, ConfiguringTask, ContributedTask, CustomTask, ExecutionEngine, InMemoryTask, InstancePolicy, ITaskConfig, ITaskEvent, ITaskIdentifier, ITaskInactiveEvent, ITaskProcessEndedEvent, ITaskSet, JsonSchemaVersion, KeyedTaskIdentifier, RerunAllRunningTasksCommandId, RuntimeType, Task, TASK_RUNNING_STATE, TaskDefinition, TaskEventKind, TaskGroup, TaskRunSource, TaskSettingId, TaskSorter, TaskSourceKind, TasksSchemaProperties, USER_TASKS_GROUP_KEY } from '../common/tasks.js';
++import { CommandString, ConfiguringTask, ContributedTask, CustomTask, ExecutionEngine, getSelectedTask, InMemoryTask, InstancePolicy, ITaskConfig, ITaskEvent, ITaskIdentifier, ITaskInactiveEvent, ITaskProcessEndedEvent, ITaskSet, JsonSchemaVersion, KeyedTaskIdentifier, RerunAllRunningTasksCommandId, RuntimeType, Task, TASK_RUNNING_STATE, TaskDefinition, TaskEventKind, TaskGroup, TaskRunSource, TaskSettingId, TaskSorter, TaskSourceKind, TasksSchemaProperties, USER_TASKS_GROUP_KEY } from '../common/tasks.js';
+ import { ChatAgentLocation, ChatModeKind } from '../../chat/common/constants.js';
+ import { CustomExecutionSupportedContext, ICustomizationProperties, IProblemMatcherRunOptions, ITaskFilter, ITaskRunOptions, ITaskProvider, ITaskService, IWorkspaceFolderTaskResult, ProcessExecutionSupportedContext, ServerlessWebContext, ShellExecutionSupportedContext, TaskCommandsRegistered, TaskExecutionSupportedContext, TasksAvailableContext } from '../common/taskService.js';
+ import { assertTaskWorkspaceTrust, ITaskExecuteResult, ITaskResolver, ITaskSummary, ITaskSystem, ITaskSystemInfo, ITaskTerminateResponse, TaskError, TaskErrors, TaskExecuteKind, Triggers, VerifiedTask } from '../common/taskSystem.js';
+@@ -1475,10 +1475,10 @@
+ 			if (options && options.attachProblemMatcher && this._shouldAttachProblemMatcher(task) && !InMemoryTask.is(task)) {
+ 				const taskToExecute = await this._attachProblemMatcher(task);
+ 				if (taskToExecute) {
+-					executeTaskResult = await this._executeTask(taskToExecute, resolver, runSource, options?.onDidSelectInstance);
++					executeTaskResult = await this._executeTask(taskToExecute, resolver, runSource, options);
+ 				}
+ 			} else {
+-				executeTaskResult = await this._executeTask(task, resolver, runSource, options?.onDidSelectInstance);
++				executeTaskResult = await this._executeTask(task, resolver, runSource, options);
+ 			}
+ 			return executeTaskResult;
+ 		} catch (error) {
+@@ -2090,7 +2090,7 @@
+ 		return true;
+ 	}
+ 
+-	private async _executeTask(task: Task, resolver: ITaskResolver, runSource: TaskRunSource, onDidSelectInstance?: (task: Task) => void): Promise<ITaskSummary> {
++	private async _executeTask(task: Task, resolver: ITaskResolver, runSource: TaskRunSource, options?: ITaskRunOptions): Promise<ITaskSummary> {
+ 		let taskToRun: Task = task;
+ 		if (await this._saveBeforeRun()) {
+ 			await this._configurationService.reloadConfiguration();
+@@ -2101,14 +2101,27 @@
+ 			// Since we save before running tasks, the task may have changed as part of the save.
+ 			// However, if the TaskRunSource is not User, then we shouldn't try to fetch the task again
+ 			// since this can cause a new'd task to get overwritten with a provided task.
+-			taskToRun = ((taskFolder && taskIdentifier && (runSource === TaskRunSource.User))
++			taskToRun = ((!options?.strictSelection && taskFolder && taskIdentifier && (runSource === TaskRunSource.User))
+ 				? await this.getTask(taskFolder, taskIdentifier, false, taskType) : task) ?? task;
+ 		}
+ 		await ProblemMatcherRegistry.onReady();
++		if (options?.strictSelection) {
++			const current = getSelectedTask(task, await this.getKnownTasks());
++			if (!current) {
++				this._notificationService.warn(nls.localize('tasks.selectionChanged', "The selected task changed or is no longer unique. Select it again."));
++				return {};
++			}
++			taskToRun = current;
++		}
+ 		assertTaskWorkspaceTrust(this._workspaceTrustManagementService);
+ 		const executeResult = runSource === TaskRunSource.Reconnect ? this._getTaskSystem().reconnect(taskToRun, resolver) : this._getTaskSystem().run(taskToRun, resolver);
+ 		if (executeResult) {
+-			onDidSelectInstance?.(executeResult.task);
++			// 任务系统的计数包含正在等待依赖、还没有终端的执行, 不能从终端清单预判.
++			if (options?.strictSelection && executeResult.kind === TaskExecuteKind.Active) {
++				this._notificationService.warn(nls.localize('TaskSystem.InstancePolicy.warn', 'The instance limit for this task has been reached.'));
++				return {};
++			}
++			options?.onDidSelectInstance?.(executeResult.task);
+ 			return this._handleExecuteResult(executeResult, runSource);
+ 		}
+ 		return { exitCode: 0 };
+--- a/lib/vscode/src/vs/workbench/contrib/tasks/common/tasks.ts
++++ b/lib/vscode/src/vs/workbench/contrib/tasks/common/tasks.ts
+@@ -1073,6 +1073,29 @@
+ }
+ 
+ export type Task = CustomTask | ContributedTask | InMemoryTask;
++
++// 构建面板停止旧实例前、任务服务保存后使用相同的选择规则. 同名、跨来源或过期目标不能互换.
++export function getSelectedTask(task: Task, candidates: Task[]): Task | undefined {
++	const key = task.getKey();
++	if (!key || InMemoryTask.is(task)) {
++		return undefined;
++	}
++	const folder = task.getWorkspaceFolder()?.uri.toString();
++	const matches = candidates.filter(candidate => candidate._source.kind === task._source.kind
++		&& candidate.getKey() === key && candidate.getWorkspaceFolder()?.uri.toString() === folder);
++	const [current] = matches;
++	if (matches.length !== 1 || InMemoryTask.is(current)) {
++		return undefined;
++	}
++
++	// 同一配置键可以被原地编辑. 比较实际命令和依赖, 而不是依赖每次重读后都会改变的对象引用.
++	if (!Objects.equals(current.command, task.command)
++		|| current.configurationProperties.dependsOrder !== task.configurationProperties.dependsOrder
++		|| !Objects.equals(current.configurationProperties.dependsOn, task.configurationProperties.dependsOn)) {
++		return undefined;
++	}
++	return current;
++}
+ 
+ export interface ITaskExecution {
+ 	id: string;
+--- a/lib/vscode/src/vs/workbench/contrib/tasks/common/taskService.ts
++++ b/lib/vscode/src/vs/workbench/contrib/tasks/common/taskService.ts
+@@ -37,6 +37,8 @@
+ }
+ 
+ export interface ITaskRunOptions extends IProblemMatcherRunOptions {
++	/** 精确执行选择器中的任务. 目标变化或达到实例上限时取消, 不替换其他实例. */
++	strictSelection?: boolean;
+ 	/**
+ 	 * Called with the task instance the run executes: either the newly started instance or,
+ 	 * when the instance limit is reached, the already active instance. Terminating this
+--- a/lib/vscode/src/vs/workbench/contrib/tasks/test/browser/abstractTaskService.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/tasks/test/browser/abstractTaskService.test.ts
+@@ -13,7 +13,7 @@
+ import { ProblemMatcherRegistry } from '../../common/problemMatcher.js';
+ import { ITaskProvider, IWorkspaceFolderTaskResult } from '../../common/taskService.js';
+ import { ITaskSummary, TaskExecuteKind } from '../../common/taskSystem.js';
+-import { ContributedTask, ITaskSet, JsonSchemaVersion, Task, TaskRunSource, TaskScope, TaskSourceKind } from '../../common/tasks.js';
++import { ContributedTask, CustomTask, ITaskSet, JsonSchemaVersion, Task, TaskRunSource, TaskScope, TaskSourceKind } from '../../common/tasks.js';
+ import { TestWorkspaceTrustManagementService } from '../../../../test/common/workbenchTestServices.js';
+ 
+ suite('AbstractTaskService', () => {
+@@ -92,6 +92,47 @@
+ 		assert.deepStrictEqual({ result: await service.run(task), launches }, { result: { exitCode: 0 }, launches: [task] });
+ 	});
+ 
++	// 两个界面都按用户选中的具体任务运行, 不能在保存或等待依赖后换成另一个目标.
++	for (const scenario of ['same name', 'removed', 'edited', 'ambiguous', 'at limit', 'default policy'] as const) {
++		test(`task picker execution: ${scenario}`, async () => {
++			const trust = store.add(new TestWorkspaceTrustManagementService());
++			sinon.stub(ProblemMatcherRegistry, 'onReady').resolves();
++			const folder = new WorkspaceFolder({ uri: URI.file('/workspace'), name: 'workspace', index: 0 });
++			const make = (kind: 'workspace' | 'user', name: string) => new CustomTask('build', {
++				kind, label: kind, config: { workspaceFolder: folder, file: 'tasks.json', index: 0, element: {} }
++			}, 'build', 'shell', { name }, false, {}, { identifier: 'build' });
++			const picked = make('workspace', 'original');
++			const user = make('user', 'other');
++			const fresh = make('workspace', scenario === 'edited' ? 'changed' : 'original');
++			const available = scenario === 'removed' ? [user] : scenario === 'ambiguous' ? [fresh, fresh.clone()] : [user, fresh];
++			const launches: Task[] = [];
++			const warnings: string[] = [];
++			const replaced: Task[] = [];
++			const active = scenario === 'at limit' || scenario === 'default policy';
++			const service = Object.assign(Object.create(AbstractTaskService.prototype), {
++				_workspaceTrustManagementService: trust, _trust: async () => true, _createResolver: () => ({}),
++				_saveBeforeRun: async () => true, _configurationService: { reloadConfiguration: async () => { } },
++				_updateWorkspaceTasks: async () => { }, getTask: async () => user, getKnownTasks: async () => available,
++				_notificationService: { warn: (message: string) => warnings.push(message) },
++				_taskRunSources: new Map(), _setRecentlyUsedTask: async () => { },
++				_handleInstancePolicy: (target: Task) => replaced.push(target),
++				_getTaskSystem: () => ({
++					run: (task: Task) => {
++						if (!active) {
++							launches.push(task);
++						}
++						return { kind: active ? TaskExecuteKind.Active : TaskExecuteKind.Started, task, active: { same: true }, promise: Promise.resolve({ exitCode: 0 }) };
++					}
++				})
++			}) as AbstractTaskService;
++			const options = scenario === 'default policy' ? undefined : { strictSelection: true };
++			await service.run(picked, options, TaskRunSource.User);
++			assert.deepStrictEqual(launches, scenario === 'same name' ? [fresh] : []);
++			assert.deepStrictEqual(replaced, scenario === 'default policy' ? [user] : []);
++			assert.strictEqual(warnings.length, scenario === 'same name' || scenario === 'default policy' ? 0 : 1);
++		});
++	}
++
+ 	for (const settlement of ['reject', 'resolve'] as const) {
+ 		test(`counts a timed-out provider only once when it later ${settlement}s`, async () => {
+ 			const clock = sinon.useFakeTimers();
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsRunAnything.ts
+@@ -0,0 +1,350 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import { $, addDisposableListener, append, EventType, getWindow, isHTMLElement, isHTMLInputElement } from '../../../../base/browser/dom.js';
++import { toAction } from '../../../../base/common/actions.js';
++import { Codicon } from '../../../../base/common/codicons.js';
++import { matchesFuzzy2 } from '../../../../base/common/filters.js';
++import { Disposable, DisposableStore, toDisposable } from '../../../../base/common/lifecycle.js';
++import { ThemeIcon } from '../../../../base/common/themables.js';
++import { EditorContextKeys } from '../../../../editor/common/editorContextKeys.js';
++import { getNLSLanguage, localize } from '../../../../nls.js';
++import { CommandsRegistry, ICommandService } from '../../../../platform/commands/common/commands.js';
++import { ContextKeyExpr, IContextKeyService } from '../../../../platform/contextkey/common/contextkey.js';
++import { InputFocusedContext } from '../../../../platform/contextkey/common/contextkeys.js';
++import { IContextMenuService, IContextViewService } from '../../../../platform/contextview/browser/contextView.js';
++import { IDialogService } from '../../../../platform/dialogs/common/dialogs.js';
++import { IKeybindingService } from '../../../../platform/keybinding/common/keybinding.js';
++import { ILabelService } from '../../../../platform/label/common/label.js';
++import { INotificationService } from '../../../../platform/notification/common/notification.js';
++import { registerQuickInputListMenu } from '../../../../platform/quickinput/browser/quickInputList.js';
++import { IQuickInputService, IQuickPick, IQuickPickItem, IQuickPickSeparator, ItemActivation } from '../../../../platform/quickinput/common/quickInput.js';
++import { IWorkspaceContextService, IWorkspaceFolder } from '../../../../platform/workspace/common/workspace.js';
++import { AuxiliaryBarFocusContext, EditorAreaFocusContext, EditorPartModalVisibleContext, PanelFocusContext, SidebarFocusContext } from '../../../common/contextkeys.js';
++import { IEditorService } from '../../../services/editor/common/editorService.js';
++import { IWorkbenchLayoutService } from '../../../services/layout/browser/layoutService.js';
++import { ADD_CONFIGURATION_ID } from '../../debug/browser/debugCommands.js';
++import { IDebugService } from '../../debug/common/debug.js';
++import { ITaskService } from '../../tasks/common/taskService.js';
++import { Task, TaskRunSource, TaskSourceKind } from '../../tasks/common/tasks.js';
++import { TerminalContextKeys } from '../../terminal/common/terminalContextKey.js';
++
++const chinese = getNLSLanguage() === 'zh-cn';
++const title = chinese ? '运行任何内容' : localize('anything.title', "Run Anything");
++const runLabel = chinese ? '运行' : localize('anything.run', "Run");
++const debugLabel = chinese ? '调试' : localize('anything.debug', "Debug");
++const editLabel = chinese ? '编辑运行配置...' : localize('anything.edit', "Edit Run Configuration...");
++const addLabel = chinese ? '添加运行配置...' : localize('anything.add', "Add Run Configuration...");
++const debugButton = { iconClass: ThemeIcon.asClassName(Codicon.debug), tooltip: debugLabel };
++const editButton = { iconClass: ThemeIcon.asClassName(Codicon.gear), tooltip: editLabel };
++const shortcut = 'cloudStudio.toolShortcuts';
++const canTap = ContextKeyExpr.and(ContextKeyExpr.has(shortcut), EditorPartModalVisibleContext.toNegated(),
++	EditorContextKeys.isComposing.toNegated(), TerminalContextKeys.focusInAny.toNegated(),
++	ContextKeyExpr.or(EditorAreaFocusContext, SidebarFocusContext, AuxiliaryBarFocusContext, PanelFocusContext),
++	ContextKeyExpr.or(InputFocusedContext.toNegated(), EditorContextKeys.editorTextFocus));
++
++interface RunItem extends IQuickPickItem {
++	readonly manage?: boolean;
++	readonly run: () => Promise<unknown>;
++	readonly debug?: () => Promise<unknown>;
++	readonly edit?: () => Promise<unknown>;
++}
++
++type RunPicker = IQuickPick<RunItem, { useSeparators: true }>;
++
++// 文件定义的任务都可能标为 Workspace. 按真实归属区分用户、工作区文件和定制的扩展任务.
++function taskSource(task: Task): string {
++	const source = task._source;
++	switch (source.kind) {
++		case TaskSourceKind.User: return chinese ? '用户' : localize('anything.user', "User");
++		case TaskSourceKind.WorkspaceFile: return chinese ? '工作区文件' : localize('anything.workspaceFile', "Workspace File");
++		case TaskSourceKind.Workspace: return source.customizes?.type ?? (chinese ? '工作区' : localize('anything.workspace', "Workspace"));
++		default: return source.label;
++	}
++}
++
++export class IslandsRunAnything extends Disposable {
++	private current: RunPicker | undefined;
++	private composing = false;
++
++	constructor(
++		@IWorkbenchLayoutService private readonly layout: IWorkbenchLayoutService,
++		@IContextKeyService private readonly context: IContextKeyService,
++		@IKeybindingService private readonly keys: IKeybindingService,
++		@ICommandService private readonly commands: ICommandService,
++		@IQuickInputService private readonly quick: IQuickInputService,
++		@IDialogService private readonly dialogs: IDialogService,
++		@IWorkspaceContextService private readonly workspace: IWorkspaceContextService,
++		@IEditorService private readonly editors: IEditorService,
++		@ILabelService private readonly labels: ILabelService,
++		@IDebugService private readonly debug: IDebugService,
++		@ITaskService private readonly tasks: ITaskService,
++		@INotificationService private readonly notifications: INotificationService,
++		@IContextMenuService private readonly menus: IContextMenuService,
++		@IContextViewService private readonly views: IContextViewService
++	) {
++		super();
++		this._register(CommandsRegistry.registerCommand('cloudStudio.runAnything', () => this.show()));
++		this._register(toDisposable(() => this.current?.hide()));
++		this.watchControl();
++	}
++
++	private watchControl(): void {
++		const root = this.layout.mainContainer;
++		let down = -Infinity;
++		let up = -Infinity;
++		const reset = () => { down = up = -Infinity; };
++		const interrupt = () => { this.composing = false; reset(); };
++		this._register(addDisposableListener(root, 'compositionstart', () => { this.composing = true; reset(); }, true));
++		this._register(addDisposableListener(root, 'compositionend', interrupt, true));
++		this._register(addDisposableListener(root, EventType.FOCUS_OUT, interrupt, true));
++		this._register(addDisposableListener(getWindow(root), EventType.BLUR, interrupt));
++		this._register(addDisposableListener(root, EventType.POINTER_DOWN, reset, true));
++		this._register(addDisposableListener(root, EventType.WHEEL, reset, { capture: true, passive: true }));
++		this._register(this.dialogs.onWillShowDialog(reset));
++
++		// 每一步必须是独立的 Ctrl 短按. 任意其他键按下即取消, 不依赖组合键的松开顺序.
++		const valid = (e: KeyboardEvent) => e.key === 'Control' && !e.repeat && !e.defaultPrevented
++			&& !e.altKey && !e.shiftKey && !e.metaKey && !e.isComposing && !this.composing
++			&& !this.quick.currentQuickInput && !this.dialogs.hasDialog && !this.keys.inChordMode
++			&& isHTMLElement(e.target) && !e.target.closest('dialog, [aria-modal="true"], [role="dialog"], [role="menu"]')
++			&& canTap?.evaluate(this.context.getContext(e.target));
++		this._register(addDisposableListener(root, EventType.KEY_DOWN, e => {
++			if (!valid(e) || down !== -Infinity) {
++				reset();
++				return;
++			}
++			if (e.timeStamp - up > 300) {
++				reset();
++			}
++			down = e.timeStamp;
++		}, true));
++		this._register(addDisposableListener(root, EventType.KEY_UP, e => {
++			if (!valid(e) || e.ctrlKey || e.timeStamp - down > 300) {
++				reset();
++				return;
++			}
++			down = -Infinity;
++			if (up === -Infinity) {
++				up = e.timeStamp;
++				return;
++			}
++			reset();
++			// softDispatch 不解析双修饰键. 保留当前上下文中已注册的 Ctrl Ctrl, 不吞掉键盘事件.
++			const target = this.context.getContext(e.target as HTMLElement);
++			const bound = this.keys.getKeybindings().some(key => key.chords.length === 2 && key.chords.every(chord => chord === 'ctrl')
++				&& (!key.when || key.when.evaluate(target)));
++			if (!bound) {
++				this.show();
++			}
++		}, true));
++	}
++
++	private show(): void {
++		const root = this.layout.mainContainer;
++		if (this.layout.activeContainer !== root || !root.matches('.monaco-workbench.cloud-islands-layout') || this.dialogs.hasDialog) {
++			return;
++		}
++		if (this.current) {
++			this.current.focusOnInput();
++			return;
++		}
++		const session = new DisposableStore();
++		const picker = this.current = session.add(this.quick.createQuickPick<RunItem>({ useSeparators: true }));
++		session.add(picker.onDidHide(() => {
++			this.current = undefined;
++			session.dispose();
++		}));
++		session.add(this.workspace.onDidChangeWorkspaceFolders(() => picker.hide()));
++
++		const manager = this.debug.getConfigurationManager();
++		const project = this.workspace.getWorkspace();
++		const resource = this.editors.activeEditor?.resource;
++		const active = (resource && this.workspace.getWorkspaceFolder(resource)) ?? manager.selectedConfiguration.launch?.workspace;
++		const rank = (folder?: IWorkspaceFolder) => active && folder?.uri.toString() === active.uri.toString() ? 0 : 1;
++		const projectLabel = active?.name ?? this.labels.getWorkspaceLabel(project);
++		picker.title = projectLabel ? title + '  ·  ' + projectLabel : title;
++		picker.placeholder = chinese ? '按名称或项目查找运行配置和任务' : localize('anything.filter', "Find a configuration or task by name or project");
++		picker.ariaLabel = picker.title + ': ' + picker.placeholder;
++		picker.sortByLabel = picker.matchOnLabel = picker.matchOnDescription = picker.matchOnDetail = false;
++		picker.busy = true;
++
++		// 直接持有启动项和任务对象. 多根目录下即使同名, 也不根据输入文本反查或拼接命令.
++		const groups = new Map<string | undefined, RunItem[]>();
++		const configurations = manager.getAllConfigurations().sort((a, b) => rank(a.launch.workspace) - rank(b.launch.workspace));
++		groups.set(undefined, configurations.map(({ launch, name }) => {
++			const start = async (noDebug: boolean) => {
++				await manager.selectConfiguration(launch, name);
++				// 选择配置可能等待扩展响应. 布局已退出时不再发起新会话.
++				if (!this._store.isDisposed) {
++					await this.debug.startDebugging(launch, name, { noDebug, startedByUser: true });
++				}
++			};
++			return {
++				label: name, description: launch.name, iconClass: ThemeIcon.asClassName(Codicon.run),
++				buttons: [debugButton, editButton], run: () => start(true), debug: () => start(false),
++				edit: () => launch.openConfigFile({ preserveFocus: false })
++			};
++		}));
++		const add: RunItem[] = manager.getLaunches().filter(launch => !launch.hidden)
++			.sort((a, b) => rank(a.workspace) - rank(b.workspace))
++			.map(launch => ({
++				manage: true, label: addLabel, description: launch.name, iconClass: ThemeIcon.asClassName(Codicon.add),
++				run: () => this.commands.executeCommand(ADD_CONFIGURATION_ID, launch.uri.toString())
++			}));
++		if (!add.length) {
++			add.push({
++				manage: true, label: chinese ? '打开文件夹...' : localize('anything.openFolder', "Open Folder..."),
++				iconClass: ThemeIcon.asClassName(Codicon.folderOpened), run: () => this.commands.executeCommand('workbench.action.files.openFolder')
++			});
++		}
++
++		// 可输入名称、根目录或任务来源. 异步任务到达时保留已选目标.
++		const filter = (keepFocus = false) => {
++			const query = picker.value.trim();
++			const previous = keepFocus ? picker.activeItems[0] : undefined;
++			const items: (RunItem | IQuickPickSeparator)[] = [];
++			for (const [source, entries] of groups) {
++				const matches: RunItem[] = [];
++				const sourceMatches = query && source && matchesFuzzy2(query, source);
++				for (const entry of entries) {
++					const label = query ? matchesFuzzy2(query, entry.label) : undefined;
++					const description = query && entry.description ? matchesFuzzy2(query, entry.description) : undefined;
++					if (query && !label && !description && !sourceMatches) {
++						continue;
++					}
++					entry.highlights = { label: label ?? undefined, description: description ?? undefined };
++					matches.push(entry);
++				}
++				if (matches.length) {
++					const group = source === undefined
++						? (chinese ? '运行配置' : localize('anything.configs', "Run Configurations"))
++						: (chinese ? '任务 · ' + source : localize('anything.tasks', "Tasks · {0}", source));
++					items.push({ type: 'separator', label: group }, ...matches);
++				}
++			}
++			const empty = !items.length;
++			const heading = empty && !picker.busy ? (chinese ? '无匹配项' : localize('anything.empty', "No matches")) : (chinese ? '管理' : localize('anything.manage', "Manage"));
++			// 未匹配时不自动选中添加操作, 避免直接回车创建文件.
++			picker.itemActivation = empty ? ItemActivation.NONE : ItemActivation.FIRST;
++			picker.items = [...items, { type: 'separator', label: heading }, ...add];
++			if (previous && picker.items.includes(previous)) {
++				picker.activeItems = [previous];
++			}
++		};
++		session.add(picker.onDidChangeValue(() => filter()));
++		filter();
++
++		const perform = (action: RunItem['run']) => {
++			if (session.isDisposed || this.composing) {
++				return;
++			}
++			picker.hide();
++			void action().catch(error => this.notifications.error(error));
++		};
++		// 未激活的扩展任务由显式入口发现. 不把筛选串传给原生命令, 以免同名任务直接启动.
++		const browseTasks = 'workbench.action.tasks.runTask';
++		if (CommandsRegistry.getCommand(browseTasks)) {
++			picker.buttons = [{
++				iconClass: ThemeIcon.asClassName(Codicon.tasklist),
++				tooltip: chinese ? '浏览所有任务...' : localize('anything.browse', "Browse All Tasks...")
++			}];
++			session.add(picker.onDidTriggerButton(() => perform(() => this.commands.executeCommand(browseTasks))));
++		}
++		session.add(picker.onDidAccept(() => {
++			const [item] = picker.selectedItems;
++			const { shift, ctrlCmd, alt } = picker.keyMods;
++			if (item && picker.items.includes(item)) {
++				// Shift+Enter 仍经原生 quickInput.accept 解析, 用户改绑时不抢按键.
++				const alternate = shift && !ctrlCmd && !alt && this.context.getContextKeyValue<boolean>(shortcut);
++				perform(alternate && item.debug ? item.debug : item.run);
++			}
++		}));
++		session.add(picker.onDidTriggerItemButton(({ button, item }) => {
++			const action = button === debugButton ? item.debug : item.edit;
++			if (action) {
++				perform(action);
++			}
++		}));
++		picker.show();
++		const input = root.ownerDocument.activeElement;
++		const widget = isHTMLInputElement(input) ? input.closest<HTMLElement>('.quick-input-widget') : null;
++		if (widget) {
++			this.decorate(widget, picker, session, perform);
++		}
++
++		// 只收集已知任务, 不因打开浮窗或输入内容激活新提供方、弹出信任请求.
++		void this.tasks.getKnownTasks().then(tasks => {
++			if (session.isDisposed) {
++				return;
++			}
++			for (const task of tasks.sort((a, b) => rank(a.getWorkspaceFolder()) - rank(b.getWorkspaceFolder()))) {
++				if (task.configurationProperties.hide) {
++					continue;
++				}
++				const source = taskSource(task);
++				const entries = groups.get(source) ?? [];
++				entries.push({
++					label: task._label, description: this.tasks.getTaskDescription(task) ?? task.getWorkspaceFolder()?.name,
++					iconClass: ThemeIcon.asClassName(Codicon.tools),
++					// 仅按已配置的问题匹配器运行. 不从启动器异步修改 tasks.json.
++					run: () => this.tasks.run(task, { strictSelection: true }, TaskRunSource.User)
++				});
++				groups.set(source, entries);
++			}
++			picker.busy = false;
++			filter(true);
++		}, error => {
++			if (!session.isDisposed) {
++				picker.busy = false;
++				filter(true);
++				this.notifications.error(error);
++			}
++		});
++	}
++
++	private decorate(widget: HTMLElement, picker: RunPicker, session: DisposableStore, perform: (action: RunItem['run']) => void): void {
++		const footer = append(widget, $('.islands-run-footer'));
++		const update = () => {
++			const [item] = picker.activeItems;
++			footer.replaceChildren($('kbd', {}, '↑ ↓'), chinese ? '选择' : localize('anything.navigate', "Navigate"));
++			if (item) {
++				footer.append($('kbd', {}, 'Enter'), item.manage ? item.label : runLabel);
++				if (item.debug && this.context.getContextKeyValue<boolean>(shortcut)) {
++					footer.append($('kbd', {}, 'Shift+Enter'), debugLabel);
++				}
++			}
++		};
++		session.add(picker.onDidChangeActive(update));
++		update();
++
++		// 列表默认把右键当作确认. 在本次浮窗中改为仅聚焦并展示可用操作.
++		let menuOpen = false;
++		session.add(registerQuickInputListMenu(widget, (anchor, item) => {
++			const [active] = picker.activeItems;
++			if (!active || active !== item) {
++				return;
++			}
++			const actions = [toAction({ id: 'cloudStudio.runAnything.run', label: active.manage ? active.label : runLabel, run: () => perform(active.run) })];
++			const { debug, edit } = active;
++			if (debug && edit) {
++				actions.push(toAction({ id: 'cloudStudio.runAnything.debug', label: debugLabel, run: () => perform(debug) }),
++					toAction({ id: 'cloudStudio.runAnything.edit', label: editLabel, run: () => perform(edit) }));
++			}
++			picker.focusOnInput();
++			this.menus.showContextMenu({
++				getAnchor: () => anchor, getActions: () => actions, domForShadowRoot: widget, hostAsPopover: true,
++				onHide: () => { menuOpen = false; }
++			});
++			menuOpen = true;
++		}));
++		session.add(toDisposable(() => {
++			footer.remove();
++			if (menuOpen) {
++				this.views.hideContextView(true);
++			}
++		}));
++	}
++}
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/media/runAnything.css
+@@ -0,0 +1,65 @@
++/* 只调整本次 QuickPick. 标题、输入、操作栏和滚动仍由工作台管理. */
++.monaco-workbench.cloud-islands-layout > .quick-input-widget[data-islands-picker]:has(> .islands-run-footer) {
++	--run-width: min(670px, 80%);
++	--vscode-quickInputList-focusHighlightForeground: color-mix(in srgb, var(--islands-accent) 75%, var(--islands-text));
++
++	/* 用户已拖动的浮窗继续使用原生坐标和宽度. */
++	&[data-islands-default-position] {
++		width: var(--run-width) !important;
++		left: calc((100% - var(--run-width)) / 2) !important;
++		top: clamp(36px, 11%, 72px) !important;
++	}
++
++	& > .quick-input-titlebar {
++		padding: 4px 12px;
++		border-bottom: 1px solid var(--islands-border);
++		background: var(--islands-tool) !important;
++	}
++	& > .quick-input-header {
++		background: var(--islands-surface);
++		padding: 6px 12px;
++		border-bottom: 1px solid var(--islands-border);
++		&:focus-within { border-color: var(--islands-accent); }
++		& .monaco-inputbox:not(.error, .warning, .info) {
++			outline: none;
++			background: transparent !important;
++			border-color: transparent !important;
++			&::before {
++				mask: none;
++				background: url('./actions/run/run.svg') center / contain no-repeat;
++			}
++			&:where(.vs-dark *)::before { background-image: url('./actions/run/run_dark.svg'); }
++			& input.input { font-size: 14px; }
++		}
++	}
++
++	& > .quick-input-list {
++		border-top: none;
++		min-height: min(18vh, 110px);
++		/* 原生列表多出的滚动提示用作留白, 不在页脚旁露出半行. */
++		& > .monaco-list {
++			box-sizing: border-box;
++			padding-bottom: 0;
++			border-bottom: 6px solid transparent;
++		}
++		& .quick-input-list-entry .quick-input-list-separator { color: var(--islands-muted); }
++		& .monaco-list-row.focused :is(.quick-input-list-icon, .action-label.codicon) {
++			color: var(--islands-text) !important;
++		}
++	}
++	& > .islands-run-footer {
++		display: flex;
++		align-items: center;
++		gap: 6px;
++		padding: 5px 14px;
++		border-top: 1px solid var(--islands-border);
++		color: var(--islands-muted);
++		font-size: 12px;
++		& kbd {
++			font: inherit;
++			font-weight: 500;
++			color: var(--islands-text);
++			&:not(:first-child) { margin-left: 12px; }
++		}
++	}
++}
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsBuild.ts
+@@ -0,0 +1,468 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import { isHTMLInputElement } from '../../../../base/browser/dom.js';
++import { toAction } from '../../../../base/common/actions.js';
++import { RunOnceScheduler } from '../../../../base/common/async.js';
++import { Codicon } from '../../../../base/common/codicons.js';
++import { toErrorMessage } from '../../../../base/common/errorMessage.js';
++import { escapeIcons } from '../../../../base/common/iconLabels.js';
++import { Disposable, DisposableStore, MutableDisposable, toDisposable } from '../../../../base/common/lifecycle.js';
++import { ThemeIcon } from '../../../../base/common/themables.js';
++import { getNLSLanguage, localize } from '../../../../nls.js';
++import { CommandsRegistry } from '../../../../platform/commands/common/commands.js';
++import { IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
++import { IContextMenuService, IContextViewService } from '../../../../platform/contextview/browser/contextView.js';
++import { IDialogService } from '../../../../platform/dialogs/common/dialogs.js';
++import { ILabelService } from '../../../../platform/label/common/label.js';
++import { INotificationService } from '../../../../platform/notification/common/notification.js';
++import { registerQuickInputListMenu } from '../../../../platform/quickinput/browser/quickInputList.js';
++import { IQuickInputButton, IQuickInputService, IQuickPickItem, QuickPickInput } from '../../../../platform/quickinput/common/quickInput.js';
++import { IWorkspaceContextService } from '../../../../platform/workspace/common/workspace.js';
++import { IWorkspaceTrustManagementService } from '../../../../platform/workspace/common/workspaceTrust.js';
++import { IWorkbenchLayoutService } from '../../../services/layout/browser/layoutService.js';
++import { IUserDataProfileService } from '../../../services/userDataProfile/common/userDataProfile.js';
++import { IWorkingCopyService } from '../../../services/workingCopy/common/workingCopyService.js';
++import { ITaskService } from '../../tasks/common/taskService.js';
++import { CommonTask, ConfiguringTask, getSelectedTask, Task, TaskEventKind, TaskGroup, TaskRunSource, TaskSourceKind } from '../../tasks/common/tasks.js';
++import { ITerminalInstance, ITerminalService } from '../../terminal/browser/terminal.js';
++
++const zh = getNLSLanguage() === 'zh-cn';
++const title = zh ? '构建任务' : localize('build.title', "Build Tasks");
++const allTypes = zh ? '所有类型' : localize('build.all', "All Types");
++const running = zh ? '运行中' : localize('build.running', "Running");
++const history = zh ? '最近任务' : localize('build.history', "Recent Tasks");
++const ended = zh ? '所选任务已结束。' : localize('build.ended', "The selected task has ended.");
++const changed = zh ? '任务配置已变更或未保存。请检查配置后重新选择。' : localize('build.changed', "The task configuration changed or has unsaved edits. Review it and select the task again.");
++const filter: IQuickInputButton = { iconClass: 'codicon codicon-filter', tooltip: zh ? '按任务类型筛选' : localize('build.filter', "Filter by Task Type") };
++const refresh: IQuickInputButton = { iconClass: 'codicon codicon-refresh islands-build-refresh', tooltip: zh ? '刷新任务' : localize('build.refresh', "Refresh Tasks") };
++const reveal = { iconClass: 'codicon codicon-terminal', tooltip: zh ? '显示终端' : localize('build.reveal', "Show Terminal") };
++const restart = { iconClass: 'codicon codicon-debug-restart', tooltip: zh ? '重启任务' : localize('build.restart', "Restart Task") };
++const stop = { iconClass: 'codicon codicon-debug-stop', tooltip: zh ? '停止任务' : localize('build.stop', "Stop Task") };
++const run = { iconClass: 'codicon codicon-play', tooltip: zh ? '运行构建任务' : localize('build.run', "Run Build Task") };
++
++interface Entry extends IQuickPickItem {
++	readonly task?: CommonTask;
++	readonly accept: (button?: IQuickInputButton) => void;
++}
++
++function taskType(task: CommonTask): string {
++	// 自定义的扩展任务保留 npm、gulp 等提供方类型, 不显示内部的 $customized.
++	const type = task.getDefinition(true)?.type ?? task.type;
++	return type && !type.startsWith('$') ? type : zh ? '组合任务' : localize('build.compound', "Compound");
++}
++
++function taskLabel(task: CommonTask): string {
++	// 已存储的扩展任务有时只有标识符, 没有显示名称.
++	return task._label || task.configurationProperties.name || task.configurationProperties.identifier || taskType(task);
++}
++
++function isBuild(task: Task): boolean {
++	const group = TaskGroup.from(task.configurationProperties.group)?._id;
++	return !task.configurationProperties.hide && (group === TaskGroup.Build._id || group === TaskGroup.Rebuild._id || group === TaskGroup.Clean._id);
++}
++
++/** 任务宿主拥有执行和历史记录. 这里只持有当前窗口内的选择与运行实例. */
++export class IslandsBuild extends Disposable {
++	private readonly session = this._register(new MutableDisposable<DisposableStore>());
++	private configVersion = 0;
++	private readonly terminalIds = new WeakMap<Task, number>();
++
++	constructor(
++		@IWorkbenchLayoutService private readonly layout: IWorkbenchLayoutService,
++		@IQuickInputService private readonly quick: IQuickInputService,
++		@ITaskService private readonly tasks: ITaskService,
++		@ITerminalService private readonly terminals: ITerminalService,
++		@IWorkspaceTrustManagementService private readonly trust: IWorkspaceTrustManagementService,
++		@IDialogService private readonly dialogs: IDialogService,
++		@INotificationService private readonly notifications: INotificationService,
++		@ILabelService private readonly labels: ILabelService,
++		@IContextMenuService private readonly menus: IContextMenuService,
++		@IContextViewService private readonly views: IContextViewService,
++		@IWorkingCopyService private readonly copies: IWorkingCopyService,
++		@IUserDataProfileService private readonly profiles: IUserDataProfileService,
++		@IWorkspaceContextService private readonly workspace: IWorkspaceContextService,
++		@IConfigurationService configuration: IConfigurationService
++	) {
++		super();
++		// 原始配置先变更, 任务宿主异步解析后才发出通知. 两个阶段都要使旧确认失效.
++		const invalidate = () => { this.configVersion += 1; };
++		this._register(configuration.onDidChangeConfiguration(e => {
++			if (e.affectsConfiguration('tasks')) {
++				invalidate();
++			}
++		}));
++		this._register(tasks.onDidChangeTaskConfig(invalidate));
++		this._register(tasks.onDidChangeTaskProviders(invalidate));
++		this._register(workspace.onDidChangeWorkspaceFolders(invalidate));
++		// 任务键可被后一次执行复用. 从宿主事件记录本次执行的终端, 不持有已结束的任务.
++		this._register(tasks.onDidStateChange(event => {
++			if (event.kind === TaskEventKind.Start || event.kind === TaskEventKind.ProcessStarted) {
++				this.terminalIds.set(event.__task, event.terminalId);
++			}
++		}));
++		this._register(CommandsRegistry.registerCommand('cloudStudio.buildTasks', () => this.show().catch(error => notifications.error(toErrorMessage(error)))));
++	}
++
++	private get enabled(): boolean {
++		return !this._store.isDisposed && this.layout.activeContainer === this.layout.mainContainer && this.layout.mainContainer.matches('.monaco-workbench.cloud-islands-layout');
++	}
++
++	private project(task: CommonTask): string {
++		if (task._source.kind === TaskSourceKind.User) {
++			return zh ? '用户' : localize('build.user', "User");
++		}
++		if (task._source.kind === TaskSourceKind.WorkspaceFile) {
++			return task.getWorkspaceFileName() ?? (zh ? '工作区' : localize('build.workspace', "Workspace"));
++		}
++		return task.getWorkspaceFolder()?.name ?? task._source.label;
++	}
++
++	private detail(task: CommonTask): string {
++		const folder = task.getWorkspaceFolder();
++		return [this.project(task), taskType(task), task._source.label, folder && this.labels.getUriLabel(folder.uri), task.configurationProperties.detail].filter(Boolean).join(' · ');
++	}
++
++	private terminal(task: Task): ITerminalInstance | undefined {
++		const id = this.terminalIds.get(task);
++		if (id !== undefined) {
++			const terminal = this.terminals.getInstanceFromId(id);
++			return terminal?.isDisposed ? undefined : terminal;
++		}
++		// 模式开启前启动的任务没有 Start 事件. 跳过历史终端, 有歧义时不猜测.
++		const matches = (this.tasks.getTerminalsForTasks(task) ?? []).map(uri => this.terminals.getInstanceFromResource(uri))
++			.filter(terminal => terminal && !terminal.isDisposed && terminal.exitCode === undefined);
++		return matches.length === 1 ? matches[0] : undefined;
++	}
++
++	private async show(): Promise<void> {
++		if (!this.enabled || this.dialogs.hasDialog) {
++			return;
++		}
++		await this.trust.workspaceTrustInitialized;
++		if (!this.enabled) {
++			return;
++		}
++		// 让任务服务按原生流程询问信任, 拒绝后不读取项目任务或历史.
++		if (!this.trust.isWorkspaceTrusted()) {
++			await this.tasks.getWorkspaceTasks();
++			if (!this.enabled || !this.trust.isWorkspaceTrusted()) {
++				return;
++			}
++		}
++
++		const store = new DisposableStore();
++		this.session.value = store;
++		const picker = store.add(this.quick.createQuickPick<Entry>({ useSeparators: true }));
++		picker.matchOnDescription = true;
++		picker.matchOnDetail = true;
++		picker.sortByLabel = false;
++		picker.keepScrollPosition = true;
++		let active: Task[] = [];
++		let builds: Task[] = [];
++		let recent: (Task | ConfiguringTask)[] = [];
++		let type: string | undefined;
++		let subpage: 'types' | Task | undefined;
++		let query = '';
++		const back = () => {
++			subpage = undefined;
++			picker.value = query;
++			render();
++		};
++		const open = (page: 'types' | Task) => {
++			query = picker.value;
++			subpage = page;
++			picker.value = '';
++			render();
++		};
++		const execute = (task: Task, action: IQuickInputButton) => {
++			picker.hide();
++			this.execute(task, action).catch(error => this.notifications.error(toErrorMessage(error)));
++		};
++		const entry = (task: CommonTask, icon: ThemeIcon, accept: Entry['accept'], buttons?: IQuickInputButton[], suffix = ''): Entry => ({
++			task, label: escapeIcons(taskLabel(task)) + suffix, iconClass: ThemeIcon.asClassName(icon),
++			description: [...new Set([this.project(task), taskType(task), task._source.label])].filter(Boolean).join(' · '),
++			tooltip: this.detail(task), buttons, accept
++		});
++
++		const render = (refreshing = false) => {
++			// 刷新其他任务时保留操作菜单的键盘焦点, 只在目标结束时退回清单.
++			if (store.isDisposed || (refreshing && subpage && subpage !== 'types' && active.includes(subpage))) {
++				return;
++			}
++			const previous = picker.activeItems[0];
++			if (!refreshing) {
++				picker.buttons = subpage ? [this.quick.backButton] : [filter, refresh];
++			}
++			if (!refreshing || picker.description !== ended) {
++				picker.description = undefined;
++			}
++			if (subpage === 'types') {
++				const types = new Set([...active, ...builds, ...recent].map(taskType));
++				picker.title = filter.tooltip;
++				picker.placeholder = zh ? '搜索任务类型' : localize('build.searchType', "Search task types");
++				picker.items = [undefined, ...Array.from(types).sort()].map(value => ({
++					label: value ?? allTypes, iconClass: value === type ? 'codicon codicon-check' : undefined,
++					accept: () => { type = value; back(); }
++				}));
++				return;
++			}
++			if (subpage) {
++				const task = subpage;
++				if (!active.includes(task)) {
++					back();
++					picker.description = ended;
++					return;
++				}
++				picker.title = taskLabel(task);
++				picker.placeholder = zh ? '选择操作' : localize('build.choose', "Select an action");
++				picker.description = this.detail(task);
++				picker.items = [reveal, restart, stop].map(action => ({
++					label: action.tooltip, iconClass: action.iconClass, accept: () => execute(task, action)
++				}));
++				return;
++			}
++
++			const items: QuickPickInput<Entry>[] = [];
++			const matches = (task: CommonTask) => !type || taskType(task) === type;
++			const group = (label: string, rows: Entry[]) => {
++				if (rows.length) {
++					items.push({ type: 'separator', label }, ...rows);
++				}
++			};
++			picker.title = type ? title + ' · ' + type : title;
++			picker.placeholder = zh ? '搜索任务、工程或来源' : localize('build.search', "Search tasks, projects, or sources");
++			group(running, active.filter(matches).map(task => {
++				const terminal = this.terminal(task);
++				const suffix = terminal ? '  #' + terminal.instanceId : task.instance ? '  #' + (task.instance + 1) : '';
++				return entry(task, Codicon.playCircle, action => action ? execute(task, action) : open(task), [reveal, restart, stop], suffix);
++			}));
++			// 以目录 URI 分组, 不把同名的多根工程或用户任务合并.
++			const projects = new Map<string, Task[]>();
++			for (const task of builds.filter(matches)) {
++				const key = task._source.kind === TaskSourceKind.User || task._source.kind === TaskSourceKind.WorkspaceFile
++					? task._source.kind : task.getWorkspaceFolder()?.uri.toString() ?? task._source.label;
++				const tasks = projects.get(key) ?? [];
++				tasks.push(task);
++				projects.set(key, tasks);
++			}
++			for (const tasks of projects.values()) {
++				group(this.project(tasks[0]) + ' · ' + (zh ? '构建' : localize('build.group', "Build")),
++					tasks.map(task => entry(task, Codicon.tools, () => execute(task, run), [run])));
++			}
++			// 历史条目可能来自已删除的配置. 只查看当时的来源, 不执行存档命令.
++			group(history, recent.filter(matches).map(task => entry(task, Codicon.history, () => {
++				picker.hide();
++				void this.dialogs.info(taskLabel(task), this.detail(task));
++			})));
++			picker.items = items;
++			const same = items.find((item): item is Entry => item.type !== 'separator' && item.task === previous?.task);
++			if (same) {
++				picker.activeItems = [same];
++			}
++			if (!items.length && !picker.busy) {
++				picker.description = type ? (zh ? '此类型没有任务。请切换筛选条件。' : localize('build.noType', "No tasks of this type. Change the filter."))
++					: (zh ? '暂无构建、运行中或最近任务。请在项目中配置构建任务。' : localize('build.empty', "No build, running, or recent tasks. Configure a build task in your project."));
++			}
++		};
++
++		// 运行状态独立刷新, 不等待扩展提供方枚举或反复激活它们.
++		let version = 0;
++		const update = async () => {
++			version += 1;
++			const current = version;
++			const tasks = await this.tasks.getActiveTasks();
++			if (store.isDisposed || current !== version) {
++				return;
++			}
++			active = tasks;
++			render(true);
++			const saved = await this.tasks.getSavedTasks('historical');
++			if (!store.isDisposed && current === version) {
++				recent = saved.filter(task => !task.configurationProperties.hide).reverse();
++				render(true);
++			}
++		};
++		const report = (error: unknown) => {
++			if (!store.isDisposed) {
++				this.notifications.error(toErrorMessage(error));
++			}
++		};
++		let loadVersion = 0;
++		const load = async () => {
++			loadVersion += 1;
++			const current = loadVersion;
++			picker.busy = true;
++			try {
++				const tasks = await this.tasks.tasks();
++				if (!store.isDisposed && current === loadVersion) {
++					const sorter = this.tasks.createSorter();
++					builds = tasks.filter(isBuild).sort((a, b) => sorter.compare(a, b));
++				}
++			} finally {
++				if (!store.isDisposed && current === loadVersion) {
++					picker.busy = false;
++					render(true);
++				}
++			}
++		};
++		const changes = store.add(new RunOnceScheduler(() => update().catch(report), 80));
++		const reload = store.add(new RunOnceScheduler(() => load().catch(report), 150));
++		store.add(this.tasks.onDidStateChange(event => {
++			// 忽略每一条问题匹配器输出, 不打断在列表内的键盘导航.
++			if (event.kind === TaskEventKind.Changed || event.kind === TaskEventKind.Start || event.kind === TaskEventKind.ProcessStarted || event.kind === TaskEventKind.Terminated || event.kind === TaskEventKind.End) {
++				changes.schedule();
++			}
++		}));
++		store.add(this.tasks.onDidChangeTaskConfig(() => reload.schedule()));
++		store.add(this.tasks.onDidChangeTaskProviders(() => reload.schedule()));
++		store.add(this.trust.onDidChangeTrust(trusted => { if (!trusted) { picker.hide(); } }));
++		store.add(picker.onDidTriggerButton(button => {
++			if (button === this.quick.backButton) {
++				back();
++			} else if (button === filter) {
++				open('types');
++			} else if (button === refresh) {
++				update().catch(report);
++				load().catch(report);
++			}
++		}));
++		const accept = (item: Entry | undefined, button?: IQuickInputButton) => {
++			if (!store.isDisposed && item && picker.items.includes(item)) {
++				item.accept(button);
++			}
++		};
++		store.add(picker.onDidTriggerItemButton(({ item, button }) => accept(item, button)));
++		store.add(picker.onDidAccept(() => accept(picker.selectedItems[0])));
++		store.add(picker.onDidHide(() => store.dispose()));
++		picker.busy = true;
++		render();
++		picker.show();
++
++		// 原生列表将右击转为确认. 这里只聚焦命中行, 菜单动作复用该行的按钮或回车入口.
++		const input = this.layout.mainContainer.ownerDocument.activeElement;
++		const widget = isHTMLInputElement(input) ? input.closest<HTMLElement>('.quick-input-widget') : null;
++		if (widget) {
++			let menuOpen = false;
++			store.add(registerQuickInputListMenu(widget, (anchor, item, trigger) => {
++				const [row] = picker.activeItems;
++				if (!row || row !== item) {
++					return;
++				}
++				const actions = row.buttons?.map((button, index) => toAction({
++					id: 'cloudStudio.buildTasks.action.' + index, label: button.tooltip!, run: () => trigger(button)
++				})) ?? [toAction({
++					id: 'cloudStudio.buildTasks.select', label: row.task ? (zh ? '查看任务详情' : localize('build.details', "Show Task Details")) : row.label,
++					run: () => accept(row)
++				})];
++				picker.focusOnInput();
++				this.menus.showContextMenu({
++					getAnchor: () => anchor, getActions: () => actions, domForShadowRoot: widget, hostAsPopover: true,
++					onHide: () => { menuOpen = false; }
++				});
++				menuOpen = true;
++			}));
++			store.add(toDisposable(() => {
++				if (menuOpen) {
++					this.views.hideContextView(true);
++				}
++			}));
++		}
++		update().catch(report);
++		load().catch(report);
++	}
++
++	// 保存前宿主仍能读到旧任务. 重启不能先停掉实例再发现源配置已从编辑器删除.
++	private hasUnsavedConfig(task: Task): boolean {
++		const source = task._source;
++		switch (source.kind) {
++			case TaskSourceKind.User:
++				return this.copies.isDirty(this.profiles.currentProfile.tasksResource);
++			case TaskSourceKind.WorkspaceFile: {
++				const file = this.workspace.getWorkspace().configuration;
++				return !!file && this.copies.isDirty(file);
++			}
++			case TaskSourceKind.Workspace: {
++				const file = task.getWorkspaceFolder()?.toResource(source.config.file);
++				return !!file && this.copies.isDirty(file);
++			}
++			default:
++				return false;
++		}
++	}
++
++	private async execute(task: Task, action: IQuickInputButton): Promise<void> {
++		if (!this.enabled || !this.trust.isWorkspaceTrusted() || ![reveal, restart, stop, run].some(button => button === action)) {
++			return;
++		}
++		const terminal = action === run ? undefined : this.terminal(task);
++		if (action === reveal) {
++			const active = await this.tasks.getActiveTasks();
++			if (!this.enabled || !this.trust.isWorkspaceTrusted()) {
++				return;
++			}
++			if (active.includes(task) && terminal && !terminal.isDisposed && this.terminal(task)?.instanceId === terminal.instanceId) {
++				await this.terminals.focusInstance(terminal);
++			} else {
++				this.notifications.info(zh ? '未找到此任务的活动终端。' : localize('build.noTerminal', "No active terminal found for this task."));
++			}
++			return;
++		}
++
++		const version = this.configVersion;
++		const valid = () => {
++			if (!this.enabled || !this.trust.isWorkspaceTrusted()) {
++				return false;
++			}
++			if (action !== stop && (version !== this.configVersion || this.hasUnsavedConfig(task))) {
++				this.notifications.warn(changed);
++				return false;
++			}
++			return true;
++		};
++		const identity = taskLabel(task) + (action !== run && terminal ? '  #' + terminal.instanceId : '');
++		const { confirmed } = await this.dialogs.confirm({
++			message: action.tooltip + ': ' + identity + '?', detail: this.detail(task), primaryButton: action.tooltip
++		});
++		if (!confirmed || !valid()) {
++			return;
++		}
++
++		// 确认后再检查重启目标: 一旦终止原实例, 再让 run 检查目标就太晚了.
++		if (action === restart) {
++			const current = getSelectedTask(task, await this.tasks.getKnownTasks());
++			if (!valid()) {
++				return;
++			}
++			if (!current) {
++				this.notifications.warn(changed);
++				return;
++			}
++		}
++
++		if (action === restart || action === stop) {
++			// 宿主每次执行都会克隆任务. 即使名称、目录和 map key 都相同, 也不能停止替代实例.
++			const active = await this.tasks.getActiveTasks();
++			if (!valid()) {
++				return;
++			}
++			if (!active.includes(task) || (terminal && this.terminal(task)?.instanceId !== terminal.instanceId)) {
++				this.notifications.info(ended);
++				return;
++			}
++			const result = await this.tasks.terminate(task);
++			if (!result.success || result.task !== task) {
++				this.notifications.warn(zh ? '未能停止所选任务。' : localize('build.failed', "Could not stop the selected task."));
++				return;
++			}
++			if (action === stop || !valid()) {
++				return;
++			}
++		}
++
++		// 等待依赖的实例尚无终端. 保存后复查和实例上限都由任务宿主统一判断.
++		await this.tasks.run(task, { strictSelection: true }, TaskRunSource.User);
++	}
++}
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/media/buildTasks.css
+@@ -0,0 +1,40 @@
++/* 沿用 QuickPick 的键盘导航与虚拟行高. 仅构建清单在工具栏和运行行上标记操作区域. */
++.monaco-workbench.cloud-islands-layout > .quick-input-widget:has(.quick-input-titlebar .islands-build-refresh) {
++	& .quick-input-titlebar .action-label {
++		box-sizing: border-box;
++		width: 24px;
++		height: 24px;
++		border-radius: 5px;
++	}
++
++	& .quick-input-list-icon.codicon-play-circle {
++		color: var(--vscode-testing-iconPassed, var(--islands-accent));
++	}
++
++	& .quick-input-list-icon.codicon-tools {
++		color: var(--islands-accent);
++	}
++
++	& .quick-input-list-icon.codicon-history {
++		color: var(--islands-muted);
++	}
++
++	& .quick-input-list-entry:has(.codicon-play-circle) {
++		font-variant-numeric: tabular-nums;
++
++		& .quick-input-list-entry-action-bar {
++			flex-shrink: 0;
++			padding-inline-start: 6px;
++			border-inline-start: 1px solid var(--islands-border);
++		}
++	}
++
++	& .quick-input-list-entry-action-bar .action-label.codicon-debug-stop:hover {
++		color: var(--vscode-debugIcon-stopForeground) !important;
++	}
++
++	& .action-label:focus-visible {
++		outline: 1px solid var(--islands-accent);
++		outline-offset: -1px;
++	}
++}

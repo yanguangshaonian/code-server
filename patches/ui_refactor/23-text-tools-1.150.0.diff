@@ -1,0 +1,1232 @@
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsCheckRegExp.ts
+@@ -0,0 +1,306 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import { $, addDisposableListener, append, EventHelper, EventType } from '../../../../base/browser/dom.js';
++import { StandardKeyboardEvent } from '../../../../base/browser/keyboardEvent.js';
++import { disposableTimeout, RunOnceScheduler } from '../../../../base/common/async.js';
++import { Disposable, DisposableStore, MutableDisposable, toDisposable } from '../../../../base/common/lifecycle.js';
++import { isEqual } from '../../../../base/common/resources.js';
++import { hasKey } from '../../../../base/common/types.js';
++import { URI } from '../../../../base/common/uri.js';
++import { Position } from '../../../../editor/common/core/position.js';
++import { EditorContextKeys } from '../../../../editor/common/editorContextKeys.js';
++import { getNLSLanguage, localize } from '../../../../nls.js';
++import { MenuId, MenuRegistry } from '../../../../platform/actions/common/actions.js';
++import { CommandsRegistry } from '../../../../platform/commands/common/commands.js';
++import { ContextKeyExpr } from '../../../../platform/contextkey/common/contextkey.js';
++import { IDialogService } from '../../../../platform/dialogs/common/dialogs.js';
++import { IKeybindingService } from '../../../../platform/keybinding/common/keybinding.js';
++import { ResultKind } from '../../../../platform/keybinding/common/keybindingResolver.js';
++import { IQuickInputService, IQuickWidget } from '../../../../platform/quickinput/common/quickInput.js';
++import { createBlobWorker } from '../../../../platform/webWorker/browser/webWorkerServiceImpl.js';
++import { EditorPartModalVisibleContext, IsAuxiliaryWindowContext } from '../../../common/contextkeys.js';
++import { IEditorService } from '../../../services/editor/common/editorService.js';
++import { IWorkbenchLayoutService } from '../../../services/layout/browser/layoutService.js';
++import { toolEditor } from './islandsControls.js';
++
++const chinese = getNLSLanguage() === 'zh-cn';
++const title = chinese ? '检查正则表达式' : localize('regexp.title', "Check RegExp");
++const maxPattern = 8192;
++const maxSample = 65536;
++
++type Span = [number, number];
++interface Matches {
++	ranges: (Span | undefined)[][];
++	names: string[];
++	limited: boolean;
++}
++
++// 函数体独立运行在模块 Worker 中, 不能引用外部变量. 用户输入只走结构化消息, 不拼入脚本.
++function check(event: MessageEvent<{ pattern: string; flags: string; text: string }>): void {
++	const { pattern, flags, text } = event.data;
++	try {
++		const expression = new RegExp(pattern, 'gd' + flags);
++		const result: Matches = { ranges: [], names: [], limited: false };
++		let cells = 0;
++		// matchAll 按 ECMAScript 规则推进空匹配. 只回传区间, 避免前瞻捕获重复复制整个样例.
++		for (const match of text.matchAll(expression)) {
++			const indices = match.indices!;
++			if (!result.ranges.length && indices.groups) {
++				result.names = Object.keys(indices.groups);
++			}
++			cells += indices.length + result.names.length;
++			if (result.ranges.length >= 1000 || cells > 16384) {
++				result.limited = true;
++				break;
++			}
++			result.ranges.push([...indices, ...Object.values(indices.groups ?? {})]);
++		}
++		self.postMessage(result);
++	} catch (error) {
++		const message = error instanceof Error ? error.message : String(error);
++		const prefix = message.lastIndexOf(': ');
++		self.postMessage({ error: prefix < 0 ? message : message.slice(prefix + 2) });
++	}
++}
++
++export class IslandsCheckRegExp extends Disposable {
++	private current: IQuickWidget | undefined;
++
++	constructor(
++		@IEditorService private readonly editors: IEditorService,
++		@IWorkbenchLayoutService layout: IWorkbenchLayoutService,
++		@IQuickInputService private readonly quick: IQuickInputService,
++		@IDialogService dialogs: IDialogService,
++		@IKeybindingService private readonly keys: IKeybindingService
++	) {
++		super();
++		const id = 'cloudStudio.checkRegExp';
++		this._register(CommandsRegistry.registerCommand(id, (_accessor, resource?: URI, hit?: Position, editorId?: string) => {
++			if (layout.activeContainer !== layout.mainContainer || !layout.mainContainer.matches('.monaco-workbench.cloud-islands-layout') || dialogs.hasDialog) {
++				return;
++			}
++			// 正文菜单传入右击模型的 URI. 对比视图优先使用命中的一侧, 不回退到无关文件.
++			const control = this.editors.activeTextEditorControl;
++			const editor = toolEditor(control, editorId);
++			const model = editor?.getModel();
++			if (resource && !isEqual(resource, model?.uri)) {
++				return;
++			}
++			const selection = hit ? editor?.getSelections()?.find(range => range.containsPosition(hit) && !range.getEndPosition().equals(hit)) : editor?.getSelection();
++			const selected = model && selection && !selection.isEmpty() ? selection : undefined;
++			const tooLong = !!(model && selected && model.getValueLengthInRange(selected) > maxPattern);
++			this.current?.hide();
++			this.show(model && selected && !tooLong ? model.getValueInRange(selected) : '', tooLong);
++		}));
++		this._register(MenuRegistry.appendMenuItem(MenuId.EditorContext, {
++			command: { id, title }, group: '1_modification', order: 6,
++			when: ContextKeyExpr.and(ContextKeyExpr.has('cloudStudio.islandsEditor'), EditorContextKeys.hasNonEmptySelection,
++				EditorContextKeys.isInEmbeddedEditor.toNegated(), ContextKeyExpr.not('inReferenceSearchEditor'),
++				IsAuxiliaryWindowContext.toNegated(), EditorPartModalVisibleContext.toNegated())
++		}));
++		this._register(toDisposable(() => this.current?.hide()));
++	}
++
++	private show(initial: string, tooLong: boolean): void {
++		const store = new DisposableStore();
++		const widget = this.current = store.add(this.quick.createQuickWidget());
++		const popup = $('.islands-regexp', { role: 'dialog', 'aria-label': title });
++		widget.widget = popup;
++		const header = append(popup, $('.regexp-header', {}, $('strong', {}, title), $('span', {}, 'JavaScript')));
++		const button = (parent: HTMLElement, icon: string, label: string, run: () => void) => {
++			const control = append(parent, $<HTMLButtonElement>('button.codicon.codicon-' + icon, { type: 'button', title: label, 'aria-label': label }));
++			store.add(addDisposableListener(control, EventType.CLICK, run));
++			return control;
++		};
++		const close = button(header, 'close', chinese ? '关闭' : localize('regexp.close', "Close"), () => widget.hide());
++		const expressionLabel = chinese ? '正则表达式' : localize('regexp.expression', "RegExp");
++		const expression = append(popup, $('label.regexp-expression', {}, $('span', {}, expressionLabel)));
++		const field = append(expression, $('.regexp-field', {}, $('span', {}, '/')));
++		const pattern = append(field, $<HTMLTextAreaElement>('textarea', { rows: 1, wrap: 'off', spellcheck: 'false', 'aria-label': expressionLabel }));
++		pattern.value = initial;
++		const flags = append(field, $('span'));
++		let modifiers = '';
++		const options = append(popup, $('.regexp-options'));
++		const toggle = (label: string, checked = false) => {
++			const input = $<HTMLInputElement>('input', { type: 'checkbox' });
++			input.checked = checked;
++			append(options, $('label', {}, input, label));
++			return input;
++		};
++		const sensitive = toggle(chinese ? '区分大小写' : localize('regexp.case', "Match case"), true);
++		const multiline = toggle(chinese ? '多行锚点' : localize('regexp.multiline', "Multiline anchors"));
++		const dotAll = toggle(chinese ? '点号跨行' : localize('regexp.dotAll', "Dot matches newline"));
++
++		const sampleLabel = chinese ? '样例文本' : localize('regexp.sample', "Sample text");
++		const bar = append(popup, $('.regexp-bar', {}, $('span', {}, sampleLabel)));
++		const position = append(bar, $('span.regexp-position', { role: 'status' }));
++		const previous = button(bar, 'chevron-up', chinese ? '上一个匹配' : localize('regexp.prev', "Previous Match"), () => navigate(-1));
++		const next = button(bar, 'chevron-down', chinese ? '下一个匹配' : localize('regexp.next', "Next Match"), () => navigate(1));
++		const area = append(popup, $('.regexp-sample'));
++		const backdrop = append(area, $('pre', { 'aria-hidden': 'true' }));
++		const sample = append(area, $<HTMLTextAreaElement>('textarea', { 'aria-label': sampleLabel, spellcheck: 'false', wrap: 'off' }));
++		const status = append(popup, $('.regexp-status', { role: 'status' }));
++		const captures = append(popup, $('dl.regexp-groups', { 'aria-label': chinese ? '捕获组' : localize('regexp.groups', "Capturing Groups"), tabindex: '0' }));
++
++		// 高亮层只显示背景. 保持原生文本框可编辑、可选择并支持输入法, 不移动编辑中的光标.
++		const sync = () => { backdrop.style.transform = `translate(${-sample.scrollLeft}px, ${-sample.scrollTop}px)`; };
++		store.add(addDisposableListener(sample, EventType.SCROLL, sync));
++		let result: Matches | undefined;
++		let index = 0;
++		const marks: HTMLElement[] = [];
++		const navigate = (step: number) => {
++			if (!result?.ranges.length) {
++				return;
++			}
++			marks[index].classList.remove('current');
++			const total = result.ranges.length;
++			index = (index + step + total) % total;
++			const mark = marks[index];
++			mark.classList.add('current');
++			const groups = result.ranges[index];
++			const [start, end] = groups[0]!;
++			const text = sample.value;
++			const before = text.slice(0, start);
++			const line = before.split('\n').length;
++			const column = start - before.lastIndexOf('\n');
++			position.textContent = `${index + 1} / ${total}${result.limited ? '+' : ''}  ·  ` + (chinese ? `第 ${line} 行, 第 ${column} 列` : localize('regexp.position', "Line {0}, Column {1}", line, column));
++			status.textContent = start === end ? (chinese ? '零长度匹配' : localize('regexp.zero', "Zero-length match"))
++				: end - start === text.length ? (chinese ? '匹配整个样例' : localize('regexp.full', "Matches the whole sample"))
++					: (chinese ? `匹配范围 [${start}, ${end})` : localize('regexp.range', "Match range [{0}, {1})", start, end));
++			if (result.limited) {
++				status.textContent += chinese ? ' · 仅显示部分结果' : localize('regexp.limit', " · Results truncated");
++			}
++
++			// 编号组和命名组沿用引擎返回的 UTF-16 偏移, 区分未参与的组与实际匹配的空串.
++			captures.replaceChildren();
++			const named = groups.length - result.names.length;
++			for (const [i, span] of groups.entries()) {
++				if (i > 128) {
++					status.textContent += chinese ? ' · 仅显示前 128 组' : localize('regexp.groupLimit', " · Showing the first 128 groups");
++					break;
++				}
++				const label = i < named ? '$' + i : result.names[i - named];
++				const value = span ? text.slice(span[0], Math.min(span[1], span[0] + 512)) + (span[1] - span[0] > 512 ? '…' : '') : undefined;
++				append(captures, $('dt', {}, label));
++				append(captures, $('dd', {}, value === undefined ? (chinese ? '未匹配' : localize('regexp.absent', "Not matched")) : value || '""'));
++			}
++			captures.scrollTop = 0;
++			if (step || sample !== popup.ownerDocument.activeElement) {
++				sample.scrollTop = mark.offsetTop - sample.clientHeight / 2;
++				sample.scrollLeft = mark.offsetLeft - sample.clientWidth / 3;
++				sync();
++			}
++		};
++
++		const clear = (message: string, error?: 'pattern' | 'sample' | 'worker') => {
++			result = undefined;
++			index = 0;
++			marks.length = 0;
++			backdrop.replaceChildren();
++			captures.replaceChildren();
++			position.textContent = '';
++			previous.disabled = next.disabled = true;
++			status.textContent = message;
++			status.classList.toggle('error', !!error);
++			pattern.setAttribute('aria-invalid', String(error === 'pattern'));
++			sample.setAttribute('aria-invalid', String(error === 'sample'));
++		};
++		const render = (data: Matches | { error: string }) => {
++			if (hasKey(data, { error: true })) {
++				clear(chinese ? '表达式无效: ' + data.error : localize('regexp.invalid', "Invalid expression: {0}", data.error), 'pattern');
++				return;
++			}
++			if (!data.ranges.length) {
++				clear(chinese ? '无匹配' : localize('regexp.noMatch', "No match"));
++				return;
++			}
++			result = data;
++			const text = sample.value;
++			let last = 0;
++			for (const ranges of data.ranges) {
++				const [start, end] = ranges[0]!;
++				backdrop.append(text.slice(last, start));
++				marks.push(append(backdrop, $('mark', {}, text.slice(start, end))));
++				last = end;
++			}
++			backdrop.append(text.slice(last));
++			previous.disabled = next.disabled = marks.length < 2;
++			navigate(0);
++		};
++
++		// 每次只允许一个任务存活. 旧任务连同超时器和对象 URL 一起释放, 迟到的消息不能覆盖新输入.
++		const pending = store.add(new MutableDisposable<DisposableStore>());
++		const failed = chinese ? '无法启动正则检查' : localize('regexp.failed', "Could not run the check");
++		const evaluate = store.add(new RunOnceScheduler(() => {
++			const task = pending.value = new DisposableStore();
++			const finish = (value: Matches | { error: string } | string) => {
++				if (task.isDisposed) {
++					return;
++				}
++				pending.clear();
++				if (typeof value === 'string') {
++					clear(value, 'worker');
++				} else {
++					render(value);
++				}
++			};
++			try {
++				const url = URL.createObjectURL(new Blob(['self.onmessage = ', check.toString(), ';'], { type: 'application/javascript' }));
++				task.add(toDisposable(() => URL.revokeObjectURL(url)));
++				const worker = createBlobWorker(url, { name: 'checkRegExp' });
++				task.add(toDisposable(() => worker.terminate()));
++				worker.onmessage = event => finish(event.data);
++				worker.onerror = event => { event.preventDefault(); finish(failed); };
++				worker.onmessageerror = () => finish(failed);
++				disposableTimeout(() => finish(chinese ? '匹配超时, 已停止检查' : localize('regexp.timeout', "Matching took too long. Check stopped.")), 2000, task);
++				worker.postMessage({ pattern: pattern.value, text: sample.value, flags: modifiers });
++			} catch {
++				finish(failed);
++			}
++		}, 120));
++		const update = () => {
++			pending.clear();
++			evaluate.cancel();
++			modifiers = (sensitive.checked ? '' : 'i') + (multiline.checked ? 'm' : '') + (dotAll.checked ? 's' : '');
++			flags.textContent = '/g' + modifiers;
++			if (pattern.value.length > maxPattern) {
++				clear(chinese ? '表达式不能超过 8192 个字符' : localize('regexp.patternSize', "The expression exceeds 8192 characters"), 'pattern');
++			} else if (sample.value.length > maxSample) {
++				clear(chinese ? '样例不能超过 65536 个字符' : localize('regexp.sampleSize', "The sample exceeds 65536 characters"), 'sample');
++			} else if (!pattern.value) {
++				clear(chinese ? '请输入正则表达式' : localize('regexp.prompt', "Enter a regular expression"));
++			} else {
++				clear(chinese ? '检查中…' : localize('regexp.pending', "Checking..."));
++				evaluate.schedule();
++			}
++		};
++		for (const input of [pattern, sample, sensitive, multiline, dotAll]) {
++			store.add(addDisposableListener(input, EventType.INPUT, update));
++		}
++		store.add(addDisposableListener(popup, EventType.KEY_DOWN, event => {
++			if (event.key !== 'Tab' || event.defaultPrevented || event.isComposing || event.metaKey || event.altKey || event.ctrlKey
++				|| this.keys.inChordMode
++				|| this.keys.softDispatch(new StandardKeyboardEvent(event), popup).kind !== ResultKind.NoMatchingKb) {
++				return;
++			}
++			const stops = [close, pattern, sensitive, multiline, dotAll, previous, next, sample, captures].filter(control => control.tabIndex >= 0 && !control.matches(':disabled, :empty.regexp-groups'));
++			const current = stops.findIndex(control => control === event.target);
++			EventHelper.stop(event, true);
++			stops[(current + (event.shiftKey ? -1 : 1) + stops.length) % stops.length].focus();
++		}));
++		store.add(widget.onDidHide(() => {
++			this.current = undefined;
++			popup.remove();
++			store.dispose();
++		}));
++		widget.show();
++		update();
++		if (tooLong) {
++			clear(chinese ? '选区超过 8192 字符, 未自动填入' : localize('regexp.selection', "Selection exceeds 8192 characters and was not inserted"), 'pattern');
++		}
++		(initial ? sample : pattern).focus();
++	}
++}
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsCompareText.ts
+@@ -0,0 +1,291 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import { $, addDisposableListener, append, EventType } from '../../../../base/browser/dom.js';
++import { raceCancellation } from '../../../../base/common/async.js';
++import { cancelOnDispose } from '../../../../base/common/cancellation.js';
++import { Disposable, DisposableStore, toDisposable } from '../../../../base/common/lifecycle.js';
++import { URI } from '../../../../base/common/uri.js';
++import { DiffEditorWidget } from '../../../../editor/browser/widget/diffEditor/diffEditorWidget.js';
++import { countEOL } from '../../../../editor/common/core/misc/eolCounter.js';
++import { Position } from '../../../../editor/common/core/position.js';
++import { EditorContextKeys } from '../../../../editor/common/editorContextKeys.js';
++import { ILanguageService } from '../../../../editor/common/languages/language.js';
++import { IModelService } from '../../../../editor/common/services/model.js';
++import { getNLSLanguage, localize } from '../../../../nls.js';
++import { MenuId, MenuRegistry } from '../../../../platform/actions/common/actions.js';
++import { IClipboardService } from '../../../../platform/clipboard/common/clipboardService.js';
++import { CommandsRegistry } from '../../../../platform/commands/common/commands.js';
++import { ContextKeyExpr } from '../../../../platform/contextkey/common/contextkey.js';
++import { IDialogService } from '../../../../platform/dialogs/common/dialogs.js';
++import { IInstantiationService } from '../../../../platform/instantiation/common/instantiation.js';
++import { ServiceCollection } from '../../../../platform/instantiation/common/serviceCollection.js';
++import { ILabelService } from '../../../../platform/label/common/label.js';
++import { emptyProgressRunner, IEditorProgressService } from '../../../../platform/progress/common/progress.js';
++import { IQuickInputService, IQuickWidget } from '../../../../platform/quickinput/common/quickInput.js';
++import { IUriIdentityService } from '../../../../platform/uriIdentity/common/uriIdentity.js';
++import { EditorPartModalVisibleContext, IsAuxiliaryWindowContext } from '../../../common/contextkeys.js';
++import { IEditorService } from '../../../services/editor/common/editorService.js';
++import { IWorkbenchLayoutService } from '../../../services/layout/browser/layoutService.js';
++import { cyclePopupFocus, toolEditor } from './islandsControls.js';
++
++const chinese = getNLSLanguage() === 'zh-cn';
++const title = chinese ? '文本对比' : localize('compareText.title', "Compare Text");
++const command = 'cloudStudio.compareText';
++
++interface Snapshot {
++	readonly name: string;
++	readonly language: string;
++	readonly text: string;
++}
++
++export class IslandsCompareText extends Disposable {
++	private baseline: Snapshot | undefined;
++	private current: IQuickWidget | undefined;
++
++	constructor(
++		@IWorkbenchLayoutService layout: IWorkbenchLayoutService,
++		@IDialogService dialogs: IDialogService,
++		@IEditorService editors: IEditorService,
++		@IUriIdentityService identity: IUriIdentityService,
++		@ILabelService labels: ILabelService,
++		@IQuickInputService private readonly quick: IQuickInputService,
++		@IClipboardService private readonly clipboard: IClipboardService,
++		@IModelService private readonly models: IModelService,
++		@ILanguageService private readonly languages: ILanguageService,
++		@IInstantiationService private readonly instantiation: IInstantiationService,
++	) {
++		super();
++		this._register(CommandsRegistry.registerCommand(command, (_accessor, resource?: URI, hit?: Position, editorId?: string) => {
++			if (this.current || dialogs.hasDialog || layout.activeContainer !== layout.mainContainer
++				|| !layout.mainContainer.matches('.monaco-workbench.cloud-islands-layout')) {
++				return;
++			}
++
++			// 正文菜单传入实际资源. 先锁定差异编辑器的一侧, 不用新活动页代替过期的右键目标.
++			const control = editors.activeTextEditorControl;
++			const editor = toolEditor(control, editorId);
++			const model = editor?.getModel();
++			if (resource && !identity.extUri.isEqual(resource, model?.uri)) {
++				return;
++			}
++			if (!model || model.isTooLargeForHeapOperation()) {
++				this.show(undefined, undefined, model
++					? (chinese ? '文件过大, 无法创建快照' : localize('compareText.large', "File too large for a snapshot"))
++					: (chinese ? '请打开文本编辑器' : localize('compareText.open', "Open a text editor")));
++				return;
++			}
++
++			// 只把打开时的文本值带进弹层, 包括未保存的编辑. 基准不持有文档或编辑器引用.
++			const name = labels.getUriBasenameLabel(model.uri);
++			const language = model.getLanguageId();
++			const selection = hit ? editor?.getSelections()?.find(range => range.containsPosition(hit) && !range.getEndPosition().equals(hit)) : editor?.getSelection();
++			const selected = selection && !selection.isEmpty() ? {
++				name: name + ':' + selection.startLineNumber + '–' + selection.endLineNumber,
++				language, text: model.getValueInRange(selection)
++			} : undefined;
++			this.show({ name, language, text: model.getValue() }, selected);
++		}));
++		this._register(MenuRegistry.appendMenuItem(MenuId.EditorContext, {
++			command: { id: command, title: title + '…' }, group: 'navigation', order: 98,
++			when: ContextKeyExpr.and(ContextKeyExpr.has('cloudStudio.islandsEditor'), EditorContextKeys.isInEmbeddedEditor.toNegated(),
++				ContextKeyExpr.not('inReferenceSearchEditor'), IsAuxiliaryWindowContext.toNegated(), EditorPartModalVisibleContext.toNegated())
++		}));
++		this._register(toDisposable(() => {
++			this.baseline = undefined;
++			this.current?.hide();
++		}));
++	}
++
++	private show(file: Snapshot | undefined, selection: Snapshot | undefined, unavailable = ''): void {
++		const store = new DisposableStore();
++		const token = cancelOnDispose(store);
++		const widget = this.current = store.add(this.quick.createQuickWidget());
++		const popup = $('.islands-compare-text', { role: 'dialog', 'aria-label': title });
++		widget.widget = popup;
++		store.add(cyclePopupFocus(popup));
++		const button = (parent: HTMLElement, label: string) => append(parent, $<HTMLButtonElement>('button', { type: 'button' }, label));
++		const header = append(popup, $('.compare-header'));
++		append(header, $('strong', undefined, title));
++		const close = button(header, chinese ? '关闭' : localize('compareText.close', "Close"));
++		store.add(addDisposableListener(close, EventType.CLICK, () => widget.hide()));
++
++		const setup = append(popup, $('.compare-setup'));
++		const columns = append(setup, $('.compare-columns'));
++		const pane = (first: string, second: string) => {
++			const panel = append(columns, $('.compare-pane'));
++			const bar = append(panel, $('.compare-sources'));
++			const firstButton = button(bar, first);
++			const secondButton = button(bar, second);
++			const name = append(panel, $('strong', { 'aria-live': 'polite' }));
++			const meta = append(panel, $('span'));
++			const preview = append(panel, $('pre', { tabindex: 0 }));
++			const render = (value: Snapshot | undefined, hint: string) => {
++				name.title = name.textContent = value?.name ?? hint;
++				meta.textContent = '';
++				preview.textContent = '';
++				if (value) {
++					const lines = countEOL(value.text)[0] + 1;
++					meta.textContent = (this.languages.getLanguageName(value.language) ?? value.language) + ' · '
++						+ (chinese ? lines + ' 行' : localize('compareText.lines', "Lines: {0}", lines));
++					preview.textContent = value.text.slice(0, 500) + (value.text.length > 500 ? '…' : '');
++				}
++			};
++			return { firstButton, secondButton, render };
++		};
++		const { firstButton: baseline, secondButton: read, render: showSource } = pane(
++			chinese ? '基准' : localize('compareText.base', "Baseline"), chinese ? '读取剪贴板' : localize('compareText.read', "Read Clipboard"));
++		const { firstButton: select, secondButton: whole, render: showTarget } = pane(
++			chinese ? '选区' : localize('compareText.selection', "Selection"), chinese ? '整个文件' : localize('compareText.file', "Whole File"));
++		const actions = append(setup, $('.compare-actions'));
++		const clear = button(actions, chinese ? '清除基准' : localize('compareText.clear', "Clear Baseline"));
++		const save = button(actions, chinese ? '保存为基准' : localize('compareText.save', "Save as Baseline"));
++		const compare = button(actions, chinese ? '比较' : localize('compareText.compare', "Compare"));
++		compare.classList.add('compare-primary');
++
++		let source = this.baseline;
++		let target = selection ?? file;
++		let reading = false;
++		read.disabled = whole.disabled = save.disabled = !file;
++		select.disabled = !selection;
++		// 两侧独立刷新. 切换选区和全文时, 保留左侧的读取状态和滚动位置.
++		const renderSource = (hint = chinese ? '尚未保存基准' : localize('compareText.empty', "No saved baseline")) => {
++			baseline.disabled = clear.disabled = !this.baseline || reading;
++			baseline.ariaPressed = String(!!source && source === this.baseline);
++			read.ariaPressed = String(!!source && source !== this.baseline);
++			showSource(source, hint);
++			compare.disabled = !source || !file;
++		};
++		const setTarget = (snapshot: Snapshot | undefined) => {
++			target = snapshot;
++			select.ariaPressed = String(!!target && target === selection);
++			whole.ariaPressed = String(!!target && target === file);
++			showTarget(target, unavailable);
++		};
++		store.add(addDisposableListener(baseline, EventType.CLICK, () => { source = this.baseline; renderSource(); }));
++		store.add(addDisposableListener(select, EventType.CLICK, () => setTarget(selection)));
++		store.add(addDisposableListener(whole, EventType.CLICK, () => setTarget(file)));
++		store.add(addDisposableListener(clear, EventType.CLICK, () => {
++			(file ? read : close).focus();
++			if (source === this.baseline) {
++				source = undefined;
++			}
++			this.baseline = undefined;
++			renderSource();
++		}));
++		store.add(addDisposableListener(save, EventType.CLICK, () => {
++			this.baseline = target;
++			widget.hide();
++		}));
++
++		// 只有显式点击才读取. 剪贴板快照仅在本次弹层中可用, 关闭时结束等待.
++		store.add(addDisposableListener(read, EventType.CLICK, async () => {
++			if (reading || !file) {
++				return;
++			}
++			reading = true;
++			source = undefined;
++			renderSource(chinese ? '正在读取…' : localize('compareText.reading', "Reading..."));
++			const text = await raceCancellation(this.clipboard.readText(), token).catch(() => undefined);
++			if (store.isDisposed) {
++				return;
++			}
++			reading = false;
++			if (text) {
++				source = { name: chinese ? '剪贴板' : localize('compareText.clip', "Clipboard"), language: file.language, text };
++			}
++			renderSource(chinese ? '未能读取剪贴板文本' : localize('compareText.noText', "No clipboard text available"));
++		}));
++
++		const view = store.add(new DisposableStore());
++		// 全局弹层不属于编辑器组. 将内嵌差异的进度交给当前弹层, 不影响来源标签.
++		const progress: IEditorProgressService = {
++			_serviceBrand: undefined,
++			show: () => {
++				widget.busy = true;
++				return { ...emptyProgressRunner, done: () => widget.busy = false };
++			},
++			async showWhile(promise) {
++				const runner = this.show(true);
++				try {
++					await promise;
++				} finally {
++					runner.done();
++				}
++			}
++		};
++		const scoped = store.add(this.instantiation.createChild(new ServiceCollection([IEditorProgressService, progress])));
++		const viewer = append(popup, $('.compare-viewer'));
++		viewer.hidden = true;
++		store.add(addDisposableListener(compare, EventType.CLICK, () => {
++			if (!source || !target) {
++				return;
++			}
++			viewer.hidden = false;
++			setup.hidden = true;
++			const bar = append(viewer, $('.compare-actions'));
++			const back = button(bar, chinese ? '返回' : localize('compareText.back', "Back"));
++			back.focus();
++			const status = append(bar, $('span', { role: 'status' }));
++			const previous = button(bar, chinese ? '上一处' : localize('compareText.previous', "Previous"));
++			const next = button(bar, chinese ? '下一处' : localize('compareText.next', "Next"));
++			const names = append(viewer, $('.compare-columns'));
++			for (const side of [source, target]) {
++				append(names, $('strong', { title: side.name }, side.name));
++			}
++			const host = append(viewer, $('.compare-host'));
++			view.add(addDisposableListener(back, EventType.CLICK, () => {
++				setup.hidden = false;
++				compare.focus();
++				view.clear();
++				viewer.replaceChildren();
++				viewer.hidden = true;
++			}));
++
++			// 两份匿名模型仅供内嵌编辑器使用. 先解除绑定, 再按注册顺序销毁编辑器和模型.
++			const diff = scoped.createInstance(DiffEditorWidget, host, {
++				readOnly: true, domReadOnly: true, originalEditable: false, isInEmbeddedEditor: true,
++				renderSideBySide: true, useInlineViewWhenSpaceIsLimited: false, renderMarginRevertIcon: false,
++				renderGutterMenu: false, ignoreTrimWhitespace: false, automaticLayout: true, scrollBeyondLastLine: false,
++				minimap: { enabled: false }, lineNumbersMinChars: 3, originalAriaLabel: source.name, modifiedAriaLabel: target.name
++			}, { originalEditor: { isSimpleWidget: true }, modifiedEditor: { isSimpleWidget: true } });
++			view.add(toDisposable(() => diff.setModel(null)));
++			view.add(diff);
++			const model = (snapshot: Snapshot) => view.add(this.models.createModel(snapshot.text, this.languages.createById(snapshot.language), undefined, true));
++			// 差异模型会统一换行符, 比较前保留原始快照的精确结果.
++			const sameText = source.text === target.text;
++			diff.setModel({ original: model(source), modified: model(target) });
++			view.add(addDisposableListener(previous, EventType.CLICK, () => diff.goToDiff('previous')));
++			view.add(addDisposableListener(next, EventType.CLICK, () => diff.goToDiff('next')));
++			const update = () => {
++				const result = diff.getDiffComputationResult();
++				const count = result?.changes2.length ?? 0;
++				previous.disabled = next.disabled = !count;
++				if (!result) {
++					status.textContent = chinese ? '正在比较…' : localize('compareText.busy', "Comparing...");
++				} else if (result.quitEarly) {
++					status.textContent = chinese ? '对比未完成' : localize('compareText.partial', "Comparison incomplete");
++				} else if (result.identical && !sameText) {
++					status.textContent = chinese ? '行内容相同, 原始文本不同 (如换行符)' : localize('compareText.normalized', "Lines match but raw text differs (e.g. line endings)");
++				} else if (result.identical) {
++					status.textContent = chinese ? '文本相同' : localize('compareText.same', "Texts are identical");
++				} else {
++					status.textContent = chinese ? count + ' 处差异' : localize('compareText.changes', "Differences: {0}", count);
++				}
++			};
++			view.add(diff.onDidUpdateDiff(update));
++			update();
++		}));
++		store.add(widget.onDidHide(() => {
++			this.current = undefined;
++			store.dispose();
++			popup.remove();
++		}));
++		renderSource();
++		setTarget(target);
++		widget.show();
++		(!file ? (this.baseline ? clear : close) : source ? compare : save).focus();
++	}
++}
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsTransformSelection.ts
+@@ -0,0 +1,225 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import { isHTMLElement } from '../../../../base/browser/dom.js';
++import { toAction } from '../../../../base/common/actions.js';
++import { Codicon } from '../../../../base/common/codicons.js';
++import { escapeIcons } from '../../../../base/common/iconLabels.js';
++import { Disposable, DisposableStore, MutableDisposable, toDisposable } from '../../../../base/common/lifecycle.js';
++import { ThemeIcon } from '../../../../base/common/themables.js';
++import { URI } from '../../../../base/common/uri.js';
++import { isDiffEditor } from '../../../../editor/browser/editorBrowser.js';
++import { EditorOption } from '../../../../editor/common/config/editorOptions.js';
++import { Range } from '../../../../editor/common/core/range.js';
++import { Selection } from '../../../../editor/common/core/selection.js';
++import { EditorContextKeys } from '../../../../editor/common/editorContextKeys.js';
++import { getNLSLanguage, localize } from '../../../../nls.js';
++import { MenuId, MenuRegistry } from '../../../../platform/actions/common/actions.js';
++import { CommandsRegistry } from '../../../../platform/commands/common/commands.js';
++import { ContextKeyExpr } from '../../../../platform/contextkey/common/contextkey.js';
++import { IContextMenuService, IContextViewService } from '../../../../platform/contextview/browser/contextView.js';
++import { INotificationService } from '../../../../platform/notification/common/notification.js';
++import { registerQuickInputListMenu } from '../../../../platform/quickinput/browser/quickInputList.js';
++import { IQuickInputService, IQuickPickItem } from '../../../../platform/quickinput/common/quickInput.js';
++import { IUriIdentityService } from '../../../../platform/uriIdentity/common/uriIdentity.js';
++import { EditorPartModalVisibleContext, IsAuxiliaryWindowContext } from '../../../common/contextkeys.js';
++import { isDiffEditorInput } from '../../../common/editor.js';
++import { IEditorService } from '../../../services/editor/common/editorService.js';
++import { IWorkbenchLayoutService } from '../../../services/layout/browser/layoutService.js';
++import { toolEditor } from './islandsControls.js';
++import { SelectionStyle, transformSelection } from '../common/transformSelection.js';
++
++const command = 'cloudStudio.transformSelection';
++const zh = getNLSLanguage() === 'zh-cn';
++const title = zh ? '选区转换' : localize('transform.title', "Transform Selection");
++const styles: readonly [SelectionStyle, string][] = [
++	['camel', 'lowerCamelCase'], ['pascal', 'UpperCamelCase'], ['snake', 'snake_case'],
++	['screaming', 'SCREAMING_SNAKE_CASE'], ['kebab', 'kebab-case'],
++	['words', zh ? '空格分词' : localize('transform.words', "Space-separated words")]
++];
++
++interface Preview extends IQuickPickItem {
++	readonly style: SelectionStyle;
++}
++
++function preview(text: string): string {
++	// 列表只显示单行, 实际编辑仍使用完整文本.
++	const line = text.replace(/\r\n?|\n/g, ' ↵ ').replace(/\t/g, '⇥ ');
++	return line.length > 160 ? line.slice(0, 160).replace(/[\uD800-\uDBFF]$/, '') + '…' : line;
++}
++
++export class IslandsTransformSelection extends Disposable {
++	private readonly current = this._register(new MutableDisposable<DisposableStore>());
++
++	constructor(
++		@IWorkbenchLayoutService private readonly layout: IWorkbenchLayoutService,
++		@IEditorService private readonly editors: IEditorService,
++		@IUriIdentityService private readonly identity: IUriIdentityService,
++		@IQuickInputService private readonly quick: IQuickInputService,
++		@INotificationService private readonly notifications: INotificationService,
++		@IContextMenuService private readonly menus: IContextMenuService,
++		@IContextViewService private readonly views: IContextViewService
++	) {
++		super();
++		this._register(CommandsRegistry.registerCommand(command, (_accessor, resource?: URI, _hit?: unknown, editorId?: string) => this.show(resource, editorId)));
++		this._register(MenuRegistry.appendMenuItem(MenuId.EditorContext, {
++			command: { id: command, title: title + '…' }, group: '1_modification', order: 2.5,
++			when: ContextKeyExpr.and(ContextKeyExpr.has('cloudStudio.islandsEditor'), EditorContextKeys.hasNonEmptySelection,
++				EditorContextKeys.writable, ContextKeyExpr.not('inReferenceSearchEditor'), EditorContextKeys.isComposing.toNegated(), EditorContextKeys.isInEmbeddedEditor.toNegated(),
++				EditorPartModalVisibleContext.toNegated(), IsAuxiliaryWindowContext.toNegated())
++		}));
++	}
++
++	private show(resource?: URI, editorId?: string): void {
++		const root = this.layout.mainContainer;
++		const enabled = () => !this._store.isDisposed && this.layout.activeContainer === root && root.matches('.monaco-workbench.cloud-islands-layout');
++		if (!enabled()) {
++			return;
++		}
++
++		// 正文右键传入命中侧的 URI. 差异视图不能把原文选区套到修改侧.
++		const pane = this.editors.activeEditorPane;
++		const control = this.editors.activeTextEditorControl;
++		const original = isDiffEditor(control) ? control.getOriginalEditor() : undefined;
++		const editor = toolEditor(control, editorId);
++		if (!editor?.hasModel() || editor.inComposition || (resource && !this.identity.extUri.isEqual(editor.getModel().uri, resource))) {
++			return;
++		}
++		const writable = () => {
++			// 对比面板的只读标志只代表右侧, 预览和提交都检查命中侧的输入和控件.
++			const input = pane?.input;
++			const target = original && isDiffEditorInput(input) ? (editor === original ? input.original : input.modified) : input;
++			return !editor.getOption(EditorOption.readOnly) && !target?.isReadonly();
++		};
++		if (!writable()) {
++			this.notifications.info(zh ? '无法转换只读编辑器中的选区。' : localize('transform.readOnly', "Cannot transform a selection in a read-only editor."));
++			return;
++		}
++
++		const model = editor.getModel();
++		const version = model.getVersionId();
++		const selections = editor.getSelections();
++		const ranges = selections.filter(selection => !selection.isEmpty());
++		if (!ranges.length) {
++			this.notifications.info(zh ? '请先选中要转换的文本。' : localize('transform.empty', "Select the text to transform first."));
++			return;
++		}
++		// 保留主选区顺序. 只在副本中检测重叠, 相邻选区仍分别转换.
++		const sorted = ranges.slice().sort(Range.compareRangesUsingStarts);
++		if (sorted.some((range, index) => index > 0 && Range.areIntersecting(sorted[index - 1], range))) {
++			this.notifications.info(zh ? '无法转换相互重叠的选区。' : localize('transform.overlap', "Cannot transform overlapping selections."));
++			return;
++		}
++
++		const session = new DisposableStore();
++		this.current.value = session;
++		const picker = this.quick.createQuickPick<Preview>();
++		session.add(picker.onDidHide(() => this.current.clear()));
++		session.add(picker);
++		picker.hideInput = true;
++		picker.sortByLabel = false;
++		picker.title = ranges.length === 1 ? title : zh ? '转换全部 ' + ranges.length + ' 个选区'
++			: localize('transform.all', "Transform All {0} Selections", ranges.length);
++
++		// 只为当前预览的选区生成六行. 切换预览保持同一种转换方式.
++		let index = 0;
++		const render = () => {
++			const active = picker.activeItems[0]?.style;
++			const source = model.getValueInRange(ranges[index]);
++			const count = ranges.length === 1 ? '' : (index + 1) + '/' + ranges.length + '  ·  ';
++			picker.description = count + preview(source);
++			picker.ariaLabel = picker.title + ': ' + picker.description;
++			picker.items = styles.map(([style, label]) => {
++				const result = preview(transformSelection(source, style));
++				return { style, label, description: escapeIcons(result), tooltip: result, ariaLabel: label + ': ' + result, iconClasses: ['islands-transform'] };
++			});
++			const row = picker.items.find(item => item.style === active);
++			if (row) {
++				picker.activeItems = [row];
++			}
++		};
++		if (ranges.length > 1) {
++			const previous = { iconClass: ThemeIcon.asClassName(Codicon.chevronLeft), tooltip: zh ? '预览上一个选区' : localize('transform.previous', "Preview Previous Selection") };
++			const next = { iconClass: ThemeIcon.asClassName(Codicon.chevronRight), tooltip: zh ? '预览下一个选区' : localize('transform.next', "Preview Next Selection") };
++			picker.buttons = [previous, next];
++			session.add(picker.onDidTriggerButton(button => {
++				index = (index + (button === previous ? -1 : 1) + ranges.length) % ranges.length;
++				render();
++			}));
++		}
++
++		// 任一选区或模型变化都会使整批预览过期, 即便随后又切回原处.
++		const cancel = () => picker.hide();
++		session.add(this.editors.onDidActiveEditorChange(cancel));
++		session.add(this.layout.onDidChangeActiveContainer(cancel));
++		session.add(editor.onDidChangeCursorSelection(cancel));
++		session.add(editor.onDidChangeModelContent(cancel));
++		session.add(editor.onDidChangeModel(cancel));
++		session.add(editor.onDidDispose(cancel));
++		session.add(editor.onDidChangeConfiguration(event => {
++			if (event.hasChanged(EditorOption.readOnly)) {
++				cancel();
++			}
++		}));
++		const apply = (row: Preview | undefined) => {
++			if (session.isDisposed || !row || !picker.items.includes(row)) {
++				return;
++			}
++			picker.hide();
++			// 关闭弹层可能触发焦点恢复或编辑器切换. 真正写入前再核实快照及所有光标方向.
++			if (!enabled() || pane !== this.editors.activeEditorPane || control !== this.editors.activeTextEditorControl
++				|| editor.getModel() !== model || model.getVersionId() !== version || editor.inComposition || !writable()
++				|| !Selection.selectionsArrEqual(selections, editor.getSelections())) {
++				return;
++			}
++			const edits = ranges.flatMap(range => {
++				const source = model.getValueInRange(range);
++				const text = transformSelection(source, row.style);
++				return text === source ? [] : [{ range, text }];
++			});
++			// 单批提交给编辑器, 空光标和未变选区由原生标记跟踪, 不产生空撤销步.
++			if (edits.length) {
++				editor.pushUndoStop();
++				editor.executeEdits(command, edits);
++				editor.pushUndoStop();
++			}
++		};
++		session.add(picker.onDidAccept(({ inBackground }) => {
++			// 中键不是确认. 清掉后台选择, 避免随后单击同一行被列表去重.
++			if (inBackground) {
++				picker.selectedItems = [];
++				return;
++			}
++			apply(picker.selectedItems[0]);
++		}));
++		render();
++		picker.show();
++
++		// 原生单选列表默认把右击当成确认. 这里只聚焦命中行, 由明确的菜单操作提交.
++		const focus = root.ownerDocument.activeElement;
++		const widget = isHTMLElement(focus) ? focus.closest<HTMLElement>('.quick-input-widget') : null;
++		if (widget) {
++			let menuOpen = false;
++			session.add(registerQuickInputListMenu(widget, (anchor, item) => {
++				const row = picker.activeItems[0];
++				if (!row || row !== item) {
++					return;
++				}
++				const label = zh ? '应用 ' + row.label : localize('transform.apply', "Apply {0}", row.label);
++				this.menus.showContextMenu({
++					getAnchor: () => anchor, domForShadowRoot: widget, hostAsPopover: true,
++					getActions: () => [toAction({ id: command + '.apply', label, run: () => apply(row) })],
++					onHide: () => { menuOpen = false; }
++				});
++				menuOpen = true;
++			}));
++			session.add(toDisposable(() => {
++				if (menuOpen) {
++					this.views.hideContextView(true);
++				}
++			}));
++		}
++	}
++}
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/media/checkRegExp.css
+@@ -0,0 +1,166 @@
++/* 只定位当前检查器, 不改变其它 QuickWidget 的大小或记忆位置. */
++.monaco-workbench.cloud-islands-layout > .quick-input-widget:has(> .quick-input-html-widget > .islands-regexp) {
++	--regexp-width: min(580px, 90%);
++	box-sizing: border-box;
++	width: var(--regexp-width) !important;
++	left: calc((100% - var(--regexp-width)) / 2) !important;
++	top: clamp(16px, 10%, 96px) !important;
++	border: 1px solid var(--islands-line) !important;
++	border-radius: var(--vscode-cornerRadius-xLarge);
++	background: var(--islands-popup, var(--islands-surface)) !important;
++	color: var(--islands-text) !important;
++	box-shadow: var(--islands-shadow, var(--vscode-shadow-xl));
++	overflow: hidden;
++
++	& > .quick-input-header { display: none; }
++}
++
++.monaco-workbench.cloud-islands-layout .islands-regexp {
++	--regexp-font: 13px/20px var(--monaco-monospace-font, monospace);
++	box-sizing: border-box;
++	display: grid;
++	grid-template-columns: minmax(0, 1fr);
++	gap: 8px;
++	max-height: 86vh;
++	overflow: auto;
++	padding: 0 12px 10px;
++	font: var(--vscode-fontSize-body1)/18px var(--vscode-font-family);
++
++	& :is(button, input, textarea, pre, div, label) { box-sizing: border-box; }
++	& :is(.regexp-header, .regexp-bar, .regexp-field, .regexp-options, label) {
++		display: flex;
++		align-items: center;
++		gap: 6px;
++	}
++	& .regexp-header {
++		margin: 0 -12px 2px;
++		padding: 5px 8px 5px 12px;
++		background: var(--islands-frame);
++		border-bottom: 1px solid var(--islands-line);
++	}
++	& :is(.regexp-header > span, .regexp-position) {
++		margin-left: auto;
++		font-size: 12px;
++		color: var(--islands-muted);
++		font-variant-numeric: tabular-nums;
++	}
++	& button.codicon {
++		width: 24px;
++		height: 24px;
++		padding: 0;
++		background: none;
++		border: none;
++		border-radius: 4px;
++		color: inherit;
++		cursor: default;
++		&:hover:not(:disabled) { background: var(--islands-hover); }
++		&:disabled { opacity: .4; }
++	}
++	& :is(button, input, dl):focus-visible {
++		outline: 2px solid var(--islands-accent);
++		outline-offset: -1px;
++	}
++
++	& :is(.regexp-field, .regexp-sample) {
++		position: relative;
++		min-width: 0;
++		border-radius: 5px;
++		border: 1px solid var(--islands-line);
++		background: var(--islands-surface);
++		&:focus-within {
++			border-color: var(--islands-accent);
++			box-shadow: 0 0 0 1px var(--islands-accent);
++		}
++		&:has([aria-invalid="true"]) {
++			border-color: var(--vscode-errorForeground);
++			box-shadow: none;
++		}
++	}
++	& .regexp-field {
++		flex: 1;
++		padding: 4px 8px;
++		font: var(--regexp-font);
++		color: var(--islands-muted);
++	}
++	& .regexp-options {
++		flex-wrap: wrap;
++		gap: 4px 18px;
++		& input { margin: 0; accent-color: var(--islands-accent); }
++	}
++	& textarea {
++		display: block;
++		position: relative;
++		resize: none;
++		width: 100%;
++		min-width: 0;
++		margin: 0;
++		padding: 0;
++		border: none;
++		color: var(--islands-text);
++		background: transparent;
++		font: var(--regexp-font);
++		outline: none !important;
++	}
++	& .regexp-field textarea { scrollbar-width: thin; }
++
++	/* 样例与高亮层共享字宽、行高和内边距. 长行由文本框原生滚动, 空匹配画线而不占字宽. */
++	& .regexp-sample {
++		overflow: hidden;
++		height: clamp(68px, 20vh, 172px);
++		margin-top: -5px;
++
++		& :is(pre, textarea) {
++			padding: 6px 8px;
++			tab-size: 4;
++			white-space: pre;
++			font-variant-ligatures: none;
++		}
++		& textarea { height: 100%; }
++		& pre {
++			position: absolute;
++			inset: 0 auto auto 0;
++			margin: 0;
++			font: var(--regexp-font);
++			font-variant-ligatures: none;
++			pointer-events: none;
++			color: transparent;
++		}
++		& mark {
++			color: transparent;
++			background: color-mix(in srgb, var(--islands-accent) 20%, transparent);
++			&.current {
++				background: color-mix(in srgb, var(--islands-accent) 36%, transparent);
++				box-shadow: inset 0 -2px var(--islands-accent);
++			}
++			&:empty::before {
++				content: "";
++				position: absolute;
++				height: 18px;
++				border-left: 1px solid var(--islands-accent);
++			}
++			&.current:empty::before { border-left-width: 3px; }
++		}
++	}
++	& .regexp-status {
++		min-height: 18px;
++		color: var(--islands-muted);
++		overflow-wrap: anywhere;
++		&.error { color: var(--vscode-errorForeground); }
++	}
++	& .regexp-groups {
++		display: grid;
++		grid-template-columns: minmax(40px, max-content) minmax(0, 1fr);
++		align-content: start;
++		gap: 2px 12px;
++		margin: 0;
++		padding: 6px 8px;
++		border-top: 1px solid var(--islands-line);
++		max-height: clamp(58px, 16vh, 144px);
++		overflow: auto;
++		font: var(--regexp-font);
++		user-select: text;
++		&:empty { display: none; }
++		& dt { max-width: 140px; overflow-wrap: anywhere; color: var(--islands-accent); }
++		& dd { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
++	}
++}
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/media/compareText.css
+@@ -0,0 +1,96 @@
++/* 只改变文本对比的 QuickWidget, 返回摘要时恢复紧凑尺寸. */
++.monaco-workbench.cloud-islands-layout > .quick-input-widget:has(> .quick-input-html-widget > .islands-compare-text) {
++	--compare-width: min(780px, 94%);
++	&:has(.compare-viewer:not([hidden])) { --compare-width: min(1160px, 94%); }
++	box-sizing: border-box;
++	width: var(--compare-width) !important;
++	left: calc((100% - var(--compare-width)) / 2) !important;
++	top: clamp(30px, 9%, 110px) !important;
++	background: var(--islands-surface) !important;
++	color: var(--islands-text) !important;
++	border: 1px solid var(--islands-line) !important;
++	border-radius: 10px;
++	overflow: hidden;
++	& > .quick-input-header { display: none; }
++}
++
++.monaco-workbench.cloud-islands-layout .islands-compare-text {
++	font: var(--vscode-fontSize-body1)/20px var(--vscode-font-family);
++	& > [hidden] { display: none; }
++	& :is(.compare-header, .compare-actions, .compare-sources) {
++		display: flex;
++		align-items: center;
++		gap: 6px;
++	}
++	& .compare-header {
++		background: var(--islands-frame);
++		padding: 6px 10px 6px 14px;
++		border-bottom: 1px solid var(--islands-border);
++		justify-content: space-between;
++	}
++	& :is(.compare-header, .compare-actions, .compare-sources) > button {
++		font: inherit;
++		color: inherit;
++		background: transparent;
++		height: 28px;
++		padding: 0 10px;
++		border: none;
++		border-radius: 5px;
++		&:enabled:hover { background: var(--islands-hover); }
++		&:disabled { color: var(--islands-muted); opacity: 0.7; }
++		&[aria-pressed="true"] { background: var(--islands-selected); }
++		&:focus-visible { outline: 2px solid var(--islands-accent); outline-offset: -2px; }
++		&.compare-primary {
++			color: var(--vscode-button-foreground);
++			background: var(--vscode-button-background);
++			min-width: 78px;
++			&:enabled:hover { background: var(--vscode-button-hoverBackground); }
++			&:disabled { opacity: 0.52; }
++			&:focus-visible { outline-color: currentColor; }
++		}
++	}
++	& .compare-columns {
++		display: grid;
++		grid-template-columns: repeat(2, minmax(0, 1fr));
++	}
++	& .compare-pane {
++		padding: 10px 14px;
++		& + .compare-pane { border-left: 1px solid var(--islands-border); }
++		& > strong { display: block; margin-top: 8px; }
++		& > span { display: block; min-height: 20px; color: var(--islands-muted); }
++		& > pre {
++			margin: 6px 0 0;
++			height: clamp(44px, 30vh - 56px, 140px);
++			padding: 6px 8px;
++			background: var(--islands-frame);
++			border-radius: 5px;
++			white-space: pre;
++			overflow: auto;
++			tab-size: 4;
++			font: 12px/18px var(--monaco-monospace-font);
++			user-select: text;
++		}
++	}
++	& :is(.compare-pane, .compare-columns) > strong, & .compare-actions > span {
++		white-space: nowrap;
++		text-overflow: ellipsis;
++		overflow: hidden;
++	}
++	& .compare-actions {
++		padding: 8px 12px;
++		border-top: 1px solid var(--islands-border);
++		& > :first-child { margin-right: auto; }
++	}
++	& .compare-viewer:not([hidden]) {
++		display: flex;
++		flex-direction: column;
++		height: min(720px, 80vh - 42px);
++		& > .compare-actions { padding-block: 4px; border-top: none; }
++		& > .compare-columns {
++			background: var(--islands-frame);
++			border-block: 1px solid var(--islands-border);
++			& > strong { padding: 4px 12px; }
++		}
++	}
++	& .compare-host { flex: 1; min-height: 0; overflow: hidden; }
++}
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/media/transformSelection.css
+@@ -0,0 +1,34 @@
++/* 保持 QuickPick 的原生行高与焦点. 固定格式列, 原文和结果使用编辑器等宽字体. */
++.monaco-workbench.cloud-islands-layout > .quick-input-widget:has(.monaco-icon-label.islands-transform) {
++	& .quick-input-description,
++	& .islands-transform .monaco-icon-description-container {
++		font-family: var(--monaco-monospace-font, monospace);
++		white-space: pre;
++		text-overflow: ellipsis;
++		overflow: hidden;
++		min-width: 0;
++	}
++
++	& .islands-transform .monaco-icon-label-container {
++		display: flex;
++		align-items: baseline;
++		gap: 12px;
++
++		& > .monaco-icon-name-container {
++			flex: 0 0 min(46%, 184px);
++			text-overflow: ellipsis;
++			overflow: hidden;
++			font-weight: 500;
++		}
++
++		& .label-description {
++			white-space: pre;
++			opacity: 1;
++			margin: 0;
++		}
++	}
++
++	& .monaco-list-row.focused .islands-transform .label-description {
++		color: var(--islands-text);
++	}
++}
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/common/transformSelection.ts
+@@ -0,0 +1,35 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++export type SelectionStyle = 'camel' | 'pascal' | 'snake' | 'screaming' | 'kebab' | 'words';
++
++// 只合并词之间的常用分隔符, 保留缩进、换行、外围下划线和代码标点.
++const phrase = /[\p{L}\p{N}][\p{L}\p{M}\p{N}]*(?:[._\p{Zs}\t-]+[\p{L}\p{N}][\p{L}\p{M}\p{N}]*)*/gu;
++
++export function transformSelection(text: string, style: SelectionStyle): string {
++	return text.replace(phrase, name => {
++		// 数字留在前词末尾. HTTPServer 在 S 前断开, 组合音标始终和前一个字母一起移动.
++		const words = name
++			.replace(/([\p{Ll}\p{Lo}\p{N}]\p{M}*)(?=[\p{Lu}\p{Lt}])/gu, '$1 ')
++			.replace(/([\p{Lu}\p{Lt}]\p{M}*)(?=[\p{Lu}\p{Lt}]\p{M}*\p{Ll})/gu, '$1 ')
++			.split(/[._\p{Zs}\t-]+/u);
++
++		if (style === 'camel' || style === 'pascal') {
++			// 常量名先还原为单词. 混合大小写中的缩写保留原拼法, 如 parseHTTPResponse.
++			const constant = !/\p{Ll}/u.test(name);
++			return words.map((word, index) => {
++				if (style === 'camel' && index === 0) {
++					return word.toLowerCase();
++				}
++				return (constant ? word.toLowerCase() : word).replace(/^./u, first => first.toUpperCase());
++			}).join('');
++		}
++
++		if (style === 'screaming') {
++			return words.join('_').toUpperCase();
++		}
++		return words.join(style === 'words' ? ' ' : style === 'snake' ? '_' : '-').toLowerCase();
++	});
++}
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/test/common/transformSelection.test.ts
+@@ -0,0 +1,55 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import assert from 'assert';
++import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../base/test/common/utils.js';
++import { transformSelection } from '../../common/transformSelection.js';
++
++suite('Cloud Studio Transform Selection', () => {
++	ensureNoDisposablesAreLeakedInTestSuite();
++
++	test('offers six spellings for the same selected phrase', () => {
++		const text = 'user  profile.name_v2-id';
++		assert.strictEqual(transformSelection(text, 'camel'), 'userProfileNameV2Id');
++		assert.strictEqual(transformSelection(text, 'pascal'), 'UserProfileNameV2Id');
++		assert.strictEqual(transformSelection(text, 'snake'), 'user_profile_name_v2_id');
++		assert.strictEqual(transformSelection(text, 'screaming'), 'USER_PROFILE_NAME_V2_ID');
++		assert.strictEqual(transformSelection(text, 'kebab'), 'user-profile-name-v2-id');
++		assert.strictEqual(transformSelection(text, 'words'), 'user profile name v2 id');
++	});
++
++	test('splits acronym tails and keeps digits with their word', () => {
++		assert.strictEqual(transformSelection('myHTTPServer2_v2', 'snake'), 'my_http_server2_v2');
++		assert.strictEqual(transformSelection('XMLHttpRequest', 'camel'), 'xmlHttpRequest');
++		assert.strictEqual(transformSelection('parseHTTPResponse', 'pascal'), 'ParseHTTPResponse');
++		assert.strictEqual(transformSelection('HTTP2Client42ID', 'words'), 'http2 client42 id');
++		assert.strictEqual(transformSelection('2nd place', 'camel'), '2ndPlace');
++	});
++
++	test('normalizes constant names independently of nearby names', () => {
++		assert.strictEqual(transformSelection('MAX_BUFFER_SIZE', 'camel'), 'maxBufferSize');
++		assert.strictEqual(transformSelection('MAX_BUFFER_SIZE, getURL', 'pascal'), 'MaxBufferSize, GetURL');
++	});
++
++	test('respects non-ASCII letters, combining marks and supplementary code points', () => {
++		assert.strictEqual(transformSelection('cafe\u0301AuLait', 'kebab'), 'cafe\u0301-au-lait');
++		assert.strictEqual(transformSelection('XME\u0301cole', 'snake'), 'xm_e\u0301cole');
++		assert.strictEqual(transformSelection('приветМир', 'words'), 'привет мир');
++		assert.strictEqual(transformSelection('变量HTTPServer２Port', 'snake'), '变量_http_server２_port');
++		assert.strictEqual(transformSelection('𐐨_name', 'pascal'), '𐐀Name');
++		assert.strictEqual(transformSelection('straße_name', 'screaming'), 'STRASSE_NAME');
++	});
++
++	test('keeps line endings, indentation, edge separators and punctuation', () => {
++		const text = '\t__getValue__ = "oneTwo";\r\n  --nextItem-- \u{1F41D}\n';
++		assert.strictEqual(transformSelection(text, 'snake'), '\t__get_value__ = "one_two";\r\n  --next_item-- \u{1F41D}\n');
++	});
++
++	test('does not invent words or change an already matching selection', () => {
++		for (const text of ['', '   ', '_-_.', '\r\n', '\u{1F41D}', '123', 'already_snake']) {
++			assert.strictEqual(transformSelection(text, 'snake'), text);
++		}
++	});
++});

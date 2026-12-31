@@ -1,0 +1,1412 @@
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsBranchActions.ts
+@@ -0,0 +1,151 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import { $, addDisposableListener, append, EventHelper, EventType, getActiveElement, isHTMLElement, sharedMutationObserver } from '../../../../base/browser/dom.js';
++import { StandardKeyboardEvent } from '../../../../base/browser/keyboardEvent.js';
++import { CancellationToken } from '../../../../base/common/cancellation.js';
++import { Event } from '../../../../base/common/event.js';
++import { DisposableStore, toDisposable } from '../../../../base/common/lifecycle.js';
++import { Schemas } from '../../../../base/common/network.js';
++import Severity from '../../../../base/common/severity.js';
++import { URI } from '../../../../base/common/uri.js';
++import { getNLSLanguage, localize } from '../../../../nls.js';
++import { ICommandService } from '../../../../platform/commands/common/commands.js';
++import { IKeybindingService } from '../../../../platform/keybinding/common/keybinding.js';
++import { ResultKind } from '../../../../platform/keybinding/common/keybindingResolver.js';
++import { IInputBox, IQuickInput, IQuickInputService, QuickInputType } from '../../../../platform/quickinput/common/quickInput.js';
++import { ISCMHistoryItem, ISCMHistoryItemRef as Ref } from '../../scm/common/history.js';
++
++const zh = getNLSLanguage() === 'zh-cn';
++
++export const branchMenuCommands = [
++	{ mode: 'create', id: 'cloudStudio.gitNewBranch', command: 'git.branch', title: zh ? '新建分支…' : localize('branches.new', "New Branch...") },
++	{ mode: 'merge', id: 'cloudStudio.gitMerge', command: 'git.merge', title: zh ? '合并到当前分支…' : localize('branches.merge', "Merge into Current...") }
++] as const;
++
++export function sameRef(a: Ref | undefined, b: Ref | undefined): boolean {
++	return a?.id === b?.id && a?.revision === b?.revision && a?.name === b?.name;
++}
++
++export function mergeSource(ref: Ref | undefined, head: Ref | undefined): boolean {
++	// 只合入明确的本地目标分支. 不把同名标签、远程 HEAD 或分离头当成目标.
++	return !!head?.name && !!head.revision && head.id === 'refs/heads/' + head.name
++		&& !!ref?.name && !!ref.revision && ref.id !== head.id && ref.revision !== head.revision
++		&& (ref.id === 'refs/heads/' + ref.name || ref.id === 'refs/tags/' + ref.name
++			|| (ref.id === 'refs/remotes/' + ref.name && !ref.name.endsWith('/HEAD')));
++}
++
++export function verifyRefs(fresh: Ref[] | undefined, ref: Ref, head: Ref): boolean {
++	return !!fresh && [ref, head].every(expected => fresh.some(candidate => sameRef(candidate, expected)));
++}
++
++// Git 命令按路径猜测仓库, 子仓库刚关闭时可能回退到父仓库. 先用扩展 API 核实精确根和 HEAD.
++export async function verifyRepository(commands: ICommandService, root: URI, head: Ref | undefined, token: CancellationToken): Promise<boolean> {
++	if (!head?.revision) {
++		return false;
++	}
++	const roots = await commands.executeCommand<string[]>('git.api.getRepositories');
++	const exact = roots?.find(value => {
++		const uri = URI.parse(value, true);
++		return uri.scheme === Schemas.file && uri.path === root.path && (root.scheme === Schemas.vscodeRemote || uri.authority === root.authority);
++	});
++	if (!exact || token.isCancellationRequested) {
++		return false;
++	}
++	const state = await commands.executeCommand<{ HEAD?: { name?: string; commit?: string }; rebaseCommit?: unknown; mergeChanges: unknown[] } | null>('git.api.getRepositoryState', exact);
++	return !!state?.HEAD && !state.rebaseCommit && !state.mergeChanges.length && state.HEAD.commit === head.revision
++		&& (!head.id.startsWith('refs/heads/') || state.HEAD.name === head.name);
++}
++
++function isBranchNameInput(candidate: IQuickInput | undefined): candidate is IInputBox {
++	if (candidate?.type !== QuickInputType.InputBox || !candidate.ignoreFocusOut || candidate.title || candidate.step) {
++		return false;
++	}
++	const box = candidate as IInputBox;
++	// 扩展不传命令来源. 只识别本次操作的首个输入框, 同时匹配命名提示和占位符.
++	return !box.password && ((box.placeholder === 'Branch name' && box.prompt === 'Please provide a new branch name')
++		|| (/^分支名(?:称)?$/.test(box.placeholder ?? '') && /^请(?:提供|输入)(?:一个)?新(?:的)?分支名(?:称)?[。.]?$/.test(box.prompt ?? '')));
++}
++
++// git.branch 只接受历史起点. 在它自己的 InputBox 上补足来源、仓库和确认操作, 保留扩展的命名规则、随机生成和校验.
++export async function showBranchInput(store: DisposableStore, quick: IQuickInputService, commands: ICommandService, keys: IKeybindingService,
++	workbench: HTMLElement, root: URI, repo: string, ref: Ref, item: ISCMHistoryItem, valid: () => boolean, stale: CancellationToken): Promise<void> {
++	store.add(Event.once(quick.onShow)(() => {
++		const input = quick.currentQuickInput;
++		if (!isBranchNameInput(input)) {
++			return;
++		}
++		// onShow 先于原生输入框聚焦. 等它完成布局后仅增强同一个可见输入框.
++		queueMicrotask(() => {
++			if (store.isDisposed || quick.currentQuickInput !== input) {
++				return;
++			}
++			if (stale.isCancellationRequested || !valid()) {
++				input.hide();
++				return;
++			}
++			const container = getActiveElement(workbench.ownerDocument)?.closest('.quick-input-widget[data-islands-picker="input"]');
++			if (!isHTMLElement(container) || container.parentElement !== workbench) {
++				return;
++			}
++			input.title = zh ? '新建分支' : localize('branches.newTitle', "New Branch");
++			input.description = zh ? '起点: ' + ref.name + ' · ' + item.id.slice(0, 8) : localize('branches.source', "From: {0} · {1}", ref.name, item.id.slice(0, 8));
++			const bar = append(container, $('.islands-branch-form'));
++			append(bar, $('bdi', { title: repo }, repo));
++			const cancel = append(bar, $<HTMLButtonElement>('button', { type: 'button' }, zh ? '取消' : localize('branches.cancel', "Cancel")));
++			const create = append(bar, $<HTMLButtonElement>('button.primary', { type: 'button' }, zh ? '创建并切换' : localize('branches.submit', "Create and Checkout")));
++			const scope = store.add(new DisposableStore());
++			scope.add(toDisposable(() => {
++				bar.remove();
++				if (quick.currentQuickInput === input) {
++					input.hide();
++				}
++			}));
++			scope.add(input.onDidHide(() => scope.dispose()));
++			scope.add(stale.onCancellationRequested(() => scope.dispose()));
++			const current = () => !scope.isDisposed && quick.currentQuickInput === input;
++			let submitted = false;
++			const allowed = () => !submitted && current() && valid() && input.enabled && !input.busy && !!input.value.trim() && input.severity !== Severity.Error;
++			const update = () => create.disabled = !allowed();
++			scope.add(input.onDidChangeValue(update));
++			// 扩展校验通过 RPC 异步返回, 不能只在用户输入时读取旧的错误状态.
++			scope.add(sharedMutationObserver.observe(container, scope, { childList: true, subtree: true, attributes: true, attributeFilter: ['class'] })(update));
++			update();
++			scope.add(addDisposableListener(cancel, EventType.CLICK, () => {
++				if (current()) {
++					input.hide();
++				}
++			}));
++			scope.add(addDisposableListener(create, EventType.CLICK, () => {
++				if (allowed()) {
++					submitted = true;
++					create.disabled = true;
++					input.accept();
++				}
++			}));
++			// 原生 quickInput.accept 会把取消按钮上的 Enter 当提交. 只接管该默认绑定, 不拦截用户命令和输入法.
++			scope.add(addDisposableListener(container, EventType.KEY_DOWN, event => {
++				if (event.key !== 'Enter' || event.defaultPrevented || event.isComposing || keys.inChordMode) {
++					return;
++				}
++				if (!isHTMLElement(event.target)) {
++					return;
++				}
++				const result = keys.softDispatch(new StandardKeyboardEvent(event), event.target);
++				if (result.kind === ResultKind.KbFound && result.commandId === 'quickInput.accept') {
++					if (event.target === cancel || event.target === create) {
++						EventHelper.stop(event, true);
++						if (!event.repeat) {
++							event.target.click();
++						}
++					} else if (!allowed() || event.repeat) {
++						EventHelper.stop(event, true);
++					}
++				}
++			}));
++		});
++	}));
++	await commands.executeCommand('git.branch', root, item);
++}
+--- a/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsBranches.ts
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsBranches.ts
+@@ -7,7 +7,7 @@
+ import { StandardKeyboardEvent } from '../../../../base/browser/keyboardEvent.js';
+ import { IListRenderer } from '../../../../base/browser/ui/list/list.js';
+ import { List } from '../../../../base/browser/ui/list/listWidget.js';
+-import { cancelOnDispose } from '../../../../base/common/cancellation.js';
++import { cancelOnDispose, CancellationTokenSource } from '../../../../base/common/cancellation.js';
+ import { onUnexpectedError } from '../../../../base/common/errors.js';
+ import { Disposable, DisposableStore, MutableDisposable } from '../../../../base/common/lifecycle.js';
+ import { autorun } from '../../../../base/common/observable.js';
+@@ -25,6 +25,8 @@
+ import { IWorkbenchLayoutService } from '../../../services/layout/browser/layoutService.js';
+ import { ISCMHistoryItemRef, ISCMHistoryProvider } from '../../scm/common/history.js';
+ import { ISCMRepository, ISCMService, ISCMViewService } from '../../scm/common/scm.js';
++import { branchMenuCommands, mergeSource, sameRef, showBranchInput, verifyRefs, verifyRepository } from './islandsBranchActions.js';
++import { cyclePopupFocus } from './islandsControls.js';
+ 
+ const chinese = getNLSLanguage() === 'zh-cn';
+ const title = chinese ? 'Git 分支' : localize('branches.title', "Git Branches");
+@@ -32,7 +34,9 @@
+ const loading = chinese ? '正在加载…' : localize('branches.loading', "Loading...");
+ const stale = chinese ? '分支或仓库已变化, 请刷新' : localize('branches.changed', "References changed. Refresh to continue.");
+ const unavailable = chinese ? '没有可用的 Git 仓库' : localize('branches.noRepo', "No Git repository available");
+-const createLabel = chinese ? '新建并切换分支…' : localize('branches.create', "New Branch and Checkout...");
++const createLabel = branchMenuCommands[0].title;
++const mergeLabel = branchMenuCommands[1].title;
++const mergeCommand = 'git.repositories.merge';
+ const logLabel = chinese ? '在 Git 日志中显示' : localize('branches.log', "Show in Git Log");
+ const groups = [
+ 	{ prefix: 'refs/heads/', icon: 'git-branch', label: chinese ? '本地' : localize('branches.local', "Local") },
+@@ -42,11 +46,8 @@
+ 
+ type Ref = ISCMHistoryItemRef;
+ type Row = { key: string; label: string; icon: string; info: string; ref?: Ref; current?: boolean };
+-type Operation = 'cloudStudio.gitLog' | 'git.branch' | 'git.checkout' | 'git.checkoutDetached' | 'git.graph.checkout';
+-
+-function sameRef(a: Ref | undefined, b: Ref | undefined): boolean {
+-	return a?.id === b?.id && a?.revision === b?.revision && a?.name === b?.name;
+-}
++type Mode = 'browse' | 'create' | 'merge';
++type Operation = 'cloudStudio.gitLog' | typeof mergeCommand | 'git.branch' | 'git.checkout' | 'git.checkoutDetached' | 'git.graph.checkout';
+ 
+ function checkoutCommand(ref: Ref, current: Ref | undefined): Operation | undefined {
+ 	// git.checkout 接受短名而不是完整 ref. 不能把远程短名当本地分支或把选项传给 Git.
+@@ -79,15 +80,19 @@
+ 		@IDialogService private readonly dialogs: IDialogService
+ 	) {
+ 		super();
+-		this._register(CommandsRegistry.registerCommand('cloudStudio.gitBranches', (_accessor, root?: URI) => {
++		const open = (mode: Mode, root?: URI) => {
+ 			if (!this.session.value && !this.dialogs.hasDialog && this.layout.activeContainer === this.layout.mainContainer
+ 				&& this.layout.mainContainer.matches('.monaco-workbench.cloud-islands-layout')) {
+-				this.show(root);
+-			}
+-		}));
++				this.show(mode, root);
++			}
++		};
++		this._register(CommandsRegistry.registerCommand('cloudStudio.gitBranches', (_accessor, root?: URI) => open('browse', root)));
++		for (const { id, mode } of branchMenuCommands) {
++			this._register(CommandsRegistry.registerCommand(id, () => open(mode)));
++		}
+ 	}
+ 
+-	private show(requested?: URI): void {
++	private show(mode: Mode, requested?: URI): void {
+ 		const store = new DisposableStore();
+ 		this.session.value = store;
+ 		const work = store.add(new MutableDisposable<DisposableStore>());
+@@ -119,7 +124,10 @@
+ 		const refresh = button(header, 'refresh', chinese ? '刷新' : localize('branches.refresh', "Refresh"));
+ 		const close = button(header, 'close', chinese ? '关闭' : localize('branches.close', "Close"));
+ 		const main = append(popup, $('.branches-main'));
+-		const create = button(main, 'add', createLabel, true);
++		const tools = append(main, $('.branches-tools'));
++		const create = button(tools, 'add', createLabel, true);
++		const chooseMerge = button(tools, 'git-merge', mergeLabel, true);
++		const scope = append(main, $('.branches-scope'));
+ 		const host = append(main, $('.branches-list'));
+ 		const details = append(popup, $('.branches-details'));
+ 		const summary = append(details, $('.branches-summary'));
+@@ -127,6 +135,7 @@
+ 		const copy = button(details, 'copy', chinese ? '复制名称' : localize('branches.copy', "Copy Name"), true);
+ 		const branch = button(details, 'git-branch-create', chinese ? '从此处新建并切换分支…' : localize('branches.from', "New Branch from Here and Checkout..."), true);
+ 		const checkout = button(details, 'git-branch', '', true);
++		const merge = button(details, 'git-merge', mergeLabel, true);
+ 		const footer = append(popup, $('.branches-footer'));
+ 		const repoName = append(footer, $('bdi'));
+ 		const status = append(footer, $('span', { role: 'status' }));
+@@ -178,9 +187,10 @@
+ 		let ready = false;
+ 		let checking = false;
+ 		let sync = '';
++		let previousQuery = '';
+ 
+ 		const live = () => !!repository && !!root && this.scm.getRepository(repository.id) === repository && resolveRepo() === repository
+-			&& provider?.historyProvider.get() === history && sameRef(head, history?.historyItemRef.get())
++			&& provider?.rootUri === root && provider?.historyProvider.get() === history && sameRef(head, history?.historyItemRef.get())
+ 			&& this.layout.mainContainer.matches('.monaco-workbench.cloud-islands-layout');
+ 		const canRun = (id: Operation, ref?: Ref) => !!ref?.revision && ready && !checking && live() && !!CommandsRegistry.getCommand(id)
+ 			&& (id === 'cloudStudio.gitLog' || (!this.context.getContextKeyValue<boolean>('operationInProgress')
+@@ -194,11 +204,14 @@
+ 		};
+ 		const buttons = () => {
+ 			setEnabled(create, canRun('git.branch', head));
++			setEnabled(chooseMerge, canRun(mergeCommand, head) && head?.id === 'refs/heads/' + head?.name);
+ 			setEnabled(branch, canRun('git.branch', selected));
++			merge.hidden = mode === 'create' || !mergeSource(selected, head);
++			setEnabled(merge, !merge.hidden && canRun(mergeCommand, selected));
+ 			setEnabled(log, canRun('cloudStudio.gitLog', selected));
+ 			const command = selected && checkoutCommand(selected, head);
+ 			setEnabled(checkout, !!command && canRun(command, selected));
+-			checkout.hidden = !command;
++			checkout.hidden = !command || mode !== 'browse';
+ 		};
+ 
+ 		// 选择只进入分支操作页. 让返回按钮先获得焦点, 连按 Enter 也不会检出.
+@@ -207,16 +220,34 @@
+ 			checking = false;
+ 			selected = ref;
+ 			main.hidden = search.hidden = !!ref;
+-			details.hidden = back.hidden = selection.hidden = !ref;
++			details.hidden = selection.hidden = !ref;
++			back.hidden = !ref && mode === 'browse';
++			tools.hidden = mode !== 'browse';
++			scope.hidden = mode === 'browse';
++			branch.hidden = mode === 'merge';
++			branch.classList.toggle('branches-primary', mode === 'create');
++			merge.classList.toggle('branches-primary', mode === 'merge');
++			const prompt = mode === 'create' ? (chinese ? '选择新分支的起点' : localize('branches.base', "Choose a Starting Point"))
++				: (chinese ? '选择要合并的分支或标签' : localize('branches.mergeFrom', "Select a Branch or Tag to Merge"));
++			input.ariaLabel = input.placeholder = mode === 'browse' ? hint : prompt;
++			scope.textContent = mode === 'create' ? createLabel : (chinese ? '合并到: ' + (head?.name ?? '') : localize('branches.into', "Merge into: {0}", head?.name ?? ''));
++			scope.title = scope.textContent;
+ 			selection.title = selection.textContent = ref?.name ?? '';
+ 			if (ref) {
++				// 目标明确时将主操作移到摘要下一项, 保持视觉顺序和 Tab 顺序一致.
++				summary.after(mode === 'create' ? branch : mode === 'merge' ? merge : log);
+ 				const command = checkoutCommand(ref, head);
+ 				const label = command === 'git.graph.checkout' ? (chinese ? '检出跟踪分支' : localize('branches.track', "Checkout Tracking Branch"))
+ 					: command === 'git.checkoutDetached' ? (chinese ? '检出标签 (分离 HEAD)' : localize('branches.detach', "Checkout Tag (Detached HEAD)"))
+ 					: (chinese ? '切换到此分支' : localize('branches.switch', "Checkout Branch"));
+ 				checkout.title = checkout.ariaLabel = label;
+ 				checkout.lastElementChild!.textContent = label;
+-				summary.textContent = ref.id + (ref.revision ? ' · ' + ref.revision.slice(0, 8) : '');
++				const sourceLabel = ref.id + (ref.revision ? ' · ' + ref.revision.slice(0, 8) : '');
++				summary.textContent = mode === 'merge' && head ? sourceLabel + '\n→ ' + head.id + ' · ' + head.revision?.slice(0, 8) : sourceLabel;
++				const into = head?.name ?? '';
++				const mergeTitle = chinese ? '合并到 ' + into + '…' : localize('branches.mergeTarget', "Merge into {0}...", into);
++				merge.title = merge.ariaLabel = mergeTitle;
++				merge.lastElementChild!.textContent = mergeTitle;
+ 				status.textContent = '';
+ 				back.focus();
+ 			} else {
+@@ -232,7 +263,8 @@
+ 		const render = () => {
+ 			const previous = list.getFocusedElements()[0]?.key;
+ 			const query = input.value.toLowerCase().trim();
+-			const matches = (ref: Ref) => !query || ref.name.toLowerCase().includes(query) || !!ref.revision?.toLowerCase().startsWith(query);
++			const matches = (ref: Ref) => (mode !== 'merge' || mergeSource(ref, head))
++				&& (!query || ref.name.toLowerCase().includes(query) || !!ref.revision?.toLowerCase().startsWith(query));
+ 			const rows: Row[] = [];
+ 			let count = 0;
+ 			if (head && matches(head)) {
+@@ -263,9 +295,19 @@
+ 			} else {
+ 				input.removeAttribute('aria-activedescendant');
+ 			}
+-			status.textContent = count ? String(count) : (chinese ? '没有匹配的分支或标签' : localize('branches.empty', "No matching branches or tags"));
+-		};
+-
++			status.textContent = mode === 'merge' && !head?.id.startsWith('refs/heads/')
++				? (chinese ? '请先切换到本地分支' : localize('branches.noTarget', "Check out a local branch first"))
++				: count ? String(count) : (chinese ? '没有匹配的分支或标签' : localize('branches.empty', "No matching branches or tags"));
++		};
++
++		// 选择起点和合并来源共用真实引用树. 返回管理页时恢复原搜索词.
++		const choose = (next: 'create' | 'merge') => {
++			previousQuery = input.value;
++			mode = next;
++			input.value = '';
++			actions();
++			render();
++		};
+ 		const load = async () => {
+ 			ready = false;
+ 			actions();
+@@ -298,25 +340,67 @@
+ 			if (!id || !ref?.revision || !root || !history || !canRun(id, ref) || this.dialogs.hasDialog) {
+ 				return;
+ 			}
++			const source = history;
++			const target = head;
++			if (id === mergeCommand && (!target || !mergeSource(ref, target))) {
++				return;
++			}
+ 			checking = true;
+ 			buttons();
+ 			status.textContent = loading;
+ 			work.value = new DisposableStore();
+ 			const token = cancelOnDispose(work.value);
+-			const source = history;
++			if (id === mergeCommand && target) {
++				// 合并有实际写入, 只有在用户看过目标、来源、仓库并明确确认后才复核并提交.
++				const from = ref.id + ' · ' + ref.revision.slice(0, 8);
++				const into = target.id + ' · ' + target.revision?.slice(0, 8);
++				let confirmed = false;
++				widget.ignoreFocusOut = true;
++				try {
++					const result = await this.dialogs.confirm({
++						type: 'question', custom: true, token,
++						message: chinese ? '合并到当前分支？' : localize('branches.mergeConfirm', "Merge into the current branch?"),
++						detail: [this.labels.getUriLabel(root), chinese ? '来源: ' + from : localize('branches.fromRef', "From: {0}", from),
++							chinese ? '目标: ' + into : localize('branches.toRef', "Into: {0}", into),
++							chinese ? '可能创建合并提交或产生冲突。' : localize('branches.mergeNote', "This may create a merge commit or cause conflicts.")].join('\n'),
++						primaryButton: chinese ? '合并' : localize('branches.mergeButton', "Merge")
++					});
++					confirmed = result.confirmed;
++				} finally {
++					if (!store.isDisposed) {
++						widget.ignoreFocusOut = false;
++						if (!confirmed && !token.isCancellationRequested) {
++							checking = false;
++							status.textContent = '';
++							buttons();
++							back.focus();
++						}
++					}
++				}
++				if (!confirmed || token.isCancellationRequested) {
++					return;
++				}
++			}
+ 			// git.branch 和 git.graph.checkout 要真实历史条目, 后者还依赖其 references.
+ 			const item = id === 'git.branch' || id === 'git.graph.checkout'
+ 				? await source.resolveHistoryItem(ref.revision, token).catch(() => undefined) : undefined;
+ 			if (token.isCancellationRequested) {
+ 				return;
+ 			}
+-			const fresh = ref.id === ref.revision ? source.historyItemRef.get()
+-				: (await source.provideHistoryItemRefs([ref.id], token).catch(() => undefined))?.find(candidate => candidate.id === ref.id);
++			const mergeTarget = id === mergeCommand ? target : undefined;
++			const fresh = ref.id === ref.revision ? (sameRef(source.historyItemRef.get(), ref) ? [ref] : [])
++				: await source.provideHistoryItemRefs(mergeTarget ? [ref.id, mergeTarget.id] : [ref.id], token).catch(() => undefined);
+ 			if (token.isCancellationRequested) {
+ 				return;
+ 			}
++			const exact = id === mergeCommand || id === 'git.branch'
++				? await verifyRepository(this.commands, root, target, token).catch(() => false) : true;
++			if (token.isCancellationRequested) {
++				return;
++			}
+ 			checking = false;
+-			if (!sameRef(fresh, ref) || !canRun(id, ref) || this.dialogs.hasDialog
++			const matches = mergeTarget ? sameRef(mergeTarget, head) && verifyRefs(fresh, ref, mergeTarget) : fresh?.some(candidate => sameRef(candidate, ref));
++			if (!exact || !matches || !canRun(id, ref) || this.dialogs.hasDialog
+ 				|| (id === 'git.branch' && item?.id !== ref.revision)
+ 				|| (id === 'git.graph.checkout' && (item?.id !== ref.revision || !item.references?.some(candidate => sameRef(candidate, ref))))) {
+ 				ready = false;
+@@ -330,7 +414,45 @@
+ 				case 'git.checkout': await this.commands.executeCommand(id, root, ref.name); break;
+ 				case 'git.checkoutDetached': await this.commands.executeCommand(id, root, ref.revision); break;
+ 				case 'git.graph.checkout': await this.commands.executeCommand(id, root, item, ref.id); break;
+-				case 'git.branch': await this.commands.executeCommand(id, root, item); break;
++				case mergeCommand:
++					await this.commands.executeCommand(id, root, { id: ref.id, name: ref.name });
++					break;
++				case 'git.branch': {
++					if (!item) {
++						return;
++					}
++					const naming = new DisposableStore();
++					this.session.value = naming;
++					// 输入框可能晚于引用变更到达. 保留一次性识别, 让晚到的旧命名请求同样取消.
++					const invalid = naming.add(new CancellationTokenSource());
++					naming.add(this.scm.onDidRemoveRepository(removed => {
++						if (removed === repository) {
++							invalid.cancel();
++						}
++					}));
++					const initialChanges = source.historyItemRefChanges.get();
++					naming.add(autorun(reader => {
++						const changes = source.historyItemRefChanges.read(reader);
++						const changed = changes !== initialChanges && (changes.modified.some(change => change.id === ref.id && !sameRef(change, ref))
++							|| changes.removed.some(change => change.id === ref.id));
++						if (changed || !sameRef(source.historyItemRef.read(reader), target) || provider?.historyProvider.read(reader) !== source
++							|| (!requested && this.views.activeRepository.read(reader)?.repository !== repository)) {
++							invalid.cancel();
++						}
++					}));
++					try {
++						if (invalid.token.isCancellationRequested || naming.isDisposed) {
++							return;
++						}
++						await showBranchInput(naming, this.quick, this.commands, this.keys, this.layout.mainContainer,
++							root, this.labels.getUriLabel(root), ref, item, () => canRun('git.branch', ref), invalid.token);
++					} finally {
++						if (this.session.value === naming) {
++							this.session.clear();
++						}
++					}
++					break;
++				}
+ 			}
+ 		};
+ 		const activate = (row: Row) => {
+@@ -364,7 +486,7 @@
+ 			const row = list.element(index);
+ 			if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+ 				select((index + list.length + (e.key === 'ArrowDown' ? 1 : -1)) % list.length);
+-			} else if (e.key === 'Enter' || (e.key === 'ArrowRight' && !input.value && (row.ref || collapsed.has(row.key)))
++			} else if ((e.key === 'Enter' && !e.repeat) || (e.key === 'ArrowRight' && !input.value && (row.ref || collapsed.has(row.key)))
+ 				|| (e.key === 'ArrowLeft' && !input.value && !row.ref && !collapsed.has(row.key))) {
+ 				activate(row);
+ 			} else {
+@@ -372,15 +494,24 @@
+ 			}
+ 			EventHelper.stop(e, true);
+ 		}));
++		store.add(cyclePopupFocus(popup));
+ 		store.add(addDisposableListener(back, EventType.CLICK, () => {
+-			actions();
+-			if (ready) {
+-				render();
++			if (!selected) {
++				mode = 'browse';
++				input.value = previousQuery;
++				void load();
++			} else {
++				actions();
++				if (ready) {
++					render();
++				}
+ 			}
+ 		}));
+ 		store.add(addDisposableListener(close, EventType.CLICK, () => widget.hide()));
+ 		store.add(addDisposableListener(refresh, EventType.CLICK, () => void load()));
+-		store.add(addDisposableListener(create, EventType.CLICK, () => run('git.branch', head).catch(onUnexpectedError)));
++		store.add(addDisposableListener(create, EventType.CLICK, () => choose('create')));
++		store.add(addDisposableListener(chooseMerge, EventType.CLICK, () => choose('merge')));
++		store.add(addDisposableListener(merge, EventType.CLICK, () => run(mergeCommand, selected).catch(onUnexpectedError)));
+ 		store.add(addDisposableListener(branch, EventType.CLICK, () => run('git.branch', selected).catch(onUnexpectedError)));
+ 		store.add(addDisposableListener(log, EventType.CLICK, () => run('cloudStudio.gitLog', selected).catch(onUnexpectedError)));
+ 		store.add(addDisposableListener(checkout, EventType.CLICK, () => run(selected && checkoutCommand(selected, head), selected).catch(onUnexpectedError)));
+@@ -399,7 +530,11 @@
+ 		repoName.textContent = provider?.name ?? 'Git';
+ 		repoName.title = root ? this.labels.getUriLabel(root) : title;
+ 		widget.show();
+-		const layout = () => list.layout(host.clientHeight, host.clientWidth);
++		const layout = () => {
++			if (!main.hidden) {
++				list.layout(host.clientHeight, host.clientWidth);
++			}
++		};
+ 		const resize = store.add(new DisposableResizeObserver('IslandsBranches', layout));
+ 		store.add(resize.observe(host));
+ 		layout();
+--- a/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsCppInsight.ts
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsCppInsight.ts
+@@ -88,6 +88,8 @@
+ 			const sides = isDiffEditor(control) ? [control.getOriginalEditor(), control.getModifiedEditor()] : isCodeEditor(control) ? [control] : [];
+ 			const owner = sides.find(side => side.getDomNode() === target.closest('.monaco-editor'));
+ 			if (owner) {
++				// 计数所在的签名浮层会消失. 让 QuickInput 保存编辑器而不是浮层作为关闭后的焦点目标.
++				owner.focus();
+ 				void this.show(owner);
+ 			}
+ 		}));
+--- a/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsEditor.ts
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsEditor.ts
+@@ -3,7 +3,8 @@
+  *  Licensed under the MIT License. See License.txt in the project root for license information.
+  *--------------------------------------------------------------------------------------------*/
+ 
+-import { $, addDisposableListener, append, EventHelper, EventType, isHTMLElement } from '../../../../base/browser/dom.js';
++import { $, addDisposableListener, append, DisposableResizeObserver, EventHelper, EventType, isHTMLElement } from '../../../../base/browser/dom.js';
++import { IAction, Separator, toAction } from '../../../../base/common/actions.js';
+ import { Codicon } from '../../../../base/common/codicons.js';
+ import { onUnexpectedError } from '../../../../base/common/errors.js';
+ import { Disposable, DisposableMap, DisposableStore, toDisposable } from '../../../../base/common/lifecycle.js';
+@@ -14,6 +15,7 @@
+ import { CommandsRegistry, ICommandService } from '../../../../platform/commands/common/commands.js';
+ import { IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
+ import { ContextKeyExpr, IContextKeyService, RawContextKey } from '../../../../platform/contextkey/common/contextkey.js';
++import { IContextMenuService, IContextViewService } from '../../../../platform/contextview/browser/contextView.js';
+ import { IHoverService } from '../../../../platform/hover/browser/hover.js';
+ import { IKeybindingService } from '../../../../platform/keybinding/common/keybinding.js';
+ import { IMarkerService, MarkerSeverity } from '../../../../platform/markers/common/markers.js';
+@@ -49,7 +51,9 @@
+ 		@IViewsService private readonly views: IViewsService,
+ 		@IWorkspaceContextService private readonly workspace: IWorkspaceContextService,
+ 		@IConfigurationService private readonly configuration: IConfigurationService,
+-		@IMarkerService private readonly markers: IMarkerService
++		@IMarkerService private readonly markers: IMarkerService,
++		@IContextMenuService private readonly menus: IContextMenuService,
++		@IContextViewService private readonly contextView: IContextViewService
+ 	) {
+ 		super();
+ 		this.canRestoreTools = toolsHidden.bindTo(context);
+@@ -342,9 +346,67 @@
+ 
+ 	private showInspections(editor: ICodeEditor, store: DisposableStore, diff?: IDiffEditor): void {
+ 		const bar = $('.islands-inspections');
++		const actions = append(bar, $('.islands-inspection-actions'));
++		const menu = append(bar, $<HTMLButtonElement>('button.islands-inspection-menu', {
++			type: 'button', 'aria-haspopup': 'menu', 'aria-expanded': 'false'
++		}));
++		const mark = append(menu, $('span', { 'aria-hidden': 'true' }));
++		append(menu, $('span.codicon.codicon-chevron-down', { 'aria-hidden': 'true' }));
++		store.add(toolTip(menu, this.hover));
++		const closeMenu = () => {
++			if (menu.ariaExpanded === 'true') {
++				this.contextView.hideContextView(true);
++			}
++		};
++		store.add(toDisposable(closeMenu));
++
++		// Monaco 的右上角锚点额外让出小地图和两倍滚动条宽度. 只取这一分屏剩下的正文宽度.
++		let actionsWidth = 0;
++		const fit = () => {
++			const { width, height, contentLeft, minimap, verticalScrollbarWidth } = editor.getLayoutInfo();
++			const available = width - contentLeft - minimap.minimapWidth - 2 * verticalScrollbarWidth;
++			bar.hidden = !editor.getModel() || available < 36 || height < 26;
++			const compact = actionsWidth > Math.max(22, available / 2);
++			if (!compact || bar.hidden) {
++				closeMenu();
++			}
++			bar.classList.toggle('compact', compact);
++		};
++		// 折叠时操作行仍保留自然宽度, 计数位数和差异变化均能重新测量, 拖动分屏不重读诊断.
++		const observer = store.add(new DisposableResizeObserver('IslandsInspections', ([entry]) => {
++			actionsWidth = entry.contentRect.width;
++			fit();
++		}));
++		store.add(observer.observe(actions));
++		store.add(editor.onDidLayoutChange(fit));
++
++		// 常规按钮和紧凑菜单绑定同一个编辑器动作, 不通过全局焦点推断目标分屏.
++		const navigation = (parent: HTMLElement, icon: string, id: string, label: string, run: () => unknown) => {
++			const action = toAction({ id, label, run });
++			const button = append(parent, $('button.codicon.codicon-' + icon, {
++				type: 'button', 'aria-label': label
++			}));
++			store.add(toolTip(button, this.hover, this.keys, () => id));
++			store.add(addDisposableListener(button, EventType.CLICK, () => void Promise.resolve(action.run()).catch(onUnexpectedError)));
++			return action;
++		};
++		const changeActions: IAction[] = [];
++		const problemActions: IAction[] = [];
++		let changeLabel = '';
++		let problemLabel = '';
++		let severityIcon = '';
++		const updateMenu = () => {
++			mark.className = 'codicon codicon-' + (severityIcon || (changeLabel ? 'diff' : 'check'));
++			const label = [problemLabel, changeLabel].filter(Boolean).join(' · ');
++			// 打开中的菜单是一份快照. 计数或导航组已变化时, 不再允许执行过期项.
++			if (menu.ariaLabel !== label) {
++				closeMenu();
++				menu.ariaLabel = label;
++			}
++		};
+ 		if (diff) {
+ 			// 原生差异模型同时支持并排、内联和纯删除块. 没有差异时不占用编辑器宽度.
+-			const changes = append(bar, $('.islands-diff-changes'));
++			const changes = append(actions, $('.islands-diff-changes'));
+ 			const count = append(changes, $('span'));
+ 			store.add(toolTip(count, this.hover));
+ 			for (const direction of ['previous', 'next'] as const) {
+@@ -352,11 +414,8 @@
+ 				const label = previous
+ 					? (chinese ? '上一个差异' : localize('diff.prev', "Previous Change"))
+ 					: (chinese ? '下一个差异' : localize('diff.next', "Next Change"));
+-				const button = append(changes, $('button.codicon.codicon-arrow-' + (previous ? 'up' : 'down'), {
+-					type: 'button', 'aria-label': label
+-				}));
+-				store.add(toolTip(button, this.hover, this.keys, () => 'workbench.action.compareEditor.' + direction + 'Change'));
+-				store.add(addDisposableListener(button, EventType.CLICK, () => {
++				const id = 'workbench.action.compareEditor.' + direction + 'Change';
++				changeActions.push(navigation(changes, previous ? 'arrow-up' : 'arrow-down', id, label, () => {
+ 					editor.focus();
+ 					diff.goToDiff(direction);
+ 				}));
+@@ -365,9 +424,12 @@
+ 				const total = diff.getLineChanges()?.length ?? 0;
+ 				changes.hidden = !total;
+ 				count.textContent = String(total);
+-				count.ariaLabel = chinese ? `${total} 处差异` : localize('diff.count', "Changes: {0}", total);
++				changeLabel = total ? (chinese ? `${total} 处差异` : localize('diff.count', "Changes: {0}", total)) : '';
++				count.ariaLabel = changeLabel;
++				updateMenu();
+ 			};
+ 			store.add(diff.onDidUpdateDiff(updateChanges));
++			store.add(diff.onDidChangeModel(closeMenu));
+ 			store.add(diff.onDidChangeModel(updateChanges));
+ 			updateChanges();
+ 		}
+@@ -378,35 +440,46 @@
+ 		};
+ 		editor.addOverlayWidget(widget);
+ 		store.add(toDisposable(() => editor.removeOverlayWidget(widget)));
+-		const summary = append(bar, $<HTMLButtonElement>('button', { type: 'button' }));
++		const summary = append(actions, $<HTMLButtonElement>('button', { type: 'button' }));
++		const open = toAction({
++			id: Markers.MARKER_SHOW_PANEL_ID, label: chinese ? '显示问题' : localize('inspect.open', "Show Problems"),
++			run: () => this.views.openView(Markers.MARKERS_VIEW_ID, true)
++		});
+ 		store.add(toolTip(summary, this.hover));
+-		store.add(addDisposableListener(summary, EventType.CLICK, () => {
+-			void this.views.openView(Markers.MARKERS_VIEW_ID, true).catch(onUnexpectedError);
+-		}));
+-
+-		// 只使用当前文档的导航动作, 不跳到其他文件或另一个分屏.
+-		const navigate = (id: string, icon: string, label: string) => {
++		store.add(addDisposableListener(summary, EventType.CLICK, () => void Promise.resolve(open.run()).catch(onUnexpectedError)));
++		for (const [id, icon, label] of [
++			['editor.action.marker.prev', 'chevron-up', chinese ? '上一个问题' : localize('inspect.prev', "Previous Problem")],
++			['editor.action.marker.next', 'chevron-down', chinese ? '下一个问题' : localize('inspect.next', "Next Problem")]
++		] as const) {
+ 			const action = editor.getAction(id);
+-			if (!action?.isSupported()) {
+-				return;
+-			}
+-			const button = append(bar, $('button.codicon.codicon-' + icon, {
+-				type: 'button', 'aria-label': label
+-			}));
+-			store.add(toolTip(button, this.hover, this.keys, () => id));
+-			store.add(addDisposableListener(button, EventType.CLICK, () => {
+-				editor.focus();
+-				void action.run().catch(onUnexpectedError);
+-			}));
+-		};
+-		navigate('editor.action.marker.prev', 'chevron-up', chinese ? '上一个问题' : localize('inspect.prev', "Previous Problem"));
+-		navigate('editor.action.marker.next', 'chevron-down', chinese ? '下一个问题' : localize('inspect.next', "Next Problem"));
++			if (action?.isSupported()) {
++				problemActions.push(navigation(actions, icon, id, label, () => {
++					editor.focus();
++					return action.run();
++				}));
++			}
++		}
++
++		// 在菜单组标题保留完整计数, 只展示当前有内容的导航组. Esc 和焦点恢复由工作台接管.
++		store.add(addDisposableListener(menu, EventType.CLICK, () => {
++			menu.focus();
++			this.menus.showContextMenu({
++				getAnchor: () => menu,
++				getActions: () => [
++					new Separator(problemLabel), open, ...(severityIcon ? problemActions : []),
++					...(changeLabel ? [new Separator(changeLabel), ...changeActions] : [])
++				],
++				autoSelectItem: true,
++				onHide: () => menu.ariaExpanded = 'false'
++			});
++			menu.ariaExpanded = 'true';
++		}));
+ 
+ 		// 统计口径与 Monaco 的问题导航一致, 忽略 Hint 和其他文件的诊断更新.
+ 		const update = () => {
+ 			const resource = editor.getModel()?.uri;
+ 			const problems = resource ? this.markers.read({ resource, severities: MarkerSeverity.Error | MarkerSeverity.Warning | MarkerSeverity.Info }) : [];
+-			bar.hidden = !resource;
++			severityIcon = '';
+ 			bar.classList.toggle('clean', !problems.length);
+ 			summary.replaceChildren();
+ 			const counts: string[] = [];
+@@ -421,6 +494,7 @@
+ 			] as const) {
+ 				const count = totals.get(severity);
+ 				if (count) {
++					severityIcon ||= icon;
+ 					append(summary, $('span.codicon.codicon-' + icon, { 'aria-hidden': 'true' }));
+ 					append(summary, $('span', {}, String(count)));
+ 					counts.push(`${chinese ? name : MarkerSeverity.toStringPlural(severity)}: ${count}`);
+@@ -430,9 +504,16 @@
+ 				append(summary, $('span.codicon.codicon-check', { 'aria-hidden': 'true' }));
+ 				counts.push(chinese ? '当前文件没有问题' : localize('inspect.clean', "No problems in this file"));
+ 			}
+-			summary.ariaLabel = counts.join(', ') + ' · ' + (chinese ? '显示问题' : localize('inspect.open', "Show Problems"));
+-		};
+-		store.add(editor.onDidChangeModel(update));
++			problemLabel = counts.join(', ');
++			summary.ariaLabel = problemLabel + ' · ' + open.label;
++			updateMenu();
++		};
++		store.add(editor.onDidChangeModel(() => {
++			closeMenu();
++			fit();
++			update();
++		}));
++		fit();
+ 		store.add(this.markers.onMarkerChanged(resources => {
+ 			if (resources.some(resource => isEqual(resource, editor.getModel()?.uri))) {
+ 				update();
+--- a/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsHeader.ts
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsHeader.ts
+@@ -44,6 +44,7 @@
+ import { ADD_CONFIGURATION_ID, DEBUG_CONFIGURE_COMMAND_ID, DEBUG_CONFIGURE_LABEL, DEBUG_RUN_COMMAND_ID, DEBUG_RUN_LABEL, DEBUG_START_COMMAND_ID, DEBUG_START_LABEL, DISCONNECT_AND_SUSPEND_ID, DISCONNECT_ID, DISCONNECT_LABEL, FOCUS_SESSION_ID, RESTART_LABEL, RESTART_SESSION_ID, SELECT_DEBUG_SESSION_ID, SELECT_DEBUG_SESSION_LABEL, STOP_ID, STOP_LABEL } from '../../debug/browser/debugCommands.js';
+ import { CONTEXT_DEBUGGERS_AVAILABLE, CONTEXT_FOCUSED_SESSION_IS_ATTACH, IDebugService, State, VIEWLET_ID as DEBUG_VIEW } from '../../debug/common/debug.js';
+ import { ISCMViewService, VIEWLET_ID as SCM_VIEW } from '../../scm/common/scm.js';
++import { branchMenuCommands } from './islandsBranchActions.js';
+ import { toolTip } from './islandsControls.js';
+ import { IslandsSearch } from './islandsSearch.js';
+ import './media/header.css';
+@@ -165,10 +166,16 @@
+ 			Git: compose(() => {
+ 				const enabled = isGitEnabled(this.contextKeyService);
+ 				const hasRepository = enabled && Number(this.contextKeyService.getContextKeyValue('gitOpenRepositoryCount')) > 0;
++				// 仅替换此 Git 菜单的两项, 其他入口及扩展的原命令、执行前置条件保持原样.
++				const branches = branchMenuCommands.flatMap(({ id, command, title }) => {
++					const source = MenuRegistry.getCommand(command);
++					return source ? [new MenuItemAction({ id, title, precondition: source.precondition }, undefined, undefined, undefined, undefined, this.contextKeyService, this.commandService)] : [];
++				});
++				const branchGroup: ReturnType<IMenu['getActions']> = hasRepository && branches.length ? [['branches', branches]] : [];
+ 				return [
+ 					...group('cloudStudio.commit', 'cloudStudio.gitBranches', 'cloudStudio.gitLog'),
+ 					...hasRepository ? group('git.pull', 'git.push', 'git.fetch') : [],
+-					...hasRepository ? group('git.branch', 'git.merge') : [],
++					...branchGroup,
+ 					...enabled ? group('git.clone', 'git.openRepository') : []
+ 				];
+ 			}),
+--- a/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsTools.ts
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsTools.ts
+@@ -329,7 +329,9 @@
+ 		let picker: HTMLButtonElement | undefined;
+ 		if (toolbar) {
+ 			this._register(toDisposable(() => toolbar.remove()));
+-			picker = dropdown(toolbar, 'project-picker', '', anchor => {
++			// 只有这一段参与容器查询. 先给原生操作和隐藏按钮留位, 再决定项目快捷操作能放下几个.
++			const shortcuts = append(toolbar, $('.islands-project-actions'));
++			picker = dropdown(shortcuts, 'project-picker', '', anchor => {
+ 				// 项目与打开的文件优先, 扩展视图保留注册时的名称和操作.
+ 				const order = [FILES, empty, openFiles, outline, 'timeline'];
+ 				const available = projectViews();
+@@ -339,7 +341,19 @@
+ 					id: d.focusCommand?.id ?? d.id + '.focus', label: viewLabel(d),
+ 					checked: views.isViewVisible(d.id), run: () => openTool(d.id, true)
+ 				});
+-				pop(anchor, Separator.join(primary.map(action), other.map(action), [
++				// 只在打开菜单时检查实际收起的按钮, 不把项目树命令带到结构或扩展视图.
++				const folded: IAction[] = [];
++				if (toolbar.classList.contains('islands-folders')) {
++					if (!createButton.offsetWidth) {
++						folded.push(new SubmenuAction('islands.new', newLabel, newItems()));
++					}
++					for (const [node, item] of [[locateButton, locate], [expandButton, expand], [collapseButton, collapse]] as const) {
++						if (!node.offsetWidth) {
++							folded.push(item);
++						}
++					}
++				}
++				pop(anchor, Separator.join(primary.map(action), other.map(action), folded, [
+ 					quickAction('cloudStudio.favorites'), quickAction('cloudStudio.scratchFiles')
+ 				]));
+ 			});
+@@ -360,12 +374,12 @@
+ 				];
+ 			};
+ 			const newLabel = chinese ? '新建' : localize('project.new', "New");
+-			dropdown(toolbar, 'create', newLabel, anchor => pop(anchor, newItems()));
++			const createButton = dropdown(shortcuts, 'create', newLabel, anchor => pop(anchor, newItems()));
+ 			const locate = toAction({
+ 				id: 'workbench.files.action.showActiveFileInExplorer', label: chinese ? '定位打开的文件' : localize('project.locate', "Select Opened File"),
+ 				run: () => commands.executeCommand('workbench.files.action.showActiveFileInExplorer')
+ 			});
+-			const locateButton = button(toolbar, 'locate', locate.label, () => locate.run(), locate.id);
++			const locateButton = button(shortcuts, 'locate', locate.label, () => locate.run(), locate.id);
+ 			const updateLocate = () => {
+ 				const resource = EditorResourceAccessor.getOriginalUri(editors.activeEditor, { supportSideBySide: SideBySideEditor.PRIMARY });
+ 				locate.enabled = !!resource && resource.scheme !== Schemas.untitled && workspace.isInsideWorkspace(resource);
+@@ -376,8 +390,8 @@
+ 			updateLocate();
+ 			const expand = toAction({ id: 'islands.expand', label: chinese ? '全部展开' : localize('project.expand', "Expand All"), run: () => tree()?.expandAll() });
+ 			const collapse = toAction({ id: 'workbench.files.action.collapseExplorerFolders', label: chinese ? '全部折叠' : localize('project.collapse', "Collapse All"), run: () => tree()?.collapseAll() });
+-			button(toolbar, 'expand', expand.label, () => expand.run());
+-			button(toolbar, 'collapse', collapse.label, () => collapse.run(), collapse.id);
++			const expandButton = button(shortcuts, 'expand', expand.label, () => expand.run());
++			const collapseButton = button(shortcuts, 'collapse', collapse.label, () => collapse.run(), collapse.id);
+ 
+ 			// 主操作、筛选框和更多菜单由原生标题栏渲染. 右键只补工具条与项目树操作.
+ 			onContext(toolbar, target => {
+--- a/lib/vscode/src/vs/workbench/contrib/islands/browser/media/dialogs.css
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/media/dialogs.css
+@@ -34,6 +34,11 @@
+ 
+ 		&.align-vertical { width: min(380px, 90vw); }
+ 
++		/* 工作区信任等有附加说明的选择需要两列, 不扩大普通的确认框. */
++		&:not(.align-vertical):has(> .dialog-buttons-row > .dialog-buttons > .monaco-description-button) {
++			width: min(560px, 90vw);
++		}
++
+ 		> .dialog-toolbar-row {
+ 			position: absolute;
+ 			top: 8px;
+@@ -67,6 +72,7 @@
+ 			overflow-wrap: anywhere;
+ 			scrollbar-width: thin;
+ 			overscroll-behavior: contain;
++			scroll-padding-block: 6px;
+ 
+ 			> * { flex: none; }
+ 
+@@ -75,6 +81,11 @@
+ 				min-height: 20px;
+ 				font-size: 14px;
+ 				font-weight: 600;
++			}
++
++			.dialog-message-text, .dialog-checkbox-message {
++				min-width: 0;
++				overflow-wrap: anywhere;
+ 			}
+ 
+ 			.dialog-message-detail { color: var(--islands-text); }
+@@ -96,10 +107,39 @@
+ 				user-select: text;
+ 			}
+ 
++			/* 信任提示、扩展发布者及工具授权都由原生 Markdown 渲染. 只整理段落和路径,
++			   不把整段说明当作代码, 也不改变链接的点击范围和处理方式. */
++			:is(.dialog-message-body, .dialog-message-detail) > .rendered-markdown {
++				white-space: normal;
++				overflow-wrap: anywhere;
++				& + .rendered-markdown:not(:empty) { margin-block-start: 8px; }
++				> :is(p, ul, ol) { margin-block: 6px; }
++				> :first-child { margin-block-start: 0; }
++				> :last-child { margin-block-end: 0; }
++				:not(pre) > code {
++					white-space: pre-wrap;
++					overflow-wrap: anywhere;
++					background: var(--islands-surface);
++					padding-inline: 3px;
++					border-radius: 3px;
++				}
++				a:focus-visible {
++					outline: 2px solid var(--islands-accent);
++					outline-offset: 1px;
++					text-decoration: underline;
++				}
++			}
++
+ 			.dialog-message-input, .dialog-checkbox-row {
+ 				padding: 4px 0 0;
+ 				align-items: flex-start;
+ 				gap: 6px;
++			}
++
++			.dialog-checkbox-row {
++				padding-block-start: 8px;
++				border-block-start: 1px solid var(--islands-border);
++				.monaco-checkbox:focus-visible { outline: 2px solid var(--islands-accent); }
+ 			}
+ 
+ 			.dialog-message-input { width: 100%; }
+@@ -132,6 +172,9 @@
+ 			flex: none;
+ 			max-height: 36vh;
+ 			overflow-y: auto;
++			overscroll-behavior: contain;
++			scroll-padding-block: 4px;
++			scrollbar-width: thin;
+ 			align-items: flex-start;
+ 			padding: 16px 20px 18px;
+ 			box-sizing: border-box;
+@@ -144,6 +187,7 @@
+ 				padding: 3px;
+ 				box-sizing: border-box;
+ 				overflow: visible;
++				&:empty { padding: 0; }
+ 
+ 				> :is(.monaco-button, .monaco-button-dropdown, .monaco-description-button) {
+ 					min-width: 76px;
+@@ -161,7 +205,42 @@
+ 			}
+ 		}
+ 
+-		&:not(.align-vertical) > .dialog-buttons-row > .dialog-buttons { flex-wrap: wrap; }
++		&:not(.align-vertical) > .dialog-buttons-row > .dialog-buttons {
++			flex-wrap: wrap;
++
++			/* 原生附注不是可点击区域. 同宽对齐两个选项, 长译文不继承操作栏的 nowrap. */
++			&:has(> .monaco-description-button) {
++				display: grid;
++				grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr));
++				align-items: start;
++				> .monaco-description-button {
++					min-width: 0;
++					gap: 5px;
++					> .monaco-button-description {
++						display: block;
++						box-sizing: border-box;
++						max-width: 100%;
++						padding: 0 4px;
++						white-space: normal;
++						overflow-wrap: anywhere;
++						text-align: center;
++						font: 12px/17px var(--vscode-font-family);
++						color: var(--islands-muted);
++					}
++				}
++			}
++		}
++
++		/* 低矮窗口优先保留正文和按钮, 不压缩输入、勾选或取消的点击目标. */
++		@media (max-height: 480px) {
++			> .dialog-message-row { padding-block-start: 12px; }
++			> .dialog-buttons-row { padding-block: 10px 12px; }
++			&.align-vertical .dialog-message-row > .dialog-icon.codicon {
++				flex-basis: 36px;
++				height: 36px;
++				font-size: 36px;
++			}
++		}
+ 
+ 		> .dialog-footer-row {
+ 			margin: 0;
+@@ -207,8 +286,8 @@
+ 	&.notifications-toasts { --toast-margin: 4px; }
+ 	&:not(.bottom-left) { right: calc(var(--modern-ui-notifications-inline-inset) - var(--toast-margin)); }
+ 	&.bottom-left { left: calc(var(--modern-ui-notifications-inline-inset) - var(--toast-margin)); }
+-	&.top-right { top: calc(52px - var(--toast-margin)) !important; }
+-	&:not(.top-right) { bottom: calc(40px - var(--toast-margin)); }
++	&.top-right { top: calc(var(--modern-ui-notifications-block-start-inset) - var(--toast-margin)) !important; }
++	&:not(.top-right) { bottom: calc(var(--modern-ui-notifications-block-end-inset) - var(--toast-margin)); }
+ 
+ 	&.notifications-center, .notification-toast-container > .notification-toast {
+ 		border: 1px solid var(--islands-line) !important;
+@@ -228,10 +307,20 @@
+ 		color: var(--islands-text) !important;
+ 
+ 		> .notifications-center-header-title {
++			min-width: 0;
++			overflow: hidden;
++			text-overflow: ellipsis;
++			white-space: nowrap;
+ 			text-transform: none;
+ 			font-size: 13px;
+ 			font-weight: 600;
+ 		}
++	}
++
++	/* 中心原生内联上限按标准标题栏计算. 保留中心的 400px 上限, 再扣除
++	   两端实际留白、35px 标题和 2px 边框. 让列表本身滚动, 不截断顶部或底部操作. */
++	&.notifications-center > .notifications-list-container > .monaco-list {
++		max-height: min(400px, 100vh - var(--modern-ui-notifications-block-start-inset) - var(--modern-ui-notifications-block-end-inset) - 37px) !important;
+ 	}
+ 
+ 	/* 文字和操作分列. 与 NotificationsListDelegate 的测量宽度和行高一致. */
+@@ -261,8 +350,25 @@
+ 				max-height: 154px;
+ 				overflow-y: auto;
+ 				scrollbar-width: thin;
+-			}
+-		}
++				scroll-padding-block: 4px;
++				&:focus-visible { outline: 2px solid var(--islands-accent); outline-offset: -2px; }
++			}
++		}
++		/* 折叠预览后面的链接仍能通过 Tab 到达. 焦点在链接上时允许浏览器
++		   在原行高内滚到该链接, 离开后恢复省略, 不更改通知展开状态. */
++		.notification-list-item-message {
++			&:not(.islands-message-open):has(a:focus-visible) {
++				display: block;
++				overflow-y: auto;
++				scrollbar-width: thin;
++			}
++			a:focus-visible {
++				outline-offset: -1px;
++				text-decoration: underline;
++				text-underline-offset: 2px;
++			}
++		}
++
+ 		.notification-list-item-toolbar-container {
+ 			display: block;
+ 			min-width: 48px;
+@@ -294,8 +400,30 @@
+ 			min-width: 0;
+ 			> :is(.monaco-button, .monaco-button-dropdown) { margin: 3px; min-width: 0; }
+ 			.monaco-text-button { padding: 3px 8px; }
+-			.islands-notification-more { flex: none; }
+-			.monaco-button-dropdown > .monaco-dropdown-button { flex: none; }
++			/* 只有原生溢出入口带菜单箭头. 分裂按钮保留独立的下拉命中区. */
++			.islands-notification-more {
++				display: inline-flex;
++				flex: none;
++				gap: 6px;
++				&::after {
++					content: '';
++					box-sizing: border-box;
++					width: 6px;
++					height: 6px;
++					border: solid currentColor;
++					border-width: 0 1px 1px 0;
++					transform: translateY(-1px) rotate(45deg);
++				}
++				&[aria-expanded="true"]::after { transform: translateY(1px) rotate(225deg); }
++			}
++			.monaco-button-dropdown > .monaco-dropdown-button {
++				box-sizing: border-box;
++				flex: none;
++				min-width: 24px;
++				padding-inline: 4px;
++				justify-content: center;
++			}
++			.monaco-button[aria-expanded="true"] { outline: 1px solid var(--islands-accent); outline-offset: -1px !important; }
+ 			.monaco-button-dropdown > .monaco-text-button { min-width: 0; }
+ 		}
+ 	}
+--- a/lib/vscode/src/vs/workbench/contrib/islands/browser/media/editor.css
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/media/editor.css
+@@ -30,6 +30,19 @@
+ 			background: var(--islands-surface) !important;
+ 			box-shadow: inset 0 -1px var(--islands-frame);
+ 			--tabs-border-bottom-color: var(--islands-frame) !important;
++		}
++
++		/* 原生溢出按动作个数计算, 多个扩展的按钮可能占满整个分屏. 给标签留一半, 只滚动动作区. */
++		& > .tabs-and-actions-container > .editor-toolbars {
++			max-width: 50%;
++			overflow-x: auto;
++			overflow-y: hidden;
++			scrollbar-width: thin;
++			scroll-padding-inline: 4px;
++
++			& > :is(.editor-actions, .editor-layout-actions) {
++				flex-shrink: 0;
++			}
+ 		}
+ 
+ 		& .sticky-tabs-background {
+@@ -219,8 +232,8 @@
+ 		& .islands-editor-hints { font-size: 13px; }
+ 	}
+ 
+-	/* 诊断挂在 Monaco 右上角, 查找框打开时让位. */
+-	& .overlayWidgets:has(> .find-widget.visible) > .islands-inspections,
++	/* 独立切换大小写等选项时, Monaco 也会短暂占用同一个右上角锚点. */
++	& .overlayWidgets:has(> .find-widget.visible, > .findOptionsWidget[style*="display: block"]) > .islands-inspections,
+ 	& .islands-inspections[hidden] {
+ 		display: none;
+ 	}
+@@ -231,6 +244,27 @@
+ 		border-radius: 5px;
+ 		background: var(--islands-surface);
+ 		color: var(--islands-muted);
++
++		& .islands-inspection-actions {
++			display: flex;
++			flex: none;
++			width: max-content;
++		}
++
++		/* 不缩放或截断诊断计数. 紧凑模式仅让摘要菜单参与布局和键盘导航. */
++		&.compact > .islands-inspection-actions {
++			position: absolute;
++			right: 0;
++			visibility: hidden;
++		}
++
++		&:not(.compact) > .islands-inspection-menu { display: none; }
++		& > .islands-inspection-menu {
++			width: 36px;
++			gap: 2px;
++			& > .codicon-chevron-down { font-size: 12px; }
++			&[aria-expanded="true"] { background: var(--islands-hover); }
++		}
+ 
+ 		& .islands-diff-changes:not([hidden]) {
+ 			display: flex;
+@@ -241,8 +275,7 @@
+ 			border-right: 1px solid var(--islands-line);
+ 		}
+ 
+-		& > button,
+-		& .islands-diff-changes > button {
++		& button {
+ 			box-sizing: border-box;
+ 			display: flex;
+ 			align-items: center;
+@@ -261,7 +294,7 @@
+ 			&:focus-visible { outline: 1px solid var(--islands-accent); }
+ 		}
+ 
+-		&.clean > button.codicon { display: none; }
++		&.clean .islands-inspection-actions > button.codicon { display: none; }
+ 		& .codicon { font-size: 14px; }
+ 		& .codicon-check { color: var(--vscode-testing-iconPassed); }
+ 		& .codicon-error { color: var(--vscode-editorError-foreground); }
+--- a/lib/vscode/src/vs/workbench/contrib/islands/browser/media/gitBranches.css
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/media/gitBranches.css
+@@ -55,7 +55,26 @@
+ 		overflow: hidden;
+ 	}
+ 	& .branches-main, & .branches-details { padding: 4px 7px; }
+-	& :is(.branches-main, .branches-details) > button { width: 100%; }
++	& .branches-details > button { width: 100%; }
++	& .branches-tools {
++		display: flex;
++		align-items: center;
++		gap: 4px;
++		& button { flex: 1; }
++		& button + button { box-shadow: -1px 0 var(--islands-line); }
++		& .codicon { color: var(--islands-glyph); }
++	}
++	& .branches-scope {
++		padding: 3px 8px;
++		font-weight: 600;
++		overflow: hidden;
++		text-overflow: ellipsis;
++		white-space: nowrap;
++	}
++	& .branches-details .branches-primary {
++		background: var(--islands-selected);
++		&:enabled:hover { outline: 1px solid var(--islands-accent); outline-offset: -1px; }
++	}
+ 	& .branches-list {
+ 		margin-top: 4px;
+ 		height: min(338px, calc(100vh - 186px));
+@@ -85,6 +104,7 @@
+ 	& .branches-summary {
+ 		padding: 5px 8px 8px;
+ 		overflow-wrap: anywhere;
++		white-space: pre-line;
+ 		user-select: text;
+ 		font: 12px/18px var(--monaco-monospace-font);
+ 		color: var(--islands-muted);
+@@ -98,3 +118,46 @@
+ 		& bdi { max-width: 46%; }
+ 	}
+ }
++
++/* 仅为当前 Git 扩展命名步骤布局. 不接管普通输入框或其他扩展的验证信息. */
++.monaco-workbench.cloud-islands-layout > .quick-input-widget[data-islands-picker="input"]:has(> .islands-branch-form) {
++	& .quick-input-titlebar { padding-inline-start: 14px; }
++	& > .quick-input-description { white-space: normal; overflow-wrap: anywhere; }
++	& .islands-branch-form {
++		box-sizing: border-box;
++		display: flex;
++		align-items: center;
++		flex-wrap: wrap;
++		gap: 8px;
++		padding: 9px 12px;
++		border-top: 1px solid var(--islands-line);
++		justify-content: flex-end;
++		& bdi {
++			flex: 1 1 90px;
++			min-width: 0;
++			text-align: end;
++			direction: rtl;
++			white-space: nowrap;
++			overflow: hidden;
++			text-overflow: ellipsis;
++			color: var(--islands-muted);
++			font-size: 12px;
++		}
++		& button {
++			box-sizing: border-box;
++			font: inherit;
++			color: var(--islands-text);
++			border: 1px solid var(--islands-line);
++			border-radius: 5px;
++			background: var(--islands-surface);
++			padding: 2px 12px;
++			min-height: 26px;
++			cursor: pointer;
++			&:disabled { opacity: .55; cursor: default; }
++			&:enabled:hover { border-color: var(--islands-accent); }
++			&:focus-visible { outline: 2px solid var(--islands-accent); outline-offset: 1px; }
++			&.primary { background: var(--vscode-button-background); color: var(--vscode-button-foreground); }
++			&.primary:enabled:hover { background: var(--vscode-button-hoverBackground); }
++		}
++	}
++}
+--- a/lib/vscode/src/vs/workbench/contrib/islands/browser/media/header.css
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/media/header.css
+@@ -53,7 +53,8 @@
+ 	align-items: center;
+ 	height: 40px;
+ 	padding: 0 5px;
+-	gap: 10px;
++	/* 按系统窗口控件以外的实际空间留白, 窄标题优先给项目、分支和运行配置. */
++	gap: clamp(4px, 2% - 8px, 10px);
+ 	font-size: 13px;
+ 	line-height: 20px;
+ 	color: #e6e7ea;
+@@ -255,7 +256,7 @@
+ 	/* 账户、搜索和管理使用真实的 ActionBar. 头像及活动徽标不参与按钮测宽. */
+ 	& > .islands-actions {
+ 		flex: none;
+-		margin-inline-start: clamp(0px, 10vw - 64px, 58px);
++		margin-inline-start: clamp(0px, 10% - 64px, 58px);
+ 		color: var(--islands-header-icon);
+ 	}
+ 
+@@ -350,7 +351,15 @@
+ 	}
+ }
+ 
+-/* 根据窗口控件和账户工具实际让出的空间收起文字, 不隐藏功能入口. */
++/* 先压缩控件之间的留白, 再收起名称. 悬停提示及读屏名称始终使用完整文本. */
++@container islands-widgets (max-width: 560px) {
++	.monaco-workbench.cloud-islands-layout .part.titlebar .islands-header .islands-widgets > :is(.islands-project, .islands-branch, .islands-config) {
++		padding: 0 4px;
++		gap: 3px;
++		margin-inline-end: 0;
++	}
++}
++
+ @container islands-widgets (max-width: 428px) {
+ 	/* 窄窗口中仍可在导航菜单使用后退与前进. */
+ 	.monaco-workbench.cloud-islands-layout .part.titlebar .islands-header .islands-navigation {
+@@ -358,7 +367,7 @@
+ 	}
+ }
+ 
+-@container islands-widgets (max-width: 560px) {
++@container islands-widgets (max-width: 460px) {
+ 	.monaco-workbench.cloud-islands-layout .part.titlebar .islands-header .islands-widgets > .islands-branch {
+ 		min-width: 0;
+ 		flex-shrink: 0;
+@@ -371,7 +380,7 @@
+ 	}
+ }
+ 
+-@container islands-widgets (max-width: 380px) {
++@container islands-widgets (max-width: 340px) {
+ 	.monaco-workbench.cloud-islands-layout .part.titlebar .islands-header .islands-widgets > .islands-config {
+ 		min-width: 0;
+ 		flex-shrink: 0;
+@@ -395,3 +404,16 @@
+ 		display: none;
+ 	}
+ }
++
++/* 运行中七个图标和六处间距共 206px, 空闲时少一个停止键. 更多运行操作复用同一组命令和可用状态. */
++@container islands-widgets (width < 206px) {
++	.monaco-workbench.cloud-islands-layout .part.titlebar .islands-header .islands-widgets:has(> .islands-stop:not([hidden])) > :is(.islands-run, .islands-debug) {
++		display: none;
++	}
++}
++
++@container islands-widgets (width < 176px) {
++	.monaco-workbench.cloud-islands-layout .part.titlebar .islands-header .islands-widgets > :is(.islands-run, .islands-debug) {
++		display: none;
++	}
++}
+--- a/lib/vscode/src/vs/workbench/contrib/islands/browser/media/tools.css
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/media/tools.css
+@@ -1,7 +1,7 @@
+ /* 工具窗口使用 20px 图形, 标题内的操作为 16px. 蒙版随焦点状态变色. */
+ .monaco-workbench.cloud-islands-layout {
+ 	& > .islands-tools > button:not(:has(> .codicon))::before,
+-	& .islands-project-bar > button:not(.islands-project-picker)::before {
++	& .islands-project-bar button:not(.islands-project-picker)::before {
+ 		content: "";
+ 		display: block;
+ 		width: 20px;
+@@ -48,28 +48,45 @@
+ 	& .part.sidebar > .title:has(> .islands-project-bar:not([hidden])) {
+ 		padding-inline: 6px;
+ 		gap: 0;
+-		container-type: inline-size;
+ 		& > .title-label { display: none; }
+ 
+-		/* 视图原生操作位于项目快捷操作和隐藏按钮之间, 筛选框可占用剩余空间. */
++		/* 扩展贡献的操作保留在原生工具栏内. 即使动作超出标题宽度, 首尾也能滚动和聚焦. */
++		& > :is(.title-actions, .global-actions) {
++			flex: 0 1 auto;
++			min-width: 0;
++			overflow-x: auto;
++			overflow-y: hidden;
++			scrollbar-width: thin;
++
++			& > .monaco-toolbar > .monaco-action-bar > .actions-container {
++				justify-content: safe flex-end;
++			}
++		}
+ 		& > .title-actions {
+ 			order: 1;
+-			flex: 0 0 auto;
+ 			padding-left: 2px;
+-			&:has(.viewpane-filter-container) {
+-				flex: 1 1 auto;
+-				min-width: 0;
+-			}
++			&:has(.viewpane-filter-container) { flex-grow: 1; }
+ 		}
+ 		& > .global-actions { order: 2; }
++		&:has(> .title-actions .viewpane-filter-container) .islands-project-actions {
++			flex: 0 0 min(35%, 180px);
++		}
+ 	}
+ 
+ 	& .islands-project-bar {
+ 		display: contents;
+ 		& > .islands-hide { order: 3; }
+-		&[hidden], &:not(.islands-folders) > :is(.islands-create, .islands-locate, .islands-expand, .islands-collapse) { display: none; }
+-
+-		& > button {
++		&[hidden], &:not(.islands-folders) .islands-project-actions > button:not(.islands-project-picker) { display: none; }
++
++		& > .islands-project-actions {
++			container: islands-project / inline-size;
++			display: flex;
++			align-items: center;
++			min-width: 0;
++			flex: 1 0 min(40%, 80px);
++		}
++
++		& button {
+ 			flex: none;
+ 			align-self: center;
+ 			display: flex;
+@@ -89,13 +106,13 @@
+ 			&:enabled:hover, &[aria-expanded="true"] { background: var(--islands-hover); }
+ 		}
+ 
+-		& > .islands-project-picker {
++		& .islands-project-picker {
+ 			flex: 0 1 auto;
+ 			box-sizing: border-box;
+ 			margin-right: auto;
+ 			width: auto;
+-			min-width: 24px;
+-			max-width: 40%;
++			min-width: 0;
++			max-width: 100%;
+ 			padding: 0 6px;
+ 			color: var(--islands-text);
+ 			font: 600 13px/20px "Cloud Studio Inter", var(--vscode-font-family, system-ui), sans-serif;
+@@ -114,12 +131,18 @@
+ 		}
+ 	}
+ 
+-	/* 窄标题只保留高频动作, 其余操作仍在选项菜单中. */
+-	@container (max-width: 275px) {
+-		& .islands-project-bar > .islands-expand { display: none; }
+-	}
+-	@container (max-width: 235px) {
+-		& .islands-project-bar > :is(.islands-collapse, .islands-locate) { display: none; }
++	/* 给视图名称和下拉箭头保留 76px, 每少一个 24px 按钮位就将对应命令移入下拉. */
++	@container islands-project (width < 172px) {
++		& .islands-project-actions > .islands-expand { display: none; }
++	}
++	@container islands-project (width < 148px) {
++		& .islands-project-actions > .islands-collapse { display: none; }
++	}
++	@container islands-project (width < 124px) {
++		& .islands-project-actions > .islands-locate { display: none; }
++	}
++	@container islands-project (width < 100px) {
++		& .islands-project-actions > .islands-create { display: none; }
+ 	}
+ 	& :is(.islands-project-picker, .islands-panel-picker) > span {
+ 		min-width: 0;

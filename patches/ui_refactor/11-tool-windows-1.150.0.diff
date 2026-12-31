@@ -1,0 +1,2434 @@
+--- a/lib/vscode/src/vs/workbench/contrib/debug/browser/debugToolBar.ts
++++ b/lib/vscode/src/vs/workbench/contrib/debug/browser/debugToolBar.ts
+@@ -19,7 +19,7 @@
+ import { ThemeIcon } from '../../../../base/common/themables.js';
+ import { URI } from '../../../../base/common/uri.js';
+ import { ServicesAccessor } from '../../../../editor/browser/editorExtensions.js';
+-import { localize } from '../../../../nls.js';
++import { getNLSLanguage, localize } from '../../../../nls.js';
+ import { ICommandAction, ICommandActionTitle } from '../../../../platform/action/common/action.js';
+ import { DropdownWithPrimaryActionViewItem, IDropdownWithPrimaryActionViewItemOptions } from '../../../../platform/actions/browser/dropdownWithPrimaryActionViewItem.js';
+ import { createActionViewItem, getFlatActionBarActions } from '../../../../platform/actions/browser/menuEntryActionViewItem.js';
+@@ -51,6 +51,7 @@
+ 
+ 	private $el: HTMLElement;
+ 	private dragArea: HTMLElement;
++	private runState: HTMLElement | undefined;
+ 	private actionBar: ActionBar;
+ 	private activeActions: IAction[];
+ 	private updateScheduler: RunOnceScheduler;
+@@ -140,6 +141,7 @@
+ 			}
+ 
+ 			this.show();
++			this.updateRunState();
+ 		}, 20));
+ 
+ 		this.updateStyles();
+@@ -206,6 +208,11 @@
+ 		}));
+ 
+ 		this._register(this.layoutService.onDidChangePartVisibility(() => this.setCoordinates()));
++		this._register(this.layoutService.onDidLayoutMainContainer(() => {
++			if (this.isVisible) {
++				this.updateRunState();
++			}
++		}));
+ 
+ 		this._register(this.layoutService.onDidChangeActiveContainer(async () => {
+ 			this._yRange = undefined;
+@@ -350,9 +357,32 @@
+ 
+ 	private doShowInActiveContainer(): void {
+ 		this.layoutService.activeContainer.appendChild(this.$el);
++		this.updateRunState();
+ 		this.trackPixelRatioListener.value = PixelRatio.getInstance(dom.getWindow(this.$el)).onDidChange(
+ 			() => this.setCoordinates()
+ 		);
++	}
++
++	// 状态文字跟随调试服务. 不根据图标猜测暂停或附加状态, 不重排原生操作.
++	private updateRunState(): void {
++		if (!this.$el.closest('.monaco-workbench.cloud-islands-layout')) {
++			this.runState?.remove();
++			this.runState = undefined;
++			return;
++		}
++		if (!this.runState) {
++			this.runState = dom.$('span.islands-debug-state', { role: 'status' });
++			this.dragArea.after(this.runState);
++		}
++		const state = this.debugService.state;
++		const chinese = getNLSLanguage() === 'zh-cn';
++		const label = state === State.Stopped ? (chinese ? '已暂停' : localize('run.paused', "Paused"))
++			: state === State.Running ? (chinese ? '运行中' : localize('run.running', "Running"))
++				: state === State.Initializing ? (chinese ? '启动中' : localize('run.starting', "Starting")) : '';
++		if (this.runState.textContent !== label) {
++			this.runState.textContent = label;
++			this.runState.classList.toggle('paused', state === State.Stopped);
++		}
+ 	}
+ 
+ 	private hide(): void {
+--- a/lib/vscode/src/vs/workbench/contrib/debug/browser/repl.ts
++++ b/lib/vscode/src/vs/workbench/contrib/debug/browser/repl.ts
+@@ -255,6 +255,10 @@
+ 			this.filter.filterQuery = this.filterWidget.getFilterText();
+ 			if (this.tree) {
+ 				this.tree.refilter();
++				// 会话没有新输出时也同步筛选计数, 不必等待下一次模型刷新.
++				if (this.container.closest('.monaco-workbench.cloud-islands-layout')) {
++					this.updateFilterBadge();
++				}
+ 				revealLastElement(this.tree);
+ 			}
+ 		}));
+@@ -345,6 +349,11 @@
+ 		}
+ 
+ 		await this.selectSession();
++	}
++
++	private updateFilterBadge(): void {
++		const { total, filtered } = this.getFilterStats();
++		this.filterWidget.updateBadge(total === filtered || total === 0 ? undefined : localize('showing filtered repl lines', "Showing {0} of {1}", filtered, total));
+ 	}
+ 
+ 	getFilterStats(): { total: number; filtered: number } {
+@@ -634,8 +643,7 @@
+ 				await autoExpandElements(session.getReplElements());
+ 			}
+ 			// Repl elements count changed, need to update filter stats on the badge
+-			const { total, filtered } = this.getFilterStats();
+-			this.filterWidget.updateBadge(total === filtered || total === 0 ? undefined : localize('showing filtered repl lines', "Showing {0} of {1}", filtered, total));
++			this.updateFilterBadge();
+ 		}, Repl.REFRESH_DELAY);
+ 	}
+ 
+--- a/lib/vscode/src/vs/workbench/contrib/extensions/browser/extensionsViewlet.ts
++++ b/lib/vscode/src/vs/workbench/contrib/extensions/browser/extensionsViewlet.ts
+@@ -4,7 +4,7 @@
+  *--------------------------------------------------------------------------------------------*/
+ 
+ import './media/extensionsViewlet.css';
+-import { localize, localize2 } from '../../../../nls.js';
++import { getNLSLanguage, localize, localize2 } from '../../../../nls.js';
+ import { timeout, Delayer } from '../../../../base/common/async.js';
+ import { isCancellationError } from '../../../../base/common/errors.js';
+ import { createErrorWithActions } from '../../../../base/common/errorMessage.js';
+@@ -12,7 +12,7 @@
+ import { Disposable, MutableDisposable } from '../../../../base/common/lifecycle.js';
+ import { Event } from '../../../../base/common/event.js';
+ import { Action } from '../../../../base/common/actions.js';
+-import { append, $, Dimension, hide, show, DragAndDropObserver, trackFocus } from '../../../../base/browser/dom.js';
++import { append, $, Dimension, hide, show, DragAndDropObserver, trackFocus, addDisposableListener, EventType } from '../../../../base/browser/dom.js';
+ import { renderAsPlaintext } from '../../../../base/browser/markdownRenderer.js';
+ import { isMarkdownString } from '../../../../base/common/htmlContent.js';
+ import { ITelemetryService } from '../../../../platform/telemetry/common/telemetry.js';
+@@ -550,6 +550,7 @@
+ 	private searchDelayer: Delayer<void>;
+ 	private root: HTMLElement | undefined;
+ 	private header: HTMLElement | undefined;
++	private islandsScopes: HTMLElement | undefined;
+ 	private searchBox: SuggestEnabledInput | undefined;
+ 	private notificationContainer: HTMLElement | undefined;
+ 	private readonly searchViewletState: IExtensionsViewletState;
+@@ -643,6 +644,8 @@
+ 
+ 		const searchValue = this.searchViewletState['query.value'] ? this.searchViewletState['query.value'] : '';
+ 
++		this.islandsScopes = append(this.header, $('.islands-extension-scopes'));
++		this.islandsScopes.style.display = 'none';
+ 		const searchContainer = append(this.header, $('.extensions-search-container'));
+ 
+ 		this.searchBox = this._register(this.instantiationService.createInstance(SuggestEnabledInput, `${VIEWLET_ID}.searchbox`, searchContainer, {
+@@ -656,6 +659,7 @@
+ 			provideResults: (query: string) => Query.suggestions(query, this.extensionGalleryManifest)
+ 		}, placeholder, 'extensions:searchinput', { placeholderText: placeholder, value: searchValue }));
+ 
++		this.createIslandsScopes(this.islandsScopes, this.searchBox);
+ 		this.notificationContainer = append(this.header, $('.notification-container.hidden', { 'tabindex': '0' }));
+ 		this.renderNotificaiton();
+ 		this._register(this.extensionsWorkbenchService.onDidChangeExtensionsNotification(() => this.renderNotificaiton()));
+@@ -742,6 +746,41 @@
+ 		this.searchBox?.focus();
+ 	}
+ 
++	/** 复用原生查询入口, 保留文本和排序. 不把其他本地查询或插件查询改写成市场请求. */
++	private createIslandsScopes(container: HTMLElement, input: SuggestEnabledInput): void {
++		const chinese = getNLSLanguage() === 'zh-cn';
++		const scopes = [
++			{ prefix: '', label: chinese ? '全部' : localize('islands.extensions.all', "All") },
++			{ prefix: '@installed', label: chinese ? '已安装' : localize('islands.extensions.installed', "Installed") },
++			{ prefix: '@updates', label: chinese ? '更新' : localize('islands.extensions.updates', "Updates") }
++		];
++		const filter = /(?:^|\s)@(installed|updates)(?=\s|$)/gi;
++		const buttons = scopes.map(({ prefix, label }) => {
++			const button = append(container, $('button', { type: 'button' }, label));
++			this._register(addDisposableListener(button, EventType.CLICK, () => {
++				if (!container.closest('.monaco-workbench.cloud-islands-layout')) {
++					return;
++				}
++				const text = input.getValue().replace(filter, '').trim();
++				this.search(prefix ? prefix + ' ' + text : text);
++				input.focus();
++			}));
++			return button;
++		});
++		const update = () => {
++			const value = input.getValue();
++			const other = value.replace(filter, '').trim();
++			const special = ExtensionsListView.isLocalExtensionsQuery(other) || ExtensionsListView.isRecommendedExtensionsQuery(other) || /@(mcp|agentPlugins)\b/i.test(other);
++			const selected = value.match(/(?:^|\s)(@installed|@updates)(?=\s|$)/i)?.[1].toLowerCase() ?? '';
++			buttons.forEach((button, index) => {
++				button.setAttribute('aria-pressed', String(!special && scopes[index].prefix === selected));
++				button.toggleAttribute('disabled', special);
++			});
++		};
++		this._register(input.onInputDidChange(update));
++		update();
++	}
++
+ 	private _dimension: Dimension | undefined;
+ 	override layout(dimension: Dimension): void {
+ 		this._dimension = dimension;
+@@ -750,7 +789,7 @@
+ 			this.root.classList.toggle('mini', dimension.width <= 200);
+ 		}
+ 		this.searchBox?.layout(new Dimension(dimension.width - 34 - /*padding*/8 - (24 * 2), 20));
+-		const searchBoxHeight = 20 + 21 /*margin*/;
++		const searchBoxHeight = 20 + 21 /*margin*/ + (this.islandsScopes?.offsetHeight ?? 0);
+ 		const headerHeight = this.header && !!this.notificationContainer?.childNodes.length ? this.notificationContainer.clientHeight + searchBoxHeight + 10 /*margin*/ : searchBoxHeight;
+ 		this.header!.style.height = `${headerHeight}px`;
+ 		super.layout(new Dimension(dimension.width, dimension.height - headerHeight));
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/media/hunks.css
+@@ -0,0 +1,118 @@
++/* 只修饰 SCM 自己的改动标记. 宽度、可见性、图案和折叠按钮的命中范围仍由编辑器决定. */
++.monaco-workbench.cloud-islands-layout .monaco-editor .margin-view-overlays .dirty-diff-glyph {
++	&.dirty-diff-added.primary {
++		--vscode-editorGutter-addedBackground: #7dc884;
++	}
++
++	&.dirty-diff-modified.primary {
++		--vscode-editorGutter-modifiedBackground: #95b7ff;
++	}
++
++	&.dirty-diff-deleted.primary {
++		--vscode-editorGutter-deletedBackground: var(--islands-muted);
++	}
++
++	&.dirty-diff-deleted::after {
++		height: 6px;
++		bottom: -3px;
++		border-block: 0;
++		border-radius: 2px;
++	}
++
++	&.dirty-diff-deleted.top::after {
++		top: -3px;
++		bottom: auto;
++	}
++}
++
++.monaco-workbench.cloud-islands-layout.vs-dark .monaco-editor .margin-view-overlays .dirty-diff-glyph {
++	&.dirty-diff-added.primary { --vscode-editorGutter-addedBackground: #549159; }
++	&.dirty-diff-modified.primary { --vscode-editorGutter-modifiedBackground: #375fad; }
++}
++
++/* 工具条贴在点击行下方, 与正文对齐. 高度和可拖动边界交给 ZoneWidget. */
++.monaco-workbench.cloud-islands-layout .monaco-editor .zone-widget.dirty-diff.islands-hunk > .peekview-widget {
++	border-color: var(--islands-line) !important;
++	border-radius: 5px;
++	box-shadow: 0 2px 8px rgb(0 0 0 / 14%), inset 0 0 0 1px var(--islands-line);
++
++	> .head {
++		display: flex;
++		align-items: center;
++		justify-content: flex-start;
++		gap: 8px;
++		padding: 0 6px;
++		background: var(--islands-frame) !important;
++		color: var(--islands-text);
++		font: 13px "Cloud Studio Inter", var(--vscode-font-family), sans-serif;
++		overflow-x: auto;
++		scrollbar-width: none;
++		overscroll-behavior: contain;
++
++		> .peekview-actions {
++			order: -1;
++			flex: none;
++			display: flex;
++			align-items: center;
++			height: 100%;
++			padding: 0;
++		}
++
++		.actions-container {
++			gap: 2px;
++		}
++
++		.action-item .action-label.codicon {
++			box-sizing: border-box;
++			width: 24px;
++			height: 22px;
++			padding: 0;
++			justify-content: center;
++			border-radius: 4px;
++			color: var(--islands-muted);
++		}
++
++		.action-item:not(.disabled) .action-label:hover {
++			color: var(--islands-text);
++			background: var(--islands-hover);
++		}
++
++		.action-label:focus-visible,
++		.monaco-select-box:focus-visible {
++			outline: 1px solid var(--islands-accent);
++			outline-offset: -1px;
++		}
++
++		> .peekview-title {
++			flex: 1 0 auto;
++			margin: 0;
++			align-items: center;
++			font: inherit;
++		}
++
++		.filename {
++			color: var(--islands-text) !important;
++		}
++
++		.dirname {
++			font-variant-numeric: tabular-nums;
++			color: var(--islands-muted) !important;
++		}
++
++		.dropdown .monaco-select-box {
++			box-sizing: border-box;
++			background-color: var(--islands-surface) !important;
++			color: var(--islands-text) !important;
++			border-color: var(--islands-line) !important;
++			border-radius: 4px;
++		}
++	}
++
++	> .body {
++		border-color: var(--islands-line) !important;
++		--vscode-diffEditor-removedLineBackground: rgb(211 82 89 / 12%);
++		--vscode-diffEditor-insertedLineBackground: rgb(77 166 97 / 13%);
++		--vscode-diffEditor-removedTextBackground: rgb(211 82 89 / 28%);
++		--vscode-diffEditor-insertedTextBackground: rgb(77 166 97 / 28%);
++	}
++}
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/media/runTools.css
+@@ -0,0 +1,213 @@
++/* 终端的画布、ANSI 颜色和滚动区完全交给 xterm. 工具条占用的 30px 与 TerminalSessionStrip.height 一致. */
++.monaco-workbench.cloud-islands-layout {
++	& .pane-body.integrated-terminal > .islands-terminal-strip {
++		box-sizing: border-box;
++		display: flex;
++		align-items: center;
++		gap: 3px;
++		width: 100%;
++		flex: 0 0 30px;
++		min-height: 30px;
++		padding: 0 6px;
++		color: var(--islands-muted);
++		box-shadow: inset 0 -1px var(--islands-line);
++		user-select: none;
++
++		& button {
++			box-sizing: border-box;
++			display: flex;
++			align-items: center;
++			justify-content: center;
++			padding: 0;
++			border: none;
++			border-radius: 4px;
++			background: none;
++			color: inherit;
++			cursor: pointer;
++			&:focus-visible { outline: 2px solid var(--islands-accent); outline-offset: -2px; }
++			&:disabled { opacity: .45; cursor: default; }
++		}
++
++		& > button {
++			&[hidden] { display: none; }
++			flex: 0 0 23px;
++			height: 23px;
++			&:hover:not(:disabled), &[aria-pressed="true"] { background: var(--islands-hover); color: var(--islands-text); }
++			&.codicon-chevron-down { flex-basis: 16px; margin-left: -4px; font-size: 13px; }
++			&.codicon-split-horizontal { margin-left: auto; }
++		}
++
++		& .islands-sessions {
++			display: flex;
++			min-width: 0;
++			height: 30px;
++			overflow: auto hidden;
++			scrollbar-width: none;
++			overscroll-behavior-x: contain;
++		}
++
++		& .session {
++			display: flex;
++			align-items: center;
++			flex: none;
++			padding: 0 5px 0 2px;
++			&:hover { background: var(--islands-hover); }
++			&:has(.session-tab[aria-selected="true"]) {
++				color: var(--islands-text);
++				box-shadow: inset 0 -2px var(--islands-accent);
++			}
++
++			& .session-tab {
++				font: inherit;
++				height: 27px;
++				padding: 0 5px;
++				gap: 6px;
++				& .label { max-width: 15ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
++			}
++
++			&.split .session-tab::before {
++				content: "";
++				width: 2px;
++				height: 12px;
++				background: var(--islands-muted);
++			}
++
++			& .codicon-close {
++				width: 17px;
++				height: 17px;
++				font-size: 13px;
++				&:hover { background: var(--islands-inactive); }
++			}
++			&:not(:hover, :focus-within, :has([aria-selected="true"])) .codicon-close { visibility: hidden; }
++		}
++	}
++
++	& .integrated-terminal > .islands-terminal-strip ~ .monaco-split-view2 {
++		flex: 1 1 0;
++		min-height: 0;
++	}
++	& .integrated-terminal .terminal-tabs-entry.is-active {
++		background: var(--islands-inactive);
++		border-radius: 4px;
++		&::before { background: var(--islands-accent); }
++	}
++
++	/* 查找沿用原生计数、输入法、正则、整词和上下项导航. 分屏内允许输入框继续收缩. */
++	& :is(.integrated-terminal, .terminal-editor) .simple-find-part-wrapper {
++		right: 2px;
++		max-width: calc(100% - 24px);
++		& .simple-find-part {
++			border-radius: 0 0 7px 7px;
++			border-color: var(--islands-line);
++			background: var(--islands-surface) !important;
++			& .monaco-findInput { min-width: 0; }
++			& .monaco-inputbox { border-radius: 4px; }
++			& .matchesCount { text-align: center; font-variant-numeric: tabular-nums; }
++			& .button:hover:not(.disabled) { background: var(--islands-hover); outline: none; }
++			& .monaco-custom-toggle.checked { background-color: var(--islands-inactive); }
++		}
++	}
++
++	& .monaco-action-bar .action-item.islands-output-channel .action-label {
++		box-sizing: border-box;
++		position: relative;
++		display: block;
++		width: auto;
++		max-width: min(24ch, 24vw);
++		height: 24px;
++		padding: 0 22px 0 7px;
++		border-radius: 5px;
++		font: 500 12px/24px var(--vscode-font-family);
++		text-overflow: ellipsis;
++		overflow: hidden;
++		white-space: nowrap;
++		background: var(--islands-inactive);
++		&::after {
++			content: var(--vscode-icon-chevron-down-content);
++			font-family: var(--vscode-icon-chevron-down-font-family);
++			position: absolute;
++			right: 5px;
++			top: 0;
++		}
++		&:hover { background: var(--islands-hover); }
++	}
++
++	/* 频道、会话和过滤框仍由 ViewPane 按可用宽度移入或移出标题栏. */
++	& :is(.part.panel, .pane):has(> .content .output-view, > .content .repl, > .output-view, > .pane-body .repl) {
++		& > :is(.title, .pane-header) .select-container .monaco-select-box {
++			max-width: 24ch;
++			padding-left: 6px;
++			text-overflow: ellipsis;
++			border-radius: 5px;
++			background-color: var(--islands-inactive) !important;
++		}
++		& .viewpane-filter .monaco-inputbox:focus-within { box-shadow: inset 0 0 0 1px var(--islands-accent); }
++	}
++	& .repl .repl-input-wrapper {
++		box-shadow: inset 0 1px var(--islands-line);
++		&:focus-within { box-shadow: inset 0 1px var(--islands-accent); }
++		& .repl-input-chevron { color: var(--islands-accent); }
++	}
++	& .repl .repl-tree .output.expression .source { text-decoration: underline; text-underline-offset: 2px; }
++
++	/* 默认位置避开 40px 标题栏. 保留原生拖动坐标、会话选择、停止/断开分支和插件按钮. */
++	& > .debug-toolbar {
++		box-sizing: border-box;
++		translate: 0 40px;
++		max-width: calc(100% - 88px);
++		height: 32px;
++		padding: 2px 3px;
++		border: 1px solid var(--islands-line) !important;
++		border-radius: 7px;
++		background-color: var(--islands-surface) !important;
++		box-shadow: 0 4px 14px rgb(0 0 0 / 18%);
++
++		& .drag-area { flex-shrink: 0; width: 16px; }
++		& .islands-debug-state {
++			align-self: center;
++			padding: 0 8px 0 3px;
++			margin-right: 4px;
++			border-right: 1px solid var(--islands-line);
++			font-size: 12px;
++			white-space: nowrap;
++			&.paused { font-weight: 600; color: var(--islands-accent); }
++		}
++		& .action-bar-container { min-width: 0; overflow-x: auto; scrollbar-width: none; }
++		& .monaco-action-bar { width: max-content; }
++		& .action-label { border-radius: 4px; }
++		& .action-item:not(.disabled) .action-label:hover { background: var(--islands-hover); }
++	}
++
++	/* 原生虚拟列表拥有行高. 用内侧标记区分键盘焦点、活动选中项和非活动选中项. */
++	& :is(.debug-pane, .markers-panel, .repl-tree, .integrated-terminal .tabs-list) .monaco-list {
++		& .monaco-list-row { border-radius: 4px; }
++		& .monaco-list-row.selected { background-color: var(--islands-inactive); }
++		&:focus-within .monaco-list-row.selected { background-color: var(--islands-selected); }
++		&:focus-within .monaco-list-row.focused { box-shadow: inset 2px 0 var(--islands-accent); }
++	}
++
++	& .debug-pane {
++		& .debug-variables .scope { font-size: 12px; font-weight: 600; }
++		& .debug-variables .expression .value.changed { box-shadow: inset 0 -1px var(--islands-accent); }
++		& .debug-breakpoints .breakpoint .monaco-checkbox { border-radius: 4px; }
++		& .debug-breakpoints .breakpoint > .condition { font-style: italic; }
++		& .debug-call-stack .stack-frame > .file { align-items: center; gap: 4px; min-width: 0; }
++		& .debug-call-stack .monaco-list-row.selected .stack-frame:not(.label)::before {
++			content: "";
++			flex: none;
++			align-self: center;
++			margin-right: 6px;
++			border: 4px solid transparent;
++			border-right: 0;
++			border-left: 6px solid var(--islands-accent);
++		}
++		& .debug-call-stack .stack-frame .line-number { font-variant-numeric: tabular-nums; }
++		& .debug-call-stack :is(.thread, .session) > .state.label { border-radius: 4px; }
++	}
++
++	& .markers-panel {
++		& .islands-problems-bar [role="tab"][aria-selected="true"] { font-weight: 600; }
++		& .message-box-container .messageAction:focus-visible { outline: 1px solid var(--islands-accent); outline-offset: 2px; }
++		& .markers-table-container .monaco-table-th { font-weight: 600; }
++	}
++}
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/media/services.css
+@@ -0,0 +1,377 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++.monaco-workbench.cloud-islands-layout {
++	/* 只处理这三个工具窗口, 不接管全局选择器或插件自带的 Webview. */
++	& :is(.search-view, .scm-view, .extensions-viewlet) {
++		--vscode-list-hoverBackground: var(--islands-hover);
++		--vscode-list-activeSelectionBackground: var(--islands-selected);
++		--vscode-list-inactiveSelectionBackground: var(--islands-inactive);
++		--vscode-list-activeSelectionForeground: var(--islands-text);
++		--vscode-list-inactiveSelectionForeground: var(--islands-text);
++		--vscode-toolbar-hoverBackground: var(--islands-hover);
++		--vscode-descriptionForeground: var(--islands-muted);
++	}
++
++	& :is(.search-view, .scm-view, .extensions-viewlet) .monaco-list-row {
++		border-radius: 5px;
++	}
++
++	/* 查找与替换沿用镜像测量的行高. 选项固定在右侧, 清空只占输入文字的空间. */
++	& .search-view {
++		--vscode-inputOption-activeBackground: var(--islands-selected);
++		--vscode-inputOption-activeForeground: var(--islands-text);
++		--vscode-inputOption-activeBorder: var(--islands-tab-border);
++		--vscode-inputOption-hoverBackground: var(--islands-hover);
++
++		& .search-widgets-container {
++			flex: none;
++			padding-block: 8px 4px;
++		}
++
++		& .monaco-inputbox:not(.error, .warning, .info) {
++			border-color: var(--islands-line) !important;
++			border-radius: 6px;
++			background-color: var(--islands-surface) !important;
++		}
++
++		& .monaco-inputbox:not(.error, .warning, .info):focus-within {
++			border-color: var(--islands-accent) !important;
++			box-shadow: 0 0 0 1px var(--islands-accent);
++		}
++
++		& .replace-container {
++			margin-top: 4px;
++		}
++
++		& .query-details .file-types h4 {
++			color: var(--islands-muted);
++			line-height: 20px;
++		}
++
++		& .query-details .more {
++			top: 3px;
++			height: 22px;
++			border-radius: 4px;
++		}
++
++		& .query-details .more[aria-expanded="true"] {
++			color: var(--islands-accent);
++			background-color: var(--islands-selected);
++		}
++
++		& .islands-find-tools {
++			display: flex !important;
++			align-items: center;
++			gap: 2px;
++			height: 28px;
++			margin-right: 26px;
++		}
++
++		& .islands-find-tools > button:first-child {
++			margin-right: auto;
++		}
++
++		& .islands-find-clear.has-query {
++			display: grid !important;
++			float: left;
++			width: 20px;
++			height: 20px;
++		}
++
++		& .islands-find-tools > button {
++			display: grid;
++			width: 22px;
++			height: 22px;
++		}
++
++		& :is(.islands-find-clear, .islands-find-tools > button) {
++			box-sizing: border-box;
++			place-items: center;
++			padding: 0;
++			background: transparent;
++			border: 0;
++			border-radius: 4px;
++			color: var(--islands-muted);
++			cursor: pointer;
++		}
++
++		& .islands-find-tools > button:disabled {
++			cursor: default;
++			opacity: 0.45;
++		}
++
++		& :is(.islands-find-clear, .islands-find-tools > button:enabled, .query-details .more):hover {
++			background-color: var(--islands-hover);
++			color: var(--islands-text);
++		}
++
++		/* 结果摘要和范围信息位于树上方, 窄列中允许链接折行. */
++		& .messages {
++			margin-top: 0;
++			color: var(--islands-muted);
++		}
++
++		& .message:not(.ai-keywords) {
++			padding: 0 12px 8px 20px;
++			line-height: 18px;
++		}
++
++		& .message a {
++			color: var(--islands-accent);
++		}
++
++		& :is(.filematch, .foldermatch) .label-name {
++			font-weight: 500;
++		}
++
++		& .linematch .matchLineNum {
++			min-width: 3ch;
++			text-align: right;
++			font-variant-numeric: tabular-nums;
++		}
++
++		& .linematch > .match {
++			font-family: var(--monaco-monospace-font);
++			font-size: 12px;
++		}
++
++		& .linematch .findInFileMatch:not(.replace) {
++			border-radius: 3px;
++			background: color-mix(in srgb, var(--islands-accent) 23%, transparent);
++			border-color: var(--islands-tab-border);
++		}
++
++		& .actionBarContainer .action-label {
++			border-radius: 4px;
++		}
++	}
++
++	& :is(.search-view, .scm-view) .monaco-count-badge {
++		border-radius: 6px;
++		font-variant-numeric: tabular-nums;
++		background-color: var(--islands-inactive) !important;
++		color: var(--islands-muted) !important;
++	}
++
++	/* 仓库和变更组保持虚拟行高. 分支和同步仍由提供方的自适应工具栏调度. */
++	& .scm-view {
++		& .scm-provider {
++			box-shadow: none;
++			gap: 4px;
++		}
++
++		& .scm-provider .monaco-highlighted-label,
++		& .resource-group > .name {
++			font-weight: 500;
++		}
++
++		& .scm-provider .scm-status-bar-action > .action-label {
++			border-radius: 4px;
++			background-color: var(--islands-hover);
++		}
++
++		& .scm-provider .scm-status-bar-action > .action-label:has(> :is(.codicon-git-branch, .codicon-git-branch-changes, .codicon-git-branch-staged-changes, .codicon-git-branch-conflicts))::after {
++			content: "";
++			flex: none;
++			width: 12px;
++			height: 12px;
++			mask: url("./actions/general/chevronDownLarge.svg") center / contain no-repeat;
++			background-color: currentColor;
++		}
++
++		& .scm-provider .scm-status-bar-action > .action-label:hover {
++			background-color: var(--islands-selected);
++		}
++
++		& .resource-group > .name {
++			color: var(--islands-muted);
++		}
++
++		& .resource .actions .action-label,
++		& .resource-group .actions .action-label {
++			border-radius: 4px;
++		}
++
++		& .scm-editor {
++			border-radius: 6px;
++			container-type: inline-size;
++		}
++
++		& .scm-editor:not(.validation-info, .validation-warning, .validation-error) {
++			border-color: var(--islands-line);
++		}
++
++		& .scm-editor.synthetic-focus:not(.validation-info, .validation-warning, .validation-error) {
++			border-color: var(--islands-accent);
++			box-shadow: 0 0 0 1px var(--islands-accent);
++		}
++
++		/* 按可编辑区域的实际宽度收起按钮, 原有上下键历史和插件操作不受影响. */
++		@container (min-width: 220px) {
++			& .scm-editor > .islands-commit-history {
++				display: flex !important;
++				flex: none;
++				align-items: center;
++				height: 24px;
++				padding-right: 2px;
++				color: var(--islands-muted);
++			}
++		}
++
++		& .button-container .monaco-button-dropdown,
++		& .button-container > .monaco-button {
++			border-radius: 6px;
++		}
++	}
++
++	/* 与原生搜索框共用表头, 标签高度由布局函数实测. 小宽度时仍可横向滚动. */
++	& .extensions-viewlet {
++		& > .header {
++			padding-inline: 12px 20px;
++		}
++
++		& .islands-extension-scopes {
++			display: flex !important;
++			align-items: center;
++			gap: 2px;
++			height: 32px;
++			overflow-x: auto;
++			scrollbar-width: none;
++		}
++
++		& .islands-extension-scopes button {
++			flex: none;
++			height: 24px;
++			padding: 0 8px;
++			border-radius: 5px;
++			border: 0;
++			background: transparent;
++			color: var(--islands-muted);
++			font: inherit;
++			white-space: nowrap;
++			cursor: pointer;
++		}
++
++		& .islands-extension-scopes button:disabled {
++			opacity: 0.6;
++			cursor: default;
++		}
++
++		& .islands-extension-scopes button:enabled:hover {
++			background-color: var(--islands-hover);
++			color: var(--islands-text);
++		}
++
++		& .islands-extension-scopes button[aria-pressed="true"] {
++			background-color: var(--islands-tab);
++			color: var(--islands-text);
++			box-shadow: inset 0 0 0 1px var(--islands-tab-border);
++		}
++
++		& .extensions-search-container .search-box {
++			border-radius: 6px;
++			border-color: var(--islands-line) !important;
++		}
++
++		& .extensions-search-container .search-box:focus-within {
++			border-color: var(--islands-accent) !important;
++		}
++
++		& > .extensions {
++			height: calc(100% - 73px);
++		}
++
++		& > .extensions .extension-list-item {
++			box-shadow: none;
++			border-radius: 6px;
++			padding-left: 12px;
++		}
++
++		& .extension-list-item .header .name {
++			font-weight: 500;
++		}
++
++		& .extension-list-item .header .restart-required {
++			border-radius: 4px;
++			background: var(--islands-inactive);
++		}
++
++		& .extension-list-item .description {
++			color: var(--islands-muted);
++		}
++
++		& > .extensions .message-container {
++			padding: 12px 16px;
++			line-height: 18px;
++			overflow-wrap: anywhere;
++		}
++	}
++
++	& :is(.extensions-viewlet, .extension-editor) .action-item:not(.action-dropdown-item) > .extension-action.label {
++		border-radius: 5px;
++	}
++
++	/* 维持 37px 页签区, 内容页和 README Webview 仍使用原生滚动布局. */
++	& .extension-editor {
++		& > .header {
++			padding-inline: 12px;
++		}
++
++		& > .header > .details > .actions-status-container > .monaco-action-bar > .actions-container {
++			flex-wrap: wrap;
++			row-gap: 4px;
++		}
++
++		& > .body > .navbar {
++			padding-left: 8px;
++			border-color: var(--islands-line);
++			overflow-x: auto;
++			scrollbar-width: none;
++		}
++
++		& > .body > .navbar > .monaco-action-bar > .actions-container {
++			gap: 4px;
++			width: max-content;
++			margin: 0;
++		}
++
++		& > .body > .navbar > .monaco-action-bar > .actions-container > .action-item > .action-label {
++			box-sizing: border-box;
++			margin-block: 5px;
++			height: 26px;
++			line-height: 26px;
++			font-size: 13px;
++			text-transform: none;
++			border: 0;
++			border-radius: 5px !important;
++			color: var(--islands-muted);
++
++			&:hover {
++				background: var(--islands-hover) !important;
++			}
++
++			&.checked {
++				background: var(--islands-tab) !important;
++				color: var(--islands-text);
++				box-shadow: inset 0 0 0 1px var(--islands-tab-border);
++			}
++		}
++	}
++
++	& .scm-viewlet .pane-body.welcome .welcome-view-content {
++		align-items: flex-start;
++		margin-inline: auto;
++		max-width: 360px;
++		padding: 16px;
++		line-height: 18px;
++		color: var(--islands-muted);
++	}
++
++	& :is(.islands-extension-scopes button, .islands-find-tools button, .islands-find-clear):focus-visible {
++		outline: 2px solid var(--islands-accent);
++		outline-offset: -2px;
++	}
++}
+--- a/lib/vscode/src/vs/workbench/contrib/markers/browser/markersView.ts
++++ b/lib/vscode/src/vs/workbench/contrib/markers/browser/markersView.ts
+@@ -283,7 +283,11 @@
+ 			if (e.ctrlKey || e.altKey || e.metaKey || e.shiftKey) {
+ 				return;
+ 			}
+-			if (e.key === ' ') {
++			// 从范围或严重级别按钮进入原生树、表格或空态, 沿用视图的焦点恢复规则.
++			if (e.key === 'ArrowDown') {
++				dom.EventHelper.stop(e, true);
++				this.focus();
++			} else if (e.key === ' ') {
+ 				e.stopPropagation();
+ 			} else if (tabs.contains(e.target as Node) && ['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) {
+ 				dom.EventHelper.stop(e, true);
+--- a/lib/vscode/src/vs/workbench/contrib/output/browser/outputView.ts
++++ b/lib/vscode/src/vs/workbench/contrib/output/browser/outputView.ts
+@@ -27,6 +27,12 @@
+ import { TextResourceEditorInput } from '../../../common/editor/textResourceEditorInput.js';
+ import { IOpenerService } from '../../../../platform/opener/common/opener.js';
+ import { Dimension } from '../../../../base/browser/dom.js';
++import { IAction, Separator, toAction } from '../../../../base/common/actions.js';
++import { IActionViewItem } from '../../../../base/browser/ui/actionbar/actionbar.js';
++import { ActionViewItem } from '../../../../base/browser/ui/actionbar/actionViewItems.js';
++import { IDropdownMenuActionViewItemOptions } from '../../../../base/browser/ui/dropdown/dropdownActionViewItem.js';
++import { IQuickInputService } from '../../../../platform/quickinput/common/quickInput.js';
++import { IWorkbenchLayoutService } from '../../../services/layout/browser/layoutService.js';
+ import { ITextEditorOptions } from '../../../../platform/editor/common/editor.js';
+ import { CancelablePromise, createCancelablePromise } from '../../../../base/common/async.js';
+ import { IFileService } from '../../../../platform/files/common/files.js';
+@@ -47,7 +53,7 @@
+ import { FindDecorations } from '../../../../editor/contrib/find/browser/findDecorations.js';
+ import { Memento } from '../../../common/memento.js';
+ import { Markers } from '../../markers/common/markers.js';
+-import { Action2, registerAction2 } from '../../../../platform/actions/common/actions.js';
++import { Action2, registerAction2, SubmenuItemAction } from '../../../../platform/actions/common/actions.js';
+ import { viewFilterSubmenu } from '../../../browser/parts/views/viewFilter.js';
+ import { escapeRegExpCharacters } from '../../../../base/common/strings.js';
+ 
+@@ -64,6 +70,7 @@
+ export class OutputViewPane extends FilterViewPane {
+ 
+ 	private readonly editor: OutputEditor;
++	private useChannelPicker = false;
+ 	private channelId: string | undefined;
+ 	private editorPromise: CancelablePromise<void> | null = null;
+ 
+@@ -87,6 +94,8 @@
+ 		@IHoverService hoverService: IHoverService,
+ 		@IOutputService private readonly outputService: IOutputService,
+ 		@IStorageService storageService: IStorageService,
++		@IWorkbenchLayoutService layoutService: IWorkbenchLayoutService,
++		@IQuickInputService private readonly quickInputService: IQuickInputService,
+ 	) {
+ 		const memento = new Memento<IOutputViewState>(Markers.MARKERS_VIEW_STORAGE_ID, storageService);
+ 		const viewState = memento.getMemento(StorageScope.WORKSPACE, StorageTarget.MACHINE);
+@@ -124,6 +133,40 @@
+ 
+ 		this.checkMoreFilters();
+ 		this._register(outputService.filters.onDidChange(() => this.checkMoreFilters()));
++
++		// 只在布局切换时重建标题操作, 不改频道注册和原生过滤器.
++		this.useChannelPicker = layoutService.mainContainer.classList.contains('cloud-islands-layout');
++		this._register(layoutService.onDidLayoutMainContainer(() => {
++			const enabled = layoutService.mainContainer.classList.contains('cloud-islands-layout');
++			if (this.useChannelPicker !== enabled) {
++				this.useChannelPicker = enabled;
++				this.updateActions();
++			}
++		}));
++	}
++
++	override createActionViewItem(action: IAction, options?: IDropdownMenuActionViewItemOptions): IActionViewItem | undefined {
++		if (!this.useChannelPicker || !(action instanceof SubmenuItemAction) || action.item.submenu.id !== 'workbench.output.menu.switchOutput') {
++			return super.createActionViewItem(action, options);
++		}
++
++		// 从实时菜单取得插件和内置频道, 保留同名项的动作身份与原有焦点语义.
++		const label = action.actions.find(item => item.checked)?.label ?? action.label;
++		const title = nls.getNLSLanguage() === 'zh-cn' ? '搜索输出频道' : localize('output.searchChannel', "Search Output Channels");
++		const picker = toAction({
++			id: action.id, label, tooltip: title + ': ' + label,
++			run: async () => {
++				const items = action.actions.filter(item => item.enabled && item.id !== Separator.ID).map(item => ({ label: item.label, action: item }));
++				const choice = await this.quickInputService.pick(items, { placeHolder: title, activeItem: items.find(item => item.action.checked), canPickMany: false });
++				await choice?.action.run();
++			}
++		});
++		return new class extends ActionViewItem {
++			override render(container: HTMLElement): void {
++				container.classList.add('islands-output-channel');
++				super.render(container);
++			}
++		}(null, picker, { label: true, icon: false, hoverDelegate: options?.hoverDelegate });
+ 	}
+ 
+ 	showChannel(channel: IOutputChannel, preserveFocus: boolean): void {
+--- a/lib/vscode/src/vs/workbench/contrib/scm/browser/quickDiffWidget.ts
++++ b/lib/vscode/src/vs/workbench/contrib/scm/browser/quickDiffWidget.ts
+@@ -38,7 +38,7 @@
+ import { IAccessibilityService } from '../../../../platform/accessibility/common/accessibility.js';
+ import { Iterable } from '../../../../base/common/iterator.js';
+ import { basename } from '../../../../base/common/resources.js';
+-import { EditorOption, IDiffEditorOptions } from '../../../../editor/common/config/editorOptions.js';
++import { EditorLayoutInfo, EditorOption, IDiffEditorOptions } from '../../../../editor/common/config/editorOptions.js';
+ import { Position } from '../../../../editor/common/core/position.js';
+ import { Range } from '../../../../editor/common/core/range.js';
+ import { getFlatActionBarActions } from '../../../../platform/actions/browser/menuEntryActionViewItem.js';
+@@ -50,6 +50,10 @@
+ import { KeyChord, KeyCode, KeyMod } from '../../../../base/common/keyCodes.js';
+ import { getOuterEditor } from '../../../../editor/browser/widget/codeEditor/embeddedCodeEditorWidget.js';
+ import { quickDiffDecorationCount } from './quickDiffDecorator.js';
++import { IClipboardService } from '../../../../platform/clipboard/common/clipboardService.js';
++import { IDialogService } from '../../../../platform/dialogs/common/dialogs.js';
++import { INotificationService } from '../../../../platform/notification/common/notification.js';
++import { IEditorService } from '../../../services/editor/common/editorService.js';
+ import { hasNativeContextMenu } from '../../../../platform/window/common/window.js';
+ 
+ export const isQuickDiffVisible = new RawContextKey<boolean>('dirtyDiffVisible', false);
+@@ -106,7 +110,24 @@
+ 	}
+ }
+ 
++const chinese = nls.getNLSLanguage() === 'zh-cn';
++
+ class QuickDiffWidgetActionRunner extends ActionRunner {
++
++	constructor(private readonly revert?: { isCurrent(context: unknown): boolean; confirm(): Promise<boolean> }) {
++		super();
++	}
++
++	override async run(action: IAction, context?: unknown): Promise<void> {
++		// Git 的单块回退会直接保存文件. 取消时不进入 runner, 也不触发成功关闭.
++		if (action.enabled && this.revert && action.id === 'git.revertChange') {
++			// 弹窗打开前就可能已过期. 确认返回后再检查一次, 随即派发原命令.
++			if (!this.revert.isCurrent(context) || !await this.revert.confirm() || !this.revert.isCurrent(context)) {
++				return;
++			}
++		}
++		return super.run(action, context);
++	}
+ 
+ 	protected override runAction(action: IAction, context: unknown[]): Promise<void> {
+ 		if (action instanceof MenuItemAction) {
+@@ -147,6 +168,10 @@
+ class QuickDiffWidget extends PeekViewWidget {
+ 
+ 	private diffEditor!: EmbeddedDiffEditorWidget;
++	private readonly islands: boolean;
++	private readonly toolbarActions = this._disposables.add(new DisposableStore());
++	private copyOriginal: Action | undefined;
++	private isRevertCurrent: (() => boolean) | undefined;
+ 	private title: string;
+ 	private menu: IMenu | undefined;
+ 	private _index: number = 0;
+@@ -165,7 +190,23 @@
+ 		@IContextKeyService private contextKeyService: IContextKeyService,
+ 		@IQuickDiffService private readonly quickDiffService: IQuickDiffService
+ 	) {
+-		super(editor, { isResizeable: true, frameWidth: 1, keepEditorSelection: true, className: 'dirty-diff' }, instantiationService);
++		const node = editor.getDomNode();
++		const root = node && dom.findParentWithClass(node, 'monaco-workbench');
++		const islands = root?.classList.contains('cloud-islands-layout') === true;
++		super(editor, { isResizeable: true, frameWidth: 1, keepEditorSelection: true, className: 'dirty-diff', showArrow: !islands, isAccessible: islands }, instantiationService);
++		this.islands = islands;
++		if (islands) {
++			this.domNode.classList.add('islands-hunk');
++		}
++
++		// 原生视区和操作栏归本次预览所有. 切出桌面模式时一起释放, 不留下悬空的操作.
++		if (islands && root) {
++			this._disposables.add(dom.sharedMutationObserver.observe(root, this._disposables, { attributes: true, attributeFilter: ['class'] })(() => {
++				if (!root.classList.contains('cloud-islands-layout')) {
++					this.dispose();
++				}
++			}));
++		}
+ 
+ 		this._disposables.add(themeService.onDidColorThemeChange(this._applyTheme, this));
+ 		this._applyTheme(themeService.getColorTheme());
+@@ -198,10 +239,11 @@
+ 		return visibleRanges.length >= 0 ? visibleRanges[0] : undefined;
+ 	}
+ 
+-	showChange(index: number, usePosition: boolean = true): void {
++	showChange(index: number, usePosition: boolean = true, clickedLine?: number): void {
+ 		const labeledChange = this.model.changes[index];
+ 		const change = labeledChange.change;
+ 		this._index = index;
++		this.isRevertCurrent = undefined;
+ 		this.contextKeyService.createKey('originalResource', this.model.changes[index].original.toString());
+ 		this.contextKeyService.createKey('originalResourceScheme', this.model.changes[index].original.scheme);
+ 		this.updateActions();
+@@ -213,11 +255,18 @@
+ 			return;
+ 		}
+ 
++		// 长改动贴近点击行展开. 键盘导航停在首行, 文件开头的删除锚定到第 1 行.
++		const anchor = this.islands && clickedLine !== undefined && lineIntersectsChange(clickedLine, change)
++			? clickedLine : Math.max(1, change.modifiedStartLineNumber);
+ 		const onFirstDiffUpdate = Event.once(this.diffEditor.onDidUpdateDiff);
+ 
+ 		// TODO@joao TODO@alex need this setTimeout probably because the
+ 		// non-side-by-side diff still hasn't created the view zones
+-		onFirstDiffUpdate(() => setTimeout(() => this.revealChange(change), 0));
++		onFirstDiffUpdate(() => setTimeout(() => {
++			if (!this.islands || (!this._disposables.isDisposed && this.change === change)) {
++				this.revealChange(change, anchor);
++			}
++		}, 0));
+ 
+ 		const diffEditorModel = this.model.getDiffEditorModel(labeledChange.original);
+ 		if (!diffEditorModel) {
+@@ -225,14 +274,14 @@
+ 		}
+ 		this.diffEditor.setModel(diffEditorModel);
+ 
+-		const position = new Position(getModifiedEndLineNumber(change), 1);
++		const position = new Position(this.islands ? anchor : getModifiedEndLineNumber(change), 1);
+ 
+ 		const lineHeight = this.editor.getOption(EditorOption.lineHeight);
+ 		const editorHeight = this.editor.getLayoutInfo().height;
+ 		const editorHeightInLines = Math.floor(editorHeight / lineHeight);
+ 		const height = Math.min(
+ 			getChangeHeight(change) + 2 /* arrow, frame, header */ + 6 /* 3 lines above/below the change */,
+-			Math.floor(editorHeightInLines / 3));
++			this.islands ? Math.max(4, Math.floor(Math.min(editorHeight / 2, 320) / lineHeight)) : Math.floor(editorHeightInLines / 3));
+ 
+ 		this.renderTitle();
+ 		this.updateDropdown();
+@@ -251,12 +300,25 @@
+ 				}
+ 			}
+ 		}
++		if (this.islands) {
++			// 预览聚焦时控制器不会刷新操作栏. 记录生成这批行号的版本, 不能取点击时的文档版本.
++			const version = this.model.changesVersionId;
++			const { modified, original } = diffEditorModel;
++			const originalVersion = original.getVersionId();
++			this.isRevertCurrent = () => this.editor.getModel() === modified && modified.getVersionId() === version
++				&& this.model.changesVersionId === version && this.model.getDiffEditorModel(labeledChange.original)?.original === original
++				&& original.getVersionId() === originalVersion;
++		}
+ 		this._actionbarWidget!.context = [diffEditorModel.modified.uri, providerSpecificChanges, contextIndex];
+ 		if (usePosition) {
+ 			// In order to account for the 1px border-top of the content element we
+ 			// have to add 1px. The pixel value needs to be expressed as a fraction
+ 			// of the line height.
+ 			this.show(position, height + (1 / lineHeight));
++			if (this.islands) {
++				// 同一基线内跳转不一定触发新的 diff 计算.
++				this.revealChange(change, anchor);
++			}
+ 			this.editor.setPosition(position);
+ 			this.editor.focus();
+ 		}
+@@ -265,6 +327,20 @@
+ 	private renderTitle(): void {
+ 		const providerChanges = this.model.quickDiffChanges.get(this._providerId)!;
+ 		const providerIndex = providerChanges.indexOf(this._index);
++
++		if (this.islands) {
++			const change = this.model.changes[this._index].change;
++			const type = getChangeType(change);
++			const title = type === ChangeType.Add ? (chinese ? '新增行' : nls.localize('hunk.add', "Added lines"))
++				: type === ChangeType.Delete ? (chinese ? '删除行' : nls.localize('hunk.delete', "Deleted lines"))
++					: (chinese ? '修改行' : nls.localize('hunk.modify', "Modified lines"));
++			const dropdown = this.shouldUseDropdown();
++			const provider = dropdown ? undefined : this.model.quickDiffs.find(diff => diff.id === this._providerId)?.label;
++			this.dropdownContainer!.style.display = dropdown ? 'inherit' : 'none';
++			this.setTitle(title, [provider, `${providerIndex + 1} / ${providerChanges.length}`].filter(Boolean).join(' · '));
++			this._primaryHeading!.title = this.title;
++			return;
++		}
+ 
+ 		let detail: string;
+ 		if (!this.shouldUseDropdown()) {
+@@ -322,8 +398,10 @@
+ 		const previous = this.instantiationService.createInstance(QuickDiffWidgetEditorAction, this.editor, new ShowPreviousChangeAction(this.editor), ThemeIcon.asClassName(gotoPreviousLocation));
+ 		const next = this.instantiationService.createInstance(QuickDiffWidgetEditorAction, this.editor, new ShowNextChangeAction(this.editor), ThemeIcon.asClassName(gotoNextLocation));
+ 
+-		this._disposables.add(previous);
+-		this._disposables.add(next);
++		this.toolbarActions.clear();
++		const actionsStore = this.islands ? this.toolbarActions : this._disposables;
++		actionsStore.add(previous);
++		actionsStore.add(next);
+ 
+ 		if (this.menu) {
+ 			this.menu.dispose();
+@@ -331,9 +409,40 @@
+ 		this.menu = this.menuService.createMenu(MenuId.SCMChangeContext, this.contextKeyService);
+ 		const actions = getFlatActionBarActions(this.menu.getActions({ shouldForwardArgs: true }));
+ 		this._actionbarWidget.clear();
+-		this._actionbarWidget.push(actions.reverse(), { label: false, icon: true });
+-		this._actionbarWidget.push([next, previous], { label: false, icon: true });
+-		this._actionbarWidget.push(this._disposables.add(new Action('peekview.close', nls.localize('label.close', "Close"), ThemeIcon.asClassName(Codicon.close), true, () => this.dispose())), { label: false, icon: true });
++		if (this.islands) {
++			// 左边先排导航和扩展提供的实际操作. 上下箭头只在当前基线内循环.
++			const entry = this.model.changes[this._index];
++			previous.enabled = next.enabled = (this.model.quickDiffChanges.get(entry.providerId)?.length ?? 0) > 1;
++			const compare = this.toolbarActions.add(new Action('islands.hunk.compare', chinese ? '显示差异' : nls.localize('hunk.compare', "Show Diff"), ThemeIcon.asClassName(Codicon.diff), true, async () => {
++				const startLineNumber = Math.max(1, entry.change.modifiedStartLineNumber);
++				const editors = this.instantiationService.invokeFunction(accessor => accessor.get(IEditorService));
++				// 先关闭预览, 避免其焦点恢复覆盖刚打开的对比编辑器.
++				this.dispose();
++				await editors.openEditor({
++					original: { resource: entry.original },
++					modified: { resource: entry.modified },
++					options: { selection: { startLineNumber, startColumn: 1 } }
++				});
++			}));
++
++			// 读取当前提供方的原始行, 不从 DOM 拼接, 也不把下一行的换行符带入剪贴板.
++			const { originalStartLineNumber: start, originalEndLineNumber: end } = entry.change;
++			const copy: Action = this.toolbarActions.add(new Action('islands.hunk.copy', chinese ? '复制原文' : nls.localize('hunk.copy', "Copy Original Text"), ThemeIcon.asClassName(Codicon.copy), end > 0, async () => {
++				const original = this.model.getDiffEditorModel(entry.original)?.original;
++				if (!original || end > original.getLineCount()) {
++					return;
++				}
++				const text = original.getValueInRange(new Range(start, 1, end, original.getLineMaxColumn(end)));
++				await this.instantiationService.invokeFunction(accessor => accessor.get(IClipboardService).writeText(text));
++				copy.class = ThemeIcon.asClassName(Codicon.check);
++			}));
++			this.copyOriginal = copy;
++			this._actionbarWidget.push([previous, next, ...actions.reverse(), compare, copy], { label: false, icon: true });
++		} else {
++			this._actionbarWidget.push(actions.reverse(), { label: false, icon: true });
++			this._actionbarWidget.push([next, previous], { label: false, icon: true });
++		}
++		this._actionbarWidget.push(actionsStore.add(new Action('peekview.close', nls.localize('label.close', "Close"), ThemeIcon.asClassName(Codicon.close), true, () => this.dispose())), { label: false, icon: true });
+ 	}
+ 
+ 	private updateDropdown(): void {
+@@ -366,12 +475,35 @@
+ 	}
+ 
+ 	protected override _getActionBarOptions(): IActionBarOptions {
+-		const actionRunner = new QuickDiffWidgetActionRunner();
++		const actionRunner = new QuickDiffWidgetActionRunner(this.islands ? {
++			isCurrent: context => {
++				// 校验实际传给扩展的参数. 切换差异块后, 旧确认不能作用于新选择.
++				if (this._disposables.isDisposed || context !== this._actionbarWidget!.context) {
++					return false;
++				}
++				if (!this.isRevertCurrent?.()) {
++					this.instantiationService.invokeFunction(accessor => accessor.get(INotificationService).warn(
++						chinese ? '差异已过期, 未执行回退. 请重新打开更改预览.' : nls.localize('hunk.stale', "The change is out of date. Reopen the preview before reverting.")
++					));
++					return false;
++				}
++				return true;
++			},
++			confirm: async () => {
++				const result = await this.instantiationService.invokeFunction(accessor => accessor.get(IDialogService).confirm({
++					type: 'warning',
++					message: chinese ? `要回退 "${this.title}" 中的这处更改吗?` : nls.localize('hunk.confirm', "Revert this change in '{0}'?", this.title),
++					detail: chinese ? 'Git 将回退选中的更改并保存文件.' : nls.localize('hunk.save', "Git will revert the selected change and save the file."),
++					primaryButton: chinese ? '回退更改' : nls.localize('hunk.revert', "Revert Change")
++				}));
++				return result.confirmed;
++			}
++		} : undefined);
+ 		this._disposables.add(actionRunner);
+ 
+ 		// close widget on successful action
+ 		this._disposables.add(actionRunner.onDidRun(e => {
+-			if (!(e.action instanceof QuickDiffWidgetEditorAction) && !e.error) {
++			if (!(e.action instanceof QuickDiffWidgetEditorAction) && (!this.islands || e.action.id !== this.copyOriginal?.id) && !e.error) {
+ 				this.dispose();
+ 			}
+ 		}));
+@@ -407,6 +539,17 @@
+ 		this._disposables.add(this.diffEditor);
+ 	}
+ 
++	protected override _getWidth(info: EditorLayoutInfo): number {
++		const width = super._getWidth(info);
++		if (!this.islands) {
++			return width;
++		}
++		// ZoneWidget 已给左侧缩略图留出位置, 只再扣除行号槽, 拖动分栏时同步重算.
++		const gutter = info.contentLeft - (info.minimap.minimapLeft === 0 ? info.minimap.minimapWidth : 0);
++		this.domNode.style.marginLeft = `${gutter}px`;
++		return Math.max(0, width - gutter);
++	}
++
+ 	protected override _onWidth(width: number): void {
+ 		if (typeof this.height === 'undefined') {
+ 			return;
+@@ -426,10 +569,15 @@
+ 		this.height = height;
+ 	}
+ 
+-	private revealChange(change: IChange): void {
++	private revealChange(change: IChange, anchor = Math.max(1, change.modifiedStartLineNumber)): void {
+ 		let start: number, end: number;
+ 
+-		if (change.modifiedEndLineNumber === 0) { // deletion
++		if (this.islands && this.diffEditor.getModifiedEditor().hasModel()) {
++			// 首行删除和末行修改都没有完整的上下文行.
++			const last = this.diffEditor.getModifiedEditor().getModel()!.getLineCount();
++			start = Math.max(1, anchor - 1);
++			end = Math.min(last, anchor + 1);
++		} else if (change.modifiedEndLineNumber === 0) { // deletion
+ 			start = change.modifiedStartLineNumber;
+ 			end = change.modifiedStartLineNumber + 1;
+ 		} else if (change.originalEndLineNumber > 0) { // modification
+@@ -444,7 +592,7 @@
+ 
+ 		// Place the cursor of the embedded editor on the change so that
+ 		// moving focus into the widget keeps the change in view
+-		this.diffEditor.getModifiedEditor().setPosition(new Position(Math.max(1, change.modifiedStartLineNumber), 1));
++		this.diffEditor.getModifiedEditor().setPosition(new Position(anchor, 1));
+ 	}
+ 
+ 	private _applyTheme(theme: IColorTheme) {
+@@ -585,7 +733,7 @@
+ 			index = providerChanges[rot(mapIndex + 1, providerChanges.length)];
+ 		}
+ 
+-		this.widget.showChange(index);
++		this.widget.showChange(index, true, lineNumber);
+ 	}
+ 
+ 	previous(lineNumber?: number): void {
+--- a/lib/vscode/src/vs/workbench/contrib/scm/browser/scmInput.ts
++++ b/lib/vscode/src/vs/workbench/contrib/scm/browser/scmInput.ts
+@@ -18,7 +18,7 @@
+ import { ActionBar } from '../../../../base/browser/ui/actionbar/actionbar.js';
+ import { IConfigurationService, ConfigurationTarget } from '../../../../platform/configuration/common/configuration.js';
+ import { ThrottledDelayer } from '../../../../base/common/async.js';
+-import { localize } from '../../../../nls.js';
++import { getNLSLanguage, localize } from '../../../../nls.js';
+ import { IStorageService, StorageScope, StorageTarget } from '../../../../platform/storage/common/storage.js';
+ import { CodeEditorWidget, ICodeEditorWidgetOptions } from '../../../../editor/browser/widget/codeEditor/codeEditorWidget.js';
+ import { IEditorConstructionOptions } from '../../../../editor/browser/config/editorConfiguration.js';
+@@ -366,6 +366,8 @@
+ 	private readonly inputEditor: CodeEditorWidget;
+ 	private readonly inputEditorOptions: SCMInputWidgetEditorOptions;
+ 	private toolbarContainer: HTMLElement;
++	private readonly historyContainer: HTMLElement;
++	private readonly historyActions: Action[];
+ 	private toolbar: SCMInputWidgetToolbar;
+ 	private readonly disposables = new DisposableStore();
+ 
+@@ -527,6 +529,9 @@
+ 		// Update input enablement
+ 		const updateEnablement = (enabled: boolean) => {
+ 			this.inputEditor.updateOptions({ readOnly: !enabled });
++			for (const action of this.historyActions) {
++				action.enabled = enabled;
++			}
+ 		};
+ 		this.repositoryDisposables.add(input.onDidChangeEnablement(enabled => updateEnablement(enabled)));
+ 		updateEnablement(input.enabled);
+@@ -681,15 +686,41 @@
+ 		this.disposables.add(this.toolbar.onDidChange(() => this.layout()));
+ 		this.disposables.add(this.toolbar);
+ 
++		// 使用当前输入模型的历史游标. 不跨仓库取消息, 回到最新一项仍可继续编辑草稿.
++		const chinese = getNLSLanguage() === 'zh-cn';
++		this.historyContainer = append(this.element, $('.islands-commit-history'));
++		this.historyContainer.style.display = 'none';
++		const history = this.disposables.add(new ActionBar(this.historyContainer, {
++			ariaLabel: chinese ? '提交信息历史' : localize('islands.commit.history', "Commit Message History")
++		}));
++		const navigate = (previous: boolean) => {
++			const input = this.input;
++			if (input?.enabled && this.element.closest('.monaco-workbench.cloud-islands-layout')) {
++				this.focus();
++				if (previous) {
++					input.showPreviousHistoryValue();
++				} else {
++					input.showNextHistoryValue();
++				}
++			}
++		};
++		this.historyActions = [
++			this.disposables.add(new Action('islands.commit.previous', chinese ? '上一条提交信息' : localize('islands.commit.previous', "Previous Commit Message"), ThemeIcon.asClassName(Codicon.arrowUp), true, () => navigate(true))),
++			this.disposables.add(new Action('islands.commit.next', chinese ? '下一条提交信息' : localize('islands.commit.next', "Next Commit Message"), ThemeIcon.asClassName(Codicon.arrowDown), true, () => navigate(false)))
++		];
++		history.push(this.historyActions, { icon: true, label: false });
++
+ 		const layoutScheduler = this.disposables.add(new AnimationFrameScheduler(this.element, () => this.layout()));
+ 		let width: number | undefined;
+ 		const resizeObserver = this.disposables.add(new DisposableResizeObserver('SCMInputWidget', () => {
+-			if (width !== this.element.clientWidth) {
+-				width = this.element.clientWidth;
++			const availableWidth = this.element.clientWidth - this.historyContainer.offsetWidth;
++			if (width !== availableWidth) {
++				width = availableWidth;
+ 				layoutScheduler.schedule();
+ 			}
+ 		}, getWindow(this.element)));
+ 		this.disposables.add(resizeObserver.observe(this.element));
++		this.disposables.add(resizeObserver.observe(this.historyContainer));
+ 	}
+ 
+ 	getContentHeight(): number {
+@@ -709,7 +740,7 @@
+ 
+ 	layout(): void {
+ 		const editorHeight = this.getContentHeight();
+-		const toolbarWidth = this.getToolbarWidth();
++		const toolbarWidth = this.getToolbarWidth() + this.historyContainer.offsetWidth;
+ 		const dimension = new Dimension(this.element.clientWidth - toolbarWidth, editorHeight);
+ 
+ 		if (dimension.width < 0) {
+--- a/lib/vscode/src/vs/workbench/contrib/scm/browser/scmRepositoriesViewPane.ts
++++ b/lib/vscode/src/vs/workbench/contrib/scm/browser/scmRepositoriesViewPane.ts
+@@ -21,7 +21,7 @@
+ import { IViewDescriptorService } from '../../../common/views.js';
+ import { IOpenerService } from '../../../../platform/opener/common/opener.js';
+ import { RepositoryActionRunner, RepositoryRenderer } from './scmRepositoryRenderer.js';
+-import { collectContextMenuActions, connectPrimaryMenu, getActionViewItemProvider, isSCMArtifactGroupTreeElement, isSCMArtifactNode, isSCMArtifactTreeElement, isSCMRepository } from './util.js';
++import { collectContextMenuActions, collectRepositoryContextMenuActions, connectPrimaryMenu, getActionViewItemProvider, isSCMArtifactGroupTreeElement, isSCMArtifactNode, isSCMArtifactTreeElement, isSCMRepository } from './util.js';
+ import { Orientation } from '../../../../base/browser/ui/sash/sash.js';
+ import { Iterable } from '../../../../base/common/iterator.js';
+ import { IMenuService, MenuId } from '../../../../platform/actions/common/actions.js';
+@@ -682,8 +682,7 @@
+ 			// Repository
+ 			const provider = e.element.provider;
+ 			const menus = this.scmViewService.menus.getRepositoryMenus(provider);
+-			const menu = menus.getRepositoryContextMenu(e.element);
+-			const actions = collectContextMenuActions(menu);
++			const actions = collectRepositoryContextMenuActions(menus, e.element, this.tree.getHTMLElement());
+ 
+ 			const disposables = new DisposableStore();
+ 			const actionRunner = new RepositoryActionRunner(() => {
+--- a/lib/vscode/src/vs/workbench/contrib/scm/browser/scmViewPane.ts
++++ b/lib/vscode/src/vs/workbench/contrib/scm/browser/scmViewPane.ts
+@@ -24,7 +24,7 @@
+ import { Action, IAction, ActionRunner, Separator, IActionRunner, toAction } from '../../../../base/common/actions.js';
+ import { ActionBar, IActionViewItemProvider } from '../../../../base/browser/ui/actionbar/actionbar.js';
+ import { IThemeService, IFileIconTheme } from '../../../../platform/theme/common/themeService.js';
+-import { isSCMResource, isSCMResourceGroup, isSCMRepository, isSCMInput, collectContextMenuActions, getActionViewItemProvider, isSCMActionButton, isSCMViewService, isSCMResourceNode, connectPrimaryMenu, isSCMRepositoryNotice } from './util.js';
++import { isSCMResource, isSCMResourceGroup, isSCMRepository, isSCMInput, collectContextMenuActions, collectRepositoryContextMenuActions, getActionViewItemProvider, isSCMActionButton, isSCMViewService, isSCMResourceNode, connectPrimaryMenu, isSCMRepositoryNotice } from './util.js';
+ import { WorkbenchCompressibleAsyncDataTree, IOpenEvent } from '../../../../platform/list/browser/listService.js';
+ import { IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
+ import { disposableTimeout, Sequencer, Throttler } from '../../../../base/common/async.js';
+@@ -38,7 +38,7 @@
+ import { compareFileNames, comparePaths } from '../../../../base/common/comparers.js';
+ import { FuzzyScore, createMatches, IMatch } from '../../../../base/common/filters.js';
+ import { IViewDescriptorService } from '../../../common/views.js';
+-import { localize } from '../../../../nls.js';
++import { getNLSLanguage, localize } from '../../../../nls.js';
+ import { IStorageService, StorageScope, StorageTarget } from '../../../../platform/storage/common/storage.js';
+ import { EditorResourceAccessor, SideBySideEditor } from '../../../common/editor.js';
+ import { compare } from '../../../../base/common/strings.js';
+@@ -2215,11 +2215,10 @@
+ 
+ 		if (isSCMRepository(element)) {
+ 			const menus = this.scmViewService.menus.getRepositoryMenus(element.provider);
+-			const menu = menus.getRepositoryContextMenu(element);
+ 			context = element.provider;
+ 			actionRunner = new RepositoryActionRunner(() => this.getSelectedRepositories());
+ 			disposables.add(actionRunner);
+-			actions = collectContextMenuActions(menu);
++			actions = collectRepositoryContextMenuActions(menus, element, this.tree.getHTMLElement());
+ 		} else if (isSCMInput(element) || isSCMActionButton(element) || isSCMRepositoryNotice(element)) {
+ 			// noop
+ 		} else if (isSCMResourceGroup(element)) {
+@@ -2242,6 +2241,30 @@
+ 			}
+ 		}
+ 
++		// 只为支持组差异的提供方增加入口, 从右键目标开始浏览, 不覆盖插件命令或多选行为.
++		const resource = isSCMResource(element) ? element : isSCMResourceNode(element) ? element.element : undefined;
++		if (resource && this.treeContainer.closest('.monaco-workbench.cloud-islands-layout')) {
++			const group = resource.resourceGroup;
++			const root = group.provider.rootUri;
++			const original = resource.multiDiffEditorOriginalUri;
++			const modified = resource.multiDiffEditorModifiedUri;
++			if (root && group.multiDiffEditorEnableViewChanges && (original || modified)) {
++				const showDiff = toAction({
++					id: 'islands.scm.reviewChanges',
++					label: getNLSLanguage() === 'zh-cn' ? '从此文件开始查看组内差异' : localize('islands.scm.reviewChanges', "Review Group Changes from This File"),
++					run: () => {
++						if (this.treeContainer.closest('.monaco-workbench.cloud-islands-layout')) {
++							return OpenScmGroupAction.openMultiFileDiffEditor(this.editorService, `${group.provider.label}: ${group.label}`, root, group.id, {
++								viewState: { revealData: { resource: { original, modified } } }
++							});
++						}
++						return undefined;
++					}
++				});
++				actions = Separator.join([showDiff], actions);
++			}
++		}
++
+ 		disposables.add(actionRunner.onWillRun(() => this.tree.domFocus()));
+ 
+ 		this.contextMenuService.showContextMenu({
+--- a/lib/vscode/src/vs/workbench/contrib/scm/browser/util.ts
++++ b/lib/vscode/src/vs/workbench/contrib/scm/browser/util.ts
+@@ -4,11 +4,11 @@
+  *--------------------------------------------------------------------------------------------*/
+ 
+ import { ISCMHistoryItem, SCMHistoryItemChangeViewModelTreeElement, SCMHistoryItemLoadMoreTreeElement, SCMHistoryItemViewModelTreeElement } from '../common/history.js';
+-import { ISCMResource, ISCMRepository, ISCMResourceGroup, ISCMInput, ISCMActionButton, ISCMViewService, ISCMProvider, ISCMRepositoryNoticeElement } from '../common/scm.js';
++import { ISCMResource, ISCMRepository, ISCMRepositoryMenus, ISCMResourceGroup, ISCMInput, ISCMActionButton, ISCMViewService, ISCMProvider, ISCMRepositoryNoticeElement } from '../common/scm.js';
+ import { IMenu, MenuItemAction } from '../../../../platform/actions/common/actions.js';
+ import { IActionViewItemProvider } from '../../../../base/browser/ui/actionbar/actionbar.js';
+ import { IDisposable } from '../../../../base/common/lifecycle.js';
+-import { Action, IAction } from '../../../../base/common/actions.js';
++import { Action, IAction, Separator } from '../../../../base/common/actions.js';
+ import { createActionViewItem, getActionBarActions, getContextMenuActions } from '../../../../platform/actions/browser/menuEntryActionViewItem.js';
+ import { equals } from '../../../../base/common/arrays.js';
+ import { ActionViewItem, IBaseActionViewItemOptions } from '../../../../base/browser/ui/actionbar/actionViewItems.js';
+@@ -116,6 +116,18 @@
+ 
+ export function collectContextMenuActions(menu: IMenu, arg?: unknown): IAction[] {
+ 	return getContextMenuActions(menu.getActions({ arg, shouldForwardArgs: true }), 'inline').secondary;
++}
++
++/** 仓库树和变更树共用提供方的分支选择项, 保留命令的可用条件、标签和参数转发. */
++export function collectRepositoryContextMenuActions(menus: ISCMRepositoryMenus, repository: ISCMRepository, tree: HTMLElement): IAction[] {
++	const actions = collectContextMenuActions(menus.getRepositoryContextMenu(repository));
++	if (!tree.closest('.monaco-workbench.cloud-islands-layout') || actions.some(action => action.id === 'git.checkout')) {
++		return actions;
++	}
++
++	// 从当前仓库的工具栏取实际菜单项, 不自行执行 Git 命令或猜测仓库根目录.
++	const checkout = collectContextMenuActions(menus.getRepositoryMenu(repository)).find(action => action.id === 'git.checkout');
++	return checkout ? Separator.join([checkout], actions) : actions;
+ }
+ 
+ export class StatusBarAction extends Action {
+--- a/lib/vscode/src/vs/workbench/contrib/search/browser/searchFindInput.ts
++++ b/lib/vscode/src/vs/workbench/contrib/search/browser/searchFindInput.ts
+@@ -3,6 +3,7 @@
+  *  Licensed under the MIT License. See License.txt in the project root for license information.
+  *--------------------------------------------------------------------------------------------*/
+ 
++import { $, addDisposableListener, DisposableResizeObserver, EventType } from '../../../../base/browser/dom.js';
+ import { IContextViewProvider } from '../../../../base/browser/ui/contextview/contextview.js';
+ import { IFindInputOptions } from '../../../../base/browser/ui/findinput/findInput.js';
+ import { IContextKeyService } from '../../../../platform/contextkey/common/contextkey.js';
+@@ -49,12 +50,46 @@
+ 		this.filterVisible = filterStartVisiblitity;
+ 	}
+ 
++	private clearButtonWidth = 0;
++
++	/** 清空按钮只在跨文件搜索中创建, 位于大小写等开关左侧. */
++	addIslandsClearButton(clear: () => void): void {
++		const label = nls.getNLSLanguage() === 'zh-cn' ? '清空查找文本' : nls.localize('islands.find.clear', "Clear Search Text");
++		const button = $('button.islands-find-clear.codicon.codicon-close', { type: 'button', title: label, 'aria-label': label });
++		button.style.display = 'none';
++		this.controls.prepend(button);
++		const update = () => button.classList.toggle('has-query', this.getValue().length > 0);
++		this._register(this.onDidChange(update));
++		update();
++		this._register(addDisposableListener(button, EventType.CLICK, () => {
++			if (button.closest('.monaco-workbench.cloud-islands-layout')) {
++				clear();
++			}
++		}));
++
++		// 同步多行输入框和测量用的镜像, 退出布局或清空时自动归还宽度.
++		const observer = this._register(new DisposableResizeObserver('IslandsFindClear', () => {
++			this.clearButtonWidth = button.offsetWidth;
++			this._updatePadding();
++			this.inputBox.layout();
++		}));
++		this._register(observer.observe(button));
++	}
++
++	override layout(style: Parameters<ContextScopedFindInput['layout']>[0]): void {
++		super.layout(style);
++		// 基类只计算原生开关. 尺寸未变时观察器不会再触发, 布局后仍需补回清空按钮的宽度.
++		if (this.clearButtonWidth > 0 && !style.collapsedFindWidget) {
++			this._updatePadding();
++		}
++	}
++
+ 	private _updatePadding() {
+ 		this.inputBox.paddingRight =
+ 			(this.caseSensitive?.visible ? this.caseSensitive.width() : 0) +
+ 			(this.wholeWords?.visible ? this.wholeWords.width() : 0) +
+ 			(this.regex?.visible ? this.regex.width() : 0) +
+-			(this._findFilter.visible ? this._findFilter.width() : 0);
++			(this._findFilter.visible ? this._findFilter.width() : 0) + this.clearButtonWidth;
+ 	}
+ 
+ 	set filterVisible(visible: boolean) {
+--- a/lib/vscode/src/vs/workbench/contrib/search/browser/searchView.ts
++++ b/lib/vscode/src/vs/workbench/contrib/search/browser/searchView.ts
+@@ -9,6 +9,8 @@
+ import { MessageType } from '../../../../base/browser/ui/inputbox/inputBox.js';
+ import { IIdentityProvider } from '../../../../base/browser/ui/list/list.js';
+ import { IAsyncDataSource, ITreeContextMenuEvent, ObjectTreeElementCollapseState } from '../../../../base/browser/ui/tree/tree.js';
++import { toAction } from '../../../../base/common/actions.js';
++import { Codicon } from '../../../../base/common/codicons.js';
+ import { Delayer, RunOnceScheduler, Throttler } from '../../../../base/common/async.js';
+ import * as errors from '../../../../base/common/errors.js';
+ import { Event } from '../../../../base/common/event.js';
+@@ -545,6 +547,7 @@
+ 			this.viewletState.query.useExcludesAndIgnoreFiles : true;
+ 
+ 		this.queryDetails = dom.append(this.searchWidgetsContainerElement, $('.query-details'));
++		const historyButton = this.createIslandsSearchTools();
+ 
+ 		// Toggle query details button
+ 		const toggleQueryDetailsLabel = nls.localize('moreSearch', "Toggle Search Details");
+@@ -564,16 +567,27 @@
+ 				this.toggleQueryDetails(false);
+ 			}
+ 		}));
+-		this._register(dom.addDisposableListener(this.toggleQueryDetailsButton, dom.EventType.KEY_DOWN, (e: KeyboardEvent) => {
+-			const event = new StandardKeyboardEvent(e);
+-
+-			if (event.equals(KeyMod.Shift | KeyCode.Tab)) {
++		// 没有可替换结果时, 保留大小写的 Tab 由 SearchWidget 显式转交给下一个控件.
++		this._register(this.searchWidget.onBlur(() => {
++			const target = historyButton.closest('.monaco-workbench.cloud-islands-layout') ? historyButton : this.toggleQueryDetailsButton;
++			target.focus();
++		}));
++
++		const backToWidget = (e: KeyboardEvent) => {
++			if (new StandardKeyboardEvent(e).equals(KeyMod.Shift | KeyCode.Tab)) {
+ 				if (this.searchWidget.isReplaceActive()) {
+ 					this.searchWidget.focusReplaceAllAction();
+ 				} else {
+ 					this.searchWidget.isReplaceShown() ? this.searchWidget.replaceInput?.focusOnPreserve() : this.searchWidget.focusRegexAction();
+ 				}
+ 				dom.EventHelper.stop(e);
++			}
++		};
++		this._register(dom.addDisposableListener(historyButton, dom.EventType.KEY_DOWN, backToWidget));
++		this._register(dom.addDisposableListener(this.toggleQueryDetailsButton, dom.EventType.KEY_DOWN, e => {
++			// Islands 下让浏览器按 DOM 顺序回退, 自动跳过禁用的命中导航按钮.
++			if (!historyButton.closest('.monaco-workbench.cloud-islands-layout')) {
++				backToWidget(e);
+ 			}
+ 		}));
+ 
+@@ -697,6 +711,70 @@
+ 
+ 	get searchExcludePattern(): ExcludePatternInputWidget {
+ 		return this.inputPatternExcludes;
++	}
++
++	private createIslandsSearchTools(): HTMLButtonElement {
++		const tools = dom.append(this.queryDetails, $('.islands-find-tools'));
++		// 只由 Islands 样式显示, 退出布局后不占高度或 Tab 顺序.
++		tools.style.display = 'none';
++		const chinese = nls.getNLSLanguage() === 'zh-cn';
++		const add = (icon: ThemeIcon, label: string, run: () => void) => {
++			const button = dom.append(tools, $<HTMLButtonElement>('button' + ThemeIcon.asCSSSelector(icon), { type: 'button', 'aria-label': label }));
++			this._register(this.hoverService.setupManagedHover(getDefaultHoverDelegate('element'), button, label));
++			this._register(dom.addDisposableListener(button, dom.EventType.CLICK, () => {
++				if (tools.closest('.monaco-workbench.cloud-islands-layout')) {
++					run();
++				}
++			}));
++			return button;
++		};
++
++		// 复用搜索框历史和查询参数. 选中记录时仅替换查找文本, 保留替换内容和作用域.
++		const history = add(Codicon.history, chinese ? '搜索历史' : nls.localize('islands.find.history', "Search History"), () => {
++			const entries = this.searchWidget.getSearchHistory().reverse();
++			this.contextMenuService.showContextMenu({
++				getAnchor: () => history,
++				getActions: () => entries.length ? entries.map((value, index) => toAction({
++					id: 'islands.search.history.' + index,
++					label: value.replace(/\s+/g, ' ').slice(0, 100),
++					run: () => {
++						if (history.closest('.monaco-workbench.cloud-islands-layout')) {
++							this.searchWidget.searchInput?.setValue(value);
++							this.searchWidget.focus(true, false, true);
++							this.triggerQueryChange();
++						}
++					}
++				})) : [toAction({ id: 'islands.search.empty', enabled: false, label: chinese ? '暂无搜索历史' : nls.localize('islands.find.empty', "No recent searches"), run: () => { } })]
++			});
++		});
++		history.setAttribute('aria-haspopup', 'menu');
++		history.setAttribute('aria-keyshortcuts', 'Alt+ArrowDown');
++
++		// 只在查找框内覆盖原生的下一条历史快捷键. 输入法组字期间保留候选项导航.
++		const input = this.searchWidget.searchInput;
++		if (input) {
++			this._register(input.onKeyDown(e => {
++				if (e.equals(KeyMod.Alt | KeyCode.DownArrow) && !input.isImeSessionInProgress && !e.browserEvent.defaultPrevented && history.closest('.monaco-workbench.cloud-islands-layout')) {
++					dom.EventHelper.stop(e, true);
++					history.click();
++				}
++			}));
++		}
++
++		// 沿用原生结果树的展开、选中、朗读和循环导航.
++		const previous = add(Codicon.arrowUp, chinese ? '上一个匹配项' : nls.localize('islands.find.previous', "Previous Occurrence"), () => void this.selectPreviousMatch().catch(errors.onUnexpectedError));
++		const next = add(Codicon.arrowDown, chinese ? '下一个匹配项' : nls.localize('islands.find.next', "Next Occurrence"), () => void this.selectNextMatch().catch(errors.onUnexpectedError));
++		const keys = new Set(Constants.SearchContext.HasSearchResults.keys());
++		const update = () => {
++			previous.disabled = next.disabled = !this.hasSearchResultsKey.get();
++		};
++		this._register(this.contextKeyService.onDidChangeContext(e => {
++			if (e.affectsSome(keys)) {
++				update();
++			}
++		}));
++		update();
++		return history;
+ 	}
+ 
+ 	private createSearchWidget(container: HTMLElement): void {
+@@ -740,6 +818,12 @@
+ 			return;
+ 		}
+ 
++		this.searchWidget.searchInput.addIslandsClearButton(() => {
++			this.searchWidget.focus(false, false, true);
++			this.searchWidget.searchInput?.clear();
++			this.triggerQueryChange();
++		});
++
+ 		if (showReplace) {
+ 			this.searchWidget.toggleReplace(true);
+ 		}
+@@ -786,10 +870,6 @@
+ 		this._register(this.searchWidget.onReplaceValueChanged(() => {
+ 			this.viewModel.replaceString = this.searchWidget.getReplaceValue();
+ 			this.delayedRefresh.trigger(async () => this.refreshTreeController.queue());
+-		}));
+-
+-		this._register(this.searchWidget.onBlur(() => {
+-			this.toggleQueryDetailsButton.focus();
+ 		}));
+ 
+ 		this._register(this.searchWidget.onReplaceAll(() => this.replaceAll()));
+--- a/lib/vscode/src/vs/workbench/contrib/terminal/browser/terminalActions.ts
++++ b/lib/vscode/src/vs/workbench/contrib/terminal/browser/terminalActions.ts
+@@ -1492,9 +1492,23 @@
+ 			weight: KeybindingWeight.WorkbenchContrib,
+ 			when: TerminalContextKeys.tabsFocus
+ 		},
+-		run: async (c, accessor) => {
++		run: async (c, accessor, args, args2) => {
++			const context = parseActionArgs(args2 ?? args);
++			let instances: ITerminalInstance[];
++			if (context?.[0]?.source === 'islands-tabs') {
++				// 插件可在菜单打开期间切换活动终端. 只关闭当时选中的面板实例.
++				const ids = new Set(context.map(item => item.instanceId));
++				instances = c.groupService.instances.filter(instance => ids.has(instance.instanceId) && !instance.isDisposed);
++				// 任一目标已退出或移出面板就取消, 不回退到当前选区.
++				if (instances.length !== ids.size) {
++					return;
++				}
++			} else {
++				// Delete 快捷键和原生布局仍按实时列表选区操作.
++				instances = getSelectedViewInstances(accessor, true) ?? [];
++			}
+ 			const disposePromises: Promise<void>[] = [];
+-			for (const terminal of getSelectedViewInstances(accessor, true) ?? []) {
++			for (const terminal of instances) {
+ 				disposePromises.push(c.service.safeDisposeTerminal(terminal));
+ 			}
+ 			await Promise.all(disposePromises);
+--- a/lib/vscode/src/vs/workbench/contrib/terminal/browser/terminalContextMenu.ts
++++ b/lib/vscode/src/vs/workbench/contrib/terminal/browser/terminalContextMenu.ts
+@@ -14,7 +14,37 @@
+ import { IMenu } from '../../../../platform/actions/common/actions.js';
+ import { IContextMenuService } from '../../../../platform/contextview/browser/contextView.js';
+ import { ITerminalInstance } from './terminal.js';
+-import { ISerializedTerminalInstanceContext, TerminalCommandId } from '../common/terminal.js';
++import { ISerializedTerminalInstanceContext, ITerminalConfiguration, TerminalCommandId } from '../common/terminal.js';
++
++/** 面板和编辑器各自只保留本次右击的处理结果, 不共用原生列表的取消标记. */
++export class IslandsTerminalMenu {
++	private _press?: { cancelled: boolean };
++
++	constructor(private readonly _container: HTMLElement) { }
++
++	get enabled(): boolean {
++		return !!this._container.closest('.monaco-workbench.cloud-islands-layout');
++	}
++
++	async handleMouseDown(event: MouseEvent, terminal: ITerminalInstance, menu: IMenu): Promise<void> {
++		// Shift 右击已由终端在按下时打开菜单. 中键粘贴不能取消下一次右击.
++		const press = event.button === 2 ? { cancelled: event.shiftKey } : undefined;
++		this._press = press;
++		const result = await terminal.handleMouseEvent(event, menu);
++		// 复制可能晚于 contextmenu 完成, 只能更新当时的按键.
++		if (press && result?.cancelContextMenu) {
++			press.cancelled = true;
++		}
++	}
++
++	consumeCancellation(event: MouseEvent, behavior: ITerminalConfiguration['rightClickBehavior']): boolean {
++		const press = this._press;
++		this._press = undefined;
++		// 键盘菜单不触发右键偏好. 剪贴板操作异步完成前也不可再弹菜单.
++		const suppressMenu = behavior === 'nothing' || behavior === 'copyPaste' || behavior === 'paste';
++		return event.button === 2 && (!!press?.cancelled || (!event.shiftKey && suppressMenu));
++	}
++}
+ 
+ /**
+  * A context that is passed to actions as arguments to represent the terminal instance(s) being
+@@ -23,7 +53,7 @@
+ export class InstanceContext {
+ 	readonly instanceId: number;
+ 
+-	constructor(instance: ITerminalInstance) {
++	constructor(instance: ITerminalInstance, readonly source?: 'islands-tabs') {
+ 		// Only store the instance to avoid contexts holding on to disposed instances.
+ 		this.instanceId = instance.instanceId;
+ 	}
+@@ -76,7 +106,7 @@
+  * @param appearanceActions The appearance items to show in place of the Change Color... and Change Icon... items. They
+  * are disposed when the menu hides.
+  */
+-export function openContextMenu(targetWindow: Window, anchor: MouseEvent | HTMLElement, contextInstances: SingleOrMany<ITerminalInstance> | undefined, menu: IMenu, contextMenuService: IContextMenuService, extraActions?: IAction[], appearanceActions?: readonly (IAction & IDisposable)[]): void {
++export function openContextMenu(targetWindow: Window, anchor: MouseEvent | HTMLElement, contextInstances: SingleOrMany<ITerminalInstance> | undefined, menu: IMenu, contextMenuService: IContextMenuService, extraActions?: IAction[], appearanceActions?: readonly (IAction & IDisposable)[], source?: 'islands-tabs'): void {
+ 	const menuAnchor = isHTMLElement(anchor) ? anchor : new StandardMouseEvent(targetWindow, anchor);
+ 
+ 	const menuActions = getFlatContextMenuActions(menu.getActions({ shouldForwardArgs: true }));
+@@ -86,7 +116,7 @@
+ 		actions.push(...extraActions);
+ 	}
+ 
+-	const context: InstanceContext[] = contextInstances ? asArray(contextInstances).map(e => new InstanceContext(e)) : [];
++	const context: InstanceContext[] = contextInstances ? asArray(contextInstances).map(e => new InstanceContext(e, source)) : [];
+ 
+ 	const actionRunner = new TerminalContextActionRunner();
+ 	contextMenuService.showContextMenu({
+--- a/lib/vscode/src/vs/workbench/contrib/terminal/browser/terminalEditor.ts
++++ b/lib/vscode/src/vs/workbench/contrib/terminal/browser/terminalEditor.ts
+@@ -24,7 +24,7 @@
+ import { getTerminalActionBarArgs } from './terminalMenus.js';
+ import { ITerminalProfileResolverService, ITerminalProfileService, TerminalCommandId } from '../common/terminal.js';
+ import { IEditorGroup } from '../../../services/editor/common/editorGroupsService.js';
+-import { openContextMenu } from './terminalContextMenu.js';
++import { IslandsTerminalMenu, openContextMenu } from './terminalContextMenu.js';
+ import { ACTIVE_GROUP } from '../../../services/editor/common/editorService.js';
+ import { IWorkbenchLayoutService, Parts } from '../../../services/layout/browser/layoutService.js';
+ import { IBaseActionViewItemOptions } from '../../../../base/browser/ui/actionbar/actionViewItems.js';
+@@ -164,9 +164,15 @@
+ 		if (!this._editorInstanceElement) {
+ 			return;
+ 		}
++		const islandsMenu = new IslandsTerminalMenu(this._editorInstanceElement);
+ 		this._register(dom.addDisposableListener(this._editorInstanceElement, 'mousedown', async (event: MouseEvent) => {
+-			const terminal = isLinux && event.button === 1 ? this._editorInput?.terminalInstance : this._terminalEditorService.activeInstance;
++			// 非活动编辑器上的右击也应交给实际点击的终端.
++			const useInput = (isLinux && event.button === 1) || (event.button === 2 && islandsMenu.enabled);
++			const terminal = useInput ? this._editorInput?.terminalInstance : this._terminalEditorService.activeInstance;
+ 			if (this._terminalEditorService.instances.length > 0 && terminal) {
++				if (islandsMenu.enabled) {
++					return islandsMenu.handleMouseDown(event, terminal, this._instanceMenu);
++				}
+ 				const result = await terminal.handleMouseEvent(event, this._instanceMenu);
+ 				if (typeof result === 'object' && result.cancelContextMenu) {
+ 					this._cancelContextMenu = true;
+@@ -175,21 +181,19 @@
+ 		}));
+ 		this._register(dom.addDisposableListener(this._editorInstanceElement, 'contextmenu', (event: MouseEvent) => {
+ 			const rightClickBehavior = this._terminalConfigurationService.config.rightClickBehavior;
+-			if (rightClickBehavior === 'nothing' && !event.shiftKey) {
+-				event.preventDefault();
+-				event.stopImmediatePropagation();
+-				this._cancelContextMenu = false;
++			if (islandsMenu.enabled) {
++				this._cancelContextMenu = islandsMenu.consumeCancellation(event, rightClickBehavior);
++			} else if (rightClickBehavior === 'nothing' && !event.shiftKey) {
++				this._cancelContextMenu = true;
++			} else if (this._cancelContextMenu || rightClickBehavior === 'copyPaste' || rightClickBehavior === 'paste') {
+ 				return;
+ 			}
+-			else
+-				if (!this._cancelContextMenu && rightClickBehavior !== 'copyPaste' && rightClickBehavior !== 'paste') {
+-					if (!this._cancelContextMenu) {
+-						openContextMenu(this.window, event, this._editorInput?.terminalInstance, this._instanceMenu, this._contextMenuService);
+-					}
+-					event.preventDefault();
+-					event.stopImmediatePropagation();
+-					this._cancelContextMenu = false;
+-				}
++			if (!this._cancelContextMenu) {
++				openContextMenu(this.window, event, this._editorInput?.terminalInstance, this._instanceMenu, this._contextMenuService);
++			}
++			event.preventDefault();
++			event.stopImmediatePropagation();
++			this._cancelContextMenu = false;
+ 		}));
+ 	}
+ 
+--- a/lib/vscode/src/vs/workbench/contrib/terminal/browser/terminalMenus.ts
++++ b/lib/vscode/src/vs/workbench/contrib/terminal/browser/terminalMenus.ts
+@@ -455,6 +455,7 @@
+ 					when: ContextKeyExpr.and(
+ 						ContextKeyExpr.not(TerminalContribContextKeyStrings.ChatHasHiddenTerminals),
+ 						ContextKeyExpr.equals('view', TERMINAL_VIEW_ID),
++						TerminalContextKeys.sessionStrip.negate(),
+ 						ContextKeyExpr.has(`config.${TerminalSettingId.TabsEnabled}`),
+ 						ContextKeyExpr.or(
+ 							ContextKeyExpr.and(
+@@ -520,6 +521,7 @@
+ 					order: 0,
+ 					when: ContextKeyExpr.and(
+ 						ContextKeyExpr.equals('view', TERMINAL_VIEW_ID),
++						TerminalContextKeys.sessionStrip.negate(),
+ 						ContextKeyExpr.or(TerminalContextKeys.webExtensionContributedProfile, TerminalContextKeys.processSupported)
+ 					)
+ 				}
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/terminal/browser/terminalSessionStrip.ts
+@@ -0,0 +1,195 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import * as dom from '../../../../base/browser/dom.js';
++import { onUnexpectedError } from '../../../../base/common/errors.js';
++import { Event } from '../../../../base/common/event.js';
++import { Disposable, DisposableStore, toDisposable } from '../../../../base/common/lifecycle.js';
++import { ThemeIcon } from '../../../../base/common/themables.js';
++import { getNLSLanguage, localize } from '../../../../nls.js';
++import { ICommandService } from '../../../../platform/commands/common/commands.js';
++import { IContextKeyService } from '../../../../platform/contextkey/common/contextkey.js';
++import { IHoverService } from '../../../../platform/hover/browser/hover.js';
++import { IKeybindingService } from '../../../../platform/keybinding/common/keybinding.js';
++import { TerminalLocation } from '../../../../platform/terminal/common/terminal.js';
++import { toolTip } from '../../islands/browser/islandsControls.js';
++import { TerminalContextKeys } from '../common/terminalContextKey.js';
++import { TerminalCommandId } from '../common/terminal.js';
++import { ITerminalGroupService, ITerminalInstance, ITerminalService, TerminalDataTransfers } from './terminal.js';
++
++const chinese = getNLSLanguage() === 'zh-cn';
++
++/** 只列出面板会话. 分屏仍由原生终端组管理, 不搬动 xterm 节点. */
++export class TerminalSessionStrip extends Disposable {
++	static readonly height = 30;
++	private readonly _tabs = dom.$('.islands-sessions', { role: 'tablist', 'aria-label': chinese ? '终端会话' : localize('terminal.sessions', "Terminal Sessions") });
++	private readonly _tabStore = this._register(new DisposableStore());
++	private readonly _buttons = new Map<ITerminalInstance, HTMLButtonElement>();
++	private readonly _listButton: HTMLButtonElement;
++
++	constructor(
++		parent: HTMLElement,
++		private readonly _contextMenu: (instance: ITerminalInstance, tab: HTMLElement, anchor: MouseEvent | HTMLElement) => void,
++		showProfiles: (anchor: HTMLElement) => void,
++		toggleList: () => void,
++		@ITerminalGroupService private readonly _groups: ITerminalGroupService,
++		@ITerminalService private readonly _terminals: ITerminalService,
++		@ICommandService commands: ICommandService,
++		@IContextKeyService context: IContextKeyService,
++		@IHoverService private readonly _hover: IHoverService,
++		@IKeybindingService keys: IKeybindingService,
++	) {
++		super();
++		const groups = this._groups;
++		const terminals = this._terminals;
++		const bar = dom.prepend(parent, dom.$('.islands-terminal-strip'));
++		this._register(toDisposable(() => bar.remove()));
++		bar.appendChild(this._tabs);
++
++		const action = (icon: string, label: string, run: (event: MouseEvent) => Promise<unknown> | void, id?: string) => {
++			const button = dom.append(bar, dom.$<HTMLButtonElement>('button.codicon.codicon-' + icon, { type: 'button', 'aria-label': label }));
++			this._register(toolTip(button, this._hover, keys, () => id));
++			this._register(dom.addDisposableListener(button, dom.EventType.CLICK, e => Promise.resolve(run(e)).catch(onUnexpectedError)));
++			return button;
++		};
++		// 不使用全局活动终端做分屏目标, 它可能是编辑器中的另一个实例.
++		const splitActive = () => {
++			const parentTerminal = groups.activeInstance;
++			if (parentTerminal) {
++				return terminals.createAndFocusTerminal({ location: { parentTerminal } });
++			}
++			return;
++		};
++		// 复用新建命令的多根工作区选择与扩展终端路径, Alt/Ctrl 点击仍然拆分当前面板会话.
++		action('add', chinese ? '新建终端' : localize('terminal.session.new', "New Terminal"),
++			e => (e.altKey || e.ctrlKey) && groups.activeInstance ? splitActive() : commands.executeCommand(TerminalCommandId.New, { location: TerminalLocation.Panel }), TerminalCommandId.New);
++		const profiles = action('chevron-down', chinese ? '启动终端配置' : localize('terminal.session.profiles', "Launch Profile"), e => showProfiles(e.currentTarget as HTMLElement));
++		profiles.setAttribute('aria-haspopup', 'menu');
++		const split = action('split-horizontal', chinese ? '拆分终端' : localize('terminal.session.split', "Split Terminal"), splitActive, TerminalCommandId.Split);
++		const findId = 'workbench.action.terminal.focusFind';
++		const find = action('search', chinese ? '在终端中查找' : localize('terminal.session.find', "Find in Terminal"), async () => {
++			const instance = groups.activeInstance;
++			if (instance) {
++				await instance.focusWhenReady(true);
++				if (this._store.isDisposed || groups.activeInstance !== instance) {
++					return;
++				}
++				await commands.executeCommand(findId);
++			}
++		}, findId);
++		this._listButton = action('list-flat', chinese ? '终端列表' : localize('terminal.session.list', "Terminal List"), toggleList);
++
++		// 实例变化才重建标签. 标题、状态和活动项更新不能让键盘焦点丢失.
++		const refresh = () => {
++			const active = groups.activeInstance;
++			split.disabled = find.disabled = !active;
++			for (const [instance, tab] of this._buttons) {
++				const selected = active === instance;
++				tab.setAttribute('aria-selected', String(selected));
++				tab.tabIndex = selected || (!active && instance === groups.instances[0]) ? 0 : -1;
++				const status = instance.statusList.primary;
++				const icon = status?.icon ?? instance.icon;
++				tab.firstElementChild!.className = ThemeIcon.isThemeIcon(icon) ? ThemeIcon.asClassName(icon) : 'codicon codicon-terminal';
++				tab.lastElementChild!.textContent = instance.title || (chinese ? '终端' : localize('terminal.session', "Terminal"));
++				tab.ariaLabel = [tab.lastElementChild!.textContent, instance.description, status?.tooltip].filter(Boolean).join('\n');
++			}
++		};
++		const reveal = () => {
++			refresh();
++			this.activeTab?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
++		};
++		const rebuild = () => {
++			const hadFocus = dom.isAncestorOfActiveElement(this._tabs);
++			this._tabStore.clear();
++			this._buttons.clear();
++			dom.clearNode(this._tabs);
++			for (const group of groups.groups) {
++				for (const instance of group.terminalInstances) {
++					this._addTab(instance, group.terminalInstances.length > 1);
++				}
++			}
++			reveal();
++			if (hadFocus) {
++				this.activeTab?.focus();
++			}
++		};
++		this._register(Event.any(groups.onDidChangeInstances, groups.onDidChangeGroups)(rebuild));
++		this._register(groups.onDidChangeActiveInstance(reveal));
++		this._register(Event.any(terminals.onAnyInstancePrimaryStatusChange, terminals.onAnyInstanceTitleChange)(refresh));
++		this._register(terminals.onAnyInstanceIconChange(refresh));
++		this._register(dom.addDisposableListener(this._tabs, dom.EventType.WHEEL, e => {
++			if (!e.ctrlKey && !e.metaKey && !e.deltaX && this._tabs.scrollWidth > this._tabs.clientWidth) {
++				this._tabs.scrollLeft += e.deltaY;
++				dom.EventHelper.stop(e, true);
++			}
++		}, { passive: false }));
++		rebuild();
++
++		// 只在会话条就绪后接管对应的四个标题动作. 不影响更多、收起和插件贡献.
++		const mounted = TerminalContextKeys.sessionStrip.bindTo(context);
++		mounted.set(true);
++		this._register(toDisposable(() => mounted.reset()));
++	}
++
++	get activeTab(): HTMLButtonElement | undefined {
++		const active = this._groups.activeInstance;
++		return active && this._buttons.get(active);
++	}
++
++	setListVisible(visible: boolean, required: boolean): void {
++		this._listButton.hidden = required;
++		this._listButton.setAttribute('aria-pressed', String(visible));
++	}
++
++	private _addTab(instance: ITerminalInstance, split: boolean): void {
++		const item = dom.append(this._tabs, dom.$('.session', { role: 'presentation' }));
++		item.classList.toggle('split', split);
++		const tab = dom.append(item, dom.$<HTMLButtonElement>('button.session-tab', { type: 'button', role: 'tab', draggable: true }));
++		this._buttons.set(instance, tab);
++		dom.append(tab, dom.$('span', { 'aria-hidden': true }));
++		dom.append(tab, dom.$('span.label'));
++		const label = chinese ? '关闭终端' : localize('terminal.session.close', "Close Terminal");
++		const close = dom.append(item, dom.$('button.codicon.codicon-close', { type: 'button', tabindex: -1, 'aria-label': label }));
++		this._tabStore.add(toolTip(tab, this._hover));
++		this._tabStore.add(toolTip(close, this._hover));
++		const kill = () => this._terminals.safeDisposeTerminal(instance).catch(onUnexpectedError);
++		this._tabStore.add(dom.addDisposableListener(close, dom.EventType.CLICK, kill));
++		this._tabStore.add(dom.addDisposableListener(tab, dom.EventType.CLICK, () => {
++			this._groups.setActiveInstance(instance);
++			void instance.focusWhenReady().catch(onUnexpectedError);
++		}));
++		this._tabStore.add(dom.addDisposableListener(tab, dom.EventType.AUXCLICK, e => {
++			if (e.button === 1) {
++				e.preventDefault();
++				void kill();
++			}
++		}));
++		this._tabStore.add(dom.addDisposableListener(tab, dom.EventType.DRAG_START, e => {
++			e.dataTransfer?.setData(TerminalDataTransfers.Terminals, JSON.stringify([instance.resource.toString()]));
++		}));
++		this._tabStore.add(dom.addDisposableListener(tab, dom.EventType.CONTEXT_MENU, e => {
++			dom.EventHelper.stop(e, true);
++			this._contextMenu(instance, tab, e.button === 2 ? e : tab);
++		}));
++		this._tabStore.add(dom.addDisposableListener(tab, dom.EventType.KEY_DOWN, e => {
++			if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) {
++				return;
++			}
++			if (e.key === 'Delete') {
++				dom.EventHelper.stop(e, true);
++				if (!e.repeat) {
++					void kill();
++				}
++			} else if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) {
++				dom.EventHelper.stop(e, true);
++				const items = this._groups.instances;
++				const step = e.key === 'ArrowLeft' ? -1 : 1;
++				const index = e.key === 'Home' ? 0 : e.key === 'End' ? items.length - 1 : (items.indexOf(instance) + step + items.length) % items.length;
++				this._groups.setActiveInstance(items[index]);
++				this.activeTab?.focus();
++			}
++		}));
++	}
++}
+--- a/lib/vscode/src/vs/workbench/contrib/terminal/browser/terminalTabbedView.ts
++++ b/lib/vscode/src/vs/workbench/contrib/terminal/browser/terminalTabbedView.ts
+@@ -4,8 +4,8 @@
+  *--------------------------------------------------------------------------------------------*/
+ 
+ import { LayoutPriority, Orientation, Sizing, SplitView } from '../../../../base/browser/ui/splitview/splitview.js';
+-import { Disposable, dispose, IDisposable } from '../../../../base/common/lifecycle.js';
+-import { Event } from '../../../../base/common/event.js';
++import { Disposable, DisposableStore, IDisposable, MutableDisposable } from '../../../../base/common/lifecycle.js';
++import { Emitter, Event } from '../../../../base/common/event.js';
+ import { isLinux } from '../../../../base/common/platform.js';
+ import { IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
+ import { IInstantiationService } from '../../../../platform/instantiation/common/instantiation.js';
+@@ -19,7 +19,7 @@
+ import { TerminalSettingId } from '../../../../platform/terminal/common/terminal.js';
+ import { IStorageService, StorageScope, StorageTarget } from '../../../../platform/storage/common/storage.js';
+ import { localize } from '../../../../nls.js';
+-import { openContextMenu } from './terminalContextMenu.js';
++import { IslandsTerminalMenu, openContextMenu } from './terminalContextMenu.js';
+ import { TerminalStorageKeys } from '../common/terminalStorageKeys.js';
+ import { TerminalContextKeys } from '../common/terminalContextKey.js';
+ import { getInstanceHoverInfo } from './terminalTooltip.js';
+@@ -30,6 +30,8 @@
+ import type { IProcessDetails } from '../../../../platform/terminal/common/terminalProcess.js';
+ import { TerminalContribContextKeyStrings } from '../terminalContribExports.js';
+ import { ITerminalAppearanceCustomization } from './terminalActions.js';
++import { IWorkbenchLayoutService } from '../../../services/layout/browser/layoutService.js';
++import { TerminalSessionStrip } from './terminalSessionStrip.js';
+ 
+ const $ = dom.$;
+ 
+@@ -45,6 +47,11 @@
+ export class TerminalTabbedView extends Disposable {
+ 
+ 	private _splitView: SplitView;
++	private readonly _sessionStrip = this._register(new MutableDisposable<TerminalSessionStrip>());
++	private readonly _onDidRequestProfiles = this._register(new Emitter<HTMLElement>());
++	readonly onDidRequestProfiles = this._onDidRequestProfiles.event;
++	private _showSessionList = false;
++	private _bodyHeight = 0;
+ 
+ 	private _terminalContainer: HTMLElement;
+ 	private _tabListElement: HTMLElement;
+@@ -53,7 +60,9 @@
+ 	private _tabList: TerminalTabList;
+ 	private _tabListContainer: HTMLElement;
+ 	private _tabListDomElement: HTMLElement;
+-	private _sashDisposables: IDisposable[] | undefined;
++	private readonly _sashDisposables = this._register(new DisposableStore());
++	private readonly _sashInterval = this._register(new MutableDisposable<IDisposable>());
++	private _deferTabRemoval = false;
+ 
+ 	private _plusButton: HTMLElement | undefined;
+ 	private _chatEntry: TerminalTabsChatEntry | undefined;
+@@ -90,6 +99,7 @@
+ 		@IContextKeyService contextKeyService: IContextKeyService,
+ 		@IHoverService private readonly _hoverService: IHoverService,
+ 		@ITerminalAppearanceCustomization private readonly _appearanceCustomization: ITerminalAppearanceCustomization,
++		@IWorkbenchLayoutService layoutService: IWorkbenchLayoutService,
+ 	) {
+ 		super();
+ 
+@@ -168,6 +178,39 @@
+ 		this._splitView = new SplitView(parentElement, { orientation: Orientation.HORIZONTAL, proportionalLayout: false });
+ 		this._setupSplitView(terminalOuterContainer);
+ 		this._updateChatTerminalsEntry();
++
++		// 模式切换不改 tabs 配置. 保留原生列表入口, 供多选、拖放和扩展动作使用.
++		const updateStrip = () => {
++			const enabled = layoutService.mainContainer.classList.contains('cloud-islands-layout') && this._terminalConfigurationService.config.tabs.enabled;
++			if (enabled === !!this._sessionStrip.value) {
++				return;
++			}
++			// 切换会话条不必等待, 但拖动中的分隔条要保留到 SplitView 恢复鼠标事件.
++			this._deferTabRemoval = !!this._sashInterval.value;
++			this._showSessionList = false;
++			if (enabled) {
++				this._sessionStrip.value = this._instantiationService.createInstance(TerminalSessionStrip, parentElement,
++					(instance, tab, anchor) => this._openSessionMenu(instance, tab, anchor),
++					anchor => this._onDidRequestProfiles.fire(anchor),
++					() => {
++						this._showSessionList = !this._showSessionList;
++						this._refreshShowTabs();
++					});
++			} else {
++				this._sessionStrip.clear();
++			}
++			this._refreshShowTabs();
++			if (this._width !== undefined) {
++				this.layout(this._width, this._bodyHeight);
++			}
++		};
++		this._register(layoutService.onDidLayoutMainContainer(updateStrip));
++		this._register(_configurationService.onDidChangeConfiguration(e => {
++			if (e.affectsConfiguration(TerminalSettingId.TabsEnabled)) {
++				updateStrip();
++			}
++		}));
++		updateStrip();
+ 	}
+ 
+ 	private _shouldShowTabs(): boolean {
+@@ -177,6 +220,9 @@
+ 		if (!enabled) {
+ 			return false;
+ 		}
++		if (this._sessionStrip.value) {
++			return this._showSessionList || hiddenChatTerminals.length > 0;
++		}
+ 		if (hiddenChatTerminals.length > 0) {
+ 			return true;
+ 		}
+@@ -199,7 +245,9 @@
+ 	}
+ 
+ 	private _refreshShowTabs() {
+-		if (this._shouldShowTabs()) {
++		const visible = this._deferTabRemoval || this._shouldShowTabs();
++		this._sessionStrip.value?.setListVisible(visible, this._terminalChatService.getToolSessionTerminalInstances(true).length > 0);
++		if (visible) {
+ 			if (this._splitView.length === 1) {
+ 				this._addTabTree();
+ 				this._addSashListener();
+@@ -324,24 +372,25 @@
+ 	}
+ 
+ 	private _addSashListener() {
+-		let interval: IDisposable;
+-		this._sashDisposables = [
+-			this._splitView.sashes[0].onDidStart(e => {
+-				interval = dom.disposableWindowInterval(dom.getWindow(this._splitView.el), () => {
+-					this.rerenderTabs();
+-				}, 100);
+-			}),
+-			this._splitView.sashes[0].onDidEnd(e => {
+-				interval.dispose();
+-			})
+-		];
++		const sash = this._splitView.sashes[0];
++		this._sashDisposables.add(sash.onDidStart(() => {
++			this._deferTabRemoval = !!this._sessionStrip.value;
++			this._sashInterval.value = dom.disposableWindowInterval(dom.getWindow(this._splitView.el), () => this.rerenderTabs(), 100);
++		}));
++		this._sashDisposables.add(sash.onDidEnd(() => {
++			this._sashInterval.clear();
++			// SplitView 先收到结束事件. 此时按最新布局和会话数决定是否还需要列表.
++			if (this._deferTabRemoval) {
++				this._deferTabRemoval = false;
++				this._refreshShowTabs();
++			}
++		}));
+ 	}
+ 
+ 	private _removeSashListener() {
+-		if (this._sashDisposables) {
+-			dispose(this._sashDisposables);
+-			this._sashDisposables = undefined;
+-		}
++		this._sashDisposables.clear();
++		this._sashInterval.clear();
++		this._deferTabRemoval = false;
+ 	}
+ 
+ 	private _updateHasText() {
+@@ -353,7 +402,9 @@
+ 
+ 	layout(width: number, height: number): void {
+ 		const chatItemHeight = this._chatEntry?.element.style.display === 'none' ? 0 : this._chatEntry?.element.clientHeight;
+-		this._height = height - (chatItemHeight ?? 0);
++		// xterm 的行数必须与实际内容高度一致, 不能只用 CSS 遮住最后一行.
++		this._bodyHeight = height;
++		this._height = Math.max(0, height - (chatItemHeight ?? 0) - (this._sessionStrip.value ? TerminalSessionStrip.height : 0));
+ 		this._width = width;
+ 		this._splitView.layout(width);
+ 		if (this._shouldShowTabs()) {
+@@ -413,17 +464,26 @@
+ 			}
+ 			void this._handleContainerDrop(event);
+ 		}));
++		const islandsMenu = new IslandsTerminalMenu(terminalContainer);
+ 		this._register(dom.addDisposableListener(terminalContainer, 'mousedown', async (event: MouseEvent) => {
+ 			const target = event.target;
+ 			let terminal = this._terminalGroupService.activeInstance;
+-			if (isLinux && event.button === 1 && dom.isHTMLElement(target)) {
++			// 右击分屏边缘时, 让原生剪贴板贡献处理实际点击的会话.
++			const sessionMenu = event.button === 2 && islandsMenu.enabled;
++			if (((isLinux && event.button === 1) || sessionMenu) && dom.isHTMLElement(target)) {
+ 				// Pressing a split's host background doesn't focus its xterm before this event bubbles.
+ 				const pane = target.closest('.terminal-split-pane');
+ 				if (pane) {
+ 					terminal = this._terminalGroupService.activeGroup?.terminalInstances.find(instance => pane.contains(instance.domElement)) ?? terminal;
++					if (sessionMenu && terminal && terminal !== this._terminalGroupService.activeInstance) {
++						this._terminalGroupService.setActiveInstance(terminal);
++					}
+ 				}
+ 			}
+ 			if (this._terminalGroupService.instances.length > 0 && terminal) {
++				if (islandsMenu.enabled) {
++					return islandsMenu.handleMouseDown(event, terminal, this._instanceMenu);
++				}
+ 				const result = await terminal.handleMouseEvent(event, this._instanceMenu);
+ 				if (typeof result === 'object' && result.cancelContextMenu) {
+ 					this._cancelContextMenu = true;
+@@ -432,7 +492,9 @@
+ 		}));
+ 		this._register(dom.addDisposableListener(terminalContainer, 'contextmenu', (event: MouseEvent) => {
+ 			const rightClickBehavior = this._terminalConfigurationService.config.rightClickBehavior;
+-			if (rightClickBehavior === 'nothing' && !event.shiftKey) {
++			if (islandsMenu.enabled) {
++				this._cancelContextMenu = islandsMenu.consumeCancellation(event, rightClickBehavior);
++			} else if (rightClickBehavior === 'nothing' && !event.shiftKey) {
+ 				this._cancelContextMenu = true;
+ 			}
+ 			terminalContainer.focus();
+@@ -457,7 +519,8 @@
+ 		}));
+ 		// The list consumes Shift+F10 and the ContextMenu key, so no contextmenu event reaches the tab container
+ 		this._register(this._tabList.onContextMenu(e => {
+-			if (this._appearanceCustomization.enabled && dom.isKeyboardEvent(e.browserEvent) && e.element && dom.isHTMLElement(e.anchor)) {
++			// 没有焦点行时复用空白区菜单, 外观实验只负责附加操作.
++			if (dom.isKeyboardEvent(e.browserEvent) && dom.isHTMLElement(e.anchor) && (islandsMenu.enabled || (e.element && this._appearanceCustomization.enabled))) {
+ 				this._openTabContextMenu(e.anchor, 'keyboardContext');
+ 			}
+ 		}));
+@@ -479,6 +542,18 @@
+ 		this._register(dom.addDisposableListener(this._tabContainer, dom.EventType.FOCUS_OUT, () => {
+ 			this._terminalTabsFocusContextKey.set(false);
+ 		}));
++	}
++
++	private _openSessionMenu(instance: ITerminalInstance, tab: HTMLElement, anchor: MouseEvent | HTMLElement): void {
++		// 原生菜单显示时同步选区. 关闭时使用菜单捕获的实例 ID, 不再读取可能已变化的选区.
++		this._terminalGroupService.setActiveInstance(instance);
++		const index = this._terminalGroupService.instances.indexOf(instance);
++		this._tabList.setSelection([index]);
++		this._tabList.setFocus([index]);
++		this._terminalGroupService.lastAccessedMenu = 'inline-tab';
++		const keyboard = dom.isHTMLElement(anchor);
++		const appearance = this._appearanceCustomization.enabled ? this._appearanceCustomization.createMenuActions([instance], tab, keyboard ? 'keyboardContext' : 'pointerContext') : undefined;
++		openContextMenu(dom.getWindow(this._terminalContainer), anchor, instance, this._tabsListMenu, this._contextMenuService, undefined, appearance, 'islands-tabs');
+ 	}
+ 
+ 	private _openTabContextMenu(anchor: MouseEvent | HTMLElement, entryPoint: 'pointerContext' | 'keyboardContext'): void {
+@@ -501,7 +576,7 @@
+ 		}
+ 
+ 		const appearanceActions = emptyList || !this._appearanceCustomization.enabled ? undefined : this._appearanceCustomization.createMenuActions(selectedInstances, this._tabListDomElement, entryPoint, dom.isHTMLElement(anchor) ? anchor : { x: anchor.clientX, y: anchor.clientY });
+-		openContextMenu(dom.getWindow(this._tabContainer), anchor, selectedInstances, emptyList ? this._tabsListEmptyMenu : this._tabsListMenu, this._contextMenuService, emptyList ? this._getTabActions() : undefined, appearanceActions);
++		openContextMenu(dom.getWindow(this._tabContainer), anchor, selectedInstances, emptyList ? this._tabsListEmptyMenu : this._tabsListMenu, this._contextMenuService, emptyList ? this._getTabActions() : undefined, appearanceActions, this._sessionStrip.value ? 'islands-tabs' : undefined);
+ 	}
+ 
+ 	private _shouldHandleEmptyAreaDrop(event: DragEvent): boolean {
+@@ -602,6 +677,7 @@
+ 
+ 	focusTabs(): void {
+ 		if (!this._shouldShowTabs()) {
++			this._sessionStrip.value?.activeTab?.focus();
+ 			return;
+ 		}
+ 		this._terminalTabsFocusContextKey.set(true);
+--- a/lib/vscode/src/vs/workbench/contrib/terminal/browser/terminalView.ts
++++ b/lib/vscode/src/vs/workbench/contrib/terminal/browser/terminalView.ts
+@@ -240,6 +240,18 @@
+ 			return;
+ 		}
+ 		this._terminalTabbedView = this._register(this.instantiationService.createInstance(TerminalTabbedView, this._parentDomElement));
++		this._register(this._terminalTabbedView.onDidRequestProfiles(anchor => {
++			// 每次打开都取最新的本地与扩展配置, 保留按配置分屏、任务和插件菜单项.
++			const store = new DisposableStore();
++			const actions = getTerminalActionBarArgs(TerminalLocation.Panel, this._terminalProfileService.availableProfiles, this._getDefaultProfileName(), this._terminalProfileService.contributedProfiles, this._terminalService, this._dropdownMenu, store);
++			this.contextMenuService.showContextMenu({
++				getAnchor: () => anchor,
++				getActions: () => actions.dropdownMenuActions,
++				getKeyBinding: action => this._keybindingService.lookupKeybinding(action.id, this._contextKeyService),
++				autoSelectItem: true,
++				onHide: () => store.dispose()
++			});
++		}));
+ 	}
+ 
+ 	// eslint-disable-next-line ts-eslint-js/naming-convention
+--- a/lib/vscode/src/vs/workbench/contrib/terminal/common/terminalContextKey.ts
++++ b/lib/vscode/src/vs/workbench/contrib/terminal/common/terminalContextKey.ts
+@@ -144,7 +144,11 @@
+ 	/** Whether a speech to text (dictation) session is in progress. */
+ 	export const terminalDictationInProgress = new RawContextKey<boolean>(TerminalContextKeyStrings.DictationInProgress, false);
+ 
++	// 仅由已挂载的横向会话条持有. 退出时还原标题栏原有条件.
++	export const sessionStrip = new RawContextKey<boolean>('cloudStudio.terminalSessionStrip', false, true);
++
+ 	export const shouldShowViewInlineActions = ContextKeyExpr.and(
++		sessionStrip.negate(),
+ 		ContextKeyExpr.equals('view', TERMINAL_VIEW_ID),
+ 		ContextKeyExpr.notEquals(`config.${TerminalSettingId.TabsHideCondition}`, 'never'),
+ 		ContextKeyExpr.not(TerminalContribContextKeyStrings.ChatHasHiddenTerminals),
+--- a/lib/vscode/src/vs/workbench/contrib/terminalContrib/find/browser/terminalFindWidget.ts
++++ b/lib/vscode/src/vs/workbench/contrib/terminalContrib/find/browser/terminalFindWidget.ts
+@@ -80,6 +80,10 @@
+ 		}
+ 		const findInputDomNode = this.getFindInputDomNode();
+ 		this._register(dom.addDisposableListener(findInputDomNode, 'contextmenu', (event) => {
++			// 此处停止了冒泡, 工作台根节点无法再取消浏览器的默认菜单.
++			if (findInputDomNode.closest('.monaco-workbench.cloud-islands-layout')) {
++				event.preventDefault();
++			}
+ 			const targetWindow = dom.getWindow(findInputDomNode);
+ 			const standardEvent = new StandardMouseEvent(targetWindow, event);
+ 			const actions = createTextInputActions(clipboardService, logService);

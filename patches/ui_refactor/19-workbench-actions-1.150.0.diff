@@ -1,0 +1,294 @@
+--- a/lib/vscode/src/vs/workbench/contrib/islands/browser/islands.contribution.ts
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islands.contribution.ts
+@@ -33,6 +33,18 @@
+ import './media/runTools.css';
+ import './media/services.css';
+ import './media/hunks.css';
++import './media/bookmarks.css';
++import './media/buildTasks.css';
++import './media/gitLog.css';
++import './media/history.css';
++import './media/locations.css';
++import './media/runAnything.css';
++import './media/selectIn.css';
++import './media/splits.css';
++import './media/statusWidgets.css';
++import './media/structure.css';
++import './media/switcher.css';
++import './media/welcome.css';
+ 
+ // 上游语言包不包含定制设置, 与会话分组相同, 根据当前已加载的界面语言显示.
+ const chinese = getNLSLanguage() === 'zh-cn';
+--- a/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsFrame.ts
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsFrame.ts
+@@ -11,7 +11,8 @@
+ import { KeyCode, KeyMod } from '../../../../base/common/keyCodes.js';
+ import { Disposable, DisposableStore, toDisposable } from '../../../../base/common/lifecycle.js';
+ import { EditorContextKeys } from '../../../../editor/common/editorContextKeys.js';
+-import { getNLSLanguage, localize } from '../../../../nls.js';
++import { getNLSLanguage, localize, localize2 } from '../../../../nls.js';
++import { MenuRegistry } from '../../../../platform/actions/common/actions.js';
+ import { ChatAIDisabledSettingId } from '../../../../platform/chat/common/chatSettings.js';
+ import { ICommandService } from '../../../../platform/commands/common/commands.js';
+ import { IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
+@@ -35,13 +36,25 @@
+ import { manageWorkbenchAutomations } from '../../sessions/browser/automations/sessionAutomationIndicator.js';
+ import { TerminalContextKeys } from '../../terminal/common/terminalContextKey.js';
+ import { IslandsAssistant } from './islandsAssistant.js';
++import { IslandsBookmarks } from './islandsBookmarks.js';
++import { IslandsBuild } from './islandsBuild.js';
+ import { railNavigation, toolTip } from './islandsControls.js';
+ import { IslandsEditor } from './islandsEditor.js';
+ import { IslandsHeader } from './islandsHeader.js';
++import { IslandsHistory } from './islandsHistory.js';
++import { IslandsLocations } from './islandsLocations.js';
++import { IslandsLog } from './islandsLog.js';
+ import { IslandsPalette } from './islandsPalette.js';
+ import { IslandsPath } from './islandsPath.js';
+ import { IslandsRecent } from './islandsRecent.js';
++import { IslandsRunAnything } from './islandsRunAnything.js';
++import { IslandsSelectIn } from './islandsSelectIn.js';
++import { IslandsSplits } from './islandsSplits.js';
++import { IslandsStatus } from './islandsStatus.js';
++import { IslandsStructure } from './islandsStructure.js';
++import { IslandsSwitcher } from './islandsSwitcher.js';
+ import { IslandsTools } from './islandsTools.js';
++import { IslandsWelcome } from './islandsWelcome.js';
+ import './media/frame.css';
+ 
+ // 只在本窗口的工作区内启用. 使用工作台解析器, 用户自定义绑定仍然优先.
+@@ -103,6 +116,41 @@
+ 						parts.add(toDisposable(() => active.reset()));
+ 					}
+ 					parts.add(instantiation.createInstance(IslandsRecent));
++					parts.add(instantiation.createInstance(IslandsRunAnything));
++					parts.add(instantiation.createInstance(IslandsSwitcher));
++					parts.add(instantiation.createInstance(IslandsBookmarks));
++					parts.add(instantiation.createInstance(IslandsLocations));
++					parts.add(instantiation.createInstance(IslandsSelectIn));
++					parts.add(instantiation.createInstance(IslandsSplits));
++					parts.add(instantiation.createInstance(IslandsBuild));
++					parts.add(instantiation.createInstance(IslandsStructure));
++					parts.add(instantiation.createInstance(IslandsLog));
++					parts.add(instantiation.createInstance(IslandsStatus));
++					parts.add(instantiation.createInstance(IslandsHistory));
++					parts.add(instantiation.createInstance(IslandsWelcome));
++
++					// 主菜单和操作搜索共用命令元数据. 同时保留英文别名, 退出布局时一起注销.
++					const chinese = getNLSLanguage() === 'zh-cn';
++					for (const [id, label, title] of [
++						['cloudStudio.runAnything', '运行任何内容', localize2('islands.command.runAnything', "Run Anything")],
++						['cloudStudio.switcher', '切换器', localize2('islands.command.switcher', "Switcher")],
++						['cloudStudio.bookmarks', '书签', localize2('islands.command.bookmarks', "Bookmarks")],
++						['cloudStudio.recentLocations', '最近位置', localize2('islands.command.recentLocations', "Recent Locations")],
++						['cloudStudio.selectIn', '定位到…', localize2('islands.command.selectIn', "Select In…")],
++						['cloudStudio.splitActions', '编辑器分屏', localize2('islands.command.splitActions', "Editor Splits")],
++						['cloudStudio.buildTasks', '构建任务', localize2('islands.command.buildTasks', "Build Tasks")],
++						['cloudStudio.fileStructure', '文件结构', localize2('islands.command.fileStructure', "File Structure")],
++						['cloudStudio.gitLog', 'Git 日志', localize2('islands.command.gitLog', "Git Log")],
++						['cloudStudio.editorStatus', '编辑器状态', localize2('islands.command.editorStatus', "Editor Status")],
++						['cloudStudio.fileHistory', '本地历史', localize2('islands.command.fileHistory', "Local History")],
++						['cloudStudio.welcome', '欢迎页 · 项目', localize2('islands.command.welcome', "Welcome · Projects")],
++						['cloudStudio.recentFiles', '最近文件', localize2('islands.command.recentFiles', "Recent Files")]
++					] as const) {
++						parts.add(MenuRegistry.addCommand({
++							id, title: chinese ? { value: label, original: title.original } : title,
++							precondition: IsAuxiliaryWindowContext.toNegated()
++						}));
++					}
+ 					parts.add(instantiation.createInstance(IslandsHeader));
+ 					parts.add(instantiation.createInstance(IslandsTools));
+ 					parts.add(instantiation.createInstance(IslandsPath));
+--- a/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsHeader.ts
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsHeader.ts
+@@ -132,8 +132,16 @@
+ 		const submenu = (id: MenuId) => this.mainMenuDisposables.add(this.menuService.createMenu(id, this.contextKeyService, { emitEventsForSubmenuChanges: true }));
+ 		const preferences = submenu(MenuId.MenubarPreferencesMenu);
+ 		const run = native.Run!;
++		const windowMenu = submenu(MenuId.MenubarLayoutMenu);
++		// 保留原菜单的实时更新和扩展贡献, 仅在本窗口插入操作组.
++		const withCommands = (menu: IMenu, ...ids: string[]) => compose(options => [
++			...group(...ids), ...menu.getActions(options)
++		], menu);
+ 		this.menus = {
+ 			...native,
++			File: withCommands(native.File!, 'cloudStudio.welcome', 'cloudStudio.fileHistory'),
++			View: withCommands(native.View!, 'cloudStudio.recentFiles', 'cloudStudio.recentLocations', 'cloudStudio.editorStatus'),
++			Go: withCommands(native.Go!, 'cloudStudio.fileStructure', 'cloudStudio.selectIn', 'cloudStudio.bookmarks'),
+ 			Edit: compose(() => [
+ 				...edit.getActions().filter(([name]) => name !== '5_insert'),
+ 				['selection', [new SubmenuItemAction({ title: titles.Selection, submenu: MenuId.MenubarSelectionMenu }, undefined, getFlatContextMenuActions(selection.getActions()))]]
+@@ -147,13 +155,13 @@
+ 				...code('editor.action.refactor', 'editor.action.rename'),
+ 				...code('editor.action.sourceAction', 'editor.action.fixAll')
+ 			]),
+-			Build: compose(() => [...terminalGroups('Build'), ...group('workbench.actions.view.problems')], terminal),
+-			Run: compose(() => [...run.getActions(), ...terminalGroups('Run'), ...group(DEBUG_VIEW)], run, terminal),
++			Build: compose(() => [...group('cloudStudio.buildTasks'), ...terminalGroups('Build'), ...group('workbench.actions.view.problems')], terminal),
++			Run: compose(() => [...group('cloudStudio.runAnything'), ...run.getActions(), ...terminalGroups('Run'), ...group(DEBUG_VIEW)], run, terminal),
+ 			Git: compose(() => {
+ 				const enabled = isGitEnabled(this.contextKeyService);
+ 				const hasRepository = enabled && Number(this.contextKeyService.getContextKeyValue('gitOpenRepositoryCount')) > 0;
+ 				return [
+-					...group(SCM_VIEW),
++					...group(SCM_VIEW, 'cloudStudio.gitLog'),
+ 					...hasRepository ? group('git.commit', 'git.pull', 'git.push', 'git.fetch') : [],
+ 					...hasRepository ? group('git.checkout', 'git.branch', 'git.merge') : [],
+ 					...enabled ? group('git.clone', 'git.openRepository') : []
+@@ -163,7 +171,7 @@
+ 				...terminalGroups('Tools'),
+ 				...preferences.getActions().filter(([name]) => name === '2_configuration')
+ 			], terminal, preferences),
+-			Window: submenu(MenuId.MenubarLayoutMenu)
++			Window: withCommands(windowMenu, 'cloudStudio.switcher', 'cloudStudio.splitActions')
+ 		};
+ 
+ 		// 保留 File 等内部键, 让最近文件、网页版导航和其他新增顶级菜单继续生效.
+@@ -304,16 +312,17 @@
+ 		};
+ 
+ 		// 从命令注册表读取当前语言的标题和可用条件. 仅列出本窗口支持的项目操作.
++		const commandItems = (...ids: string[]) => ids.flatMap(id => {
++			const command = MenuRegistry.getCommand(id);
++			return command ? [instantiation.createInstance(MenuItemAction, command, undefined, undefined, undefined, undefined)] : [];
++		});
+ 		const project = dropdown('project', (chinese ? '项目' : localize('islands.project', "Project")), async () => {
+ 			const { workspaces: recent } = await workspaces.getRecentlyOpened();
+-			const ids = ['workbench.action.newWindow', 'workbench.action.files.openFolder', 'workbench.action.openWorkspace'];
++			const ids = ['cloudStudio.welcome', 'workbench.action.newWindow', 'workbench.action.files.openFolder', 'workbench.action.openWorkspace'];
+ 			if (isGitEnabled(contextKeys)) {
+ 				ids.push('git.clone');
+ 			}
+-			const open = ids.flatMap(id => {
+-				const command = MenuRegistry.getCommand(id);
+-				return command ? [instantiation.createInstance(MenuItemAction, command, undefined, undefined, undefined, undefined)] : [];
+-			});
++			const open = commandItems(...ids);
+ 
+ 			// 保留工作区类型和远程目标, 其余历史与文件交给原生 Open Recent.
+ 			const projects = recent.filter(item => !workspace.isCurrentWorkspace(isRecentFolder(item) ? item.folderUri : item.workspace)).slice(0, 8);
+@@ -383,7 +392,7 @@
+ 			return [
+ 				...section(current.name, git('git.branch', 'git.checkout', 'git.merge')),
+ 				...section(chinese ? '本地分支' : localize('islands.localBranches', "Local Branches"), local),
+-				new Separator(), ...git('git.fetch', 'git.pull', 'git.push'), view
++				new Separator(), ...git('git.fetch', 'git.pull', 'git.push'), ...commandItems('cloudStudio.gitLog'), view
+ 			];
+ 		});
+ 		icon(branch, Codicon.gitBranch);
+@@ -395,6 +404,27 @@
+ 			branch.ariaLabel = root ? (chinese ? `切换分支: ${name}` : localize('islands.checkout', "Switch Branch: {0}", name)) : sourceControl;
+ 			branch.disabled = busy;
+ 		}));
++
++		// 导航栈包含同文件内的跳转及分组历史, 可用性由历史服务维护.
++		const navigation = append(widgets, $('.islands-navigation'));
++		const directions = [
++			['navigateBack', 'canNavigateBack', Codicon.arrowLeft, chinese ? '后退' : localize('islands.back', "Back")],
++			['navigateForward', 'canNavigateForward', Codicon.arrowRight, chinese ? '前进' : localize('islands.forward', "Forward")]
++		] as const;
++		for (const [name, key, glyph, label] of directions) {
++			const id = 'workbench.action.' + name;
++			const arrow = button(navigation, name, label, () => commands.executeCommand(id), () => id);
++			icon(arrow, glyph);
++			this._register(addDisposableListener(arrow, EventType.MOUSE_DOWN, e => {
++				if (e.button === 0) {
++					e.preventDefault();
++				}
++			}));
++			const keys = new Set([key]);
++			this._register(Event.runAndSubscribe(Event.filter(contextKeys.onDidChangeContext, e => e.affectsSome(keys)), () => {
++				arrow.disabled = !contextKeys.getContextKeyValue(key);
++			}));
++		}
+ 
+ 		// 和调试视图共用选择, 包括多根工作区、最近使用的动态配置和提供方. 选择本身不启动.
+ 		const manager = debug.getConfigurationManager();
+@@ -534,7 +564,7 @@
+ 			if (!stop.hidden && debug.getModel().getSessions().length > 1) {
+ 				actions.push(toAction({ id: SELECT_DEBUG_SESSION_ID, label: SELECT_DEBUG_SESSION_LABEL.value, run: () => commands.executeCommand(SELECT_DEBUG_SESSION_ID) }));
+ 			}
+-			return Separator.join(runActions(true), actions);
++			return Separator.join(commandItems('cloudStudio.runAnything', 'cloudStudio.buildTasks'), runActions(true), actions);
+ 		});
+ 		icon(more, Codicon.kebabVertical);
+ 
+@@ -583,9 +613,15 @@
+ 				action('workbench.action.openGlobalKeybindings', chinese ? '快捷键…' : localize('islands.keymap', "Keymap…"))
+ 			];
+ 			const runGroup = target.closest('.islands-config, .islands-run, .islands-debug, .islands-stop, .islands-run-more');
+-			const primary = runGroup ? Separator.join(runActions(true), configurationActions()) : [
+-				search, action('workbench.action.openRecent', chinese ? '打开最近项目…' : localize('islands.openRecent', "Open Recent…"))
+-			];
++			let primary: IAction[];
++			if (runGroup) {
++				primary = Separator.join(commandItems('cloudStudio.runAnything', 'cloudStudio.buildTasks'), runActions(true), configurationActions());
++			} else if (target.closest('.islands-navigation')) {
++				primary = Separator.join(commandItems('cloudStudio.recentFiles', 'cloudStudio.recentLocations'),
++					commandItems('cloudStudio.fileStructure', 'cloudStudio.selectIn', 'cloudStudio.bookmarks'));
++			} else {
++				primary = [search, action('workbench.action.openRecent', chinese ? '打开最近项目…' : localize('islands.openRecent', "Open Recent…"))];
++			}
+ 			menus.showContextMenu({
+ 				getAnchor: () => ({ x: event.clientX, y: event.clientY }),
+ 				getActions: () => Separator.join(primary, settings, titleOptions),
+--- a/lib/vscode/src/vs/workbench/contrib/islands/browser/media/header.css
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/media/header.css
+@@ -193,6 +193,23 @@
+ 		background: linear-gradient(155deg, hsl(var(--islands-hue) 85% 56%), hsl(calc(var(--islands-hue) + 30) 76% 63%));
+ 	}
+ 
++	& .islands-navigation {
++		display: flex;
++		align-items: center;
++		margin-inline-start: 4px;
++		padding-inline-start: 8px;
++		position: relative;
++	}
++
++	& .islands-navigation::before {
++		content: "";
++		position: absolute;
++		inset-inline-start: 0;
++		height: 16px;
++		width: 1px;
++		background: #ffffff24;
++	}
++
+ 	& .islands-config {
+ 		margin-inline-start: auto;
+ 	}
+@@ -273,7 +290,7 @@
+ 
+ /* 只在启用操作图标时覆盖对应字形. 右侧 ActionBar 复用 actions.css 的图标映射. */
+ .monaco-workbench.cloud-islands-layout.cloud-islands-actions .part.titlebar .islands-header .islands-button {
+-	& > :is(.codicon-git-branch, .codicon-chevron-down, .codicon-list-selection, .codicon-debug-rerun, .codicon-debug-restart, .codicon-kebab-vertical)::before {
++	& > :is(.codicon-arrow-left, .codicon-arrow-right, .codicon-git-branch, .codicon-chevron-down, .codicon-list-selection, .codicon-debug-rerun, .codicon-debug-restart, .codicon-kebab-vertical)::before {
+ 		content: "";
+ 		display: block;
+ 		width: 1em;
+@@ -283,6 +300,8 @@
+ 	}
+ 
+ 	& > .codicon-chevron-down { --islands-glyph: url("./actions/general/chevronDownLarge.svg"); }
++	& > .codicon-arrow-left { --islands-glyph: url("./actions/general/left.svg"); }
++	& > .codicon-arrow-right { --islands-glyph: url("./actions/general/right.svg"); }
+ 	& > .codicon-git-branch { --islands-glyph: url("./actions/general/vcs.svg"); }
+ 	& > .codicon-list-selection { --islands-glyph: url("./actions/general/listFiles.svg"); }
+ 	/* 运行和调试图标有独立的描边与填充色, 不将双色 SVG 合并为实心蒙版. */
+@@ -332,7 +351,14 @@
+ }
+ 
+ /* 根据窗口控件和账户工具实际让出的空间收起文字, 不隐藏功能入口. */
+-@container islands-widgets (max-width: 500px) {
++@container islands-widgets (max-width: 428px) {
++	/* 窄窗口中仍可在导航菜单使用后退与前进. */
++	.monaco-workbench.cloud-islands-layout .part.titlebar .islands-header .islands-navigation {
++		display: none;
++	}
++}
++
++@container islands-widgets (max-width: 560px) {
+ 	.monaco-workbench.cloud-islands-layout .part.titlebar .islands-header .islands-widgets > .islands-branch {
+ 		min-width: 0;
+ 		flex-shrink: 0;

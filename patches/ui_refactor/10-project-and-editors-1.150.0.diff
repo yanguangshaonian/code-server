@@ -1,0 +1,1481 @@
+--- a/lib/vscode/src/vs/editor/contrib/codeAction/browser/codeActionController.ts
++++ b/lib/vscode/src/vs/editor/contrib/codeAction/browser/codeActionController.ts
+@@ -401,7 +401,9 @@
+ 			delegate,
+ 			anchor,
+ 			editorDom,
+-			this._getActionBarActions(actions, at, options));
++			this._getActionBarActions(actions, at, options),
++			undefined,
++			{ widgetClassName: 'editor-code-actions' });
+ 	}
+ 
+ 	private toCoords(position: IPosition): IAnchor {
+--- a/lib/vscode/src/vs/editor/contrib/contextmenu/browser/contextmenu.ts
++++ b/lib/vscode/src/vs/editor/contrib/contextmenu/browser/contextmenu.ts
+@@ -8,7 +8,7 @@
+ import { IMouseEvent, IMouseWheelEvent } from '../../../../base/browser/mouseEvent.js';
+ import { ActionViewItem } from '../../../../base/browser/ui/actionbar/actionViewItems.js';
+ import { IAnchor } from '../../../../base/browser/ui/contextview/contextview.js';
+-import { IAction, Separator, SubmenuAction } from '../../../../base/common/actions.js';
++import { IAction, Separator, SubmenuAction, toAction } from '../../../../base/common/actions.js';
+ import { KeyCode, KeyMod } from '../../../../base/common/keyCodes.js';
+ import { ResolvedKeybinding } from '../../../../base/common/keybindings.js';
+ import { DisposableStore } from '../../../../base/common/lifecycle.js';
+@@ -19,8 +19,9 @@
+ import { IEditorContribution, ScrollType } from '../../../common/editorCommon.js';
+ import { EditorContextKeys } from '../../../common/editorContextKeys.js';
+ import { ITextModel } from '../../../common/model.js';
++import { PeekContext } from '../../peekView/browser/peekView.js';
+ import * as nls from '../../../../nls.js';
+-import { IMenuService, MenuId, SubmenuItemAction } from '../../../../platform/actions/common/actions.js';
++import { IMenuService, MenuId, MenuRegistry, SubmenuItemAction } from '../../../../platform/actions/common/actions.js';
+ import { IContextKeyService } from '../../../../platform/contextkey/common/contextkey.js';
+ import { IContextMenuService, IContextViewService } from '../../../../platform/contextview/browser/contextView.js';
+ import { IKeybindingService } from '../../../../platform/keybinding/common/keybinding.js';
+@@ -161,38 +162,98 @@
+ 	}
+ 
+ 	private _getMenuActions(model: ITextModel, menuId: MenuId): IAction[] {
+-		const result: IAction[] = [];
++		const result = new Map<string, IAction[]>();
+ 
+ 		// get menu groups
+ 		const groups = this._menuService.getMenuActions(menuId, this._contextKeyService, { arg: model.uri });
+ 
+ 		// translate them into other actions
+-		for (const group of groups) {
+-			const [, actions] = group;
+-			let addedItems = 0;
++		for (const [name, actions] of groups) {
++			const items: IAction[] = [];
+ 			for (const action of actions) {
+ 				if (action instanceof SubmenuItemAction) {
+ 					const subActions = this._getMenuActions(model, action.item.submenu);
+ 					if (subActions.length > 0) {
+-						result.push(new SubmenuAction(action.id, action.label, subActions));
+-						addedItems++;
++						items.push(new SubmenuAction(action.id, action.label, subActions));
+ 					}
+ 				} else {
+-					result.push(action);
+-					addedItems++;
++					items.push(action);
+ 				}
+ 			}
+ 
+-			if (addedItems) {
+-				result.push(new Separator());
+-			}
+-		}
+-
+-		if (result.length) {
+-			result.pop(); // remove last separator
+-		}
+-
+-		return result;
++			if (items.length) {
++				result.set(name, items);
++			}
++		}
++
++		// 只重排主编辑器的正文菜单. Peek、扩展子菜单和独立 Monaco 保留各自的上下文.
++		if (menuId === MenuId.EditorContext
++			&& this._editor.getDomNode()?.closest('.monaco-workbench.cloud-islands-layout .part.editor:not(.modal-editor-part) .editor-group-container > .editor-container')
++			&& this._contextKeyService.contextMatchesRules(PeekContext.notInPeekEditor)) {
++			return this._islandsActions(result);
++		}
++		return Separator.join(...result.values());
++	}
++
++	private _islandsActions(groups: Map<string, IAction[]>): IAction[] {
++		const zh = nls.getNLSLanguage() === 'zh-cn';
++		const present = new Set(Array.from(groups.values()).flat().map(action => action.id));
++		const take = (name: string) => {
++			const items = groups.get(name) ?? [];
++			groups.delete(name);
++			return items;
++		};
++		const submenu = (id: string, label: string, items: IAction[]) => items.length ? [new SubmenuAction(id, label, items)] : [];
++
++		// 补充命令仍使用当前编辑器的语言能力和只读条件. 不把 URI 误传为代码片段参数.
++		const addCommand = (id: string, label: string): IAction[] => {
++			const command = MenuRegistry.getCommand(id);
++			if (present.has(id) || !command || !this._contextKeyService.contextMatchesRules(command.precondition)) {
++				return [];
++			}
++			return [toAction({ id, label, run: () => this._editor.trigger('contextmenu', id, undefined) })];
++		};
++		const quickFix = addCommand('editor.action.quickFix', zh ? '显示上下文操作' : nls.localize('islands.context', "Show Context Actions"));
++		const generate = addCommand('editor.action.insertSnippet', zh ? '插入代码片段…' : nls.localize('islands.snippet', "Insert Snippet..."));
++		const modify = take('1_modification').filter(action => {
++			if (action.id === 'editor.action.sourceAction') {
++				generate.push(action);
++				return false;
++			}
++			return true;
++		});
++
++		// 由语言服务决定是否提供查找用法. 保留原命令 ID、可用状态、快捷键和执行目标.
++		const navigation: IAction[] = [];
++		const goTo: IAction[] = [];
++		for (const action of take('navigation')) {
++			if (action.id === 'editor.action.goToReferences') {
++				navigation.push(toAction({ id: action.id, label: zh ? '查找用法' : nls.localize('islands.usages', "Find Usages"), enabled: action.enabled, run: () => action.run() }));
++			} else {
++				goTo.push(action);
++			}
++		}
++		navigation.push(...submenu('islands.goTo', zh ? '转到' : nls.localize('islands.goTo', "Go To"), goTo));
++
++		// 多光标直接绑定右击的编辑器, 不依赖弹出菜单后的全局焦点.
++		const cursors: IAction[] = [];
++		for (const [id, label] of [
++			['editor.action.insertCursorAbove', '在上方添加光标'],
++			['editor.action.insertCursorBelow', '在下方添加光标'],
++			['editor.action.addSelectionToNextFindMatch', '选择下一个匹配项'],
++			['editor.action.selectHighlights', '选择所有匹配项']
++		]) {
++			const action = this._editor.getAction(id);
++			if (action?.isSupported() && !present.has(id)) {
++				cursors.push(toAction({ id, label: zh ? label : action.label, run: () => action.run() }));
++			}
++		}
++
++		// 未归类的原生组和扩展组全部保留, 不拆散其内部相对顺序.
++		const clipboard = take('9_cutcopypaste');
++		return Separator.join(quickFix, clipboard,
++			submenu('islands.cursors', zh ? '多光标' : nls.localize('islands.cursors', "Multiple Cursors"), cursors),
++			navigation, modify, submenu('islands.generate', zh ? '生成' : nls.localize('islands.generate', "Generate"), generate), ...groups.values());
+ 	}
+ 
+ 	private _doShowContextMenu(actions: IAction[], event: IMouseEvent | null = null): void {
+--- a/lib/vscode/src/vs/editor/contrib/find/browser/findWidget.ts
++++ b/lib/vscode/src/vs/editor/contrib/find/browser/findWidget.ts
+@@ -1238,6 +1238,11 @@
+ 		replaceActionsContainer.appendChild(this._replaceBtn.domNode);
+ 		replaceActionsContainer.appendChild(this._replaceAllBtn.domNode);
+ 
++		// 宽工具条使用文字按钮, 窄分组仍用图标. 保留原按钮的快捷键提示和无障碍名称.
++		const chinese = nls.getNLSLanguage() === 'zh-cn';
++		this._replaceBtn.domNode.dataset.replaceLabel = chinese ? '替换' : NLS_REPLACE_BTN_LABEL;
++		this._replaceAllBtn.domNode.dataset.replaceLabel = chinese ? '全部替换' : NLS_REPLACE_ALL_BTN_LABEL;
++
+ 		// Toggle replace button
+ 		this._toggleReplaceBtn = this._register(new SimpleButton({
+ 			label: NLS_TOGGLE_REPLACE_MODE_BTN_LABEL,
+@@ -1289,6 +1294,8 @@
+ 			if (width > maxWidth) {
+ 				return;
+ 			}
++			// 用户拖过分隔条后优先采用实测宽度, 不再自动展开.
++			this._domNode.classList.add('user-sized');
+ 			this._domNode.style.width = `${width}px`;
+ 			if (this._isReplaceVisible) {
+ 				this._replaceInput.width = dom.getTotalWidth(this._findInput.domNode);
+@@ -1309,18 +1316,18 @@
+ 
+ 			let width = FIND_WIDGET_INITIAL_WIDTH;
+ 
+-			if (!this._resized || currentWidth === FIND_WIDGET_INITIAL_WIDTH) {
++			if (this._domNode.closest('.monaco-workbench.cloud-islands-layout')) {
++				// Islands 默认已经展开. 双击收至初始宽度, 再次双击交还 CSS 跟随编辑器宽度.
++				this._resized = currentWidth > FIND_WIDGET_INITIAL_WIDTH;
++				this._domNode.classList.toggle('user-sized', this._resized);
++			} else if (!this._resized || currentWidth === FIND_WIDGET_INITIAL_WIDTH) {
+ 				// 1. never resized before, double click should maximizes it
+ 				// 2. users resized it already but its width is the same as default
+ 				const layoutInfo = this._codeEditor.getLayoutInfo();
+ 				width = layoutInfo.width - 28 - layoutInfo.minimap.minimapWidth - 15;
+ 				this._resized = true;
+-			} else {
+-				/**
+-				 * no op, the find widget should be shrinked to its default size.
+-				 */
+-			}
+-
++				this._domNode.classList.add('user-sized');
++			}
+ 
+ 			this._domNode.style.width = `${width}px`;
+ 			if (this._isReplaceVisible) {
+--- a/lib/vscode/src/vs/editor/contrib/message/browser/messageController.ts
++++ b/lib/vscode/src/vs/editor/contrib/message/browser/messageController.ts
+@@ -60,7 +60,7 @@
+ 		return this._visible.get();
+ 	}
+ 
+-	showMessage(message: IMarkdownString | string, position: IPosition): void {
++	showMessage(message: IMarkdownString | string, position: IPosition, className?: string): void {
+ 
+ 		alert(isMarkdownString(message) ? message.value : message);
+ 
+@@ -81,6 +81,11 @@
+ 			this._messageWidget.value = new MessageWidget(this._editor, position, message);
+ 		}
+ 
++		// 调用方只标记消息来源, 定位、焦点和关闭仍由同一个控件管理.
++		if (className) {
++			this._messageWidget.value.getDomNode().classList.add(className);
++		}
++
+ 		// close on blur (debounced to allow to tab into the message), cursor, model change, dispose
+ 		this._messageListeners.add(Event.debounce(this._editor.onDidBlurEditorText, (last, event) => event, 0)(() => {
+ 			if (this._mouseOverMessage) {
+--- a/lib/vscode/src/vs/editor/contrib/rename/browser/rename.ts
++++ b/lib/vscode/src/vs/editor/contrib/rename/browser/rename.ts
+@@ -213,7 +213,7 @@
+ 			} else {
+ 				trace('resolve rename location failed', e instanceof Error ? e : JSON.stringify(e, null, '\t'));
+ 				if (typeof e === 'string' || isMarkdownString(e)) {
+-					MessageController.get(this.editor)?.showMessage(e || nls.localize('resolveRenameLocationFailed', "An unknown error occurred while resolving rename location"), position);
++					MessageController.get(this.editor)?.showMessage(e || nls.localize('resolveRenameLocationFailed', "An unknown error occurred while resolving rename location"), position, 'rename-rejection');
+ 				}
+ 			}
+ 			return undefined;
+@@ -229,7 +229,7 @@
+ 
+ 		if (loc.rejectReason) {
+ 			trace(`returning early - rejected with reason: ${loc.rejectReason}`, loc.rejectReason);
+-			MessageController.get(this.editor)?.showMessage(loc.rejectReason, position);
++			MessageController.get(this.editor)?.showMessage(loc.rejectReason, position, 'rename-rejection');
+ 			return undefined;
+ 		}
+ 
+--- a/lib/vscode/src/vs/workbench/browser/parts/editor/editorGroupView.ts
++++ b/lib/vscode/src/vs/workbench/browser/parts/editor/editorGroupView.ts
+@@ -505,10 +505,14 @@
+ 			anchor = new StandardMouseEvent(getWindow(this.element), e);
+ 		}
+ 
+-		// Show it
++		// 空分屏尚无活动文件. 让新建和拆分都作用于本次右击的组.
++		const islands = this.scopedContextKeyService.getContextKeyValue<boolean>('cloudStudio.islandsEditor');
++		if (islands) {
++			this.groupsView.activateGroup(this);
++		}
+ 		this.contextMenuService.showContextMenu({
+ 			menuId: MenuId.EmptyEditorGroupContext,
+-			contextKeyService: this.contextKeyService,
++			contextKeyService: islands ? this.scopedContextKeyService : this.contextKeyService,
+ 			getAnchor: () => anchor,
+ 			onHide: () => this.focus()
+ 		});
+--- a/lib/vscode/src/vs/workbench/browser/parts/editor/editorTabsControl.ts
++++ b/lib/vscode/src/vs/workbench/browser/parts/editor/editorTabsControl.ts
+@@ -4,12 +4,12 @@
+  *--------------------------------------------------------------------------------------------*/
+ 
+ import './media/editortabscontrol.css';
+-import { localize } from '../../../../nls.js';
++import { getNLSLanguage, localize } from '../../../../nls.js';
+ import { DataTransfers } from '../../../../base/browser/dnd.js';
+ import { $, Dimension, getWindow, isKeyboardEvent, isMouseEvent, setVisibility } from '../../../../base/browser/dom.js';
+ import { StandardMouseEvent } from '../../../../base/browser/mouseEvent.js';
+ import { ActionsOrientation, IActionViewItem, prepareActions } from '../../../../base/browser/ui/actionbar/actionbar.js';
+-import { IAction, ActionRunner } from '../../../../base/common/actions.js';
++import { IAction, ActionRunner, Separator, SubmenuAction } from '../../../../base/common/actions.js';
+ import { ResolvedKeybinding } from '../../../../base/common/keybindings.js';
+ import { DisposableStore, IDisposable } from '../../../../base/common/lifecycle.js';
+ import { createActionViewItem, getFlatContextMenuActions } from '../../../../platform/actions/browser/menuEntryActionViewItem.js';
+@@ -40,7 +40,7 @@
+ import { IModelService } from '../../../../editor/common/services/model.js';
+ import { IEditorTitleControlDimensions } from './editorTitleControl.js';
+ import { IReadonlyEditorGroupModel } from '../../../common/editor/editorGroupModel.js';
+-import { EDITOR_CORE_NAVIGATION_COMMANDS } from './editorCommands.js';
++import { CLOSE_EDITOR_COMMAND_ID, CLOSE_OTHER_EDITORS_IN_GROUP_COMMAND_ID, EDITOR_CORE_NAVIGATION_COMMANDS } from './editorCommands.js';
+ import { IEditorGroup, MergeGroupMode } from '../../../services/editor/common/editorGroupsService.js';
+ import { isMacintosh } from '../../../../base/common/platform.js';
+ import { IHostService } from '../../../services/host/browser/host.js';
+@@ -603,6 +603,33 @@
+ 		return false;
+ 	}
+ 
++	private getIslandsTabActions(groups: ReturnType<IMenuService['getMenuActions']>): IAction[] {
++		// 按菜单贡献的组取出原始动作, 保留上下文、备用命令、勾选状态和插件的相对顺序.
++		const remaining = new Map(groups);
++		const take = (name: string): IAction[] => {
++			const items = remaining.get(name) ?? [];
++			remaining.delete(name);
++			return items;
++		};
++		const close: IAction[] = [];
++		const bulk: IAction[] = [];
++		for (const action of take('1_close')) {
++			if (action.id === CLOSE_EDITOR_COMMAND_ID || action.id === CLOSE_OTHER_EDITORS_IN_GROUP_COMMAND_ID) {
++				close.push(action);
++			} else {
++				bulk.push(action);
++			}
++		}
++		if (bulk.length) {
++			close.push(new SubmenuAction('islands.closeTabs', getNLSLanguage() === 'zh-cn' ? '批量关闭标签页' : localize('islands.closeTabs', "Close Tabs"), bulk));
++		}
++		const open = take('1_open');
++		const pin = take('3_preview');
++		const split = take('5_split');
++		const windowActions = take('7_new_window');
++		return Separator.join(close, open, pin, split, windowActions, ...remaining.values());
++	}
++
+ 	protected onTabContextMenu(editor: EditorInput, e: Event, node: HTMLElement): void {
+ 
+ 		// Update contexts based on editor picked and remember previous to restore
+@@ -627,22 +654,29 @@
+ 
+ 		// Let the editor's type adapt the menu for the clicked editor
+ 		const menuActionOptions = { shouldForwardArgs: true, arg: this.resourceContext.get() };
++		// 同行和分行的标签模型索引不同. 只为本次菜单按整组索引判断左侧是否还有非固定标签.
++		const islands = this.contextMenuContextKeyService.getContextKeyValue<boolean>('cloudStudio.islandsEditor');
++		const menuContext = islands ? this.contextMenuContextKeyService.createOverlay([
++			['cloudStudio.hasNonStickyTabsToLeft', this.groupView.getIndexOfEditor(editor) > this.groupView.stickyCount]
++		]) : this.contextMenuContextKeyService;
++		const getGroups = () => this.menuService.getMenuActions(MenuId.EditorTitleContext, menuContext, menuActionOptions);
+ 		const adapterCtor = getEditorTabContextMenuAdapter(editor.typeId);
+ 		const adapted = adapterCtor && this.instantiationService.createInstance(adapterCtor).adapt({
+ 			editor,
+-			actions: getFlatContextMenuActions(this.menuService.getMenuActions(MenuId.EditorTitleContext, this.contextMenuContextKeyService, menuActionOptions)),
++			actions: getFlatContextMenuActions(getGroups()),
+ 			tab: node,
+ 			anchor,
+ 			fromKeyboard: isKeyboardEvent(e) || (isMouseEvent(e) && e.button !== 2 && e.detail === 0),
+ 		});
+ 
+-		// Show it
++		// 专用编辑器的适配器优先. 只有普通标签使用 Islands 分组, 不再叠加一份默认菜单.
++		const getActions = adapted ? () => [...adapted.actions] : islands ? () => this.getIslandsTabActions(getGroups()) : undefined;
+ 		this.contextMenuService.showContextMenu({
+ 			getAnchor: () => anchor,
+-			...(adapted ? { getActions: () => [...adapted.actions] } : { menuId: MenuId.EditorTitleContext, menuActionOptions }),
+-			contextKeyService: this.contextMenuContextKeyService,
++			...(getActions ? { getActions } : { menuId: MenuId.EditorTitleContext, menuActionOptions }),
++			contextKeyService: menuContext,
+ 			getActionsContext: () => ({ groupId: this.groupView.id, editorIndex: this.groupView.getIndexOfEditor(editor) }),
+-			getKeyBinding: action => this.keybindingService.lookupKeybinding(action.id, this.contextMenuContextKeyService),
++			getKeyBinding: action => this.keybindingService.lookupKeybinding(action.id, menuContext),
+ 			onHide: () => {
+ 				adapted?.dispose();
+ 				this.groupsView.activeGroup.focus(); // restore focus to active group
+--- a/lib/vscode/src/vs/workbench/contrib/files/browser/views/explorerView.ts
++++ b/lib/vscode/src/vs/workbench/contrib/files/browser/views/explorerView.ts
+@@ -8,22 +8,26 @@
+ import { Sequencer } from '../../../../../base/common/async.js';
+ import { onUnexpectedError } from '../../../../../base/common/errors.js';
+ import * as perf from '../../../../../base/common/performance.js';
+-import { WorkbenchActionExecutedEvent, WorkbenchActionExecutedClassification } from '../../../../../base/common/actions.js';
++import { IAction, Separator, SubmenuAction, toAction, WorkbenchActionExecutedEvent, WorkbenchActionExecutedClassification } from '../../../../../base/common/actions.js';
+ import { memoize } from '../../../../../base/common/decorators.js';
+ import { IFilesConfiguration, ExplorerFolderContext, FilesExplorerFocusedContext, ExplorerFocusedContext, ExplorerRootContext, ExplorerResourceReadonlyContext, ExplorerResourceCut, ExplorerResourceMoveableToTrash, ExplorerCompressedFocusContext, ExplorerCompressedFirstFocusContext, ExplorerCompressedLastFocusContext, ExplorerResourceAvailableEditorIdsContext, VIEW_ID, ExplorerResourceWritableContext, ViewHasSomeCollapsibleRootItemContext, FoldersViewVisibleContext, ExplorerResourceParentReadOnlyContext, ExplorerFindProviderActive } from '../../common/files.js';
++import { COPY_PATH_COMMAND_ID, COPY_RELATIVE_PATH_COMMAND_ID, OPEN_TO_SIDE_COMMAND_ID, OPEN_WITH_EXPLORER_COMMAND_ID, REVEAL_IN_EXPLORER_COMMAND_ID } from '../fileConstants.js';
+ import { FileCopiedContext, NEW_FILE_COMMAND_ID, NEW_FOLDER_COMMAND_ID } from '../fileActions.js';
+ import * as DOM from '../../../../../base/browser/dom.js';
++import { TypeNavigationMode } from '../../../../../base/browser/ui/list/listWidget.js';
++import { KeyCode } from '../../../../../base/common/keyCodes.js';
+ import { IWorkbenchLayoutService } from '../../../../services/layout/browser/layoutService.js';
+ import { IWorkspaceFolderLocationService } from '../../../../../platform/workspace/common/folderLocations.js';
+ import { isUntitledWorkspace, IWorkspace, IWorkspaceContextService, WorkbenchState } from '../../../../../platform/workspace/common/workspace.js';
+-import { IConfigurationService, IConfigurationChangeEvent } from '../../../../../platform/configuration/common/configuration.js';
++import { IConfigurationService, IConfigurationChangeEvent, isConfigured } from '../../../../../platform/configuration/common/configuration.js';
+ import { IKeybindingService } from '../../../../../platform/keybinding/common/keybinding.js';
++import { ResultKind } from '../../../../../platform/keybinding/common/keybindingResolver.js';
+ import { IInstantiationService, ServicesAccessor } from '../../../../../platform/instantiation/common/instantiation.js';
+ import { IProgressService, ProgressLocation } from '../../../../../platform/progress/common/progress.js';
+ import { IContextMenuService } from '../../../../../platform/contextview/browser/contextView.js';
+ import { IContextKeyService, IContextKey, ContextKeyExpr } from '../../../../../platform/contextkey/common/contextkey.js';
+-import { ResourceContextKey } from '../../../../common/contextkeys.js';
+-import { WorkbenchCompressibleAsyncDataTree } from '../../../../../platform/list/browser/listService.js';
++import { OpenFolderWorkspaceSupportContext, ResourceContextKey } from '../../../../common/contextkeys.js';
++import { WorkbenchCompressibleAsyncDataTree, WorkbenchTreeFindOpen } from '../../../../../platform/list/browser/listService.js';
+ import { DelayedDragHandler } from '../../../../../base/browser/dnd.js';
+ import { IEditorService, SIDE_GROUP, ACTIVE_GROUP } from '../../../../services/editor/common/editorService.js';
+ import { IViewPaneOptions, ViewPane } from '../../../../browser/parts/views/viewPane.js';
+@@ -32,7 +36,7 @@
+ import { IThemeService, IFileIconTheme } from '../../../../../platform/theme/common/themeService.js';
+ import { IWorkbenchThemeService } from '../../../../services/themes/common/workbenchThemeService.js';
+ import { ITreeContextMenuEvent, TreeVisibility } from '../../../../../base/browser/ui/tree/tree.js';
+-import { MenuId, Action2, registerAction2 } from '../../../../../platform/actions/common/actions.js';
++import { MenuId, Action2, IMenuService, registerAction2 } from '../../../../../platform/actions/common/actions.js';
+ import { ITelemetryService } from '../../../../../platform/telemetry/common/telemetry.js';
+ import { ExplorerItem, NewExplorerItem } from '../../common/explorerModel.js';
+ import { ResourceLabels } from '../../../../browser/labels.js';
+@@ -246,6 +250,7 @@
+ 		@IOpenerService openerService: IOpenerService,
+ 		@IAccessibilityService private readonly accessibilityService: IAccessibilityService,
+ 		@IEnvironmentService private readonly environmentService: IEnvironmentService,
++		@IMenuService private readonly menuService: IMenuService,
+ 	) {
+ 		super(options, keybindingService, contextMenuService, configurationService, contextKeyService, viewDescriptorService, instantiationService, openerService, themeService, hoverService);
+ 
+@@ -450,11 +455,42 @@
+ 		this.tree.focusLast();
+ 	}
+ 
++	private isProjectTree(): boolean {
++		return !!this.delegate?.isProjectMode?.() && this.layoutService.mainContainer.matches('.monaco-workbench.cloud-islands-layout');
++	}
++
++	// 普通行与吸顶副本可有不同的目录链和活动段, 不能按控制器注册顺序取值.
++	private projectController(item: ExplorerItem, row?: Element): ICompressedNavigationController | undefined {
++		return this.renderer.getCompressedNavigationController(item)?.find(controller => {
++			const label = controller.labels[0];
++			return label && (row ? row.contains(label) : !label.closest('.monaco-tree-sticky-row'));
++		});
++	}
++
+ 	getContext(respectMultiSelection: boolean): ExplorerItem[] {
+-		const focusedItems = this.tree.getFocusedPart() === AbstractTreePart.StickyScroll ?
+-			this.tree.getStickyScrollFocus() :
+-			this.tree.getFocus();
+-		return getContext(focusedItems, this.tree.getSelection(), respectMultiSelection, this.renderer);
++		const sticky = this.tree.getFocusedPart() === AbstractTreePart.StickyScroll;
++		const focusedItems = sticky ? this.tree.getStickyScrollFocus() : this.tree.getFocus();
++		const selection = this.tree.getSelection();
++		if (!this.isProjectTree()) {
++			return getContext(focusedItems, selection, respectMultiSelection, this.renderer);
++		}
++
++		const focused = focusedItems[0];
++		// 菜单显示时吸顶行保留 passive-focused. 合并行的事件首节点可能不是渲染控制器的末节点.
++		// eslint-disable-next-line eslint-js/no-restricted-syntax
++		const row = sticky ? this.tree.getHTMLElement().querySelector('.monaco-tree-sticky-row.passive-focused') : null;
++		const controller = focused && this.projectController(focused, row ?? undefined);
++		// eslint-disable-next-line eslint-js/no-restricted-syntax
++		if (sticky && (!row || (row.querySelector('.compressed') && !controller))) {
++			return [];
++		}
++
++		// 与右键共用每行一个实际目标. 不能展开整条链, 否则删除去重后会只剩最上层目录.
++		const target = controller?.current ?? focused;
++		if (respectMultiSelection && (selection.length > 1 || !focused || selection.includes(focused))) {
++			return selection.map(item => item === focused ? target : this.projectController(item)?.current ?? item);
++		}
++		return target ? [target] : [];
+ 	}
+ 
+ 	isItemVisible(item: ExplorerItem): boolean {
+@@ -592,6 +628,9 @@
+ 			findProvider: this.findProvider,
+ 		});
+ 		this._register(this.tree);
++		if (this.delegate?.isProjectMode) {
++			this.registerProjectSpeedSearch(container);
++		}
+ 		this._register(this.themeService.onDidColorThemeChange(() => this.tree.rerender()));
+ 		this._register(this.folderLocationService.onDidChangeLocation(() => this.tree.rerender()));
+ 
+@@ -672,6 +711,88 @@
+ 		}));
+ 	}
+ 
++	private registerProjectSpeedSearch(container: HTMLElement): void {
++		const list = this.tree.getHTMLElement();
++		const inProject = () => this.delegate?.isProjectMode?.() && this.layoutService.mainContainer.matches('.monaco-workbench.cloud-islands-layout');
++		let search: { focus: ExplorerItem[]; scrollTop: number; scrollLeft: number; picked: boolean } | undefined;
++
++		// 在列表的短时前缀导航之前接收首字符. 只接管树本身, 不碰重命名框、查找框或插件控件.
++		this._register(DOM.addStandardDisposableListener(container, DOM.EventType.KEY_DOWN, e => {
++			const event = e.browserEvent;
++			if (e.target !== list || event.defaultPrevented || e.keyCode === KeyCode.KEY_IN_COMPOSITION
++				|| event.ctrlKey || event.metaKey || event.altKey || event.key.length !== 1 || event.key === ' '
++				|| !inProject() || !this.tree.getInput() || this.explorerService.isEditable(undefined)) {
++				return;
++			}
++
++			// 显式触发模式、组合键和用户绑定优先. 手动打开的查找框仍按原生规则处理.
++			if (this.tree.options.typeNavigationMode === TypeNavigationMode.Trigger
++				|| this.configurationService.getValue('workbench.list.typeNavigationMode') === 'trigger'
++				|| this.keybindingService.inChordMode || this.keybindingService.softDispatch(e, e.target).kind !== ResultKind.NoMatchingKb
++				|| (!search && WorkbenchTreeFindOpen.getValue(this.tree.contextKeyService))) {
++				return;
++			}
++
++			const previous = search ?? { focus: this.tree.getFocus(), scrollTop: this.tree.scrollTop, scrollLeft: this.tree.scrollLeft, picked: false };
++			this.tree.openFind();
++			const input = DOM.getActiveElement(list.ownerDocument);
++			if (!DOM.isHTMLInputElement(input) || !list.contains(input) || !DOM.hasParentWithClass(input, 'monaco-tree-type-filter', list)) {
++				return;
++			}
++
++			// openFind 会聚焦并选中上次查询. 首次替换历史值, 从树返回时续写, 后续编辑交给原生输入框.
++			e.preventDefault();
++			e.stopPropagation();
++			container.classList.add('islands-speed-search');
++			input.placeholder = nls.getNLSLanguage() === 'zh-cn' ? '在项目树中搜索' : nls.localize('project.speedSearch', "Search Project Tree");
++			input.setRangeText(event.key, search ? input.value.length : 0, input.value.length, 'end');
++			search = previous;
++			input.dispatchEvent(new InputEvent('input', { bubbles: true }));
++		}, true));
++
++		this._register(this.tree.onDidChangeSelection(e => {
++			if (search && e.browserEvent) {
++				search.picked = true;
++			}
++		}));
++		this._register(this.tree.onDidChangeFindOpenState(open => {
++			if (open || !search) {
++				return;
++			}
++			const previous = search;
++			search = undefined;
++			container.classList.remove('islands-speed-search');
++
++			// 筛选模式自行恢复树状态. 高亮模式取消时还原原位置, 不撤销用户主动选中的结果.
++			if (!previous.picked && !this.findProvider.isShowingFilterResults()) {
++				this.tree.setFocus(previous.focus.filter(item => this.tree.hasNode(item)));
++				this.tree.scrollTop = previous.scrollTop;
++				this.tree.scrollLeft = previous.scrollLeft;
++			}
++		}));
++
++		// 切走视图或退出布局时只关闭自动打开的搜索. closeFind 会聚焦树, 不应抢走其他控件的焦点.
++		const close = () => {
++			if (search) {
++				const active = DOM.getActiveElement(list.ownerDocument);
++				this.tree.closeFind();
++				if (DOM.isHTMLElement(active) && !list.contains(active)) {
++					active.focus({ preventScroll: true });
++				}
++			}
++		};
++		this._register(this.onDidChangeBodyVisibility(visible => {
++			if (!visible) {
++				close();
++			}
++		}));
++		this._register(this.layoutService.onDidLayoutMainContainer(() => {
++			if (search && !inProject()) {
++				close();
++			}
++		}));
++	}
++
+ 	// React on events
+ 
+ 	private onConfigurationUpdated(event: IConfigurationChangeEvent | undefined): void {
+@@ -680,10 +801,22 @@
+ 			this._autoReveal = configuration?.explorer?.autoReveal;
+ 		}
+ 
++		if (event?.affectsConfiguration('workbench.tree.indent') && this.renderer.showRootPath) {
++			this.updateProjectIndent(true);
++		}
++
+ 		// Push down config updates to components of viewer
+ 		if (event && (event.affectsConfiguration('explorer.decorations.colors') || event.affectsConfiguration('explorer.decorations.badges'))) {
+ 			this.refresh(true);
+ 		}
++	}
++
++	private updateProjectIndent(project: boolean): void {
++		// 用户明确指定的缩进优先, 只替换默认值. 嵌套文件的图标补偿和树使用同一尺寸.
++		const setting = this.configurationService.inspect<number>('workbench.tree.indent');
++		const indent = project && !isConfigured(setting) ? 18 : this.configurationService.getValue<number>('workbench.tree.indent');
++		this.tree.updateOptions({ indent });
++		this.treeContainer.style.setProperty('--vscode-explorer-align-offset-margin-left', `${Math.max(22 - indent, 0)}px`);
+ 	}
+ 
+ 	private storeTreeViewState() {
+@@ -714,15 +847,41 @@
+ 		}
+ 
+ 		const stat = e.element;
++		const project = this.isProjectTree();
++		let clicked = stat;
++		let anchor = e.anchor;
++		if (project && stat) {
++			// 鼠标事件的 isStickyScroll 不一定为真. 以实际标签所在行核实归属, 键盘则使用行锚点.
++			const hit = e.browserEvent.target;
++			const keyboard = DOM.isKeyboardEvent(e.browserEvent);
++			const origin = keyboard ? anchor : hit;
++			const row = DOM.isHTMLElement(origin) ? origin.closest('.monaco-list-row') : null;
++			const controller = this.projectController(stat, row ?? undefined);
++			// eslint-disable-next-line eslint-js/no-restricted-syntax
++			if ((e.isStickyScroll && !row) || (row?.querySelector('.compressed') && !controller)) {
++				return;
++			}
++			if (controller) {
++				if (!keyboard && DOM.isHTMLElement(hit)) {
++					const index = controller.labels.findIndex(label => label.contains(hit));
++					if (index >= 0) {
++						controller.setIndex(index);
++						this.updateCompressedNavigationContextKeys(controller);
++					}
++				}
++				clicked = controller.current;
++				if (DOM.isHTMLElement(anchor)) {
++					anchor = controller.labels[controller.index];
++				}
++			}
++		}
+ 		if (stat && !this.tree.getSelection().includes(stat)) {
+ 			// Do not forward the keyboard event: selecting the context-menu target must not open it.
+ 			this.tree.setSelection([stat]);
+ 		}
+ 
+-		let anchor = e.anchor;
+-
+ 		// Adjust for compressed folders (except when mouse is used)
+-		if (DOM.isHTMLElement(anchor)) {
++		if (!project && DOM.isHTMLElement(anchor)) {
+ 			if (stat) {
+ 				const controllers = this.renderer.getCompressedNavigationController(stat);
+ 
+@@ -738,33 +897,141 @@
+ 
+ 		// update dynamic contexts
+ 		this.fileCopiedContextKey.set(await this.clipboardService.hasResources());
+-		this.setContextKeys(stat);
+-
+-		const selection = this.tree.getSelection();
++		// 等待剪贴板时焦点或活动段可能已变. 只有命令上下文仍与点击的标签一致才显示菜单.
++		if (project !== this.isProjectTree() || (project && clicked && this.getContext(false)[0] !== clicked)) {
++			return;
++		}
++		const target = project ? clicked : stat && (this.renderer.getCompressedNavigationController(stat)?.[0]?.current ?? stat);
++		const selection = project && stat ? this.getContext(true) : this.tree.getSelection();
++		if (project && clicked && !selection.includes(clicked)) {
++			return;
++		}
++		this.setContextKeys(project ? target : stat);
+ 
+ 		const roots = this.explorerService.roots; // If the click is outside of the elements pass the root resource if there is only one root. If there are multiple roots pass empty object.
+-		let arg: URI | {};
+-		if (stat instanceof ExplorerItem) {
+-			const compressedControllers = this.renderer.getCompressedNavigationController(stat);
+-			arg = compressedControllers?.length ? compressedControllers[0].current.resource : stat.resource;
+-		} else {
+-			arg = roots.length === 1 ? roots[0].resource : {};
+-		}
+-
++		const arg = target?.resource ?? (roots.length === 1 ? roots[0].resource : {});
++		const projectTarget = project ? target ?? (roots.length === 1 ? roots[0] : undefined) : undefined;
+ 		this.contextMenuService.showContextMenu({
+-			menuId: MenuId.ExplorerContext,
+-			menuActionOptions: { arg, shouldForwardArgs: true },
+-			contextKeyService: this.tree.contextKeyService,
++			...(projectTarget ? {
++				getActions: () => this.getProjectActions(projectTarget, stat ? selection : []),
++				autoSelectItem: DOM.isKeyboardEvent(e.browserEvent)
++			} : {
++				menuId: MenuId.ExplorerContext,
++				menuActionOptions: { arg, shouldForwardArgs: true },
++				contextKeyService: this.tree.contextKeyService
++			}),
+ 			getAnchor: () => anchor,
+ 			onHide: (wasCancelled?: boolean) => {
+ 				if (wasCancelled) {
+ 					this.tree.domFocus();
+ 				}
+ 			},
+-			getActionsContext: () => stat && selection && selection.indexOf(stat) >= 0
+-				? selection.map((fs: ExplorerItem) => fs.resource)
++			getActionsContext: () => stat && selection.includes(projectTarget ?? stat)
++				? selection.map(item => item.resource)
+ 				: stat instanceof ExplorerItem ? [stat.resource] : []
+ 		});
++	}
++
++	// 只重排本次菜单的原生动作实例, 保留插件的 when、禁用态、Alt 命令和资源参数.
++	private getProjectActions(target: ExplorerItem, selection: ExplorerItem[]): IAction[] {
++		const groups = this.menuService.getMenuActions(MenuId.ExplorerContext, this.tree.contextKeyService, { arg: target.resource, shouldForwardArgs: true });
++		const chinese = nls.getNLSLanguage() === 'zh-cn';
++		const create: IAction[] = [];
++		const clipboard: IAction[] = [];
++		const paths: IAction[] = [];
++		const open: IAction[] = [];
++		const search: IAction[] = [];
++		const modify: IAction[] = [];
++		const other: IAction[][] = [];
++
++		for (const [group, actions] of groups) {
++			const remaining: IAction[] = [];
++			for (const action of actions) {
++				switch (action.id) {
++					case NEW_FILE_COMMAND_ID:
++					case NEW_FOLDER_COMMAND_ID:
++						create.push(action);
++						break;
++					case COPY_PATH_COMMAND_ID:
++					case COPY_RELATIVE_PATH_COMMAND_ID:
++						paths.push(action);
++						break;
++					case OPEN_WITH_EXPLORER_COMMAND_ID:
++					case OPEN_TO_SIDE_COMMAND_ID:
++					case 'openInTerminal':
++					case 'openInIntegratedTerminal':
++						open.push(action);
++						break;
++					default:
++						remaining.push(action);
++				}
++			}
++
++			// 其余插件分组保持原顺序, 不拆开 Git 等扩展贡献的子菜单.
++			switch (group) {
++				case '5_cutcopypaste': clipboard.push(...remaining); break;
++				case '4_search': search.push(...remaining); break;
++				case '7_modification': modify.push(...remaining); break;
++				default: other.push(remaining);
++			}
++		}
++
++		const first = create.length ? [new SubmenuAction('islands.project.new', chinese ? '新建' : nls.localize('project.new', "New"), create)] : [];
++		if (paths.length) {
++			const paste = clipboard.findIndex(action => action.id === 'filesExplorer.paste');
++			clipboard.splice(paste < 0 ? clipboard.length : paste, 0, new SubmenuAction('islands.project.path', chinese ? '复制路径' : nls.localize('project.copyPath', "Copy Path"), paths));
++		}
++
++		// 固定菜单建立时的文件选区. Enter 命令会重新读取选区并加入折叠节点下的嵌套文件.
++		if (!target.isDirectory && selection.length > 0 && selection.every(item => !item.isDirectory && !(item instanceof NewExplorerItem))) {
++			const editors = selection.map(item => ({ resource: item.resource, options: { preserveFocus: false, pinned: true } }));
++			clipboard.push(toAction({
++				id: 'explorer.openAndPassFocus', label: chinese ? '跳转到源文件' : nls.localize('project.jump', "Jump to Source"),
++				run: () => this.editorService.openEditors(editors)
++			}));
++		}
++
++		// 只对单一目标提供目录导航, 路径取自实际节点, 保留远程 URI 的协议和主机.
++		if (selection.length === 1) {
++			const parent = target.parent;
++			if (parent) {
++				open.push(toAction({
++					id: 'islands.project.parent', label: chinese ? '定位到上级目录' : nls.localize('project.parent', "Select Parent Directory"),
++					run: () => this.selectProjectParent(parent.resource)
++				}));
++			}
++			const folder = target.isDirectory ? target : parent;
++			if (folder && OpenFolderWorkspaceSupportContext.getValue(this.tree.contextKeyService)) {
++				open.push(toAction({
++					id: 'islands.project.window', label: chinese ? '在新窗口中打开目录' : nls.localize('project.window', "Open Directory in New Window"),
++					run: () => this.commandService.executeCommand('vscode.openFolder', folder.resource, { forceNewWindow: true })
++				}));
++			}
++		}
++		const locations = open.length > 1 ? [new SubmenuAction('islands.project.open', chinese ? '打开位置' : nls.localize('project.openIn', "Open In"), open)] : open;
++		return Separator.join(first, clipboard, search, modify, ...other, locations);
++	}
++
++	private async selectProjectParent(resource: URI): Promise<void> {
++		await this.commandService.executeCommand(REVEAL_IN_EXPLORER_COMMAND_ID, resource);
++		if (!this.delegate?.isProjectMode?.() || !this.layoutService.mainContainer.matches('.monaco-workbench.cloud-islands-layout')) {
++			return;
++		}
++
++		// 原生命令定位到整行. 只在当前焦点行仍包含目标目录时切换紧凑目录段.
++		const focused = this.tree.getFocus()[0];
++		const controllers = focused && this.renderer.getCompressedNavigationController(focused);
++		if (!controllers?.length) {
++			return;
++		}
++
++		const index = controllers[0].items.findIndex(item => this.uriIdentityService.extUri.isEqual(item.resource, resource));
++		if (index >= 0) {
++			// 普通行和吸顶行共用同一条目录链, 同步高亮和后续键盘操作的资源上下文.
++			controllers.forEach(controller => controller.setIndex(index));
++			this.updateCompressedNavigationContextKeys(controllers[0]);
++			this.setContextKeys(controllers[0].current);
++		}
+ 	}
+ 
+ 	private onFocusChanged(elements: readonly ExplorerItem[]): void {
+@@ -871,6 +1138,7 @@
+ 		const rowHeight = isProjectMode ? 24 : ExplorerDelegate.ITEM_HEIGHT;
+ 		if (this.treeDelegate.itemHeight !== rowHeight) {
+ 			this.renderer.showRootPath = isProjectMode;
++			this.updateProjectIndent(isProjectMode);
+ 			this.treeDelegate.itemHeight = rowHeight;
+ 			this.tree.updateOptions({ paddingBottom: rowHeight });
+ 		}
+--- a/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsEditor.ts
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsEditor.ts
+@@ -8,18 +8,19 @@
+ import { onUnexpectedError } from '../../../../base/common/errors.js';
+ import { Disposable, DisposableMap, DisposableStore, toDisposable } from '../../../../base/common/lifecycle.js';
+ import { isEqual } from '../../../../base/common/resources.js';
+-import { ICodeEditor, IOverlayWidget, isCodeEditor, isDiffEditor, OverlayWidgetPositionPreference } from '../../../../editor/browser/editorBrowser.js';
++import { ICodeEditor, IDiffEditor, IOverlayWidget, isCodeEditor, isDiffEditor, OverlayWidgetPositionPreference } from '../../../../editor/browser/editorBrowser.js';
+ import { getNLSLanguage, localize } from '../../../../nls.js';
+ import { MenuId, MenuRegistry } from '../../../../platform/actions/common/actions.js';
+ import { CommandsRegistry, ICommandService } from '../../../../platform/commands/common/commands.js';
+ import { IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
+ import { ContextKeyExpr, IContextKeyService, RawContextKey } from '../../../../platform/contextkey/common/contextkey.js';
++import { IHoverService } from '../../../../platform/hover/browser/hover.js';
+ import { IKeybindingService } from '../../../../platform/keybinding/common/keybinding.js';
+ import { IMarkerService, MarkerSeverity } from '../../../../platform/markers/common/markers.js';
+ import { IWorkspaceContextService, WorkbenchState } from '../../../../platform/workspace/common/workspace.js';
+ import { IEditorGroupView } from '../../../browser/parts/editor/editor.js';
+ import { SHOW_EDITORS_IN_GROUP, TOGGLE_MAXIMIZE_EDITOR_GROUP } from '../../../browser/parts/editor/editorCommands.js';
+-import { ActiveEditorFirstInGroupContext, ActiveEditorStickyContext, AuxiliaryBarVisibleContext, EditorGroupEditorsCountContext, EditorPartMaximizedEditorGroupContext, EditorPartMultipleEditorGroupsContext, MultipleEditorsSelectedInGroupContext, PanelVisibleContext, SideBarVisibleContext } from '../../../common/contextkeys.js';
++import { AuxiliaryBarVisibleContext, EditorGroupEditorsCountContext, EditorPartMaximizedEditorGroupContext, EditorPartMultipleEditorGroupsContext, MultipleEditorsSelectedInGroupContext, PanelVisibleContext, SideBarVisibleContext } from '../../../common/contextkeys.js';
+ import { CloseDirection, isEditorCommandsContext } from '../../../common/editor.js';
+ import { IEditorGroup, IEditorGroupsService } from '../../../services/editor/common/editorGroupsService.js';
+ import { IWorkbenchLayoutService, Parts } from '../../../services/layout/browser/layoutService.js';
+@@ -27,6 +28,7 @@
+ import { EmptyView } from '../../files/browser/views/emptyView.js';
+ import { VIEW_ID as FILES, VIEWLET_ID as PROJECT } from '../../files/common/files.js';
+ import { Markers } from '../../markers/common/markers.js';
++import { toolTip } from './islandsControls.js';
+ 
+ const chinese = getNLSLanguage() === 'zh-cn';
+ const inEditor = new RawContextKey<boolean>('cloudStudio.islandsEditor', undefined, true);
+@@ -42,6 +44,7 @@
+ 		@IEditorGroupsService private readonly groups: IEditorGroupsService,
+ 		@IContextKeyService context: IContextKeyService,
+ 		@ICommandService private readonly commands: ICommandService,
++		@IHoverService private readonly hover: IHoverService,
+ 		@IKeybindingService private readonly keys: IKeybindingService,
+ 		@IViewsService private readonly views: IViewsService,
+ 		@IWorkspaceContextService private readonly workspace: IWorkspaceContextService,
+@@ -73,7 +76,7 @@
+ 				if (isCodeEditor(control)) {
+ 					this.showInspections(control, active);
+ 				} else if (isDiffEditor(control)) {
+-					this.showInspections(control.getModifiedEditor(), active);
++					this.showInspections(control.getModifiedEditor(), active, control);
+ 				}
+ 			}
+ 		};
+@@ -124,7 +127,7 @@
+ 			}
+ 			const group = this.groups.mainPart.getGroup(context.groupId);
+ 			const editor = group?.getEditorByIndex(context.editorIndex);
+-			if (group && editor) {
++			if (group && editor && context.editorIndex > group.stickyCount && group.selectedEditors.length <= 1) {
+ 				return group.closeEditors({ direction: CloseDirection.LEFT, except: editor, excludeSticky: true });
+ 			}
+ 			return;
+@@ -132,7 +135,7 @@
+ 		this._register(MenuRegistry.appendMenuItem(MenuId.EditorTitleContext, {
+ 			command: {
+ 				id: closeLeft, title: chinese ? '关闭左侧标签页' : localize('tabs.closeLeft', "Close Tabs to the Left"),
+-				precondition: ContextKeyExpr.and(ActiveEditorFirstInGroupContext.negate(), ActiveEditorStickyContext.negate(), MultipleEditorsSelectedInGroupContext.negate())
++				precondition: ContextKeyExpr.and(ContextKeyExpr.has('cloudStudio.hasNonStickyTabsToLeft'), MultipleEditorsSelectedInGroupContext.negate())
+ 			},
+ 			group: '1_close', order: 25, when: inEditor
+ 		}));
+@@ -159,11 +162,31 @@
+ 				group: '5_split', order: 20, when: ContextKeyExpr.and(inEditor, EditorPartMultipleEditorGroupsContext)
+ 			}));
+ 		}
+-		// 由工作台测量工具栏宽度并管理溢出, 不在标签滚动容器中塞入额外子节点.
+-		this._register(MenuRegistry.appendMenuItem(MenuId.EditorTitle, {
+-			command: { id: SHOW_EDITORS_IN_GROUP, title: chinese ? '显示打开的标签页' : localize('tabs.open', "Show Open Tabs"), icon: Codicon.chevronDown },
+-			group: 'navigation', order: 99999, when: ContextKeyExpr.and(inEditor, ContextKeyExpr.greater(EditorGroupEditorsCountContext.key, 1))
+-		}));
++		// 空组右键不依赖欢迎提示是否可见. 同一入口也可用键盘触发.
++		for (const [id, title] of [
++			['workbench.action.files.newUntitledFile', chinese ? '新建文件' : localize('empty.new', "New File")],
++			['cloudStudio.searchEverywhere', chinese ? '全局搜索' : localize('empty.search', "Search Everywhere")],
++			['cloudStudio.recentFiles', chinese ? '最近的文件' : localize('empty.recent', "Recent Files")]
++		]) {
++			if (CommandsRegistry.getCommand(id)) {
++				this._register(MenuRegistry.appendMenuItem(MenuId.EmptyEditorGroupContext, {
++					command: { id, title, precondition: MenuRegistry.getCommand(id)?.precondition }, group: '1_open', when: inEditor
++				}));
++			}
++		}
++		for (const menu of [MenuId.EmptyEditorGroupContext, MenuId.EditorTabsBarContext]) {
++			this._register(MenuRegistry.appendMenuItem(menu, {
++				command: { id: 'workbench.action.evenEditorWidths', title: chinese ? '均分编辑器组' : localize('tabs.even', "Distribute Editor Groups Evenly") },
++				group: '2_split', order: 50, when: ContextKeyExpr.and(inEditor, EditorPartMultipleEditorGroupsContext)
++			}));
++		}
++		// 标签栏和工具栏共用原生的组内列表, 由工作台管理溢出与焦点.
++		for (const menu of [MenuId.EditorTitle, MenuId.EditorTabsBarContext]) {
++			this._register(MenuRegistry.appendMenuItem(menu, {
++				command: { id: SHOW_EDITORS_IN_GROUP, title: chinese ? '显示打开的标签页' : localize('tabs.open', "Show Open Tabs"), icon: Codicon.chevronDown },
++				group: 'navigation', order: 99999, when: ContextKeyExpr.and(inEditor, ContextKeyExpr.greater(EditorGroupEditorsCountContext.key, 1))
++			}));
++		}
+ 	}
+ 
+ 	private bindGroup(group: IEditorGroupView, store: DisposableStore): void {
+@@ -192,6 +215,13 @@
+ 		if (!group.scopedContextKeyService.getContextKeyValue<boolean>('cloudStudio.toolShortcuts')) {
+ 			return;
+ 		}
++		// 仅在标签本身取得焦点时打开组内溢出列表, 不截获正文和工具栏按键.
++		store.add(addDisposableListener(title, EventType.KEY_DOWN, e => {
++			if (e.key === 'ArrowDown' && e.altKey && !e.shiftKey && !e.ctrlKey && !e.metaKey && group.count > 1 && isHTMLElement(e.target) && e.target.matches('.tabs-container > .tab')) {
++				EventHelper.stop(e, true);
++				void this.commands.executeCommand(SHOW_EDITORS_IN_GROUP, { groupId: group.id }).catch(onUnexpectedError);
++			}
++		}, true));
+ 		const handleTab = (e: MouseEvent) => {
+ 			if (e.defaultPrevented || e.button !== 0 || e.shiftKey || e.ctrlKey || e.metaKey || !isHTMLElement(e.target) || e.target.closest('.tab-actions, .editor-toolbars')) {
+ 				return;
+@@ -299,8 +329,8 @@
+ 					project.hidden = e.visible;
+ 				}
+ 			}));
+-			// 空查询直接显示编辑器历史, 可继续输入文件名, 也保留原生的移除和侧开操作.
+-			command('workbench.action.quickOpen', chinese ? '最近的文件' : localize('empty.recent', "Recent Files"), '');
++			// 空查询的 Quick Open 已转到全局搜索. 用原生历史列表从第一项开始选择.
++			command('cloudStudio.recentFiles', chinese ? '最近的文件' : localize('empty.recent', "Recent Files"));
+ 			command('workbench.action.findInFiles', chinese ? '在文件中查找' : localize('empty.find', "Find in Files"));
+ 		}
+ 		command('workbench.action.showCommands', chinese ? '查找操作' : localize('empty.action', "Find Action"));
+@@ -310,8 +340,37 @@
+ 		store.add(addDisposableListener(list, EventType.DBLCLICK, e => e.stopPropagation()));
+ 	}
+ 
+-	private showInspections(editor: ICodeEditor, store: DisposableStore): void {
++	private showInspections(editor: ICodeEditor, store: DisposableStore, diff?: IDiffEditor): void {
+ 		const bar = $('.islands-inspections');
++		if (diff) {
++			// 原生差异模型同时支持并排、内联和纯删除块. 没有差异时不占用编辑器宽度.
++			const changes = append(bar, $('.islands-diff-changes'));
++			const count = append(changes, $('span'));
++			store.add(toolTip(count, this.hover));
++			for (const direction of ['previous', 'next'] as const) {
++				const previous = direction === 'previous';
++				const label = previous
++					? (chinese ? '上一个差异' : localize('diff.prev', "Previous Change"))
++					: (chinese ? '下一个差异' : localize('diff.next', "Next Change"));
++				const button = append(changes, $('button.codicon.codicon-arrow-' + (previous ? 'up' : 'down'), {
++					type: 'button', 'aria-label': label
++				}));
++				store.add(toolTip(button, this.hover, this.keys, () => 'workbench.action.compareEditor.' + direction + 'Change'));
++				store.add(addDisposableListener(button, EventType.CLICK, () => {
++					editor.focus();
++					diff.goToDiff(direction);
++				}));
++			}
++			const updateChanges = () => {
++				const total = diff.getLineChanges()?.length ?? 0;
++				changes.hidden = !total;
++				count.textContent = String(total);
++				count.ariaLabel = chinese ? `${total} 处差异` : localize('diff.count', "Changes: {0}", total);
++			};
++			store.add(diff.onDidUpdateDiff(updateChanges));
++			store.add(diff.onDidChangeModel(updateChanges));
++			updateChanges();
++		}
+ 		const widget: IOverlayWidget = {
+ 			getId: () => 'cloudStudio.inspections',
+ 			getDomNode: () => bar,
+@@ -320,6 +379,7 @@
+ 		editor.addOverlayWidget(widget);
+ 		store.add(toDisposable(() => editor.removeOverlayWidget(widget)));
+ 		const summary = append(bar, $<HTMLButtonElement>('button', { type: 'button' }));
++		store.add(toolTip(summary, this.hover));
+ 		store.add(addDisposableListener(summary, EventType.CLICK, () => {
+ 			void this.views.openView(Markers.MARKERS_VIEW_ID, true).catch(onUnexpectedError);
+ 		}));
+@@ -331,8 +391,9 @@
+ 				return;
+ 			}
+ 			const button = append(bar, $('button.codicon.codicon-' + icon, {
+-				type: 'button', title: this.keys.appendKeybinding(label, id), 'aria-label': label
+-			}));
++				type: 'button', 'aria-label': label
++			}));
++			store.add(toolTip(button, this.hover, this.keys, () => id));
+ 			store.add(addDisposableListener(button, EventType.CLICK, () => {
+ 				editor.focus();
+ 				void action.run().catch(onUnexpectedError);
+@@ -369,8 +430,7 @@
+ 				append(summary, $('span.codicon.codicon-check', { 'aria-hidden': 'true' }));
+ 				counts.push(chinese ? '当前文件没有问题' : localize('inspect.clean', "No problems in this file"));
+ 			}
+-			summary.title = counts.join(', ') + ' · ' + (chinese ? '显示问题' : localize('inspect.open', "Show Problems"));
+-			summary.ariaLabel = summary.title;
++			summary.ariaLabel = counts.join(', ') + ' · ' + (chinese ? '显示问题' : localize('inspect.open', "Show Problems"));
+ 		};
+ 		store.add(editor.onDidChangeModel(update));
+ 		store.add(this.markers.onMarkerChanged(resources => {
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/media/codeWidgets.css
+@@ -0,0 +1,296 @@
++/* Islands 编辑器浮层. 尺寸和锚点仍由 Monaco 的 overlay/content widget 及虚拟列表测量. */
++.monaco-workbench.cloud-islands-layout .monaco-editor .find-widget {
++	--vscode-input-background: var(--islands-surface);
++	--vscode-input-foreground: var(--islands-text);
++	--vscode-input-border: var(--islands-line);
++	--vscode-focusBorder: var(--islands-accent);
++	--vscode-inputOption-activeBackground: var(--islands-selected);
++	--vscode-inputOption-activeForeground: var(--islands-text);
++	--vscode-inputOption-activeBorder: var(--islands-tab-border);
++	container: islands-editor-find / inline-size;
++	margin-top: 0;
++	background: color-mix(in srgb, var(--islands-frame) 45%, var(--islands-surface));
++	color: var(--islands-text);
++	border-color: var(--islands-frame);
++	border-bottom-color: var(--islands-line);
++	border-radius: 0 0 6px 6px;
++	box-shadow: none;
++
++	/* 默认贴顶展开, 保留编辑器算出的 max-width、滚动条和左侧拖动区域. */
++	&:not(.reduced-find-widget, .user-sized) {
++		width: 100% !important;
++	}
++
++	/* 按工具条本身的空间切换双列, 分屏后不足以容纳文字按钮时恢复原生布局. */
++	@container islands-editor-find (min-width: 460px) {
++		& > .find-part,
++		&.replaceToggled > .replace-part {
++			display: grid;
++			grid-template-columns: minmax(0, max(240px, 36%)) minmax(max-content, 1fr);
++			column-gap: 6px;
++		}
++
++		& .monaco-findInput {
++			width: 100% !important;
++			min-width: 0;
++		}
++
++		& .replace-actions .button {
++			box-sizing: border-box;
++			width: auto;
++			height: 23px;
++			padding: 0 7px;
++			background-color: var(--islands-surface);
++			box-shadow: inset 0 0 0 1px var(--islands-line);
++			border-radius: 4px;
++		}
++
++		& .replace-actions .button::before {
++			content: attr(data-replace-label);
++			font: 12px var(--vscode-font-family, system-ui);
++			white-space: nowrap;
++		}
++	}
++
++	& .monaco-inputbox, & .monaco-custom-toggle {
++		border-radius: 4px;
++	}
++
++	& .matchesCount {
++		color: var(--islands-muted);
++		font-variant-numeric: tabular-nums;
++		align-items: center;
++		justify-content: center;
++		padding: 0;
++	}
++
++	&.no-results .matchesCount {
++		color: var(--vscode-errorForeground);
++	}
++
++	&.no-results > .find-part .monaco-inputbox {
++		box-shadow: inset 0 0 0 1px var(--vscode-errorForeground);
++		outline-color: var(--vscode-errorForeground);
++	}
++
++	& .button:focus-visible, & .monaco-custom-toggle:focus-visible {
++		outline: 2px solid var(--islands-accent);
++		outline-offset: -2px;
++	}
++}
++
++/* 补全、签名、文档与快速修复共用浮窗外框, 只选择代码编辑器的具体控件. */
++.monaco-workbench.cloud-islands-layout :is(
++	.monaco-editor .suggest-widget,
++	.monaco-editor .suggest-details,
++	.monaco-editor .parameter-hints-widget,
++	.monaco-editor .monaco-resizable-hover,
++	.monaco-editor .rename-box:has(> .rename-input-with-button),
++	.action-widget.editor-code-actions
++) {
++	--vscode-editorHoverWidget-background: var(--islands-surface);
++	--vscode-editorHoverWidget-foreground: var(--islands-text);
++	--vscode-editorHoverWidget-border: var(--islands-line);
++	--vscode-editorHoverWidget-statusBarBackground: var(--islands-frame);
++	--vscode-editorHoverWidget-linkForeground: var(--islands-accent);
++	--vscode-editorSuggestWidget-background: var(--islands-surface);
++	--vscode-editorSuggestWidget-foreground: var(--islands-text);
++	--vscode-editorSuggestWidget-border: var(--islands-line);
++	--vscode-list-hoverBackground: var(--islands-hover);
++	--vscode-focusBorder: var(--islands-accent);
++	border-radius: 8px;
++	border-color: var(--islands-line) !important;
++	background-color: var(--islands-surface) !important;
++	color: var(--islands-text);
++	box-shadow: 0 5px 18px rgb(0 0 0 / 18%), inset 0 0 0 1px var(--islands-frame);
++}
++
++/* 不改变行高和滚动宽度. 选中行内缩, 高亮匹配片段, 保留扩展提供的图标. */
++.monaco-workbench.cloud-islands-layout .monaco-editor .suggest-widget {
++	--vscode-editorSuggestWidget-selectedForeground: var(--islands-text);
++	--vscode-editorSuggestWidget-selectedBackground: var(--islands-selected);
++	--vscode-editorSuggestWidget-highlightForeground: var(--islands-accent);
++	--vscode-editorSuggestWidget-focusHighlightForeground: var(--islands-accent);
++
++	& .monaco-list .monaco-list-row {
++		border-radius: 5px;
++		box-shadow: inset 3px 0 var(--islands-surface), inset -3px 0 var(--islands-surface);
++		padding-inline: 6px;
++		cursor: default;
++	}
++
++	& .monaco-list-row.focused {
++		background-color: var(--islands-selected) !important;
++	}
++
++	&:not(.no-icons) .monaco-list-row .suggest-icon {
++		flex: none;
++		justify-content: center;
++		margin-inline-end: 6px;
++	}
++
++	& .monaco-list .monaco-list-row > .contents > .main :is(.signature-label, .qualifier-label, .details-label) {
++		color: var(--islands-muted);
++		opacity: 1;
++	}
++
++	& .suggest-status-bar {
++		background-color: var(--islands-frame);
++		box-shadow: inset 0 1px var(--islands-line);
++	}
++}
++
++.monaco-workbench.cloud-islands-layout .monaco-editor .suggest-details.detail-and-doc .body > .header,
++.monaco-workbench.cloud-islands-layout .monaco-editor .parameter-hints-widget .signature.has-docs {
++	background: var(--islands-hover);
++	box-shadow: inset 0 -1px var(--islands-frame);
++}
++
++.monaco-workbench.cloud-islands-layout .monaco-editor .parameter-hints-widget {
++	& .signature .parameter.active {
++		color: var(--islands-text);
++		background: var(--islands-selected);
++		border-radius: 3px;
++	}
++
++	& .controls {
++		justify-content: center;
++		background-color: var(--islands-hover);
++		font-variant-numeric: tabular-nums;
++	}
++
++	& .controls .button:hover {
++		background-color: var(--islands-selected);
++		border-radius: 4px;
++	}
++}
++
++/* 诊断的严重性图标和操作仍由语言服务提供. */
++.monaco-workbench.cloud-islands-layout .monaco-editor .monaco-resizable-hover > .monaco-hover {
++	box-shadow: none;
++
++	& .hover-row {
++		border-radius: 0;
++	}
++
++	& .hover-row + .hover-row {
++		box-shadow: inset 0 1px var(--islands-frame);
++	}
++
++	& .marker {
++		align-items: baseline;
++		gap: 6px;
++	}
++
++	& .hover-row:has(.marker) {
++		background-color: var(--islands-hover);
++	}
++
++	& .hover-row.status-bar {
++		background-color: var(--islands-frame);
++	}
++}
++
++/* 只接管 CodeActionController 的列表, 不改变通用菜单、禁用项和预览行为. */
++.monaco-workbench.cloud-islands-layout .action-widget.editor-code-actions {
++	& .monaco-list-row.group-header {
++		color: var(--islands-muted);
++		font-weight: 600;
++		text-transform: none;
++	}
++
++	& .monaco-list-row.action {
++		border-radius: 5px;
++		cursor: default;
++	}
++
++	& .monaco-list .monaco-list-row.action.focused:not(.option-disabled) {
++		color: var(--islands-text);
++		background-color: var(--islands-selected) !important;
++	}
++
++	& .action-widget-action-bar {
++		background-color: var(--islands-frame);
++		box-shadow: inset 0 1px var(--islands-line);
++	}
++}
++
++.monaco-workbench.cloud-islands-layout .monaco-editor .rename-box {
++	& > .rename-input-with-button {
++		border-color: var(--islands-line) !important;
++		border-radius: 4px;
++		align-items: center;
++	}
++
++	& > .rename-input-with-button:focus-within {
++		box-shadow: 0 0 0 2px var(--islands-accent);
++	}
++
++	& :is(.rename-input-with-button, .rename-input) {
++		background-color: var(--islands-surface) !important;
++		color: var(--islands-text) !important;
++	}
++
++	& .rename-label {
++		color: var(--islands-muted);
++		opacity: 1;
++	}
++
++	& .rename-candidate-list-container .monaco-list-row {
++		border-radius: 5px;
++	}
++}
++
++/* 重命名被拒绝时由编辑器消息控件显示, 沿用原来的定位箭头和 Esc 处理. */
++.monaco-workbench.cloud-islands-layout .monaco-editor .monaco-editor-overlaymessage.rename-rejection {
++	--vscode-inputValidation-infoBorder: var(--vscode-errorForeground);
++	--vscode-editorHoverWidget-background: var(--islands-surface);
++	--vscode-editorHoverWidget-foreground: var(--islands-text);
++
++	& .message {
++		border-radius: 6px;
++		box-shadow: 0 3px 12px rgb(0 0 0 / 15%);
++		overflow-wrap: anywhere;
++	}
++}
++
++/* 内嵌定义和引用: 保留预览、树及可拖动分隔条的实际宽高. */
++.monaco-workbench.cloud-islands-layout .monaco-editor .reference-zone-widget {
++	--vscode-peekViewResult-background: var(--islands-surface);
++	--vscode-peekViewResult-fileForeground: var(--islands-text);
++	--vscode-peekViewResult-lineForeground: var(--islands-muted);
++	--vscode-peekViewResult-selectionBackground: var(--islands-selected);
++	--vscode-peekViewResult-selectionForeground: var(--islands-text);
++	--vscode-peekViewResult-matchHighlightBackground: var(--islands-tab);
++	border-color: var(--islands-line) !important;
++	box-shadow: none;
++
++	& > .head {
++		background-color: var(--islands-frame) !important;
++	}
++
++	& .peekview-title {
++		margin-left: 10px;
++	}
++
++	& .peekview-title .filename {
++		font-weight: 600;
++		color: var(--islands-text) !important;
++	}
++
++	& .peekview-title :is(.dirname, .meta) {
++		color: var(--islands-muted) !important;
++	}
++
++	& > .body {
++		border-color: var(--islands-line) !important;
++	}
++
++	& .ref-tree .monaco-list-row {
++		border-radius: 5px;
++	}
++
++	& .ref-tree .referenceMatch .highlight {
++		border-radius: 3px;
++	}
++}
+--- a/lib/vscode/src/vs/workbench/contrib/islands/browser/media/editor.css
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/media/editor.css
+@@ -50,6 +50,20 @@
+ 			border-right-color: transparent !important;
+ 			box-shadow: none !important;
+ 
++			/* 只限制按内容定宽的长标题, 让原生关闭按钮和未保存标记留在可视范围内. */
++			&.sizing-fit:not(.sticky-compact, .sticky-shrink) {
++				max-width: min(260px, 100%);
++				min-width: 0;
++				width: max-content;
++
++				& > .monaco-icon-label,
++				& > .monaco-icon-label > .monaco-icon-label-container {
++					min-width: 0;
++					overflow: hidden;
++					text-overflow: ellipsis;
++				}
++			}
++
+ 			& > :is(.tab-label, .tab-actions) {
+ 				z-index: 2;
+ 			}
+@@ -107,6 +121,20 @@
+ 			border: none;
+ 			background-color: color-mix(in srgb, var(--islands-text) 5%, transparent);
+ 		}
++	}
++
++	/* 只收窄分屏手柄的反馈线, 保留拖动热区、双击均分和交叉点命中范围. */
++	& .monaco-grid-branch-node > .monaco-split-view2 > .sash-container > .monaco-sash:not(.editor-container *) {
++		--vscode-sash-hover-size: 3px;
++		--vscode-sash-hoverBorder: var(--islands-accent);
++
++		&::before { border-radius: 2px; }
++	}
++
++	/* 只在差异行外缘标出增删, 保留用户的逐字符差异背景和行号区操作. */
++	& .editor-instance > .monaco-diff-editor {
++		& .gutter-insert { box-shadow: inset 3px 0 var(--vscode-editorGutter-addedBackground); }
++		& :is(.gutter-delete, .inline-deleted-margin-view-zone) { box-shadow: inset 3px 0 var(--vscode-editorGutter-deletedBackground); }
+ 	}
+ 
+ 	/* 空组沿用可点击的命令和实际快捷键, 不再给产品水印留位. */
+@@ -204,7 +232,17 @@
+ 		background: var(--islands-surface);
+ 		color: var(--islands-muted);
+ 
+-		& > button {
++		& .islands-diff-changes:not([hidden]) {
++			display: flex;
++			align-items: center;
++			padding-left: 5px;
++			font-size: 12px;
++			font-variant-numeric: tabular-nums;
++			border-right: 1px solid var(--islands-line);
++		}
++
++		& > button,
++		& .islands-diff-changes > button {
+ 			box-sizing: border-box;
+ 			display: flex;
+ 			align-items: center;
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/media/project.css
+@@ -0,0 +1,130 @@
++/* 外框留在虚拟行内部, 滚动、拖放和粘性目录仍按列表的实际宽高定位. */
++.monaco-workbench.cloud-islands-layout .part.sidebar .explorer-viewlet .explorer-folders-view {
++	--vscode-list-activeSelectionForeground: var(--islands-text);
++	--vscode-list-inactiveSelectionForeground: var(--islands-text);
++	--vscode-list-focusForeground: var(--islands-text);
++	--vscode-list-focusBackground: var(--islands-inactive);
++	--vscode-tree-indentGuidesStroke: var(--islands-muted);
++	--vscode-tree-inactiveIndentGuidesStroke: var(--islands-line);
++
++	/* 原生查找控制器给虚拟树预留 30px. 搜索行与树左右对齐, 不盖住首行和粘性目录. */
++	&.islands-speed-search .monaco-tree-type-filter {
++		box-sizing: border-box;
++		inset-inline: 6px;
++		margin: 0;
++		height: 28px;
++		max-width: none;
++		padding: 2px 4px;
++		align-items: center;
++		border-radius: 5px;
++		border-color: var(--islands-accent);
++		background-color: var(--islands-surface) !important;
++		box-shadow: none !important;
++
++		& .monaco-tree-type-filter-input {
++			min-width: 0;
++		}
++
++		& .monaco-inputbox {
++			box-sizing: border-box;
++			height: 22px;
++			color: var(--islands-text) !important;
++			background-color: transparent !important;
++		}
++
++		& .monaco-inputbox.idle {
++			border-color: transparent !important;
++		}
++
++		&:has(.monaco-inputbox.warning) {
++			border-color: var(--vscode-inputValidation-warningBorder);
++			background-color: var(--vscode-inputValidation-warningBackground) !important;
++		}
++
++		& .monaco-tree-type-filter-actionbar {
++			flex: none;
++		}
++	}
++
++	&.islands-speed-search .explorer-item .monaco-highlighted-label .highlight {
++		color: var(--islands-accent);
++		font-weight: 600;
++		text-decoration: underline;
++		text-underline-offset: 2px;
++	}
++
++	& .monaco-list-row {
++		box-sizing: border-box;
++		border-inline: 6px solid transparent;
++		border-radius: 10px / 5px;
++		background-clip: padding-box;
++	}
++
++	/* 多选保留连续底色, 键盘焦点单独指出当前项. */
++	& .monaco-list-row.selected:has(+ .monaco-list-row.selected) {
++		border-bottom-left-radius: 0;
++		border-bottom-right-radius: 0;
++	}
++
++	& .monaco-list-row.selected + .monaco-list-row.selected {
++		border-top-left-radius: 0;
++		border-top-right-radius: 0;
++	}
++
++	& .monaco-list:focus-visible .monaco-list-row.focused .monaco-tl-row {
++		border-radius: 5px;
++		outline: 1px solid var(--islands-accent);
++		outline-offset: -1px;
++	}
++
++	/* 行高由 ExplorerDelegate 分配. 内容跟随行高, 不挤压文件图标和变更标记. */
++	& .explorer-item {
++		height: 100%;
++		line-height: inherit;
++		align-items: center;
++	}
++
++	& .rootfolder-icon .label-description {
++		color: var(--islands-muted);
++		opacity: 1;
++		margin-inline-start: 8px;
++	}
++
++	& .explorer-item.compressed .label-name.active {
++		text-underline-offset: 3px;
++	}
++
++	/* 让验证框自己显示警告和错误边界, 不用普通聚焦色覆盖它们. */
++	& .explorer-item-edited .monaco-inputbox {
++		box-sizing: border-box;
++		min-width: 0;
++		height: 22px;
++		border-radius: 4px;
++		margin-inline-end: 4px;
++		background-color: var(--islands-surface) !important;
++		color: var(--islands-text) !important;
++
++		&.idle.synthetic-focus {
++			border-color: var(--islands-accent) !important;
++			box-shadow: inset 0 0 0 1px var(--islands-accent);
++		}
++
++		& > .ibwrapper > input.input {
++			box-sizing: border-box;
++			height: 20px;
++			line-height: 20px;
++			padding-inline: 5px;
++			outline: none !important;
++		}
++	}
++}
++
++/* 校验信息由 ContextView 挂到树外, 只修饰当前正在编辑的项目文件名提示. */
++.monaco-workbench.cloud-islands-layout:has(.part.sidebar .explorer-viewlet .explorer-item-edited .monaco-inputbox:is(.error, .warning, .info):focus-within) .context-view .monaco-inputbox-container .monaco-inputbox-message {
++	box-sizing: border-box;
++	border-radius: 5px;
++	padding: 5px 8px;
++	line-height: 18px;
++	white-space: normal;
++	overflow-wrap: anywhere;
++}

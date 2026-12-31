@@ -1,0 +1,1736 @@
+--- a/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsControls.ts
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsControls.ts
+@@ -3,9 +3,21 @@
+  *  Licensed under the MIT License. See License.txt in the project root for license information.
+  *--------------------------------------------------------------------------------------------*/
+ 
+-import { $, addDisposableListener, append, EventType, isHTMLButtonElement } from '../../../../base/browser/dom.js';
++import { $, addDisposableListener, append, EventType, isHTMLButtonElement, isHTMLElement } from '../../../../base/browser/dom.js';
++import { getCodeEditor, isDiffEditor } from '../../../../editor/browser/editorBrowser.js';
+ import { IHoverService } from '../../../../platform/hover/browser/hover.js';
+ import { IKeybindingService } from '../../../../platform/keybinding/common/keybinding.js';
++import type { IEditorService } from '../../../services/editor/common/editorService.js';
++
++// 菜单来自具体的编辑器, 不按文件路径猜测差异视图的目标侧. 非菜单命令仍跟随光标.
++export function toolEditor(control: IEditorService['activeTextEditorControl'], editorId?: string) {
++	const original = isDiffEditor(control) ? control.getOriginalEditor() : undefined;
++	if (original && (editorId ? original.getId() === editorId : original.hasTextFocus())) {
++		return original;
++	}
++	const editor = getCodeEditor(control);
++	return !editorId || editor?.getId() === editorId ? editor : undefined;
++}
+ 
+ // 打开时再读取标签和当前键位, 不缓存旧的运行目标、未读计数和用户快捷键.
+ export function toolTip(button: HTMLElement, hover: IHoverService, keys?: IKeybindingService, command?: () => string | undefined) {
+@@ -17,6 +29,27 @@
+ 			append(content, $('kbd', undefined, shortcut));
+ 		}
+ 		return { content, persistence: { hideOnHover: true } };
++	});
++}
++
++// 自定义 QuickWidget 没有列表的焦点循环. 仅处理可见控件首尾, 不覆盖内嵌编辑器已处理的按键.
++export function cyclePopupFocus(popup: HTMLElement) {
++	return addDisposableListener(popup, EventType.KEY_DOWN, e => {
++		if (e.key !== 'Tab' || e.defaultPrevented || e.isComposing || e.altKey || e.ctrlKey || e.metaKey) {
++			return;
++		}
++		const walker = popup.ownerDocument.createTreeWalker(popup, NodeFilter.SHOW_ELEMENT, node =>
++			isHTMLElement(node) && node.tabIndex >= 0 && !node.matches(':disabled') && node.getClientRects().length > 0
++				? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP);
++		const first = walker.firstChild();
++		walker.currentNode = popup;
++		const last = walker.lastChild();
++		const target = e.shiftKey ? last : first;
++		if (e.target === (e.shiftKey ? first : last) && isHTMLElement(target)) {
++			e.preventDefault();
++			e.stopPropagation();
++			target.focus();
++		}
+ 	});
+ }
+ 
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsFindInFiles.ts
+@@ -0,0 +1,568 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import { $, addDisposableListener, append, clearNode, DisposableResizeObserver, EventHelper, EventType } from '../../../../base/browser/dom.js';
++import { StandardKeyboardEvent } from '../../../../base/browser/keyboardEvent.js';
++import { IListRenderer } from '../../../../base/browser/ui/list/list.js';
++import { List } from '../../../../base/browser/ui/list/listWidget.js';
++import { RunOnceScheduler } from '../../../../base/common/async.js';
++import { CancellationTokenSource } from '../../../../base/common/cancellation.js';
++import { toErrorMessage } from '../../../../base/common/errorMessage.js';
++import { onUnexpectedError } from '../../../../base/common/errors.js';
++import { splitGlobAware } from '../../../../base/common/glob.js';
++import { KeyCode, KeyMod } from '../../../../base/common/keyCodes.js';
++import { Disposable, DisposableStore, toDisposable } from '../../../../base/common/lifecycle.js';
++import { ResourceMap } from '../../../../base/common/map.js';
++import { dirname } from '../../../../base/common/resources.js';
++import { hasKey } from '../../../../base/common/types.js';
++import { URI } from '../../../../base/common/uri.js';
++import { getCodeEditor } from '../../../../editor/browser/editorBrowser.js';
++import { Range } from '../../../../editor/common/core/range.js';
++import { EditorContextKeys } from '../../../../editor/common/editorContextKeys.js';
++import { ITextModel } from '../../../../editor/common/model.js';
++import { IModelService } from '../../../../editor/common/services/model.js';
++import { ITextModelService } from '../../../../editor/common/services/resolverService.js';
++import { getNLSLanguage, localize } from '../../../../nls.js';
++import { MenuId, MenuRegistry } from '../../../../platform/actions/common/actions.js';
++import { CommandsRegistry } from '../../../../platform/commands/common/commands.js';
++import { ContextKeyExpr } from '../../../../platform/contextkey/common/contextkey.js';
++import { InputFocusedContext } from '../../../../platform/contextkey/common/contextkeys.js';
++import { IDialogService } from '../../../../platform/dialogs/common/dialogs.js';
++import { TextEditorSelectionRevealType } from '../../../../platform/editor/common/editor.js';
++import { IFileService } from '../../../../platform/files/common/files.js';
++import { IHoverService } from '../../../../platform/hover/browser/hover.js';
++import { IInstantiationService } from '../../../../platform/instantiation/common/instantiation.js';
++import { IKeybindingService } from '../../../../platform/keybinding/common/keybinding.js';
++import { ResultKind } from '../../../../platform/keybinding/common/keybindingResolver.js';
++import { KeybindingsRegistry, KeybindingWeight } from '../../../../platform/keybinding/common/keybindingsRegistry.js';
++import { ILabelService } from '../../../../platform/label/common/label.js';
++import { InQuickInputContextKey } from '../../../../platform/quickinput/browser/quickInput.js';
++import { IQuickInputService } from '../../../../platform/quickinput/common/quickInput.js';
++import { IUriIdentityService } from '../../../../platform/uriIdentity/common/uriIdentity.js';
++import { IWorkspaceContextService } from '../../../../platform/workspace/common/workspace.js';
++import { ActiveEditorGroupEmptyContext, EditorAreaFocusContext, EditorPartModalVisibleContext, IsAuxiliaryWindowContext } from '../../../common/contextkeys.js';
++import { IEditorService } from '../../../services/editor/common/editorService.js';
++import { IWorkbenchLayoutService } from '../../../services/layout/browser/layoutService.js';
++import { QueryBuilder } from '../../../services/search/common/queryBuilder.js';
++import { createQueryResourceFilter, IFileMatch, IPatternInfo, isFileMatch, ISearchService } from '../../../services/search/common/search.js';
++import { ITextFileService, TextFileEditorModelState } from '../../../services/textfile/common/textfiles.js';
++import { IExplorerService } from '../../files/browser/files.js';
++import { ExplorerFolderContext } from '../../files/common/files.js';
++import { toolTip } from './islandsControls.js';
++
++const command = 'cloudStudio.findInFiles';
++const chinese = getNLSLanguage() === 'zh-cn';
++const title = chinese ? '在文件中查找' : localize('findFiles.title', "Find in Files");
++const limit = 200;
++
++// 只在正文和空编辑组中优先于工作台默认绑定, 搜索侧栏及用户自定义绑定照常处理.
++KeybindingsRegistry.registerKeybindingRule({
++	id: command, primary: KeyMod.CtrlCmd | KeyMod.Shift | KeyCode.KeyF, weight: KeybindingWeight.WorkbenchContrib + 10,
++	when: ContextKeyExpr.and(ContextKeyExpr.has('cloudStudio.toolShortcuts'), EditorAreaFocusContext,
++		ContextKeyExpr.or(EditorContextKeys.editorTextFocus, ContextKeyExpr.and(ActiveEditorGroupEmptyContext, InputFocusedContext.toNegated())),
++		EditorContextKeys.isComposing.toNegated(), EditorContextKeys.isInEmbeddedEditor.toNegated(),
++		EditorPartModalVisibleContext.toNegated(), IsAuxiliaryWindowContext.toNegated(), InQuickInputContextKey.toNegated())
++});
++
++interface Hit {
++	readonly resource: URI;
++	readonly range: Range;
++	readonly pattern: IPatternInfo;
++	readonly path: string;
++	readonly lines: Map<number, string>;
++	readonly text: string;
++	readonly start: number;
++	readonly end: number;
++}
++
++function highlight(code: HTMLElement, hit: Hit): void {
++	code.append(hit.text.slice(0, hit.start), $('mark', undefined, hit.text.slice(hit.start, hit.end)), hit.text.slice(hit.end));
++}
++
++// 掩码只编译成相对所选目录的 glob, 不把绝对路径或 ./ 解释为新搜索根.
++function masks(value: string) {
++	const includePattern: string[] = [];
++	const exclude: string[] = [];
++	for (const item of splitGlobAware(value, ',')) {
++		const mask = item.trim();
++		const pattern = mask.replace(/^!/, '').trim();
++		if (pattern) {
++			(mask.startsWith('!') ? exclude : includePattern).push(pattern.includes('/') ? pattern : '**/' + pattern);
++		}
++	}
++	return { includePattern, excludePattern: exclude.length ? [{ pattern: exclude }] : undefined };
++}
++
++export class IslandsFindInFiles extends Disposable {
++	private readonly builder: QueryBuilder;
++	private current?: { hide(): void };
++
++	constructor(
++		@IWorkbenchLayoutService private readonly layout: IWorkbenchLayoutService,
++		@IEditorService private readonly editors: IEditorService,
++		@IWorkspaceContextService private readonly workspace: IWorkspaceContextService,
++		@IUriIdentityService private readonly identity: IUriIdentityService,
++		@IFileService private readonly files: IFileService,
++		@IModelService private readonly models: IModelService,
++		@ITextModelService private readonly resolver: ITextModelService,
++		@ITextFileService private readonly textFiles: ITextFileService,
++		@ILabelService private readonly labels: ILabelService,
++		@ISearchService private readonly search: ISearchService,
++		@IQuickInputService private readonly quick: IQuickInputService,
++		@IHoverService private readonly hover: IHoverService,
++		@IKeybindingService private readonly keys: IKeybindingService,
++		@IDialogService private readonly dialogs: IDialogService,
++		@IInstantiationService instantiation: IInstantiationService
++	) {
++		super();
++		this.builder = instantiation.createInstance(QueryBuilder);
++		this._register(CommandsRegistry.registerCommand(command, () => this.show()));
++		this._register(CommandsRegistry.registerCommand(command + '.inFolder', (accessor, resource?: URI) => {
++			// 只认菜单给出的目录, 不回退到焦点文件或其它选中项.
++			const item = URI.isUri(resource) && accessor.get(IExplorerService).findClosest(resource);
++			if (item && item.isDirectory && identity.extUri.isEqual(item.resource, resource) && workspace.getWorkspaceFolder(resource)) {
++				this.show(resource);
++			}
++		}));
++		this._register(MenuRegistry.appendMenuItem(MenuId.ExplorerContext, {
++			command: { id: command + '.inFolder', title: title + '…' },
++			group: '4_search', order: 9, when: ContextKeyExpr.and(ExplorerFolderContext, IsAuxiliaryWindowContext.toNegated())
++		}));
++		this._register(toDisposable(() => this.current?.hide()));
++	}
++
++	private show(folder?: URI): void {
++		if (this.layout.activeContainer !== this.layout.mainContainer || !this.layout.mainContainer.matches('.monaco-workbench.cloud-islands-layout') || this.dialogs.hasDialog) {
++			return;
++		}
++		this.current?.hide();
++		const editor = getCodeEditor(this.editors.activeTextEditorControl);
++		const selection = editor?.getSelection();
++		const model = editor?.getModel();
++		const resource = folder ?? model?.uri ?? this.editors.activeEditor?.resource;
++		const active = resource && this.workspace.getWorkspaceFolder(resource);
++		const project = active ?? this.workspace.getWorkspace().folders[0];
++		const directory = folder ?? (active && model ? dirname(model.uri) : undefined);
++		let scope: URI | undefined;
++
++		const store = new DisposableStore();
++		const widget = this.current = store.add(this.quick.createQuickWidget());
++		const popup = $('.islands-find-files', { role: 'dialog', 'aria-label': title });
++		widget.widget = popup;
++		const header = append(popup, $('.find-header'));
++		append(header, $('strong', undefined, title));
++		const count = append(header, $('span.find-count', { role: 'status' }));
++		const maskLabel = chinese ? '文件掩码' : localize('findFiles.mask', "File mask");
++		const label = append(header, $('label'));
++		const enabled = append(label, $<HTMLInputElement>('input', { type: 'checkbox' }));
++		label.append(maskLabel);
++		const mask = append(header, $<HTMLInputElement>('input.find-mask', { 'aria-label': maskLabel, placeholder: '*.ts, *.js, !*.test.ts', spellcheck: 'false' }));
++
++		const field = append(popup, $('.find-field'));
++		append(field, $('span.codicon.codicon-search', { 'aria-hidden': 'true' }));
++		const hint = chinese ? '输入要查找的文本' : localize('findFiles.hint', "Enter text to find");
++		const input = append(field, $<HTMLTextAreaElement>('textarea', {
++			'aria-label': hint, placeholder: hint, rows: 1, spellcheck: 'false', wrap: 'off', 'aria-autocomplete': 'list'
++		}));
++		input.value = model && selection && !selection.isEmpty() ? model.getValueInRange(selection) : '';
++
++		const button = (parent: HTMLElement, icon: string, name: string) => {
++			const control = append(parent, $<HTMLButtonElement>('button', { type: 'button', 'aria-label': name }));
++			append(control, $('span.codicon.codicon-' + icon, { 'aria-hidden': 'true' }));
++			store.add(toolTip(control, this.hover));
++			return control;
++		};
++		const clear = button(field, 'close', chinese ? '清空' : localize('findFiles.clear', "Clear"));
++		const matchCase = button(field, 'case-sensitive', chinese ? '区分大小写' : localize('findFiles.case', "Match Case"));
++		const word = button(field, 'whole-word', chinese ? '全词匹配' : localize('findFiles.word', "Whole Words"));
++		const regex = button(field, 'regex', chinese ? '正则表达式' : localize('findFiles.regex', "Regular Expression"));
++		const scopes = append(popup, $('.find-scopes'));
++		const inProject = append(scopes, $<HTMLButtonElement>('button', undefined, chinese ? '当前项目' : localize('findFiles.project', "In Project")));
++		const inDirectory = append(scopes, $<HTMLButtonElement>('button', undefined, chinese ? '目录' : localize('findFiles.dir', "Directory")));
++		inDirectory.disabled = !directory;
++		inProject.disabled = !project;
++		const path = append(scopes, $('bdi'));
++
++		const body = append(popup, $('.find-results'));
++		const empty = append(body, $('.find-empty', { role: 'status' }));
++		const preview = append(popup, $('.find-preview'));
++		const location = append(preview, $('.find-location'));
++		const file = append(location, $('bdi'));
++		const jump = button(location, 'go-to-file', chinese ? '在编辑器中打开' : localize('findFiles.open', "Open in Editor"));
++		jump.ariaKeyShortcuts = 'Enter';
++		const code = append(preview, $('.find-code'));
++
++		const renderer: IListRenderer<Hit, HTMLElement> = {
++			templateId: 'hit',
++			renderTemplate: row => append(row, $('.find-hit')),
++			renderElement: (hit, index, row) => {
++				clearNode(row);
++				highlight(append(row, $('code')), hit);
++				append(row, $('bdi', undefined, hit.path + ':' + hit.range.startLineNumber + ':' + hit.range.startColumn));
++			},
++			disposeTemplate: row => row.remove()
++		};
++		const height = 26;
++		const list = store.add(new List<Hit>('IslandsFindInFiles', body, {
++			getHeight: () => height, getTemplateId: () => renderer.templateId
++		}, [renderer], {
++			multipleSelectionSupport: false, keyboardSupport: false, mouseSupport: false,
++			accessibilityProvider: {
++				getWidgetRole: () => 'listbox', getRole: () => 'option', getWidgetAriaLabel: () => title,
++				getAriaLabel: hit => hit.path + ':' + hit.range.startLineNumber + ':' + hit.range.startColumn + ' ' + hit.text
++			}
++		}));
++		list.getHTMLElement().tabIndex = -1;
++		list.getHTMLElement().id = list.domId;
++		input.setAttribute('aria-controls', list.domId);
++		const showPreview = (hit: Hit) => {
++			const line = hit.range.startLineNumber;
++			file.textContent = hit.path + ':' + line + ':' + hit.range.startColumn;
++			preview.hidden = false;
++			clearNode(code);
++			let current: HTMLElement | undefined;
++			// 使用同一搜索快照, 切换结果不打开临时编辑器, 也不额外读取文件.
++			for (let n = Math.max(1, line - 3); n <= line + 3; n += 1) {
++				const text = hit.lines.get(n);
++				if (n !== line && text === undefined) {
++					continue;
++				}
++				const row = append(code, $('.find-line', undefined, $('span', undefined, String(n))));
++				const content = append(row, $('code'));
++				if (n === line) {
++					row.classList.add('current');
++					highlight(content, hit);
++					current = row;
++				} else {
++					content.textContent = text ?? '';
++				}
++			}
++			if (current) {
++				code.scrollTop = current.offsetTop - (code.clientHeight - current.offsetHeight) / 2;
++			}
++			code.scrollLeft = 0;
++		};
++		let opening: Hit | undefined;
++		const select = (index: number) => {
++			opening = undefined;
++			list.setFocus([index]);
++			list.reveal(index);
++			input.setAttribute('aria-activedescendant', list.getElementID(index));
++			showPreview(list.element(index));
++		};
++		const open = (hit: Hit) => {
++			if (opening === hit) {
++				return;
++			}
++			opening = hit;
++			const current = () => opening === hit && !store.isDisposed;
++			const cached = this.textFiles.files.get(hit.resource);
++			// 只在确认跳转时解析目标, 持有同一模型直至编辑器接管. 期间切换查询或选中项会撤销跳转.
++			void this.resolver.createModelReference(hit.resource).then(async ref => {
++				try {
++					if (!current()) {
++						return;
++					}
++					// 磁盘事件可能尚未到达. 仅对已缓存且无未保存编辑的文件等待原生刷新.
++					if (cached && !cached.isDirty()) {
++						const refreshed = await this.textFiles.files.resolve(hit.resource, { reload: { async: false } });
++						if (!current()) {
++							return;
++						}
++						if (refreshed.hasState(TextFileEditorModelState.ORPHAN)) {
++							update();
++							return;
++						}
++					}
++					const target = ref.object.textEditorModel;
++					const { pattern, range } = hit;
++					const match = target.findNextMatch(pattern.pattern, range.getStartPosition(), !!pattern.isRegExp, !!pattern.isCaseSensitive,
++						pattern.isWordMatch ? pattern.wordSeparators ?? null : null, false);
++					// 正则可能仍匹配同一范围的其它文本. 同时核对预览中实际显示的命中片段, 不猜测移位后的目标.
++					if (!range.equalsRange(match?.range) || !target.getLineContent(range.startLineNumber).startsWith(hit.text.slice(hit.start, hit.end), range.startColumn - 1)) {
++						update();
++						return;
++					}
++					widget.hide();
++					await this.editors.openEditor({ resource: hit.resource, options: {
++						selection: range, pinned: true, revealIfOpened: true, selectionRevealType: TextEditorSelectionRevealType.Center
++					} }).catch(onUnexpectedError);
++				} finally {
++					ref.dispose();
++				}
++			}).catch(error => {
++				if (current()) {
++					run.clear();
++					reset(toErrorMessage(error));
++				}
++			});
++		};
++
++		const run = store.add(new DisposableStore());
++		const find = async (root: URI) => {
++			const request = new CancellationTokenSource();
++			const token = request.token;
++			run.add(toDisposable(() => request.dispose(true)));
++			try {
++				const query = this.builder.text({
++					pattern: input.value, isRegExp: regex.ariaPressed === 'true', isWordMatch: word.ariaPressed === 'true', isCaseSensitive: matchCase.ariaPressed === 'true'
++				}, [root], {
++					_reason: command, maxResults: limit, previewOptions: { matchLines: 1, charsPerLine: 320 }, surroundingContext: 3,
++					...masks(enabled.checked ? mask.value : '')
++				});
++				// 全局掩码按绝对路径过滤打开的编辑器. 包含和排除都限定为当前根的相对路径.
++				const folderQuery = query.folderQueries[0];
++				query.usingSearchPaths = true;
++				folderQuery.includePattern = query.includePattern;
++				query.includePattern = undefined;
++				if (query.excludePattern) {
++					// 单根、无搜索路径展开时, QueryBuilder 只生成一组设置排除. 磁盘提供方对多组取并集, 所以合并到同一组.
++					const settings = folderQuery.excludePattern?.[0]?.pattern;
++					folderQuery.excludePattern = [{ pattern: { ...settings, ...query.excludePattern } }];
++					query.excludePattern = undefined;
++				}
++				const accepts = createQueryResourceFilter(query);
++				const hits: Hit[] = [];
++				const contexts = new ResourceMap<Map<number, string>>(uri => this.identity.extUri.getComparisonKey(uri));
++				// 只监听本次命中的资源. 改动立即撤下陈旧结果, 与键入共用同一条延迟查询路径.
++				const watch = (document: ITextModel) => {
++					if (contexts.has(document.uri)) {
++						run.add(document.onDidChangeContent(update));
++						run.add(document.onWillDispose(update));
++					}
++				};
++				run.add(this.models.onModelAdded(watch));
++				run.add(this.files.onDidFilesChange(event => {
++					if (hits.some(hit => event.contains(hit.resource))) {
++						update();
++					}
++				}));
++				let more = false;
++				const render = () => {
++					const first = !list.length;
++					list.splice(list.length, 0, hits.slice(list.length));
++					empty.hidden = !!hits.length;
++					if (first && hits.length) {
++						select(0);
++					}
++					const total = String(hits.length) + (more ? '+' : '');
++					count.textContent = chinese ? total + ' 处匹配' : total === '1' ? localize('findFiles.one', "1 match") : localize('findFiles.count', "{0} matches", total);
++				};
++				const batch = run.add(new RunOnceScheduler(render, 50));
++				const collect = (match: IFileMatch) => {
++					if (token.isCancellationRequested || !match.results || !accepts(match.resource)) {
++						return;
++					}
++					let lines = contexts.get(match.resource);
++					if (!lines) {
++						lines = new Map<number, string>();
++						contexts.set(match.resource, lines);
++						const document = this.models.getModel(this.identity.asCanonicalUri(match.resource));
++						if (document) {
++							watch(document);
++						}
++					}
++					const path = this.labels.getUriLabel(match.resource, { relative: true });
++					for (const result of match.results) {
++						if (!hasKey(result, { rangeLocations: true })) {
++							lines.set(result.lineNumber, result.text.slice(0, 500));
++							continue;
++						}
++						const previewLines = result.previewText.split(/\r?\n/);
++						for (const { source, preview } of result.rangeLocations) {
++							if (hits.length >= limit) {
++								more = true;
++								return;
++							}
++							// 搜索坐标从 0 开始. 预览可能截短, 仅用 source 生成编辑器选区.
++							const range = new Range(source.startLineNumber + 1, source.startColumn + 1, source.endLineNumber + 1, source.endColumn + 1);
++							const line = previewLines[preview.startLineNumber] ?? '';
++							const offset = Math.max(0, preview.startColumn - 36);
++							const text = line.slice(offset, offset + 400);
++							lines.set(range.startLineNumber, text);
++							for (let n = 1; n <= Math.min(3, preview.endLineNumber - preview.startLineNumber); n += 1) {
++								lines.set(range.startLineNumber + n, previewLines[preview.startLineNumber + n]?.slice(0, 500) ?? '');
++							}
++							hits.push({ resource: match.resource, pattern: query.contentPattern, range, path, lines, text, start: preview.startColumn - offset,
++								end: preview.endLineNumber === preview.startLineNumber ? preview.endColumn - offset : text.length });
++						}
++					}
++					// 扩展搜索提供方可能分批返回同一文件的上下文, 保留当前命中和列表滚动位置.
++					const selected = hits[list.getFocus()[0]];
++					if (selected?.lines === lines) {
++						showPreview(selected);
++					}
++					if (!batch.isScheduled()) {
++						batch.schedule();
++					}
++				};
++				// 进度通道优先采用未保存的编辑器内容, 不再叠加同文件的磁盘结果.
++				const complete = await this.search.textSearch(query, token, item => {
++					if (isFileMatch(item)) {
++						collect(item);
++					}
++				});
++				if (token.isCancellationRequested) {
++					return;
++				}
++				batch.cancel();
++				more ||= !!complete.limitHit;
++				render();
++				if (!hits.length) {
++					empty.textContent = chinese ? '没有匹配项' : localize('findFiles.none', "No matches");
++				}
++			} catch (error) {
++				if (!token.isCancellationRequested) {
++					run.clear();
++					reset(toErrorMessage(error));
++				}
++			}
++		};
++		const scheduler = store.add(new RunOnceScheduler(() => {
++			if (scope) {
++				void find(scope);
++			}
++		}, 160));
++		const reset = (message: string) => {
++			opening = undefined;
++			count.textContent = '';
++			empty.hidden = false;
++			empty.textContent = message;
++			preview.hidden = true;
++			clearNode(code);
++			list.splice(0, list.length);
++			list.scrollTop = 0;
++			input.removeAttribute('aria-activedescendant');
++		};
++		const update = () => {
++			// 立即撤销旧请求及可跳转的旧结果, 只对发起下一次查询做延迟.
++			scheduler.cancel();
++			run.clear();
++			clear.hidden = !input.value;
++			input.rows = Math.min(3, input.value.split('\n', 3).length);
++			input.ariaInvalid = 'false';
++			if (!scope || !input.value) {
++				reset(scope ? hint : (chinese ? '请先打开项目文件夹' : localize('findFiles.noRoot', "Open a project folder first")));
++				return;
++			}
++			if (regex.ariaPressed === 'true') {
++				try {
++					new RegExp(input.value, 'u');
++				} catch (error) {
++					input.ariaInvalid = 'true';
++					reset((chinese ? '正则表达式无效: ' : localize('findFiles.invalid', "Invalid regular expression: ")) + toErrorMessage(error));
++					return;
++				}
++			}
++			reset(chinese ? '正在查找…' : localize('findFiles.searching', "Searching…"));
++			scheduler.schedule();
++		};
++		const choose = (useDirectory: boolean) => {
++			scope = useDirectory ? directory : project?.uri;
++			inProject.ariaPressed = String(!useDirectory);
++			inDirectory.ariaPressed = String(useDirectory);
++			path.textContent = scope ? this.labels.getUriLabel(scope) : '';
++			update();
++			input.focus();
++		};
++		store.add(addDisposableListener(inProject, EventType.CLICK, () => choose(false)));
++		store.add(addDisposableListener(inDirectory, EventType.CLICK, () => choose(true)));
++		for (const toggle of [matchCase, word, regex]) {
++			toggle.ariaPressed = 'false';
++			store.add(addDisposableListener(toggle, EventType.CLICK, () => {
++				toggle.ariaPressed = String(toggle.ariaPressed !== 'true');
++				update();
++				input.focus();
++			}));
++		}
++		store.add(addDisposableListener(clear, EventType.CLICK, () => {
++			input.value = '';
++			update();
++			input.focus();
++		}));
++		store.add(addDisposableListener(enabled, EventType.CHANGE, () => {
++			update();
++			(enabled.checked ? mask : input).focus();
++		}));
++		for (const field of [input, mask]) {
++			store.add(addDisposableListener(field, EventType.INPUT, e => {
++				if (field === mask) {
++					enabled.checked = !!mask.value.trim();
++				}
++				if ((e as InputEvent).isComposing) {
++					scheduler.cancel();
++					run.clear();
++					reset('');
++				} else {
++					update();
++				}
++			}));
++			store.add(addDisposableListener(field, 'compositionend', update));
++		}
++		store.add(list.onMouseDown(e => e.browserEvent.preventDefault()));
++		store.add(list.onMouseClick(e => {
++			if (e.browserEvent.button === 0 && e.index !== undefined) {
++				select(e.index);
++				input.focus();
++			}
++		}));
++		store.add(list.onMouseDblClick(e => {
++			if (e.browserEvent.button === 0 && e.element) {
++				open(e.element);
++			}
++		}));
++		const openSelected = () => {
++			const index = list.getFocus()[0];
++			if (index !== undefined) {
++				open(list.element(index));
++			}
++		};
++		store.add(addDisposableListener(jump, EventType.CLICK, openSelected));
++		store.add(addDisposableListener(code, EventType.DBLCLICK, e => {
++			if (e.button === 0) {
++				openSelected();
++			}
++		}));
++		store.add(addDisposableListener(popup, EventType.KEY_DOWN, e => {
++			if (e.isComposing || e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey
++				|| this.keys.inChordMode || this.keys.softDispatch(new StandardKeyboardEvent(e), popup).kind !== ResultKind.NoMatchingKb) {
++				return;
++			}
++			if (e.key === 'Tab') {
++				const controls = [enabled, mask, input, clear, matchCase, word, regex, inProject, inDirectory, jump]
++					.filter(control => !control.disabled && control.getClientRects().length);
++				const index = controls.findIndex(control => control === e.target);
++				controls[(index + (e.shiftKey ? controls.length - 1 : 1)) % controls.length].focus();
++			} else if (!e.shiftKey && (e.target === input || e.target === mask)) {
++				const index = list.getFocus()[0] ?? 0;
++				const page = Math.max(1, Math.floor(list.renderHeight / height));
++				if (e.key === 'Enter') {
++					openSelected();
++				} else if (list.length && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
++					select((index + (e.key === 'ArrowDown' ? 1 : list.length - 1)) % list.length);
++				} else if (list.length && (e.key === 'PageDown' || e.key === 'PageUp')) {
++					select(Math.max(0, Math.min(list.length - 1, index + (e.key === 'PageDown' ? page : -page))));
++				} else {
++					return;
++				}
++			} else {
++				return;
++			}
++			EventHelper.stop(e, true);
++		}));
++		store.add(widget.onDidHide(() => {
++			this.current = undefined;
++			popup.remove();
++			store.dispose();
++		}));
++		store.add(this.workspace.onDidChangeWorkspaceFolders(() => widget.hide()));
++		widget.show();
++		const layout = () => list.layout(body.clientHeight, body.clientWidth);
++		layout();
++		store.add(store.add(new DisposableResizeObserver('IslandsFindInFiles', layout)).observe(body));
++		choose(!!folder);
++		input.select();
++	}
++}
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsTodoItems.ts
+@@ -0,0 +1,470 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import { $, addDisposableListener, append, clearNode, DisposableResizeObserver, EventHelper, EventType } from '../../../../base/browser/dom.js';
++import { StandardKeyboardEvent } from '../../../../base/browser/keyboardEvent.js';
++import { IListRenderer } from '../../../../base/browser/ui/list/list.js';
++import { List } from '../../../../base/browser/ui/list/listWidget.js';
++import { raceCancellationError, timeout } from '../../../../base/common/async.js';
++import { bufferToStream } from '../../../../base/common/buffer.js';
++import { CancellationToken, cancelOnDispose } from '../../../../base/common/cancellation.js';
++import { isCancellationError, onUnexpectedError } from '../../../../base/common/errors.js';
++import { Disposable, DisposableStore, MutableDisposable } from '../../../../base/common/lifecycle.js';
++import { ResourceSet } from '../../../../base/common/map.js';
++import { Schemas } from '../../../../base/common/network.js';
++import { consumeStream } from '../../../../base/common/stream.js';
++import { splitLines } from '../../../../base/common/strings.js';
++import { URI } from '../../../../base/common/uri.js';
++import { getCodeEditor } from '../../../../editor/browser/editorBrowser.js';
++import { TokenizationRegistry } from '../../../../editor/common/languages.js';
++import { ILanguageService } from '../../../../editor/common/languages/language.js';
++import { ILanguageConfigurationService } from '../../../../editor/common/languages/languageConfigurationRegistry.js';
++import { IModelService } from '../../../../editor/common/services/model.js';
++import { ITextModelService } from '../../../../editor/common/services/resolverService.js';
++import { getNLSLanguage, localize } from '../../../../nls.js';
++import { CommandsRegistry } from '../../../../platform/commands/common/commands.js';
++import { IContextKeyService } from '../../../../platform/contextkey/common/contextkey.js';
++import { IDialogService } from '../../../../platform/dialogs/common/dialogs.js';
++import { TextEditorSelectionRevealType } from '../../../../platform/editor/common/editor.js';
++import { IFileService } from '../../../../platform/files/common/files.js';
++import { IInstantiationService } from '../../../../platform/instantiation/common/instantiation.js';
++import { IKeybindingService } from '../../../../platform/keybinding/common/keybinding.js';
++import { ResultKind } from '../../../../platform/keybinding/common/keybindingResolver.js';
++import { ILabelService } from '../../../../platform/label/common/label.js';
++import { IQuickInputService } from '../../../../platform/quickinput/common/quickInput.js';
++import { IUriIdentityService } from '../../../../platform/uriIdentity/common/uriIdentity.js';
++import { IWorkspaceContextService } from '../../../../platform/workspace/common/workspace.js';
++import { IEditorService } from '../../../services/editor/common/editorService.js';
++import { IWorkbenchLayoutService } from '../../../services/layout/browser/layoutService.js';
++import { QueryBuilder } from '../../../services/search/common/queryBuilder.js';
++import { createQueryResourceFilter, DEFAULT_MAX_SEARCH_RESULTS, ISearchService } from '../../../services/search/common/search.js';
++import { ITextFileService } from '../../../services/textfile/common/textfiles.js';
++import { ITextMateTokenizationService } from '../../../services/textMate/browser/textMateTokenizationFeature.js';
++import { TokenizationSupportWithLineLimit } from '../../../services/textMate/browser/tokenizationSupport/tokenizationSupportWithLineLimit.js';
++import { createTodoScanner, filterTodos, TodoMatch, TodoNavigation, todoPattern, todoTarget } from '../common/todoItems.js';
++
++const chinese = getNLSLanguage() === 'zh-cn';
++const title = chinese ? '待办' : localize('todo.title', "TODO");
++const loading = chinese ? '正在扫描…' : localize('todo.loading', "Scanning...");
++const empty = chinese ? '没有匹配的待办' : localize('todo.empty', "No matching TODO items");
++const openTitle = chinese ? '跳到源代码' : localize('todo.open', "Jump to Source");
++
++interface Item extends TodoMatch {
++	readonly resource: URI;
++	readonly path: string;
++	readonly line: number;
++	readonly context: { number: number; text: string; offset: number }[];
++}
++
++export class IslandsTodoItems extends Disposable {
++	private readonly session = this._register(new MutableDisposable<DisposableStore>());
++
++	constructor(
++		@IWorkbenchLayoutService private readonly layout: IWorkbenchLayoutService,
++		@IQuickInputService private readonly quick: IQuickInputService,
++		@IEditorService private readonly editors: IEditorService,
++		@IWorkspaceContextService private readonly workspace: IWorkspaceContextService,
++		@IModelService private readonly models: IModelService,
++		@ILanguageService private readonly languages: ILanguageService,
++		@ILanguageConfigurationService private readonly configurations: ILanguageConfigurationService,
++		@ISearchService private readonly search: ISearchService,
++		@IFileService private readonly files: IFileService,
++		@ITextFileService private readonly textFiles: ITextFileService,
++		@IUriIdentityService private readonly identity: IUriIdentityService,
++		@ILabelService private readonly labels: ILabelService,
++		@IInstantiationService private readonly instantiation: IInstantiationService,
++		@IContextKeyService private readonly context: IContextKeyService,
++		@IKeybindingService private readonly keys: IKeybindingService,
++		@IDialogService dialogs: IDialogService,
++		@ITextModelService private readonly resolver: ITextModelService,
++		@ITextMateTokenizationService private readonly textMate: ITextMateTokenizationService
++	) {
++		super();
++		this._register(CommandsRegistry.registerCommand('cloudStudio.todoItems', () => {
++			if (!this.session.value && !dialogs.hasDialog && this.layout.activeContainer === this.layout.mainContainer &&
++				this.layout.mainContainer.matches('.monaco-workbench.cloud-islands-layout')) {
++				this.show();
++			}
++		}));
++	}
++
++	// 搜索服务只负责缩小候选集. 对每个文件重新读取一次当前内容, 未保存文档优先于磁盘命中.
++	private async scanFile(resource: URI, token: CancellationToken, onIncomplete?: () => void): Promise<Item[]> {
++		const model = this.models.getModel(resource);
++		let text: string;
++		if (model) {
++			text = model.getValue();
++		} else {
++			const data = await this.files.readFile(resource, {}, token);
++			const stream = await this.textFiles.getDecodedStream(resource, bufferToStream(data.value), { acceptTextOnly: true });
++			text = await consumeStream(stream, chunks => chunks.join(''));
++		}
++		if (token.isCancellationRequested || text.search(todoPattern) < 0) {
++			return [];
++		}
++
++		const lines = splitLines(text);
++		const language = model?.getLanguageId() ?? this.languages.guessLanguageIdByFilepathOrFirstLine(resource, lines[0]);
++		if (!language) {
++			return [];
++		}
++		this.languages.requestBasicLanguageFeatures(language);
++		const tokenizer = await raceCancellationError(TokenizationRegistry.getOrCreate(language), token);
++		const comments = tokenizer ? undefined : this.configurations.getLanguageConfiguration(language).comments;
++		// 仅替换会丢失长行状态的包装器, 不覆盖语言扩展提供的其他分词器.
++		const limited = tokenizer instanceof TokenizationSupportWithLineLimit;
++		const grammar = limited ? await raceCancellationError(this.textMate.createTokenizer(language), token) : null;
++		if (limited && !grammar) {
++			onIncomplete?.();
++			return [];
++		}
++		const scanLine = createTodoScanner(language, grammar, limited ? null : tokenizer, comments);
++		const items: Item[] = [];
++		const path = this.labels.getUriLabel(resource, { relative: true });
++		let lastYield = Date.now();
++		// 从文件头延续语言状态, 以识别多行注释并排除字符串和模板字面量.
++		for (let index = 0; index < lines.length; index += 1) {
++			if (index % 64 === 0 && Date.now() - lastYield >= 12) {
++				await timeout(0, token);
++				lastYield = Date.now();
++			}
++			const matches = scanLine(lines[index], index < lines.length - 1);
++			if (!matches) {
++				// 不用不完整的跨行状态继续猜测, 仅保留此前已确认的结果.
++				onIncomplete?.();
++				break;
++			}
++			for (const mark of matches) {
++				const context: Item['context'] = [];
++				for (let i = Math.max(0, index - 2); i <= Math.min(lines.length - 1, index + 2); i += 1) {
++					const offset = i === index ? Math.max(0, mark.column - 80) : 0;
++					context.push({ number: i + 1, text: lines[i].slice(offset, offset + 220), offset });
++				}
++				items.push({ ...mark, resource, path, line: index + 1, context });
++			}
++		}
++		return items;
++	}
++
++	private async scan(currentOnly: boolean, token: CancellationToken, progress: (items: Item[], remaining: number) => void) {
++		const resources = new ResourceSet(uri => this.identity.extUri.getComparisonKey(uri));
++		let limited = false;
++		if (currentOnly) {
++			const current = getCodeEditor(this.editors.activeTextEditorControl)?.getModel();
++			if (current) {
++				resources.add(current.uri);
++			}
++		} else {
++			const folders = this.workspace.getWorkspace().folders.map(folder => folder.uri);
++			const query = this.instantiation.createInstance(QueryBuilder).text({
++				pattern: todoPattern.source, isRegExp: true, isCaseSensitive: false
++			}, folders, { _reason: 'islandsTodoItems', maxResults: DEFAULT_MAX_SEARCH_RESULTS });
++			const includes = createQueryResourceFilter(query);
++			const result = await this.search.textSearch(query, token);
++			limited = !!result.limitHit;
++			for (const { resource } of result.results) {
++				if (this.workspace.isInsideWorkspace(resource) || resource.scheme === Schemas.untitled) {
++					resources.add(resource);
++				}
++			}
++			// 未落盘的新标记也要进入候选集. 搜索排除配置仍对工作区文件有效.
++			for (const { uri } of this.models.getModels()) {
++				if (this.textFiles.isDirty(uri) && (uri.scheme === Schemas.untitled || (this.workspace.isInsideWorkspace(uri) && includes(uri)))) {
++					resources.add(uri);
++				}
++			}
++		}
++
++		const paths = Array.from(resources);
++		const items: Item[] = [];
++		let skipped = 0;
++		let incomplete = 0;
++		let lastUpdate = Date.now();
++		// 小批读取, 避免在大型工作区同时打开所有候选文件.
++		for (let start = 0; start < paths.length && !token.isCancellationRequested; start += 4) {
++			const files = paths.slice(start, start + 4);
++			await Promise.all(files.map(async resource => {
++				try {
++					const matches = await this.scanFile(resource, token, () => { incomplete += 1; });
++					for (const match of matches) {
++						items.push(match);
++					}
++				} catch (error) {
++					if (token.isCancellationRequested || isCancellationError(error)) {
++						throw error;
++					}
++					// 搜索完成后文件可能已删除或不可解码. 其余结果仍可使用.
++					skipped += 1;
++				}
++			}));
++			if (!token.isCancellationRequested && Date.now() - lastUpdate > 200) {
++				progress(items, paths.length - start - files.length);
++				lastUpdate = Date.now();
++			}
++		}
++		return { items, skipped, limited, incomplete };
++	}
++
++	private show(): void {
++		const store = new DisposableStore();
++		this.session.value = store;
++		const work = store.add(new MutableDisposable<DisposableStore>());
++		const navigation = store.add(new TodoNavigation<Item>());
++		const widget = store.add(this.quick.createQuickWidget());
++		const popup = $('.islands-todo-items', { role: 'dialog', 'aria-label': title });
++		widget.widget = popup;
++		const header = append(popup, $('.todo-header'));
++		append(header, $('strong', undefined, title));
++		const project = append(header, $<HTMLButtonElement>('button.scope', { type: 'button' }, chinese ? '项目' : localize('todo.project', "Project")));
++		const current = append(header, $<HTMLButtonElement>('button.scope', { type: 'button' }, chinese ? '当前文件' : localize('todo.current', "Current File")));
++		project.disabled = this.workspace.getWorkspace().folders.length === 0;
++		let currentOnly = project.disabled;
++		const iconButton = (parent: HTMLElement, icon: string, label: string) => append(parent, $<HTMLButtonElement>('button.codicon.codicon-' + icon, {
++			type: 'button', title: label, 'aria-label': label
++		}));
++		const refresh = iconButton(header, 'refresh', chinese ? '刷新' : localize('todo.refresh', "Refresh"));
++		const close = iconButton(header, 'close', chinese ? '关闭' : localize('todo.close', "Close"));
++		const controls = append(popup, $('.todo-controls'));
++		const search = append(controls, $('.todo-search'));
++		append(search, $('span.codicon.codicon-search', { 'aria-hidden': 'true' }));
++		const hint = chinese ? '按标记、描述或路径筛选' : localize('todo.filter', "Filter by marker, description or path");
++		const input = append(search, $<HTMLInputElement>('input', {
++			type: 'search', role: 'combobox', placeholder: hint, 'aria-label': hint, 'aria-expanded': 'true',
++			autocomplete: 'off', spellcheck: 'false'
++		}));
++		const body = append(popup, $('.todo-body'));
++		const results = append(body, $('.todo-results'));
++		const blank = append(results, $('.todo-blank'));
++		const preview = append(body, $('.todo-preview'));
++		const footer = append(popup, $('.todo-footer'));
++		const status = append(footer, $('span', { role: 'status' }));
++		const previous = iconButton(footer, 'arrow-up', chinese ? '上一项' : localize('todo.previous', "Previous Item"));
++		const next = iconButton(footer, 'arrow-down', chinese ? '下一项' : localize('todo.next', "Next Item"));
++		const jump = append(footer, $<HTMLButtonElement>('button.jump', { type: 'button' }, openTitle));
++
++		// 分组标题与首条结果一起虚拟化, 方向键只在真实的待办之间移动.
++		type Row = { item: Item; first: boolean };
++		const renderer: IListRenderer<Row, HTMLElement> = {
++			templateId: 'todo',
++			renderTemplate: row => append(row, $('.todo-row')),
++			renderElement: ({ item, first }, index, row) => {
++				clearNode(row);
++				if (first) {
++					const group = append(row, $('.todo-group', { title: item.path }));
++					append(group, $('span.codicon.codicon-file', { 'aria-hidden': 'true' }));
++					append(group, $('bdi', undefined, item.path));
++				}
++				const line = append(row, $('.todo-entry', { title: item.description }));
++				append(line, $('span.number', undefined, String(item.line)));
++				append(line, $('strong.' + item.kind, undefined, item.kind));
++				append(line, $('bdi', undefined, item.description));
++			},
++			disposeTemplate: row => row.remove()
++		};
++		const list = store.add(new List<Row>('IslandsTodoItems', results, {
++			getHeight: row => row.first ? 56 : 28, getTemplateId: () => renderer.templateId
++		}, [renderer], {
++			multipleSelectionSupport: false, keyboardSupport: false, mouseSupport: false,
++			accessibilityProvider: {
++				getWidgetRole: () => 'listbox', getRole: () => 'option',
++				getWidgetAriaLabel: () => title,
++				getAriaLabel: ({ item }) => item.path + ':' + item.line + ' ' + item.kind + ' ' + item.description
++			}
++		}));
++		list.getHTMLElement().tabIndex = -1;
++		list.getHTMLElement().id = list.domId;
++		input.setAttribute('aria-controls', list.domId);
++		const select = (index: number) => {
++			list.setFocus([index]);
++			list.reveal(index);
++			input.setAttribute('aria-activedescendant', list.getElementID(index));
++			const { item } = list.element(index);
++			navigation.selected = item;
++			clearNode(preview);
++			append(preview, $('bdi.todo-path', { title: item.path }, item.path + ':' + item.line));
++			// 内容只走文本节点, 同一行有多个标记时只高亮选中的那一个.
++			const snippet = append(preview, $('.todo-code'));
++			for (const line of item.context) {
++				const code = append(snippet, $('code'));
++				append(code, $('span.number', undefined, String(line.number)));
++				if (line.number === item.line) {
++					code.classList.add('current');
++					const start = item.column - 1 - line.offset;
++					const end = start + item.kind.length;
++					code.append(line.text.slice(0, start), $('mark.' + item.kind, undefined, line.text.slice(start, end)), line.text.slice(end));
++				} else {
++					code.append(line.text);
++				}
++			}
++		};
++
++		let items: Item[] = [];
++		let kind: TodoMatch['kind'] | undefined;
++		let message = '';
++		const update = () => {
++			const active = navigation.selected;
++			const filtered = filterTodos(items, input.value, kind);
++			list.splice(0, list.length, filtered.map((item, index) => ({ item, first: item.path !== filtered[index - 1]?.path })));
++			blank.hidden = !!list.length;
++			blank.textContent = message || empty;
++			status.textContent = list.length + ' / ' + items.length + (message ? ' · ' + message : '');
++			status.title = status.textContent;
++			previous.disabled = next.disabled = list.length < 2;
++			jump.disabled = !list.length;
++			if (list.length) {
++				select(active ? Math.max(0, filtered.indexOf(active)) : 0);
++			} else {
++				navigation.selected = undefined;
++				clearNode(preview);
++				input.removeAttribute('aria-activedescendant');
++			}
++		};
++		const filters = (['TODO', 'FIXME'] as const).map(marker => {
++			const button = append(controls, $<HTMLButtonElement>('button.filter.' + marker, { type: 'button', 'aria-pressed': 'false' }, marker));
++			store.add(addDisposableListener(button, EventType.CLICK, () => {
++				kind = kind === marker ? undefined : marker;
++				for (const filter of filters) {
++					filter.setAttribute('aria-pressed', String(filter.textContent === kind));
++				}
++				update();
++				input.focus();
++			}));
++			return button;
++		});
++
++		// 刷新和切换范围都替换整份快照. 已取消的任务即使稍后返回也不能写入新列表.
++		const reload = async () => {
++			work.value = new DisposableStore();
++			const token = cancelOnDispose(work.value);
++			project.setAttribute('aria-pressed', String(!currentOnly));
++			current.setAttribute('aria-pressed', String(currentOnly));
++			items = [];
++			message = loading;
++			update();
++			try {
++				const result = await this.scan(currentOnly, token, (partial, remaining) => {
++					items = partial;
++					message = loading + ' ' + remaining;
++					update();
++				});
++				if (token.isCancellationRequested) {
++					return;
++				}
++				items = result.items;
++				const notes: string[] = [];
++				if (result.limited) {
++					notes.push(chinese ? '已达到搜索上限' : localize('todo.limit', "Search limit reached"));
++				}
++				if (result.incomplete) {
++					notes.push(chinese ? '扫描不完整: ' + result.incomplete + ' 个文件' : localize('todo.incomplete', "Incomplete scan: {0} file(s)", result.incomplete));
++				}
++				if (result.skipped) {
++					notes.push(chinese ? '跳过文件: ' + result.skipped : localize('todo.skipped', "Files skipped: {0}", result.skipped));
++				}
++				message = notes.join(' · ');
++			} catch (error) {
++				if (token.isCancellationRequested) {
++					return;
++				}
++				message = isCancellationError(error) ? (chinese ? '已取消' : localize('todo.cancelled', "Cancelled"))
++					: (chinese ? '扫描失败, 请刷新重试' : localize('todo.failed', "Scan failed. Refresh to retry."));
++			}
++			update();
++		};
++		const open = async (item: Item) => {
++			const token = navigation.begin();
++			// 打开前只复查选中的文件. 引用持有当前工作副本, 直到编辑器接管或请求取消.
++			const ref = await this.resolver.createModelReference(item.resource).catch(() => undefined);
++			try {
++				if (token.isCancellationRequested) {
++					return;
++				}
++				if (!ref) {
++					void reload();
++					return;
++				}
++				const model = ref.object.textEditorModel;
++				const version = model.getVersionId();
++				const latest = await this.scanFile(model.uri, token);
++				if (token.isCancellationRequested) {
++					return;
++				}
++				const before = items.filter(other => other.resource === item.resource);
++				const target = todoTarget(item, before, latest);
++				// 分词期间又有编辑或标记已不唯一, 用新列表替换过期结果, 不按旧行号打开.
++				if (!target || model.isDisposed() || model.getVersionId() !== version) {
++					void reload();
++					return;
++				}
++				widget.hide();
++				await this.editors.openEditor({
++					resource: model.uri,
++					options: {
++						revealIfOpened: true, pinned: true, selectionRevealType: TextEditorSelectionRevealType.Center,
++						selection: { startLineNumber: target.line, startColumn: target.column, endLineNumber: target.line, endColumn: target.column + target.kind.length }
++					}
++				});
++			} catch (error) {
++				if (!isCancellationError(error)) {
++					onUnexpectedError(error);
++				}
++			} finally {
++				ref?.dispose();
++			}
++		};
++		const move = (delta: number) => select((list.getFocus()[0] + delta + list.length) % list.length);
++		store.add(list.onMouseDown(e => e.browserEvent.preventDefault()));
++		store.add(list.onMouseClick(e => {
++			if (e.index !== undefined && e.browserEvent.button === 0) {
++				select(e.index);
++				input.focus();
++			}
++		}));
++		store.add(list.onMouseDblClick(e => {
++			if (e.element && e.browserEvent.button === 0) {
++				void open(e.element.item);
++			}
++		}));
++		store.add(addDisposableListener(input, EventType.INPUT, update));
++		store.add(addDisposableListener(input, EventType.KEY_DOWN, event => {
++			if (!list.length || event.defaultPrevented || event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey ||
++				!this.context.getContextKeyValue<boolean>('cloudStudio.toolShortcuts') || this.keys.inChordMode ||
++				this.keys.softDispatch(new StandardKeyboardEvent(event), input).kind !== ResultKind.NoMatchingKb) {
++				return;
++			}
++			switch (event.key) {
++				case 'ArrowUp': move(-1); break;
++				case 'ArrowDown': move(1); break;
++				case 'Enter': void open(list.getFocusedElements()[0].item); break;
++				default: return;
++			}
++			EventHelper.stop(event, true);
++		}));
++		store.add(addDisposableListener(previous, EventType.CLICK, () => move(-1)));
++		store.add(addDisposableListener(next, EventType.CLICK, () => move(1)));
++		store.add(addDisposableListener(jump, EventType.CLICK, () => void open(list.getFocusedElements()[0].item)));
++		store.add(addDisposableListener(close, EventType.CLICK, () => widget.hide()));
++		for (const button of [project, current, refresh]) {
++			store.add(addDisposableListener(button, EventType.CLICK, () => {
++				if (button !== refresh) {
++					currentOnly = button === current;
++				}
++				void reload();
++				input.focus();
++			}));
++		}
++		store.add(widget.onDidHide(() => {
++			popup.remove();
++			this.session.clear();
++		}));
++		widget.show();
++		const layout = () => list.layout(results.clientHeight, results.clientWidth);
++		layout();
++		const resize = store.add(new DisposableResizeObserver('IslandsTodoItems', layout));
++		store.add(resize.observe(results));
++		input.focus();
++		void reload();
++	}
++}
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/media/findInFiles.css
+@@ -0,0 +1,181 @@
++/* 位置只属于本次 QuickWidget. 原生查找侧栏及其它快速输入保持原样. */
++.monaco-workbench.cloud-islands-layout > .quick-input-widget:has(> .quick-input-html-widget > .islands-find-files) {
++	--find-width: min(800px, 92%);
++	width: var(--find-width) !important;
++	left: calc((100% - var(--find-width)) / 2) !important;
++	top: clamp(20px, 9%, 125px) !important;
++	background: var(--islands-popup, var(--islands-tool)) !important;
++	border: 1px solid var(--islands-line) !important;
++	border-radius: 10px;
++	box-shadow: var(--islands-shadow, var(--vscode-shadow-xl));
++	overflow: hidden;
++
++	& > .quick-input-header { display: none; }
++}
++
++.monaco-workbench.cloud-islands-layout .islands-find-files {
++	display: flex;
++	flex-direction: column;
++	height: min(620px, 81vh);
++	color: var(--islands-text);
++	font: var(--vscode-fontSize-body1)/20px var(--vscode-font-family);
++
++	& [hidden] { display: none !important; }
++	& :is(.find-header, label, .find-field, .find-scopes, .find-location, .find-hit, .find-line) {
++		display: flex;
++		align-items: center;
++		gap: 6px;
++	}
++	& .find-header {
++		padding: 8px 12px;
++		white-space: nowrap;
++	}
++	& .find-count {
++		flex: 1;
++		margin-left: 6px;
++		color: var(--islands-muted);
++	}
++	& label { gap: 4px; }
++	& input[type="checkbox"] {
++		margin: 0;
++		accent-color: var(--islands-accent);
++	}
++	& :is(.find-mask, .find-field) {
++		border: none;
++		padding: 4px 8px;
++		border-radius: 5px;
++		color: var(--islands-text);
++		background: var(--islands-surface);
++		box-shadow: inset 0 0 0 1px var(--islands-line);
++		font: inherit;
++	}
++	& .find-mask { width: 164px; min-width: 80px; }
++	& .find-field { margin: 0 10px; gap: 2px; }
++	& .find-field > .codicon { color: var(--islands-muted); margin-right: 6px; }
++	& :is(.find-mask, .find-field):focus-within {
++		box-shadow: inset 0 0 0 2px var(--islands-accent);
++		outline: none !important;
++	}
++	& .find-field:has([aria-invalid=true]) { box-shadow: inset 0 0 0 2px var(--vscode-errorForeground); }
++	& textarea {
++		flex: 1;
++		min-width: 0;
++		resize: none;
++		margin: 0;
++		padding: 0;
++		color: inherit;
++		font: 13px/20px var(--monaco-monospace-font);
++		background: none;
++		border: none;
++		outline: none !important;
++		scrollbar-width: thin;
++	}
++	& button {
++		display: inline-flex;
++		align-items: center;
++		justify-content: center;
++		font: inherit;
++		color: inherit;
++		border: 0;
++		background: none;
++		min-width: 26px;
++		height: 26px;
++		padding: 0 5px;
++		border-radius: 4px;
++		cursor: pointer;
++		white-space: nowrap;
++	}
++	& button:disabled { opacity: .55; cursor: default; }
++	& button:enabled:hover { background: var(--islands-hover); }
++	& button[aria-pressed=true] {
++		background: var(--islands-selected);
++		box-shadow: inset 0 0 0 1px var(--islands-accent);
++	}
++	& button:focus-visible { outline: 2px solid var(--islands-accent); outline-offset: -1px; }
++	& .find-scopes {
++		padding: 6px 10px;
++		border-bottom: 1px solid var(--islands-line);
++	}
++	& .find-scopes button { padding: 0 10px; }
++	& bdi, & .find-hit code {
++		min-width: 0;
++		overflow: hidden;
++		text-overflow: ellipsis;
++		white-space: nowrap;
++	}
++	& :is(.find-scopes, .find-hit) bdi {
++		color: var(--islands-muted);
++		direction: rtl;
++		unicode-bidi: isolate;
++		text-align: left;
++	}
++	& .find-scopes bdi { margin-left: 5px; }
++	& .find-results {
++		position: relative;
++		flex: 1;
++		min-height: 0;
++		margin: 5px;
++	}
++	& .find-empty {
++		position: absolute;
++		inset: 0;
++		padding: 14px;
++		display: grid;
++		place-items: center;
++		overflow: auto;
++		overflow-wrap: anywhere;
++		text-align: center;
++		color: var(--islands-muted);
++	}
++	&:has([aria-invalid=true]) .find-empty { color: var(--vscode-errorForeground); }
++	& .monaco-list-row { border-radius: 4px; }
++	& .monaco-list-row:hover { background: var(--islands-hover); }
++	& .monaco-list-row.focused {
++		background: var(--islands-selected) !important;
++		color: var(--islands-text) !important;
++	}
++	& .find-hit {
++		height: 100%;
++		padding: 0 8px;
++		justify-content: space-between;
++		gap: 18px;
++	}
++	& .find-hit bdi { max-width: 45%; flex-shrink: 0; font-size: 12px; }
++	& code { font: 12px/20px var(--monaco-monospace-font); tab-size: 4; }
++	& mark {
++		display: inline-block;
++		min-width: 2px;
++		background: color-mix(in srgb, var(--islands-accent) 24%, transparent);
++		color: var(--islands-text);
++		border-radius: 2px;
++		box-shadow: inset 0 -1px var(--islands-accent);
++	}
++	& .find-preview {
++		display: flex;
++		flex-direction: column;
++		flex: 0 1 min(188px, 35%);
++		min-height: 0;
++		border-top: 1px solid var(--islands-line);
++	}
++	& .find-location { justify-content: space-between; padding: 2px 10px; }
++	& .find-code {
++		position: relative;
++		flex: 1;
++		overflow: auto;
++		background: var(--islands-surface);
++		scrollbar-width: thin;
++		user-select: text;
++	}
++	& .find-line { min-width: max-content; }
++	& .find-line.current { background: var(--islands-hover); }
++	& .find-line span {
++		flex: 0 0 7ch;
++		font: 12px/20px var(--monaco-monospace-font);
++		padding: 0 9px;
++		color: var(--islands-muted);
++		border-right: 1px solid var(--islands-line);
++		text-align: right;
++		user-select: none;
++	}
++	& .find-line code { white-space: pre; }
++}
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/media/todoItems.css
+@@ -0,0 +1,128 @@
++/* 只调整待办窗口自己的 QuickWidget. */
++.monaco-workbench.cloud-islands-layout > .quick-input-widget:has(> .quick-input-html-widget > .islands-todo-items) {
++	--todo-width: min(990px, 92%);
++	width: var(--todo-width) !important;
++	left: calc((100% - var(--todo-width)) / 2) !important;
++	top: clamp(40px, 10%, 120px) !important;
++	background: var(--islands-popup, var(--islands-surface)) !important;
++	border: 1px solid var(--islands-line) !important;
++	border-radius: 10px;
++	box-shadow: var(--islands-shadow, var(--vscode-shadow-xl));
++	overflow: hidden;
++	& > .quick-input-header { display: none; }
++}
++
++.monaco-workbench.cloud-islands-layout .islands-todo-items {
++	color: var(--islands-text);
++	font: var(--vscode-fontSize-body1)/20px var(--vscode-font-family);
++
++	& *, & { box-sizing: border-box; }
++	& .todo-header, & .todo-controls, & .todo-footer, & .todo-search, & .todo-group, & .todo-entry {
++		display: flex;
++		align-items: center;
++		gap: 6px;
++	}
++	& .todo-header, & .todo-controls, & .todo-footer { padding: 6px 10px; }
++	& .todo-header {
++		border-bottom: 1px solid var(--islands-line);
++		gap: 3px;
++	}
++	& .todo-header strong { margin: 0 12px 0 4px; }
++	& .todo-header .codicon-refresh { margin-left: auto; }
++	& .todo-footer { border-top: 1px solid var(--islands-line); }
++	& .todo-footer span { flex: 1; color: var(--islands-muted); }
++	& button {
++		border: 0;
++		border-radius: 5px;
++		background: none;
++		color: inherit;
++		height: 26px;
++		padding: 0 9px;
++		cursor: pointer;
++		white-space: nowrap;
++	}
++	& button:not(.codicon) { font: inherit; }
++	& button.codicon { width: 26px; padding: 0; }
++	& button:disabled { opacity: .5; cursor: default; }
++	& button:enabled:hover { background: var(--islands-hover); }
++	& button:focus-visible { outline: 2px solid var(--islands-accent); outline-offset: -2px; }
++	& button[aria-pressed="true"], & .jump:enabled { background: var(--islands-selected); }
++	& button.filter[aria-pressed="true"] { box-shadow: inset 0 0 0 1px currentColor; }
++	& .todo-search {
++		flex: 1;
++		min-width: 0;
++		padding: 4px 8px;
++		color: var(--islands-muted);
++		background: var(--islands-surface);
++		border-radius: 5px;
++		box-shadow: inset 0 0 0 1px var(--islands-line);
++	}
++	& .todo-search:focus-within { box-shadow: inset 0 0 0 2px var(--islands-accent); }
++	& input {
++		min-width: 0;
++		flex: 1;
++		color: var(--islands-text);
++		background: none;
++		font: inherit;
++		border: 0;
++		outline: none !important;
++	}
++	& .todo-body {
++		display: grid;
++		grid-template-columns: 46% 54%;
++		grid-template-rows: minmax(0, 1fr);
++		height: min(486px, 56vh, calc(100vh - 190px));
++		border-top: 1px solid var(--islands-line);
++	}
++	& .todo-results { position: relative; margin: 4px; min-width: 0; }
++	& .todo-blank {
++		position: absolute;
++		inset: 40% 10px auto;
++		text-align: center;
++		color: var(--islands-muted);
++	}
++	& .todo-group, & .todo-entry, & .todo-path { height: 28px; padding: 0 8px; }
++	& .todo-group { color: var(--islands-muted); }
++	& .todo-entry { border-radius: 5px; }
++	& bdi, & .todo-footer span {
++		overflow: hidden;
++		text-overflow: ellipsis;
++		white-space: nowrap;
++	}
++	& .number {
++		color: var(--islands-muted);
++		font-variant-numeric: tabular-nums;
++		text-align: right;
++		min-width: 4ch;
++		padding-right: 5px;
++	}
++	& .TODO { color: var(--vscode-textLink-foreground); }
++	& .FIXME { color: var(--vscode-editorError-foreground); }
++	& .monaco-list-row.focused { background: none !important; color: var(--islands-text) !important; }
++	& .monaco-list-row:hover .todo-entry { background: var(--islands-hover); }
++	& .monaco-list-row.focused .todo-entry { background: var(--islands-selected); }
++
++	& .todo-preview {
++		border-left: 1px solid var(--islands-line);
++		background: var(--islands-surface);
++		overflow: auto;
++		user-select: text;
++	}
++	& .todo-path {
++		display: block;
++		line-height: 28px;
++		margin: 4px 2px;
++		color: var(--islands-muted);
++	}
++	& .todo-code {
++		min-width: 100%;
++		width: max-content;
++		font: 13px/22px var(--monaco-monospace-font);
++		white-space: pre;
++		tab-size: 4;
++	}
++	& code { display: block; font: inherit; padding-right: 12px; }
++	& code .number { display: inline-block; min-width: 6ch; margin-right: 8px; }
++	& code.current { background: var(--islands-hover); }
++	& mark { background: var(--islands-selected); font-weight: 600; }
++}
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/common/todoItems.ts
+@@ -0,0 +1,178 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import { CancellationToken, CancellationTokenSource } from '../../../../base/common/cancellation.js';
++import type { ITokenizationSupport } from '../../../../editor/common/languages.js';
++import { StandardTokenType, TokenMetadata } from '../../../../editor/common/encodedTokenAttributes.js';
++import type { ICommentsConfiguration } from '../../../../editor/common/languages/languageConfigurationRegistry.js';
++
++// ripgrep 的 Unicode 单词边界会把紧邻中文的标记排除. 候选搜索显式使用与 JS 相同的 ASCII 标识符边界.
++export const todoPattern = /(?:^|[^a-z0-9_])(?:TODO|FIXME)(?:$|[^a-z0-9_])/i;
++
++export interface TodoMatch {
++	readonly kind: 'TODO' | 'FIXME';
++	readonly column: number;
++	readonly description: string;
++}
++
++// 选择按结果对象而非列表下标跟踪. 进度刷新保留同一项的请求, 换行或筛空则立即作废.
++export class TodoNavigation<T extends TodoMatch> {
++	private current: T | undefined;
++	private request: CancellationTokenSource | undefined;
++
++	get selected(): T | undefined {
++		return this.current;
++	}
++
++	set selected(item: T | undefined) {
++		if (item !== this.current) {
++			this.current = item;
++			this.request?.dispose(true);
++			this.request = undefined;
++		}
++	}
++
++	begin(): CancellationToken {
++		this.request?.dispose(true);
++		this.request = new CancellationTokenSource();
++		return this.request.token;
++	}
++
++	dispose(): void {
++		this.request?.dispose(true);
++	}
++}
++
++interface TodoGrammar<State> {
++	tokenizeLine2(line: string, stack: State | null, timeLimit: number): { tokens: Uint32Array; ruleStack: State; stoppedEarly: boolean };
++}
++
++// JS/TS 语法在很长的连续单词上可能回溯到超时. 只压短单词内部, 首尾、引号、转义、
++// 模板插值和注释分隔符保持原样. 分词结束后将 UTF-16 偏移映回原文, 描述和预览不截词.
++function tokenizeScriptLine<State>(grammar: TodoGrammar<State>, line: string, stack: State | null) {
++	const gaps: { at: number; length: number }[] = [];
++	let removed = 0;
++	const source = line.replace(/[a-zA-Z0-9_]{2048,}/g, (word: string, offset: number) => {
++		const length = word.length - 256;
++		gaps.push({ at: offset - removed + 128, length });
++		removed += length;
++		return word.slice(0, 128) + word.slice(-128);
++	});
++	const result = grammar.tokenizeLine2(source, stack, 500);
++	if (!gaps.length || result.stoppedEarly || !todoPattern.test(line)) {
++		return result;
++	}
++	const tokens = result.tokens.slice();
++	let gap = 0;
++	removed = 0;
++	for (let i = 0; i < tokens.length; i += 2) {
++		while (gap < gaps.length && tokens[i] >= gaps[gap].at) {
++			removed += gaps[gap].length;
++			gap += 1;
++		}
++		tokens[i] += removed;
++	}
++	return { ...result, tokens };
++}
++
++// TextMate 的编辑器包装器跳过超长行, 不能用它的旧状态识别后续注释. 直接传递原语法栈,
++// 未注册 TextMate 语法的语言仍由原分词器或注释配置处理.
++export function createTodoScanner<State>(language: string, grammar: TodoGrammar<State> | null, tokenizer: ITokenizationSupport | null, comments?: ICommentsConfiguration | null) {
++	const script = /^(?:java|type)script(?:react)?$/.test(language);
++	let stack: State | null = null;
++	let state = grammar ? undefined : tokenizer?.getInitialState();
++	return (line: string, hasEOL: boolean): TodoMatch[] | undefined => {
++		let tokens: Uint32Array | undefined;
++		if (grammar) {
++			const result = script && line.length >= 2048
++				? tokenizeScriptLine(grammar, line, stack)
++				: grammar.tokenizeLine2(line, stack, 500);
++			// 语法分析超时后无法确定本行剩余部分及下一行的状态.
++			if (result.stoppedEarly) {
++				return undefined;
++			}
++			stack = result.ruleStack;
++			tokens = result.tokens;
++		} else if (tokenizer && state) {
++			const result = tokenizer.tokenizeEncoded(line, hasEOL, state);
++			state = result.endState;
++			tokens = result.tokens;
++		}
++		return todoPattern.test(line) ? todoMatches(line, tokens, comments) : [];
++	};
++}
++
++// 连续的注释 token 可能分别表示标点、标签和正文. 只在注释内取描述, 避免把尾随代码当作待办.
++export function todoMatches(text: string, tokens: Uint32Array | undefined, comments?: ICommentsConfiguration | null): TodoMatch[] {
++	const result: TodoMatch[] = [];
++	const collect = (start: number, end: number) => {
++		const comment = text.slice(start, end);
++		// 精确提取不吞分隔符, 保留同一条注释中仅隔一个字符的相邻标记.
++		const matches = Array.from(comment.matchAll(/\b(?:TODO|FIXME)\b/gi));
++		for (const [index, match] of matches.entries()) {
++			const tail = comment.slice(match.index + match[0].length, matches[index + 1]?.index);
++			result.push({
++				kind: match[0].toUpperCase() === 'TODO' ? 'TODO' : 'FIXME',
++				column: start + match.index + 1,
++				description: tail.replace(/^\s*[:：-]?\s*/, '').replace(/(?:\*\/|-->|\*\)|-\})\s*$/, '').trim()
++			});
++		}
++	};
++
++	if (tokens) {
++		// 编码数组按 [UTF-16 起始偏移, 元数据] 排列, 列号与 editor.selection 一致.
++		let start = -1;
++		for (let offset = 0; offset < tokens.length; offset += 2) {
++			if (TokenMetadata.getTokenType(tokens[offset + 1]) === StandardTokenType.Comment) {
++				if (start < 0) {
++					start = tokens[offset];
++				}
++			} else if (start >= 0) {
++				collect(start, tokens[offset]);
++				start = -1;
++			}
++		}
++		if (start >= 0) {
++			collect(start, text.length);
++		}
++	} else if (comments) {
++		// 只有注释配置、没有分词器的扩展, 仅接受行首的显式注释, 不猜测字符串中的分隔符.
++		const start = text.search(/\S/);
++		const { lineCommentToken, blockCommentStartToken, blockCommentEndToken } = comments;
++		if (lineCommentToken && text.startsWith(lineCommentToken, start)) {
++			collect(start, text.length);
++		} else if (blockCommentStartToken && blockCommentEndToken && text.startsWith(blockCommentStartToken, start)) {
++			const end = text.indexOf(blockCommentEndToken, start + blockCommentStartToken.length);
++			collect(start, end < 0 ? text.length : end);
++		}
++	}
++	return result;
++}
++
++// 分组和筛选使用项目相对路径, 不用 basename 合并不同目录的同名文件.
++export function filterTodos<T extends TodoMatch & { path: string; line: number }>(items: readonly T[], query: string, kind?: TodoMatch['kind']): T[] {
++	const terms = query.toLowerCase().trim().split(/\s+/);
++	return items.filter(item => {
++		if (kind && item.kind !== kind) {
++			return false;
++		}
++		const label = (item.kind + ' ' + item.description + ' ' + item.path).toLowerCase();
++		return terms.every(term => label.includes(term));
++	}).sort((a, b) => a.path.localeCompare(b.path) || a.line - b.line || a.column - b.column);
++}
++
++// 在同一文件的新快照里重新定位. 同名待办的位置或个数发生变化时, 不靠旧坐标猜测目标.
++export function todoTarget<T extends TodoMatch & { line: number }>(selected: T, previous: readonly T[], current: readonly T[]): T | undefined {
++	const matches = (item: T) => item.kind === selected.kind && item.description === selected.description;
++	const before = previous.filter(matches);
++	const after = current.filter(matches);
++	if (before.length === 1 && after.length === 1) {
++		return after[0];
++	}
++	if (before.length === after.length && before.every((item, index) => item.line === after[index].line && item.column === after[index].column)) {
++		return after[before.indexOf(selected)];
++	}
++	return undefined;
++}
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/test/common/todoItems.test.ts
+@@ -0,0 +1,140 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++
++import assert from 'assert';
++import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../base/test/common/utils.js';
++import { MetadataConsts, StandardTokenType } from '../../../../../editor/common/encodedTokenAttributes.js';
++import { createTodoScanner, filterTodos, todoMatches, TodoNavigation, todoPattern, todoTarget } from '../../common/todoItems.js';
++
++suite('Cloud Studio TODO', () => {
++	ensureNoDisposablesAreLeakedInTestSuite();
++
++	const comment = StandardTokenType.Comment << MetadataConsts.TOKEN_TYPE_OFFSET;
++	const string = StandardTokenType.String << MetadataConsts.TOKEN_TYPE_OFFSET;
++
++	test('only real comments contribute marks, positions use editor UTF-16 columns', () => {
++		const text = 'const s = "// TODO fake"; /* \u{1F680} fIxMe: 真正的修复 */ TODO();';
++		const tokens = Uint32Array.of(0, 0, text.indexOf('"'), string, text.indexOf(';'), 0, text.indexOf('/*'), comment, text.lastIndexOf(' TODO'), 0);
++		assert.deepStrictEqual(todoMatches(text, tokens), [
++			{ kind: 'FIXME', column: text.indexOf('fIxMe') + 1, description: '真正的修复' }
++		]);
++	});
++
++	test('a split comment can hold multiple independent marks but not identifiers', () => {
++		const text = '// TODOABLE _TODO todo：first FIXME - second';
++		const tokens = Uint32Array.of(0, comment, 2, comment, text.indexOf('todo') + 1, comment);
++		assert.deepStrictEqual(todoMatches(text, tokens), [
++			{ kind: 'TODO', column: text.indexOf('todo') + 1, description: 'first' },
++			{ kind: 'FIXME', column: text.indexOf('FIXME') + 1, description: 'second' }
++		]);
++	});
++
++	test('continuation lines respect the tokenizer even if they resemble comment delimiters', () => {
++		const text = '  // TODO';
++		const config = { lineCommentToken: '//' };
++		assert.deepStrictEqual(todoMatches(text, Uint32Array.of(0, string), config), []);
++		assert.deepStrictEqual(todoMatches(' * TODO', Uint32Array.of(0, comment)), [
++			{ kind: 'TODO', column: 4, description: '' }
++		]);
++	});
++
++	test('without a tokenizer use configured comment delimiters, never plain strings or trailing code', () => {
++		const config = { lineCommentToken: '#', blockCommentStartToken: '/*', blockCommentEndToken: '*/' };
++		assert.deepStrictEqual(todoMatches('print("# TODO")', undefined, config), []);
++		assert.deepStrictEqual(todoMatches('# TODO', undefined), []);
++		assert.deepStrictEqual(todoMatches('  # TODO: pending', undefined, config), [
++			{ kind: 'TODO', column: 5, description: 'pending' }
++		]);
++		assert.deepStrictEqual(todoMatches('/* FIXME */ "TODO"', undefined, config), [
++			{ kind: 'FIXME', column: 4, description: '' }
++		]);
++	});
++
++	test('project candidates and exact marks agree on Chinese text, adjacent markers and ASCII identifiers', () => {
++		const text = '// TODO修复,待FIXME重试 TODO:FIXME';
++		assert.ok(todoPattern.test(text));
++		assert.ok(todoPattern.test('// TODO修复'));
++		assert.ok(todoPattern.test('// 待FIXME重试'));
++		assert.ok(!todoPattern.test('// TODOABLE FIXME_STATUS'));
++		assert.deepStrictEqual(todoMatches(text, Uint32Array.of(0, comment)).map(item => item.kind), ['TODO', 'FIXME', 'TODO', 'FIXME']);
++	});
++
++	test('jump follows moved marks but does not use stale positions for resolved or ambiguous marks', () => {
++		const old = { kind: 'TODO' as const, line: 5, column: 4, description: '修复' };
++		const moved = { ...old, line: 27, column: 12 };
++		assert.strictEqual(todoTarget(old, [old], [moved]), moved);
++		assert.strictEqual(todoTarget(old, [old], []), undefined);
++		assert.strictEqual(todoTarget(old, [old], [{ ...old, description: 'Other' }]), undefined);
++		assert.strictEqual(todoTarget(old, [old], [old, moved]), undefined);
++		assert.strictEqual(todoTarget(old, [old, moved], [moved]), undefined);
++		assert.strictEqual(todoTarget(moved, [old, moved], [old, moved]), moved);
++	});
++
++	test('changing the selected item invalidates a delayed jump even after selecting it again', async () => {
++		const first = { line: 3, column: 4, description: 'first', kind: 'TODO' as const };
++		const next = { ...first, line: 5 };
++		const navigation = new TodoNavigation<typeof first>();
++		try {
++			navigation.selected = first;
++			const pending = navigation.begin();
++			const finished = Promise.resolve().then(() => pending.isCancellationRequested ? undefined : first.line);
++			navigation.selected = next;
++			navigation.selected = first;
++			assert.strictEqual(await finished, undefined);
++
++			// 追加项目结果时同一条可能移动到新下标, 不应取消仍然有效的跳转.
++			const unchanged = navigation.begin();
++			navigation.selected = first;
++			assert.strictEqual(unchanged.isCancellationRequested, false);
++			const newer = navigation.begin();
++			assert.ok(unchanged.isCancellationRequested);
++			navigation.selected = undefined;
++			assert.ok(newer.isCancellationRequested);
++		} finally {
++			navigation.dispose();
++		}
++	});
++
++	test('long lines advance the grammar stack and preserve original comment offsets and descriptions', () => {
++		const scan = createTodoScanner<boolean>('typescript', {
++			tokenizeLine2(text, stack) {
++				const start = text.indexOf('//');
++				const tokens = start >= 0 ? Uint32Array.of(0, string, start, comment) : Uint32Array.of(0, stack ? comment : string);
++				const ruleStack = text.endsWith('/*') || (stack === true && !text.endsWith('*/'));
++				return { tokens, ruleStack, stoppedEarly: text.length > 20000 };
++			}
++		}, null);
++		const word = 'a'.repeat(24000);
++		assert.deepStrictEqual(scan(word + ' /*', true), []);
++		assert.deepStrictEqual(scan('TODO real', true), [{ kind: 'TODO', column: 1, description: 'real' }]);
++		assert.deepStrictEqual(scan(word + ' */', true), []);
++		assert.deepStrictEqual(scan('"TODO fake"', true), []);
++		const line = '"' + word + ' TODO fake ' + word + '"; // FIXME ' + word;
++		assert.deepStrictEqual(scan(line, false), [{ kind: 'FIXME', column: line.indexOf('FIXME') + 1, description: word }]);
++	});
++
++	test('tokenization has a finite budget and never reports a partial comment as a match', () => {
++		const scan = createTodoScanner('typescript', {
++			tokenizeLine2(text, stack, timeLimit) {
++				assert.ok(Number.isFinite(timeLimit) && timeLimit > 0);
++				return { tokens: Uint32Array.of(0, comment), ruleStack: stack, stoppedEarly: true };
++			}
++		}, null);
++		assert.strictEqual(scan(' '.repeat(24000) + '// TODO uncertain', true), undefined);
++	});
++
++	test('group by full path, order by line and column and combine search terms with kind', () => {
++		const item = { path: 'src/a.ts', line: 9, column: 5, description: 'Update tests', kind: 'TODO' } as const;
++		const earlier = { ...item, line: 2, column: 20 };
++		const fix = { ...earlier, column: 1, kind: 'FIXME' } as const;
++		const other = { ...item, path: 'test/a.ts' };
++		const items = Object.freeze([other, item, earlier, fix]);
++		assert.deepStrictEqual(filterTodos(items, ''), [fix, earlier, item, other]);
++		assert.deepStrictEqual(filterTodos(items, '  todo   TESTS src '), [earlier, item]);
++		assert.deepStrictEqual(filterTodos(items, 'update', 'FIXME'), [fix]);
++		assert.deepStrictEqual(filterTodos(items, 'missing'), []);
++	});
++});

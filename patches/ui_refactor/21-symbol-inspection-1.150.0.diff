@@ -1,0 +1,1012 @@
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsQuickDefinition.ts
+@@ -0,0 +1,285 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import { $, addDisposableListener, append, EventType } from '../../../../base/browser/dom.js';
++import { CancellationTokenSource } from '../../../../base/common/cancellation.js';
++import { onUnexpectedError } from '../../../../base/common/errors.js';
++import { KeyCode, KeyMod } from '../../../../base/common/keyCodes.js';
++import { Disposable, DisposableStore, MutableDisposable, toDisposable } from '../../../../base/common/lifecycle.js';
++import { URI } from '../../../../base/common/uri.js';
++import { CodeEditorWidget } from '../../../../editor/browser/widget/codeEditor/codeEditorWidget.js';
++import { EditorOption } from '../../../../editor/common/config/editorOptions.js';
++import { Position } from '../../../../editor/common/core/position.js';
++import { Range } from '../../../../editor/common/core/range.js';
++import { EditorContextKeys } from '../../../../editor/common/editorContextKeys.js';
++import { LocationLink } from '../../../../editor/common/languages.js';
++import { ILanguageFeaturesService } from '../../../../editor/common/services/languageFeatures.js';
++import { ITextModelService } from '../../../../editor/common/services/resolverService.js';
++import { getDefinitionsAtPosition, getImplementationsAtPosition, getTypeDefinitionsAtPosition } from '../../../../editor/contrib/gotoSymbol/browser/goToSymbol.js';
++import { ReferencesModel } from '../../../../editor/contrib/gotoSymbol/browser/referencesModel.js';
++import { getNLSLanguage, localize } from '../../../../nls.js';
++import { MenuId, MenuRegistry } from '../../../../platform/actions/common/actions.js';
++import { CommandsRegistry } from '../../../../platform/commands/common/commands.js';
++import { ContextKeyExpr } from '../../../../platform/contextkey/common/contextkey.js';
++import { TextEditorSelectionRevealType } from '../../../../platform/editor/common/editor.js';
++import { IInstantiationService } from '../../../../platform/instantiation/common/instantiation.js';
++import { KeybindingsRegistry, KeybindingWeight } from '../../../../platform/keybinding/common/keybindingsRegistry.js';
++import { ILabelService } from '../../../../platform/label/common/label.js';
++import { InQuickInputContextKey } from '../../../../platform/quickinput/browser/quickInput.js';
++import { IQuickInputService } from '../../../../platform/quickinput/common/quickInput.js';
++import { IUriIdentityService } from '../../../../platform/uriIdentity/common/uriIdentity.js';
++import { EditorAreaFocusContext, EditorPartModalVisibleContext, IsAuxiliaryWindowContext } from '../../../common/contextkeys.js';
++import { IEditorService } from '../../../services/editor/common/editorService.js';
++import { IWorkbenchLayoutService } from '../../../services/layout/browser/layoutService.js';
++import { cyclePopupFocus, toolEditor } from './islandsControls.js';
++
++const chinese = getNLSLanguage() === 'zh-cn';
++const command = 'cloudStudio.quickDefinition';
++const inPopup = 'cloudStudio.inQuickDefinition';
++const title = chinese ? '快速定义' : localize('quickDefinition.title', "Quick Definition");
++const kinds = {
++	definition: chinese ? '定义' : localize('quickDefinition.definition', "Definition"),
++	type: chinese ? '类型定义' : localize('quickDefinition.type', "Type Definition"),
++	implementation: chinese ? '实现' : localize('quickDefinition.implementation', "Implementation")
++};
++type Kind = keyof typeof kinds;
++const editorContext = ContextKeyExpr.and(ContextKeyExpr.has('cloudStudio.islandsEditor'), EditorContextKeys.isInEmbeddedEditor.toNegated(),
++	ContextKeyExpr.not('inReferenceSearchEditor'), EditorPartModalVisibleContext.toNegated(), IsAuxiliaryWindowContext.toNegated(),
++	ContextKeyExpr.or(EditorContextKeys.hasDefinitionProvider, EditorContextKeys.hasTypeDefinitionProvider, EditorContextKeys.hasImplementationProvider));
++const shortcuts = ContextKeyExpr.and(ContextKeyExpr.has('cloudStudio.toolShortcuts'), EditorContextKeys.isComposing.toNegated(), IsAuxiliaryWindowContext.toNegated());
++KeybindingsRegistry.registerKeybindingRule({
++	id: command, primary: KeyMod.CtrlCmd | KeyMod.Shift | KeyCode.KeyI, mac: { primary: KeyMod.CtrlCmd | KeyCode.KeyY },
++	when: ContextKeyExpr.and(shortcuts, editorContext, EditorAreaFocusContext, EditorContextKeys.editorTextFocus, InQuickInputContextKey.toNegated()),
++	weight: KeybindingWeight.WorkbenchContrib + 10
++});
++
++// 方向键只在弹窗工具栏切换目标. 预览正文中的方向键留给只读编辑器.
++const actions = [['previous', KeyCode.LeftArrow], ['next', KeyCode.RightArrow], ['open', KeyCode.F4]] as const;
++type Action = typeof actions[number][0];
++for (const [action, primary] of actions) {
++	KeybindingsRegistry.registerKeybindingRule({
++		id: command + '.' + action, primary, weight: KeybindingWeight.WorkbenchContrib + 10,
++		when: ContextKeyExpr.and(shortcuts, InQuickInputContextKey, ContextKeyExpr.has(inPopup),
++			action === 'open' ? undefined : EditorContextKeys.textInputFocus.toNegated())
++	});
++}
++
++export class IslandsQuickDefinition extends Disposable {
++	private readonly session = this._register(new MutableDisposable<DisposableStore>());
++	private runAction: ((action: Action) => void) | undefined;
++
++	constructor(
++		@IWorkbenchLayoutService private readonly layout: IWorkbenchLayoutService,
++		@IEditorService private readonly editors: IEditorService,
++		@IQuickInputService private readonly quick: IQuickInputService,
++		@IInstantiationService private readonly instantiation: IInstantiationService,
++		@ILanguageFeaturesService private readonly languages: ILanguageFeaturesService,
++		@ITextModelService private readonly models: ITextModelService,
++		@IUriIdentityService private readonly identity: IUriIdentityService,
++		@ILabelService private readonly labels: ILabelService
++	) {
++		super();
++		this._register(CommandsRegistry.registerCommand(command, (_accessor, resource?: URI, hit?: Position, editorId?: string) => this.show(resource, hit, editorId)));
++		for (const [action] of actions) {
++			this._register(CommandsRegistry.registerCommand(command + '.' + action, () => this.runAction?.(action)));
++		}
++		this._register(MenuRegistry.appendMenuItem(MenuId.EditorContext, {
++			command: { id: command, title }, when: editorContext, group: 'navigation', order: 1.5
++		}));
++	}
++
++	private show(resource?: URI, hit?: Position, editorId?: string): void {
++		const root = this.layout.mainContainer;
++		if (this.layout.activeContainer !== root || !root.matches('.monaco-workbench.cloud-islands-layout') || this.session.value) {
++			return;
++		}
++		const control = this.editors.activeTextEditorControl;
++		const editor = toolEditor(control, editorId);
++		const model = editor?.getModel();
++		const position = hit ?? editor?.getPosition();
++		if (!editor || !model || !position
++			|| (URI.isUri(resource) && !this.identity.extUri.isEqual(resource, model.uri))) {
++			return;
++		}
++
++		const store = new DisposableStore();
++		this.session.value = store;
++		const widget = this.quick.createQuickWidget();
++		const popup = $('.islands-quick-definition', { role: 'dialog', 'aria-label': title });
++		widget.widget = popup;
++		store.add(cyclePopupFocus(popup));
++		widget.contextKey = inPopup;
++		const bar = append(popup, $('.definition-bar'));
++		const modes = append(bar, $('.definition-modes', { role: 'group', 'aria-label': title }));
++		const button = (parent: HTMLElement, label: string, icon?: string) => {
++			const node = append(parent, $<HTMLButtonElement>('button', { type: 'button', title: label, 'aria-label': label }));
++			if (icon) {
++				append(node, $('span.codicon.codicon-' + icon, { 'aria-hidden': 'true' }));
++			} else {
++				node.textContent = label;
++			}
++			return node;
++		};
++		const tabs = new Map<Kind, HTMLButtonElement>();
++		for (const kind of Object.keys(kinds) as Kind[]) {
++			tabs.set(kind, button(modes, kinds[kind]));
++		}
++		const previous = button(bar, chinese ? '上一个目标' : localize('quickDefinition.previous', "Previous Target"), 'chevron-left');
++		const count = append(bar, $('span.definition-count', { 'aria-live': 'polite' }));
++		const next = button(bar, chinese ? '下一个目标' : localize('quickDefinition.next', "Next Target"), 'chevron-right');
++		const open = button(bar, chinese ? '在编辑器中打开' : localize('quickDefinition.open', "Open in Editor"), 'go-to-file');
++		const close = button(bar, chinese ? '关闭' : localize('quickDefinition.close', "Close"), 'close');
++		const header = append(popup, $('.definition-file', { 'aria-live': 'polite' }));
++		append(header, $('span.codicon.codicon-file-code', { 'aria-hidden': 'true' }));
++		const name = append(header, $('strong'));
++		const path = append(header, $('bdi'));
++		const body = append(popup, $('.definition-body'));
++		const host = append(body, $('.definition-code'));
++		const status = append(body, $('.definition-status', { role: 'status' }));
++
++		store.add(widget.onDidHide(() => this.session.clear()));
++		store.add(widget);
++		store.add(toDisposable(() => {
++			this.runAction = undefined;
++			popup.remove();
++		}));
++		// 源编辑器只用于取坐标和字体. 不写入选区、滚动状态或预览装饰.
++		const hide = () => widget.hide();
++		store.add(editor.onDidDispose(hide));
++		store.add(editor.onDidChangeModel(hide));
++		store.add(model.onDidChangeContent(hide));
++		store.add(model.onDidChangeLanguage(hide));
++		widget.show();
++		const font = editor.getOption(EditorOption.fontInfo);
++		const target = store.add(new MutableDisposable<DisposableStore>());
++		const preview = store.add(this.instantiation.createInstance(CodeEditorWidget, host, {
++			readOnly: true, domReadOnly: true, automaticLayout: true, contextmenu: false, ariaLabel: title,
++			fontFamily: font.fontFamily, fontSize: font.fontSize, lineHeight: font.lineHeight,
++			minimap: { enabled: false }, folding: false, glyphMargin: false, scrollBeyondLastLine: false,
++			renderLineHighlight: 'none', stickyScroll: { enabled: false }, padding: { top: 8, bottom: 8 },
++			overviewRulerLanes: 0, overviewRulerBorder: false, lineNumbersMinChars: 3
++		}, { isSimpleWidget: true, contributions: [] }));
++		const highlight = preview.createDecorationsCollection();
++		const query = store.add(new DisposableStore());
++		let links: LocationLink[] = [];
++		let index = 0;
++		let selection: Range | undefined;
++
++		const reset = (message: string) => {
++			target.clear();
++			selection = undefined;
++			open.disabled = true;
++			previous.disabled = links.length < 2;
++			next.disabled = links.length < 2;
++			count.textContent = links.length ? (index + 1) + '/' + links.length : '0/0';
++			header.hidden = !links.length;
++			status.textContent = message;
++			status.hidden = !message;
++		};
++
++		// 每次只借用一个文件的模型. 快速翻页时晚到的引用必须直接释放.
++		const display = async (at: number) => {
++			index = (at + links.length) % links.length;
++			const link = links[index];
++			reset(chinese ? '正在读取代码…' : localize('quickDefinition.reading', "Loading source…"));
++			const lease = new DisposableStore();
++			target.value = lease;
++			name.textContent = this.labels.getUriBasenameLabel(link.uri);
++			const range = link.targetSelectionRange ?? link.range;
++			path.textContent = this.labels.getUriLabel(link.uri, { relative: true }) + ':' + range.startLineNumber + ':' + range.startColumn;
++			header.title = this.labels.getUriLabel(link.uri);
++			try {
++				const ref = await this.models.createModelReference(link.uri);
++				if (lease.isDisposed) {
++					ref.dispose();
++					return;
++				}
++				const document = ref.object.textEditorModel;
++				lease.add(toDisposable(() => preview.setModel(null)));
++				lease.add(ref);
++				lease.add(document.onDidChangeContent(hide));
++				const location = document.validateRange(range);
++				preview.setModel(document);
++				preview.layout();
++				highlight.set([
++					{ range: Range.collapseToStart(location), options: { description: 'islands-quick-definition-line', isWholeLine: true, className: 'definition-line' } },
++					{ range: location, options: { description: 'islands-quick-definition-match', inlineClassName: 'definition-match' } }
++				]);
++				preview.revealRangeInCenter(Range.collapseToStart(location));
++				selection = location;
++				open.disabled = false;
++				status.hidden = true;
++			} catch {
++				if (!lease.isDisposed) {
++					reset(chinese ? '无法读取目标文件' : localize('quickDefinition.unreadable', "Cannot read the target file"));
++				}
++			}
++		};
++
++		const lookup = async (kind: Kind) => {
++			query.clear();
++			const source = new CancellationTokenSource();
++			query.add(toDisposable(() => source.dispose(true)));
++			for (const [key, tab] of tabs) {
++				tab.setAttribute('aria-pressed', String(key === kind));
++			}
++			links = [];
++			reset(chinese ? '正在查找…' : localize('quickDefinition.loading', "Searching…"));
++			const token = source.token;
++			try {
++				const results = await (kind === 'type'
++					? getTypeDefinitionsAtPosition(this.languages.typeDefinitionProvider, model, position, false, token)
++					: kind === 'implementation'
++						? getImplementationsAtPosition(this.languages.implementationProvider, model, position, false, token)
++						: getDefinitionsAtPosition(this.languages.definitionProvider, model, position, false, token));
++				if (token.isCancellationRequested) {
++					return;
++				}
++				// 复用原生去重和首选目标, 不创建 Peek 或跳转历史.
++				const references = query.add(new ReferencesModel(results, title));
++				links = references.references.map(ref => ref.link);
++				if (links.length) {
++					const first = references.firstReference()!;
++					await display(references.references.indexOf(first));
++				} else {
++					reset(chinese ? '没有找到匹配的目标' : localize('quickDefinition.empty', "No matching targets found"));
++				}
++			} catch (error) {
++				if (!token.isCancellationRequested) {
++					reset(chinese ? '无法查询目标' : localize('quickDefinition.failed', "Could not retrieve targets"));
++					onUnexpectedError(error);
++				}
++			}
++		};
++
++		this.runAction = action => {
++			if (this.quick.currentQuickInput !== widget) {
++				return;
++			}
++			if (action === 'open') {
++				if (selection) {
++					const resource = links[index].uri;
++					hide();
++					this.editors.openEditor({ resource, options: { selection, selectionRevealType: TextEditorSelectionRevealType.CenterIfOutsideViewport } }).catch(onUnexpectedError);
++				}
++			} else if (links.length > 1) {
++				// 翻页时加载状态会禁用“打开”, 先保留弹层内的键盘焦点.
++				if (open.matches(':focus')) {
++					(action === 'previous' ? previous : next).focus();
++				}
++				void display(index + (action === 'previous' ? -1 : 1));
++			}
++		};
++		for (const [kind, tab] of tabs) {
++			store.add(addDisposableListener(tab, EventType.CLICK, () => void lookup(kind)));
++		}
++		for (const [node, action] of [[previous, 'previous'], [next, 'next'], [open, 'open']] as const) {
++			store.add(addDisposableListener(node, EventType.CLICK, () => this.runAction?.(action)));
++		}
++		store.add(addDisposableListener(close, EventType.CLICK, hide));
++		tabs.get('definition')!.focus();
++		void lookup('definition');
++	}
++}
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsShowUsages.ts
+@@ -0,0 +1,507 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import { $, addDisposableListener, append, DisposableResizeObserver, EventHelper, EventType, reset } from '../../../../base/browser/dom.js';
++import { IListRenderer } from '../../../../base/browser/ui/list/list.js';
++import { List } from '../../../../base/browser/ui/list/listWidget.js';
++import { RunOnceScheduler } from '../../../../base/common/async.js';
++import { CancellationToken, CancellationTokenSource } from '../../../../base/common/cancellation.js';
++import { onUnexpectedError, onUnexpectedExternalError } from '../../../../base/common/errors.js';
++import { KeyCode, KeyMod } from '../../../../base/common/keyCodes.js';
++import { Disposable, DisposableMap, DisposableStore, MutableDisposable, toDisposable } from '../../../../base/common/lifecycle.js';
++import { URI } from '../../../../base/common/uri.js';
++import { Position } from '../../../../editor/common/core/position.js';
++import { Range } from '../../../../editor/common/core/range.js';
++import { EditorContextKeys } from '../../../../editor/common/editorContextKeys.js';
++import { Location, ReferenceProvider } from '../../../../editor/common/languages.js';
++import { ITextModel } from '../../../../editor/common/model.js';
++import { ILanguageFeaturesService } from '../../../../editor/common/services/languageFeatures.js';
++import { IModelService } from '../../../../editor/common/services/model.js';
++import { ITextModelService } from '../../../../editor/common/services/resolverService.js';
++import { getDeclarationsAtPosition, getDefinitionsAtPosition } from '../../../../editor/contrib/gotoSymbol/browser/goToSymbol.js';
++import { PeekContext } from '../../../../editor/contrib/peekView/browser/peekView.js';
++import { getNLSLanguage, localize } from '../../../../nls.js';
++import { MenuId, MenuRegistry } from '../../../../platform/actions/common/actions.js';
++import { CommandsRegistry } from '../../../../platform/commands/common/commands.js';
++import { ContextKeyExpr } from '../../../../platform/contextkey/common/contextkey.js';
++import { TextEditorSelectionRevealType } from '../../../../platform/editor/common/editor.js';
++import { FileChangesEvent, IFileService } from '../../../../platform/files/common/files.js';
++import { KeybindingsRegistry, KeybindingWeight } from '../../../../platform/keybinding/common/keybindingsRegistry.js';
++import { ILabelService } from '../../../../platform/label/common/label.js';
++import { InQuickInputContextKey } from '../../../../platform/quickinput/browser/quickInput.js';
++import { IQuickInputService } from '../../../../platform/quickinput/common/quickInput.js';
++import { IUriIdentityService } from '../../../../platform/uriIdentity/common/uriIdentity.js';
++import { IWorkspaceContextService } from '../../../../platform/workspace/common/workspace.js';
++import { EditorAreaFocusContext, EditorPartModalVisibleContext, IsAuxiliaryWindowContext } from '../../../common/contextkeys.js';
++import { IEditorService } from '../../../services/editor/common/editorService.js';
++import { IWorkbenchLayoutService } from '../../../services/layout/browser/layoutService.js';
++import { toolEditor } from './islandsControls.js';
++
++const command = 'cloudStudio.showUsages';
++const zh = getNLSLanguage() === 'zh-cn';
++const title = zh ? '显示用法' : localize('usages.title', "Show Usages");
++const declaration = zh ? '声明' : localize('usages.declaration', "Declaration");
++const available = ContextKeyExpr.and(ContextKeyExpr.has('cloudStudio.islandsEditor'), EditorContextKeys.hasReferenceProvider,
++	EditorContextKeys.isInEmbeddedEditor.toNegated(), PeekContext.notInPeekEditor, IsAuxiliaryWindowContext.toNegated(), EditorPartModalVisibleContext.toNegated());
++
++KeybindingsRegistry.registerKeybindingRule({
++	id: command, primary: KeyMod.CtrlCmd | KeyMod.Alt | KeyCode.F7, weight: KeybindingWeight.WorkbenchContrib,
++	when: ContextKeyExpr.and(available, ContextKeyExpr.has('cloudStudio.toolShortcuts'), EditorAreaFocusContext,
++		EditorContextKeys.editorTextFocus, EditorContextKeys.isComposing.toNegated(), InQuickInputContextKey.toNegated())
++});
++
++interface Usage extends Location {
++	readonly file: string;
++	readonly path: string;
++	readonly current: boolean;
++	readonly coordinate: string;
++	isDeclaration: boolean;
++	line?: string;
++	before?: string;
++	after?: string;
++}
++
++interface Row {
++	readonly usage: Usage;
++	readonly header: boolean;
++}
++
++function renderLine(parent: HTMLElement, usage: Usage): void {
++	const { line, range } = usage;
++	reset(parent);
++	if (line === undefined) {
++		parent.textContent = usage.file;
++		return;
++	}
++	// 列号与文本模型一致, 不先 trim 导致高亮偏移. 长行只绘制命中附近的代码.
++	const start = range.startColumn - 1;
++	const end = range.endLineNumber === range.startLineNumber ? range.endColumn - 1 : line.length;
++	const offset = Math.max(0, start - 44);
++	parent.append((offset ? '…' : '') + line.slice(offset, start).trimStart(),
++		$('mark', undefined, line.slice(start, Math.min(end, start + 100))), line.slice(end, end + 160));
++}
++
++export class IslandsShowUsages extends Disposable {
++	private readonly current = this._register(new MutableDisposable<DisposableStore>());
++
++	constructor(
++		@IWorkbenchLayoutService private readonly layout: IWorkbenchLayoutService,
++		@IQuickInputService private readonly quick: IQuickInputService,
++		@IEditorService private readonly editors: IEditorService,
++		@ITextModelService private readonly models: ITextModelService,
++		@IModelService private readonly modelService: IModelService,
++		@IFileService private readonly files: IFileService,
++		@IWorkspaceContextService private readonly workspace: IWorkspaceContextService,
++		@ILanguageFeaturesService private readonly languages: ILanguageFeaturesService,
++		@IUriIdentityService private readonly identity: IUriIdentityService,
++		@ILabelService private readonly labels: ILabelService
++	) {
++		super();
++		this._register(CommandsRegistry.registerCommand(command, (_accessor, resource?: URI, hit?: Position, editorId?: string) => this.show(resource, hit, editorId)));
++		this._register(MenuRegistry.appendMenuItem(MenuId.EditorContext, {
++			command: { id: command, title }, when: available, group: '1_modification', order: 0
++		}));
++	}
++
++	private async references(model: ITextModel, position: Position, providers: ReferenceProvider[], token: CancellationToken): Promise<Usage[]> {
++		const key = (item: Location) => this.identity.extUri.getComparisonKey(item.uri) + ':' + Range.lift(item.range).toString();
++		const results = new Map<string, Usage>();
++		let needsLookup = false;
++		// 各提供方单独做差集, 不用另一个扩展的结果推断声明.
++		await Promise.all(providers.map(async provider => {
++			const query = async (includeDeclaration: boolean) => {
++				try {
++					return await provider.provideReferences(model, position, { includeDeclaration }, token);
++				} catch (error) {
++					if (!token.isCancellationRequested) {
++						onUnexpectedExternalError(error);
++					}
++					return undefined;
++				}
++			};
++			const [all, uses] = await Promise.all([query(true), query(false)]);
++			if (token.isCancellationRequested) {
++				return;
++			}
++			const nonDeclarations = uses && new Set(uses.map(key));
++			const hits = all ?? uses ?? [];
++			let distinguished = false;
++			for (const hit of hits) {
++				const id = key(hit);
++				const isDeclaration = !!nonDeclarations && !nonDeclarations.has(id);
++				distinguished ||= isDeclaration;
++				const old = results.get(id);
++				if (old) {
++					old.isDeclaration ||= isDeclaration;
++					continue;
++				}
++				results.set(id, {
++					uri: hit.uri, range: hit.range, isDeclaration,
++					current: this.identity.extUri.isEqual(model.uri, hit.uri),
++					file: this.labels.getUriBasenameLabel(hit.uri), path: this.labels.getUriLabel(hit.uri, { relative: true }),
++					coordinate: hit.range.startLineNumber + ':' + hit.range.startColumn
++				});
++			}
++			needsLookup ||= hits.length > 0 && !distinguished;
++		}));
++
++		// 部分语言服务不区分 includeDeclaration. 仅标记精确命中的已有引用, 不把定义体内的调用也排除.
++		if (needsLookup && !token.isCancellationRequested) {
++			const locations = await Promise.allSettled([
++				getDeclarationsAtPosition(this.languages.declarationProvider, model, position, false, token),
++				getDefinitionsAtPosition(this.languages.definitionProvider, model, position, false, token)
++			]);
++			if (token.isCancellationRequested) {
++				return [];
++			}
++			for (const result of locations) {
++				if (result.status === 'rejected') {
++					onUnexpectedExternalError(result.reason);
++					continue;
++				}
++				for (const link of result.value) {
++					const usage = results.get(key({ uri: link.uri, range: link.targetSelectionRange ?? link.range }));
++					if (usage) {
++						usage.isDeclaration = true;
++					}
++				}
++			}
++		}
++		return [...results.values()].sort((a, b) => Number(b.current) - Number(a.current) || a.path.localeCompare(b.path)
++			|| a.uri.toString().localeCompare(b.uri.toString()) || Range.compareRangesUsingStarts(a.range, b.range));
++	}
++
++	private async readLines(items: Usage[], source: ITextModel, token: CancellationToken, refresh: () => void): Promise<void> {
++		const files = new Map<string, Usage[]>();
++		for (const item of items) {
++			const key = this.identity.extUri.getComparisonKey(item.uri);
++			const group = files.get(key) ?? [];
++			group.push(item);
++			files.set(key, group);
++		}
++		// 每个文件只解析一次, 包括未保存文本和虚拟文档. 只保留预览行, 不保留外部模型.
++		const queue = files.values();
++		await Promise.all(Array.from({ length: Math.min(4, files.size) }, async () => {
++			for (const group of queue) {
++				if (token.isCancellationRequested) {
++					return;
++				}
++				const ref = group[0].current ? undefined : await this.models.createModelReference(group[0].uri).catch(() => undefined);
++				try {
++					if (token.isCancellationRequested) {
++						return;
++					}
++					const model = group[0].current ? source : ref?.object.textEditorModel;
++					if (!model) {
++						continue;
++					}
++					for (const item of group) {
++						const n = item.range.startLineNumber;
++						if (n >= 1 && n <= model.getLineCount()) {
++							item.line = model.getLineContent(n);
++							item.before = n > 1 ? model.getLineContent(n - 1).slice(0, 200) : '';
++							item.after = n < model.getLineCount() ? model.getLineContent(n + 1).slice(0, 200) : '';
++						}
++					}
++					refresh();
++				} finally {
++					ref?.dispose();
++				}
++			}
++		}));
++	}
++
++	private async show(resource?: URI, hit?: Position, editorId?: string): Promise<void> {
++		if ((resource && !URI.isUri(resource)) || this._store.isDisposed || this.layout.activeContainer !== this.layout.mainContainer || !this.layout.mainContainer.classList.contains('cloud-islands-layout')) {
++			return;
++		}
++		// 正文菜单传入实际文档的 URI. 焦点交给弹层前确定差异编辑器的目标侧.
++		const control = this.editors.activeTextEditorControl;
++		const editor = toolEditor(control, editorId);
++		const model = editor?.getModel();
++		const position = hit ?? editor?.getPosition();
++		if (resource && !this.identity.extUri.isEqual(model?.uri, resource)) {
++			return;
++		}
++
++		const session = new DisposableStore();
++		this.current.value = session;
++		const widget = this.quick.createQuickWidget();
++		session.add(widget.onDidHide(() => this.current.clear()));
++		session.add(widget);
++		const popup = $('.islands-show-usages', { role: 'dialog', 'aria-label': title });
++		widget.widget = popup;
++		session.add(toDisposable(() => popup.remove()));
++		const header = append(popup, $('.usage-header'));
++		append(header, $('strong', undefined, title));
++		append(header, $('bdi', undefined, model && position ? model.getWordAtPosition(position)?.word ?? '' : ''));
++		const count = append(header, $('span.usage-count', { role: 'status' }));
++		const hint = zh ? '按代码文字过滤' : localize('usages.filter', "Filter by code text");
++		const input = append(header, $<HTMLInputElement>('input', {
++			role: 'combobox', placeholder: hint, 'aria-label': hint, 'aria-expanded': 'true', 'aria-autocomplete': 'list', autocomplete: 'off', spellcheck: 'false'
++		}));
++		const filters = append(popup, $('.usage-filters'));
++		const toggle = (label: string, checked: boolean) => {
++			const wrapper = append(filters, $('label'));
++			const box = append(wrapper, $<HTMLInputElement>('input', { type: 'checkbox' }));
++			box.checked = checked;
++			wrapper.append(label);
++			return box;
++		};
++		const include = toggle(zh ? '包含声明' : localize('usages.include', "Include declarations"), true);
++		const grouped = toggle(zh ? '按文件分组' : localize('usages.group', "Group by file"), true);
++		const current = toggle(zh ? '仅当前文件' : localize('usages.current', "Current file only"), false);
++		const body = append(popup, $('.usage-body'));
++		const empty = append(body, $('.usage-empty', { role: 'status' }));
++		const preview = append(popup, $('.usage-preview'));
++		const path = append(preview, $('bdi'));
++		const code = append(preview, $('pre'));
++		const renderer: IListRenderer<Row, HTMLElement> = {
++			templateId: 'usage', renderTemplate: row => row,
++			renderElement: ({ usage, header }, index, row) => {
++				reset(row);
++				if (header) {
++					append(row, $('.usage-file', undefined, usage.path));
++				}
++				const line = append(row, $('.usage-row'));
++				append(line, $('span.usage-coordinate', undefined, usage.coordinate));
++				if (usage.isDeclaration) {
++					append(line, $('span.usage-kind', undefined, declaration));
++				}
++				renderLine(append(line, $('code')), usage);
++				if (!grouped.checked && usage.line !== undefined) {
++					append(line, $('bdi', undefined, usage.file));
++				}
++			},
++			disposeTemplate: () => {}
++		};
++		const list = session.add(new List<Row>('IslandsShowUsages', body, {
++			getHeight: row => row.header ? 50 : 26, getTemplateId: () => renderer.templateId
++		}, [renderer], {
++			keyboardSupport: false, mouseSupport: false, multipleSelectionSupport: false,
++			accessibilityProvider: {
++				getWidgetRole: () => 'listbox', getRole: () => 'option', getWidgetAriaLabel: () => title,
++				getAriaLabel: ({ usage }) => [usage.path, usage.coordinate, usage.isDeclaration ? declaration : '', usage.line].join(' ')
++			}
++		}));
++		list.getHTMLElement().tabIndex = -1;
++		list.getHTMLElement().id = list.domId;
++		input.setAttribute('aria-controls', list.domId);
++		let items: Usage[] = [];
++		let preferred: Usage | undefined;
++		let loading = true;
++		let unavailable: string | undefined;
++		const select = (index: number, remember: boolean) => {
++			const usage = list.element(index).usage;
++			if (remember) {
++				preferred = usage;
++			}
++			list.setFocus([index]);
++			list.reveal(index);
++			input.setAttribute('aria-activedescendant', list.getElementID(index));
++			path.title = path.textContent = usage.path + ':' + usage.coordinate;
++			renderLine(code, usage);
++			if (usage.line !== undefined) {
++				code.prepend((usage.before ?? '') + '\n');
++				code.append('\n' + (usage.after ?? ''));
++			} else {
++				code.textContent = loading ? (zh ? '正在加载…' : localize('usages.loading', "Loading…")) : (zh ? '预览不可用' : localize('usages.unavailable', "Preview unavailable"));
++			}
++		};
++		const update = () => {
++			const query = input.value.trim().toLowerCase();
++			const rows: Row[] = [];
++			let selected = 0;
++			// 以引用对象而非行号保持选择. 暂时被筛掉时展示首项, 清除筛选后恢复.
++			for (const usage of items) {
++				if ((!include.checked && usage.isDeclaration) || (current.checked && !usage.current) || (query && !usage.line?.toLowerCase().includes(query))) {
++					continue;
++				}
++				if (usage === preferred) {
++					selected = rows.length;
++				}
++				rows.push({ usage, header: grouped.checked && !this.identity.extUri.isEqual(rows.at(-1)?.usage.uri, usage.uri) });
++			}
++			count.textContent = rows.length + ' / ' + items.length;
++			list.splice(0, list.length, rows);
++			preview.hidden = !rows.length;
++			empty.hidden = !!rows.length;
++			if (rows.length) {
++				select(selected, false);
++			} else {
++				input.removeAttribute('aria-activedescendant');
++				empty.textContent = unavailable ?? (loading ? (zh ? '正在查找用法…' : localize('usages.searching', "Searching for usages…"))
++					: items.length ? (zh ? '没有符合筛选条件的用法' : localize('usages.filtered', "No matching usages"))
++						: (zh ? '未找到用法' : localize('usages.none', "No usages found")));
++			}
++		};
++		const open = (usage: Usage) => {
++			widget.hide();
++			if (usage.current && editor && editor.getModel() === model) {
++				editor.setSelection(usage.range);
++				editor.revealRangeInCenterIfOutsideViewport(usage.range);
++				editor.focus();
++			} else {
++				this.editors.openEditor({ resource: usage.uri, options: {
++					selection: usage.range, selectionRevealType: TextEditorSelectionRevealType.CenterIfOutsideViewport
++				} }).catch(onUnexpectedError);
++			}
++		};
++		session.add(addDisposableListener(input, EventType.INPUT, update));
++		session.add(addDisposableListener(filters, EventType.CHANGE, update));
++		session.add(list.onMouseDown(({ browserEvent }) => browserEvent.preventDefault()));
++		session.add(list.onMouseClick(({ element, index, browserEvent }) => {
++			if (element && index !== undefined && browserEvent.button === 0 && !(browserEvent.target as HTMLElement).closest('.usage-file')) {
++				select(index, true);
++				input.focus();
++				if (browserEvent.detail === 2) {
++					open(element.usage);
++				}
++			}
++		}));
++		session.add(addDisposableListener(popup, EventType.KEY_DOWN, event => {
++			if (event.isComposing || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) {
++				return;
++			}
++			if (event.key === 'Escape') {
++				widget.hide();
++			} else if (event.key === 'Tab') {
++				const stops = [input, include, grouped, current];
++				const index = stops.indexOf(event.target as HTMLInputElement);
++				stops[(index + (event.shiftKey ? -1 : 1) + stops.length) % stops.length].focus();
++			} else if (list.length && !event.shiftKey) {
++				const index = list.getFocus()[0] ?? 0;
++				const step = Math.max(1, Math.floor(list.renderHeight / 26) - 1);
++				switch (event.key) {
++					case 'Enter': open(list.element(index).usage); break;
++					case 'ArrowDown': select((index + 1) % list.length, true); break;
++					case 'ArrowUp': select((index + list.length - 1) % list.length, true); break;
++					case 'PageDown': select(Math.min(list.length - 1, index + step), true); break;
++					case 'PageUp': select(Math.max(0, index - step), true); break;
++					default: return;
++				}
++			} else {
++				return;
++			}
++			EventHelper.stop(event, true);
++		}));
++
++		const cancel = () => widget.hide();
++		session.add(this.editors.onDidActiveEditorChange(cancel));
++		if (editor && model) {
++			session.add(editor.onDidChangeModel(cancel));
++			session.add(editor.onDidChangeCursorPosition(cancel));
++			session.add(model.onDidChangeLanguage(cancel));
++			session.add(model.onDidChangeContent(cancel));
++			session.add(model.onWillDispose(cancel));
++		}
++		widget.show();
++		const layout = () => list.layout(body.clientHeight, body.clientWidth);
++		const observer = session.add(new DisposableResizeObserver('IslandsShowUsages', layout));
++		session.add(observer.observe(body));
++		layout();
++		update();
++		input.focus();
++		const providers = model && this.languages.referenceProvider.ordered(model);
++		if (!model || !position || !providers?.length) {
++			empty.textContent = unavailable = !model ? (zh ? '请先打开文本编辑器' : localize('usages.editor', "Open a text editor first"))
++				: (zh ? '此语言没有可用的引用提供方' : localize('usages.provider', "No reference provider for this language"));
++			return;
++		}
++
++		const request = session.add(new MutableDisposable<DisposableStore>());
++		const retry = session.add(new RunOnceScheduler(() => query().catch(onUnexpectedError), 200));
++		const invalidate = () => {
++			// 先同步撤下可跳转的旧行. 重新定位期间保留输入和筛选, 不按旧坐标打开文件.
++			request.clear();
++			items = [];
++			loading = true;
++			update();
++			retry.schedule();
++		};
++		const query = async () => {
++			const scope = new DisposableStore();
++			request.value = scope;
++			const cts = new CancellationTokenSource();
++			const token = cts.token;
++			scope.add(toDisposable(() => cts.dispose(true)));
++
++			// 提供方返回前还不知道引用属于哪些文件, 暂存这段时间的变更, 只对实际命中失效.
++			let pending: FileChangesEvent[] | undefined = [];
++			const edited = new Set<string>();
++			const listeners = scope.add(new DisposableMap<ITextModel>());
++			const key = (uri: URI) => this.identity.extUri.getComparisonKey(uri);
++			const targets = new Map<string, URI>();
++			const watch = (document: ITextModel) => {
++				const id = key(document.uri);
++				if (document !== model && (pending || targets.has(id))) {
++					listeners.set(document, document.onDidChangeContent(() => {
++						if (pending) {
++							edited.add(id);
++						} else {
++							invalidate();
++						}
++					}));
++				}
++			};
++			this.modelService.getModels().forEach(watch);
++			scope.add(this.modelService.onModelAdded(watch));
++			scope.add(this.modelService.onModelRemoved(document => listeners.deleteAndDispose(document)));
++			scope.add(this.files.onDidFilesChange(event => {
++				if (pending) {
++					pending.push(event);
++					return;
++				}
++				for (const uri of targets.values()) {
++					if (event.contains(uri)) {
++						invalidate();
++						return;
++					}
++				}
++			}));
++
++			const result = await this.references(model, position, providers, token);
++			if (token.isCancellationRequested) {
++				return;
++			}
++			for (const item of result) {
++				if (!item.current) {
++					targets.set(key(item.uri), item.uri);
++				}
++			}
++			for (const document of listeners.keys()) {
++				if (!targets.has(key(document.uri))) {
++					listeners.deleteAndDispose(document);
++				}
++			}
++			for (const [id, uri] of targets) {
++				if (edited.has(id) || pending.some(event => event.contains(uri))) {
++					invalidate();
++					return;
++				}
++				// 工作区外的依赖文件没有工作区递归监听. 只在弹层显示时订阅这些目标.
++				if (!this.workspace.isInsideWorkspace(uri) && this.files.hasProvider(uri)) {
++					scope.add(this.files.watch(uri));
++				}
++			}
++			pending = undefined;
++			edited.clear();
++			items = result;
++			// 重查会重建引用对象. 先按文件和完整范围恢复原选择, 失效后再回到光标位置.
++			const previous = preferred;
++			preferred = (previous && items.find(item => this.identity.extUri.isEqual(item.uri, previous.uri) && Range.equalsRange(item.range, previous.range)))
++				?? items.find(item => item.current && Range.containsPosition(item.range, position)) ?? items[0];
++			update();
++			const refresh = scope.add(new RunOnceScheduler(update, 80));
++			await this.readLines(items, model, token, () => refresh.schedule());
++			if (!token.isCancellationRequested) {
++				refresh.cancel();
++				loading = false;
++				update();
++			}
++		};
++		await query();
++	}
++}
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/media/quickDefinition.css
+@@ -0,0 +1,103 @@
++/* 只改快速定义自己的弹层, 不改变工作台记住的选择器位置. */
++.monaco-workbench.cloud-islands-layout > .quick-input-widget:has(> .quick-input-html-widget > .islands-quick-definition) {
++	--definition-width: min(680px, 92%);
++	box-sizing: border-box;
++	width: var(--definition-width) !important;
++	left: calc((100% - var(--definition-width)) / 2) !important;
++	top: clamp(36px, 14%, 150px) !important;
++	border: 1px solid var(--islands-line) !important;
++	border-radius: 10px;
++	background: var(--islands-surface) !important;
++	color: var(--islands-text) !important;
++	box-shadow: var(--islands-shadow, var(--vscode-shadow-xl));
++	overflow: hidden;
++	& > .quick-input-header { display: none; }
++}
++
++.monaco-workbench.cloud-islands-layout .islands-quick-definition {
++	display: flex;
++	flex-direction: column;
++	height: min(430px, 72vh);
++	font: 13px/20px var(--vscode-font-family);
++
++	& :is(.definition-bar, .definition-modes, .definition-file) {
++		display: flex;
++		align-items: center;
++		gap: 3px;
++		min-width: 0;
++		box-sizing: border-box;
++	}
++	& .definition-bar {
++		min-height: 40px;
++		flex-wrap: wrap;
++		padding: 5px 8px;
++		background: var(--islands-frame);
++		border-bottom: 1px solid var(--islands-border);
++	}
++	& .definition-modes { margin-inline-end: auto; }
++	& .definition-bar button {
++		display: inline-flex;
++		align-items: center;
++		justify-content: center;
++		box-sizing: border-box;
++		height: 26px;
++		min-width: 26px;
++		padding: 0 4px;
++		border: 0;
++		border-radius: 5px;
++		background: transparent;
++		font: inherit;
++		color: inherit;
++		cursor: pointer;
++		&:enabled:hover { background: var(--islands-hover); }
++		&:focus-visible { outline: 2px solid var(--islands-accent); outline-offset: -2px; }
++		&:disabled { color: var(--islands-muted); opacity: .5; cursor: default; }
++	}
++	& .definition-modes button {
++		padding-inline: 9px;
++		white-space: nowrap;
++		&[aria-pressed="true"] { background: var(--islands-selected); color: var(--islands-text); }
++	}
++	& .definition-count {
++		min-width: 35px;
++		text-align: center;
++		font-size: 12px;
++		font-variant-numeric: tabular-nums;
++		color: var(--islands-muted);
++	}
++	& .definition-file {
++		flex: 0 0 32px;
++		padding-inline: 12px;
++		gap: 7px;
++		border-bottom: 1px solid var(--islands-border);
++		& strong, & bdi { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
++		& strong { flex: 0 0 auto; max-width: 47%; font-weight: 600; }
++		& bdi, & .codicon { color: var(--islands-muted); }
++		& bdi { font-size: 12px; }
++	}
++	& .definition-body {
++		position: relative;
++		flex: 1;
++		min-height: 0;
++		overflow: hidden;
++	}
++	& .definition-code, & .definition-status { position: absolute; inset: 0; }
++	& .definition-status {
++		display: grid;
++		place-items: center;
++		background: var(--islands-surface);
++		color: var(--islands-muted);
++	}
++	& .definition-status[hidden], & .definition-file[hidden] { display: none; }
++
++	/* 行标记和精确符号范围分层, 保持 Monaco 的语法颜色可辨. */
++	& .definition-code .definition-line {
++		background: color-mix(in srgb, var(--islands-selected) 55%, transparent);
++		box-shadow: inset 3px 0 var(--islands-accent);
++	}
++	& .definition-code .definition-match {
++		background: var(--islands-selected);
++		border-radius: 3px;
++		box-shadow: inset 0 -2px var(--islands-accent);
++	}
++}
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/media/showUsages.css
+@@ -0,0 +1,105 @@
++/* 只接管当前 Show Usages 的外壳, 不改变其他 Quick Input 的大小和位置. */
++.monaco-workbench.cloud-islands-layout > .quick-input-widget:has(> .quick-input-html-widget > .islands-show-usages) {
++	--usage-width: min(740px, 92%);
++	box-sizing: border-box;
++	width: var(--usage-width) !important;
++	left: calc((100% - var(--usage-width)) / 2) !important;
++	top: clamp(42px, 12%, 140px) !important;
++	background: var(--islands-popup, var(--islands-tool)) !important;
++	color: var(--islands-text) !important;
++	border: var(--vscode-strokeThickness) solid var(--islands-line) !important;
++	border-radius: var(--vscode-cornerRadius-xLarge);
++	box-shadow: var(--islands-shadow, var(--vscode-shadow-xl));
++	overflow: hidden;
++	animation: none !important;
++	& > .quick-input-header { display: none; }
++}
++
++.monaco-workbench.cloud-islands-layout .islands-show-usages {
++	font: var(--vscode-fontSize-body1)/20px var(--vscode-font-family);
++	& * { box-sizing: border-box; }
++	& :is(bdi, code, .usage-file) {
++		overflow: hidden;
++		text-overflow: ellipsis;
++		white-space: nowrap;
++		min-width: 0;
++	}
++	& :is(.usage-header, .usage-filters, .usage-row) {
++		display: flex;
++		align-items: center;
++		gap: 10px;
++		padding: 0 14px;
++		white-space: nowrap;
++	}
++	& .usage-header {
++		height: 40px;
++		background: var(--islands-frame);
++		& strong { font-weight: var(--vscode-fontWeight-semiBold); }
++		& bdi { font-family: var(--monaco-monospace-font); }
++		& input {
++			margin-inline-start: auto;
++			min-width: 140px;
++			width: 230px;
++			height: 26px;
++			padding: 0 8px;
++			font: inherit;
++			color: inherit;
++			background: var(--islands-surface);
++			border: 1px solid var(--islands-line);
++			border-radius: var(--vscode-cornerRadius-small);
++			&::placeholder { color: var(--islands-muted); }
++			&:focus { border-color: var(--islands-accent); outline: none !important; }
++		}
++	}
++	& .usage-filters {
++		height: 34px;
++		gap: 18px;
++		border-bottom: 1px solid var(--islands-border);
++		& label { display: flex; align-items: center; gap: 6px; }
++		& input {
++			margin: 0;
++			width: 14px;
++			height: 14px;
++			accent-color: var(--islands-focus);
++			&:focus-visible { outline: 2px solid var(--islands-accent); outline-offset: 1px; }
++		}
++	}
++	& .usage-body { position: relative; height: clamp(100px, 49vh - 58px, 360px); }
++	& .usage-empty {
++		position: absolute;
++		inset: 16px;
++		text-align: center;
++	}
++	& :is(.usage-count, .usage-file, .usage-empty, .usage-coordinate, .usage-row bdi, .usage-preview) {
++		color: var(--islands-muted);
++	}
++	& .usage-file {
++		height: 24px;
++		line-height: 24px;
++		padding: 0 12px;
++		font-size: var(--vscode-fontSize-label1);
++		background: var(--islands-frame);
++	}
++	& .usage-row {
++		height: 26px;
++		margin: 0 5px;
++		padding: 0 9px;
++		border-radius: var(--vscode-cornerRadius-small);
++		cursor: pointer;
++		&:hover { background: var(--islands-hover); }
++		& code { flex: 1; }
++		& bdi { max-width: 32%; }
++	}
++	& .monaco-list-row.focused .usage-row { background: var(--islands-selected); }
++	& .usage-coordinate { min-width: 56px; font-variant-numeric: tabular-nums; }
++	& .usage-kind { color: var(--islands-accent); }
++	& :is(code, pre) { font: inherit; font-family: var(--monaco-monospace-font); tab-size: 4; }
++	& mark { color: inherit; background: var(--vscode-editor-findMatchHighlightBackground); font-weight: 600; }
++	& .usage-preview {
++		padding: 5px 14px 8px;
++		background: var(--islands-surface);
++		border-top: 1px solid var(--islands-border);
++		& bdi { display: block; font-size: var(--vscode-fontSize-label1); }
++		& pre { margin: 0; height: 60px; overflow: auto; color: var(--islands-text); scrollbar-width: thin; }
++	}
++}

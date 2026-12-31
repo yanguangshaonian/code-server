@@ -56,6 +56,7 @@ test("mobile: only the authenticated ingress can upgrade, and each socket owns i
           released += 1
         },
       }
+      Object.assign(req, { args: { "user-data-dir": "/tmp" } })
       await bridgeMobile(req, fake)
     },
   )
