@@ -411,9 +411,9 @@
 +	}
 +}
 +
-+// Linux 文件时间取自最近一次时钟更新, 短命令的 ctime 可能略早于毫秒级开始通知.
++// 短命令的文件变更可能早于 Codex 报告的开始时间. 只放宽起点, 不延长命令结束后的归属时间.
 +function covers(command: ICommand, time: number): boolean {
-+	return time >= command.start - 4 && time < (command.end ?? Infinity) + 1;
++	return time >= command.start - 50 && time < (command.end ?? Infinity) + 1;
 +}
 +
 +/** 每轮只在发送前建立基线. 快命令的 started 通知到达时, 写入可能已经完成. */
@@ -921,7 +921,7 @@
  	const threadId = `thread-${id}`;
  	const context = { ...hostChatContext(session, chat), owner: disposables.add(new TestChatOwnerRef(session)) };
  	stateManager.createSession({ resource: session.toString(), provider: 'codex', title: id, status: SessionStatus.Idle, createdAt: new Date(0).toISOString(), modifiedAt: new Date(0).toISOString(), defaultChat: chat.toString() });
-@@ -6487,12 +6494,128 @@
+@@ -6487,12 +6494,148 @@
  		}
  	}
  	await sending;
@@ -969,6 +969,26 @@
 +		assert.deepStrictEqual(await second.finish(), []);
 +		assert.strictEqual(active.size, 0);
 +	});
++
++	for (const [leadMs, expected] of [[7, true], [50, true], [51, false]] as const) {
++		test(`零耗时命令的文件变更早于开始通知 ${leadMs} 毫秒时按边界归属`, async () => {
++			const agent = await createAgent(disposables);
++			const cwd = agent['_environmentService'].userHome.fsPath;
++			execFileSync('git', ['init', '-q'], { cwd, timeout: 5000 });
++			const shell = new CodexShellEdits(new Set(), new NullLogService());
++			await shell.begin([cwd]);
++
++			// 以实际 ctime 构造通知时间, 避免等待和调度抖动影响边界.
++			const path = join(cwd, 'design.txt');
++			fs.writeFileSync(path, 'updated', { flag: 'wx' });
++			const time = fs.statSync(path).ctimeMs + leadMs;
++			const item = { ...command, commandActions: [], cwd };
++			shell.record('host', item, time, 1);
++			shell.record('host', { ...item, status: 'completed', durationMs: 0, exitCode: 0 }, time, 2);
++			const edits = await shell.finish();
++			assert.deepStrictEqual(edits.map(edit => edit.path), expected ? [path] : []);
++		});
++	}
 +
 +	test('拒绝、用户命令、只读工具和时间窗外的写入都不生成 Undo', async () => {
 +		const agent = await createAgent(disposables);
