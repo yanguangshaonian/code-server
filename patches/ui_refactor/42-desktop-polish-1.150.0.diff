@@ -1,0 +1,770 @@
+--- a/lib/vscode/src/vs/platform/quickinput/browser/quickInputController.ts
++++ b/lib/vscode/src/vs/platform/quickinput/browser/quickInputController.ts
+@@ -1091,7 +1091,7 @@
+ 		// 通过工作台上下文识别最近项目和文件路径, 不依赖本地化的占位文本.
+ 		const recent = picker.contextKey === 'inRecentFilesPicker';
+ 		const path = picker instanceof QuickPick && !picker.matchOnLabel && this.contextKeyService.getContextKeyValue<boolean>('remoteFileDialogVisible');
+-		const kind = recent ? 'recent' : path ? 'path' : picker instanceof InputBox ? 'input' : 'pick';
++		const kind = recent ? 'recent' : path ? 'path' : picker.contextKey === 'cloudStudio.inChatHistory' ? 'history' : picker instanceof InputBox ? 'input' : 'pick';
+ 		if (data.islandsPicker !== kind) {
+ 			data.islandsPicker = kind;
+ 		}
+--- a/lib/vscode/src/vs/platform/quickinput/browser/quickInputList.ts
++++ b/lib/vscode/src/vs/platform/quickinput/browser/quickInputList.ts
+@@ -979,7 +979,7 @@
+ 
+ 	private _registerOnTreeModelChanged() {
+ 		this._register(this._tree.onDidChangeModel(() => {
+-			const visibleCount = this._itemElements.filter(e => !e.hidden).length;
++			const visibleCount = this._itemElements.filter(e => !e.hidden && !e.item.isNoResults).length;
+ 			this._visibleCountObservable.set(visibleCount, undefined);
+ 			if (this._hasCheckboxes) {
+ 				this._updateCheckedObservables();
+--- a/lib/vscode/src/vs/platform/quickinput/common/quickInput.ts
++++ b/lib/vscode/src/vs/platform/quickinput/common/quickInput.ts
+@@ -70,6 +70,8 @@
+  * Represents a quick pick item used in the quick pick UI.
+  */
+ export interface IQuickPickItem extends IQuickItem {
++	/** 仅用于提示没有结果的占位行, 不包括可以执行的替代操作. */
++	readonly isNoResults?: boolean;
+ 	/**
+ 	 * The type of the quick pick item. Used to distinguish between 'item' and 'separator'
+ 	 */
+--- a/lib/vscode/src/vs/platform/quickinput/test/browser/quickinput.test.ts
++++ b/lib/vscode/src/vs/platform/quickinput/test/browser/quickinput.test.ts
+@@ -164,6 +164,21 @@
+ 
+ 	teardown(() => {
+ 		sinon.restore();
++	});
++
++	test('Result count excludes the empty message but still counts actions with the same label', () => {
++		controller.layout({ height: 600, width: 900 }, 0);
++		const picker = store.add(controller.createQuickPick());
++		const action = { label: 'No matching results' };
++		picker.items = [action];
++		picker.show();
++		const count = () => fixture.querySelector('.quick-input-visible-count')!.textContent;
++		assert.strictEqual(count(), '1 Results');
++		picker.items = [{ ...action, isNoResults: true }];
++		assert.strictEqual(count(), '0 Results');
++		assert.strictEqual(fixture.querySelector('.quick-input-list .monaco-list-row')?.textContent, action.label);
++		picker.items = [action];
++		assert.strictEqual(count(), '1 Results');
+ 	});
+ 
+ 	test('Islands result menu focuses the clicked item without accepting it and releases the picker', () => {
+--- a/lib/vscode/src/vs/sessions/contrib/automations/browser/codeServerWorkbenchAutomations.contribution.ts
++++ b/lib/vscode/src/vs/sessions/contrib/automations/browser/codeServerWorkbenchAutomations.contribution.ts
+@@ -88,7 +88,7 @@
+ 				id: MenuId.ViewTitle,
+ 				group: 'navigation',
+ 				order: -1.5, // 排在重做 (-2) 和新建会话 (-1) 之间.
+-				when: ContextKeyExpr.and(ContextKeyExpr.equals('view', ChatViewId), ChatAutomationsEnabledContext, ContextKeyExpr.has(`config.${AUTOMATIONS_MODAL_SETTING}`)),
++				when: ContextKeyExpr.and(ContextKeyExpr.equals('view', ChatViewId), ContextKeyExpr.not('cloudStudio.automationsOnRail'), ChatAutomationsEnabledContext, ContextKeyExpr.has(`config.${AUTOMATIONS_MODAL_SETTING}`)),
+ 			},
+ 			precondition: ContextKeyExpr.and(ChatContextKeys.enabled, ChatAutomationsEnabledContext),
+ 		});
+--- a/lib/vscode/src/vs/sessions/contrib/automations/browser/usageDashboard.contribution.ts
++++ b/lib/vscode/src/vs/sessions/contrib/automations/browser/usageDashboard.contribution.ts
+@@ -96,7 +96,7 @@
+ 		super({
+ 			id: 'workbench.action.chat.tokenUsage', title, category: CHAT_CATEGORY, f1: true, icon: Codicon.graph,
+ 			precondition: ChatContextKeys.enabled,
+-			menu: { id: MenuId.ViewTitle, group: 'navigation', order: -1.6, when: ContextKeyExpr.equals('view', ChatViewId) },
++			menu: { id: MenuId.ViewTitle, group: 'navigation', order: -1.6, when: ContextKeyExpr.and(ContextKeyExpr.equals('view', ChatViewId), ContextKeyExpr.not('cloudStudio.usageOnRail')) },
+ 		});
+ 	}
+ 
+--- a/lib/vscode/src/vs/workbench/browser/parts/statusbar/statusbarPart.ts
++++ b/lib/vscode/src/vs/workbench/browser/parts/statusbar/statusbarPart.ts
+@@ -4,7 +4,7 @@
+  *--------------------------------------------------------------------------------------------*/
+ 
+ import './media/statusbarpart.css';
+-import { localize } from '../../../../nls.js';
++import { getNLSLanguage, localize } from '../../../../nls.js';
+ import { Disposable, DisposableStore, disposeIfDisposable, IDisposable, MutableDisposable, toDisposable } from '../../../../base/common/lifecycle.js';
+ import { MultiWindowParts, Part } from '../../part.js';
+ import { EventType as TouchEventType, Gesture, GestureEvent } from '../../../../base/browser/touch.js';
+@@ -441,12 +441,39 @@
+ 		}
+ 	}
+ 
++	// 导航栏把文件路径和状态部件放在同一行. 只在按键时读取实际顺序,
++	// 跳过已折叠的部件, Home / End 仍由工作台原有快捷键处理.
++	private focusNavigationItem(step: 1 | -1): boolean {
++		const bar = this.getContainer();
++		if (!bar?.closest('.cloud-islands-layout')) {
++			return false;
++		}
++		const path = Array.from(bar.children).find(child => child.classList.contains('islands-path'));
++		const items = path ? Array.from(path.children, segment => segment.firstElementChild)
++			.filter((button): button is HTMLElement => isHTMLElement(button) && button.offsetWidth > 0) : [];
++		// 左右区域各自滚动. 即使滚出可见范围, 也不能与相邻区域交错排序.
++		for (const side of [StatusbarAlignment.LEFT, StatusbarAlignment.RIGHT]) {
++			const labels = this.viewModel.getEntries(side).map(entry => entry.labelContainer).filter(label => label.offsetWidth > 0);
++			items.push(...labels.sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left));
++		}
++		if (items.length) {
++			const index = items.findIndex(item => item === bar.ownerDocument.activeElement);
++			const start = index < 0 && step < 0 ? 0 : index;
++			items[(start + step + items.length) % items.length].focus();
++		}
++		return true;
++	}
++
+ 	focusNextEntry(): void {
+-		this.viewModel.focusNextEntry();
++		if (!this.focusNavigationItem(1)) {
++			this.viewModel.focusNextEntry();
++		}
+ 	}
+ 
+ 	focusPreviousEntry(): void {
+-		this.viewModel.focusPreviousEntry();
++		if (!this.focusNavigationItem(-1)) {
++			this.viewModel.focusPreviousEntry();
++		}
+ 	}
+ 
+ 	isEntryFocused(): boolean {
+@@ -686,6 +713,17 @@
+ 	private getContextMenuActions(event: StandardMouseEvent): IAction[] {
+ 		const actions: IAction[] = [];
+ 
++		// 仅切换当前窗口的紧凑显示, 不写入用户对单个部件的显隐偏好.
++		const bar = this.getContainer();
++		if (bar?.closest('.cloud-islands-layout')) {
++			actions.push(toAction({
++				id: 'cloudStudio.showAdditionalWidgets',
++				label: getNLSLanguage() === 'zh-cn' ? '显示次要状态栏控件' : localize('showAdditionalWidgets', "Show Additional Widgets"),
++				checked: bar.classList.contains('islands-status-expanded'),
++				run: () => { bar.classList.toggle('islands-status-expanded'); }
++			}));
++		}
++
+ 		// Provide an action to hide the status bar at last
+ 		actions.push(toAction({ id: ToggleStatusbarVisibilityAction.ID, label: localize('hideStatusBar', "Hide Status Bar"), run: () => this.instantiationService.invokeFunction(accessor => new ToggleStatusbarVisibilityAction().run(accessor)) }));
+ 		actions.push(new Separator());
+@@ -739,6 +777,7 @@
+ 		const isInactive = !this.hostService.hasFocus || !isWindowActive;
+ 		const inactiveBackground = isInactive && !styleOverride?.background && hasFolder ? this.getColor(STATUS_BAR_INACTIVE_BACKGROUND) : undefined;
+ 		const backgroundColor = inactiveBackground || this.getColor(background) || '';
++		container.classList.toggle('has-status-override', !!styleOverride?.background);
+ 		container.style.backgroundColor = backgroundColor;
+ 		container.style.boxShadow = this.getId() === Parts.STATUSBAR_PART && this.layoutService.isFloatingPanelsEnabled() && !isHighContrast(this.theme.type) && backgroundColor
+ 			? `0 1px 0 ${backgroundColor}`
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsPicker.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsPicker.ts
+@@ -127,16 +127,7 @@
+ 			picker.title = this.options.historyTitle;
+ 			picker.matchOnDescription = true;
+ 			picker.placeholder = zh ? '搜索聊天记录' : localize('history.search', "Search chats");
+-			const close = {
+-				iconClass: ThemeIcon.asClassName(Codicon.close) + ' islands-history-close',
+-				tooltip: zh ? '关闭' : localize('history.close', "Close")
+-			};
+-			picker.buttons = [close];
+-			disposables.add(picker.onDidTriggerButton(button => {
+-				if (button === close) {
+-					picker.hide();
+-				}
+-			}));
++			picker.contextKey = 'cloudStudio.inChatHistory';
+ 
+ 			// 只看选择器实际筛选后的活动项, 不额外维护一份搜索结果.
+ 			const updateEmpty = () => {
+--- a/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsFrame.ts
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsFrame.ts
+@@ -27,6 +27,7 @@
+ import { IThemeService } from '../../../../platform/theme/common/themeService.js';
+ import { AuxiliaryBarFocusContext, EditorAreaFocusContext, EditorPartModalVisibleContext, IsAuxiliaryWindowContext, NotificationAttentionContext, NotificationsCenterVisibleContext, PanelFocusContext, SidebarFocusContext } from '../../../common/contextkeys.js';
+ import { IEditorGroupsService } from '../../../services/editor/common/editorGroupsService.js';
++import { IEditorService } from '../../../services/editor/common/editorService.js';
+ import { IWorkbenchLayoutService, Parts } from '../../../services/layout/browser/layoutService.js';
+ import { IViewsService } from '../../../services/views/common/viewsService.js';
+ import { ChatViewId } from '../../chat/browser/chat.js';
+@@ -110,6 +111,7 @@
+ 		@IWorkbenchLayoutService layout: IWorkbenchLayoutService,
+ 		@IThemeService theme: IThemeService,
+ 		@IEditorGroupsService groups: IEditorGroupsService,
++		@IViewsService views: IViewsService,
+ 		@IInstantiationService instantiation: IInstantiationService
+ 	) {
+ 		super();
+@@ -117,7 +119,7 @@
+ 		const parts = this._register(new DisposableStore());
+ 		const marker = 'cloud-islands-layout';
+ 		const hiddenTools: Parts[] = [];
+-		this._register(registerLogView());
++		const log = this._register(registerLogView(context, views));
+ 
+ 		// 先切换标记再重新布局. 同步触发的下一次布局不会重复创建面板.
+ 		const update = () => {
+@@ -128,6 +130,7 @@
+ 			// 原活动栏宽度切到零时, 网格会把空位分给相邻的项目栏. 不让这部分宽度随刷新反复累积.
+ 			const sidebarWidth = layout.isVisible(Parts.SIDEBAR_PART) ? layout.getSize(Parts.SIDEBAR_PART).width : undefined;
+ 			root.classList.toggle(marker, enabled);
++			log.setLayoutActive(enabled);
+ 			if (enabled) {
+ 				try {
+ 					if (interactions) {
+@@ -244,6 +247,8 @@
+ 	constructor(
+ 		@IWorkbenchLayoutService layout: IWorkbenchLayoutService,
+ 		@ICommandService commands: ICommandService,
++		@IEditorService editors: IEditorService,
++		@IEditorGroupsService groups: IEditorGroupsService,
+ 		@IContextKeyService context: IContextKeyService,
+ 		@IViewsService views: IViewsService,
+ 		@IHoverService hover: IHoverService,
+@@ -328,6 +333,22 @@
+ 		}));
+ 		updateChat();
+ 
++		// 以实际打开的编辑器为准. 从命令面板打开和按 Escape 关闭也会更新右轨.
++		const updateModal = () => {
++			const type = groups.activeModalEditorPart?.activeGroup.activeEditor?.typeId;
++			usage.ariaPressed = String(type === 'workbench.input.tokenUsage');
++			automations.ariaPressed = String(type === 'sessions.input.automations');
++		};
++		this._register(editors.onDidActiveEditorChange(updateModal));
++		updateModal();
++
++		// 右轨可用时才移除聊天标题中的同一操作. 布局回退时交还原菜单.
++		const usageOnRail = context.createKey<boolean>('cloudStudio.usageOnRail', false);
++		const automationsOnRail = context.createKey<boolean>('cloudStudio.automationsOnRail', false);
++		this._register(toDisposable(() => {
++			usageOnRail.reset();
++			automationsOnRail.reset();
++		}));
+ 		const modalSetting = 'chat.automations.modal';
+ 		const updateVisibility = () => {
+ 			// 通知中心已统一统计未读、静默和后台进度. 工具条只展示同一份状态.
+@@ -341,6 +362,8 @@
+ 			const available = !disabled && ChatContextKeys.enabled.getValue(context);
+ 			usage.hidden = !available;
+ 			automations.hidden = !available || !ChatAutomationsEnabledContext.getValue(context) || configuration.getValue(modalSetting) !== true;
++			usageOnRail.set(!usage.hidden);
++			automationsOnRail.set(!automations.hidden);
+ 		};
+ 		const watchedKeys = new Set([NotificationAttentionContext.key, NotificationsCenterVisibleContext.key, ChatContextKeys.enabled.key, ChatAutomationsEnabledContext.key]);
+ 		this._register(context.onDidChangeContext(e => {
+--- a/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsLog.ts
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsLog.ts
+@@ -117,7 +117,7 @@
+ const logEnabled = new RawContextKey<boolean>('cloudStudio.gitLogEnabled', false, true);
+ 
+ // 跟随工作台的停靠、分隔条和标签切换, 不向编辑器或面板外壳插入浮层.
+-export function registerLogView() {
++export function registerLogView(context: IContextKeyService, service: IViewsService) {
+ 	const containers = Registry.as<IViewContainersRegistry>(Extensions.ViewContainersRegistry);
+ 	const views = Registry.as<IViewsRegistry>(Extensions.ViewsRegistry);
+ 	const name = localize2('log.git', "Git");
+@@ -127,29 +127,39 @@
+ 	}, ViewContainerLocation.Panel, { doNotRegisterOpenCommand: true });
+ 	const descriptor = { id: logId, name, when: logEnabled, ctorDescriptor: new SyncDescriptor(GitLogPane) };
+ 	views.registerViews([descriptor], container);
+-	return toDisposable(() => {
+-		views.deregisterViews([descriptor], container);
+-		containers.deregisterViewContainer(container);
++	// 工具栏随宽度重建, 但已打开的日志属于工作台面板. 保留同一个视图和筛选,
++	// 不在恢复宽度时重新执行打开命令, 以免覆盖用户随后选中的工具.
++	const enabled = logEnabled.bindTo(context);
++	let active = false;
++	const listener = service.onDidChangeViewVisibility(event => {
++		if (event.id === logId && !active && !event.visible) {
++			enabled.reset();
++		}
+ 	});
++	return {
++		setLayoutActive(value: boolean) {
++			active = value;
++			enabled.set(active || service.isViewVisible(logId));
++		},
++		dispose() {
++			listener.dispose();
++			if (service.isViewVisible(logId)) {
++				service.closeView(logId);
++			}
++			enabled.reset();
++			views.deregisterViews([descriptor], container);
++			containers.deregisterViewContainer(container);
++		}
++	};
+ }
+ 
+ export class IslandsLog extends Disposable {
+ 	constructor(
+ 		@IWorkbenchLayoutService layout: IWorkbenchLayoutService,
+ 		@IDialogService dialogs: IDialogService,
+-		@IContextKeyService context: IContextKeyService,
+ 		@IViewsService views: IViewsService
+ 	) {
+ 		super();
+-		const enabled = logEnabled.bindTo(context);
+-		enabled.set(true);
+-		this._register(toDisposable(() => {
+-			// 先隐藏自己的活动面板. 直接撤销唯一视图会让宿主自行打开另一个面板 (例如终端).
+-			if (views.isViewVisible(logId)) {
+-				views.closeView(logId);
+-			}
+-			enabled.reset();
+-		}));
+ 		let request = 0;
+ 		this._register(CommandsRegistry.registerCommand('cloudStudio.gitLog', async (_accessor, root?: URI, ref?: ISCMHistoryItemRef) => {
+ 			const active = () => !this._store.isDisposed && !dialogs.hasDialog && layout.activeContainer === layout.mainContainer
+--- a/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsPath.ts
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsPath.ts
+@@ -74,7 +74,7 @@
+ 			'aria-label': (chinese ? '导航栏' : localize('path.label', "Navigation Bar"))
+ 		}));
+ 		this._register(toDisposable(() => path.remove()));
+-		this._register(bindWidgets(statusbar, hover));
++		this._register(toDisposable(() => statusbar.classList.remove('islands-status-expanded')));
+ 		const labels = this._register(instantiation.createInstance(ResourceLabels, DEFAULT_LABELS_CONTAINER));
+ 		const current = this._register(new DisposableStore());
+ 		const activeResource = () => EditorResourceAccessor.getCanonicalUri(this.editors.activeEditor, { supportSideBySide: SideBySideEditor.PRIMARY });
+@@ -91,7 +91,6 @@
+ 			}
+ 
+ 			const folder = workspace.getWorkspaceFolder(resource);
+-			const actions: HTMLElement[] = [];
+ 			let menuOpen = false;
+ 			const menu = (anchor: HTMLElement, items: IAction[]) => {
+ 				anchor.focus();
+@@ -112,9 +111,7 @@
+ 				const item = append(path, $('span.islands-path-item'));
+ 				const title = labelService.getUriLabel(uri);
+ 				const button = append(item, $('button', { type: 'button', 'aria-label': title }));
+-				actions.push(button);
+-				button.classList.toggle('islands-root', fileKind === FileKind.ROOT_FOLDER);
+-				labels.create(button).setFile(uri, { fileKind, hideIcon: fileKind !== FileKind.FILE, hidePath: true, title, labelEscapeNewLines: true });
++				labels.create(button).setFile(uri, { fileKind, hideIcon: fileKind === FileKind.FOLDER, hidePath: true, title, labelEscapeNewLines: true });
+ 
+ 				// 只复制用户右击的路径段. 项目树、活动编辑器或其他窗口的选区与此无关.
+ 				const showMenu = (event: MouseEvent | KeyboardEvent) => {
+@@ -135,6 +132,12 @@
+ 							items.push(toAction({ id: 'islands.path.siblings', label: chinese ? '显示同级项目' : localize('path.siblings', "Show Siblings"), run: () => this.browse(button, folder.uri, dirname(uri), uri) }));
+ 						}
+ 					}
++					if (fileKind === FileKind.FILE) {
++						items.push(toAction({
++							id: 'cloudStudio.fileStructure', label: chinese ? '文件结构' : localize('path.structure', "File Structure"),
++							run: () => this.commands.executeCommand('cloudStudio.fileStructure')
++						}));
++					}
+ 					menu(button, items);
+ 				};
+ 				current.add(addDisposableListener(button, EventType.CONTEXT_MENU, showMenu));
+@@ -147,7 +150,7 @@
+ 				// 工作区外的资源不推测可浏览的目录范围, 仍然返回现有编辑器.
+ 				if (!folder) {
+ 					current.add(addDisposableListener(button, EventType.CLICK, () => this.editors.activeEditorPane?.focus()));
+-					return item;
++					return { item, button };
+ 				}
+ 
+ 				// 目录预选路径的下一段, 文件预选自身. 上键或右键可直接转到目录的同级项.
+@@ -183,7 +186,7 @@
+ 					}
+ 				}));
+ 
+-				return item;
++				return { item, button };
+ 			};
+ 
+ 			if (!folder) {
+@@ -198,14 +201,13 @@
+ 				segments.push({ uri: joinPath(segments[segments.length - 1].uri, name), name });
+ 			}
+ 
+-			const root = add(folder.uri, FileKind.ROOT_FOLDER, segments[1]?.uri ?? resource);
++			const root = add(folder.uri, FileKind.ROOT_FOLDER, segments[1]?.uri ?? resource).item;
+ 			const more = append(path, $('span.islands-path-item'));
+ 			const moreLabel = (chinese ? '显示省略的目录' : localize('path.more', "Show Hidden Folders"));
+ 			const button = append(more, $('button', { type: 'button', 'aria-label': moreLabel, 'aria-haspopup': 'menu' }, '…'));
+ 			current.add(toolTip(button, hover));
+-			actions.push(button);
+-			const items = segments.map((dir, index) => index === 0 ? root : add(dir.uri, FileKind.FOLDER, segments[index + 1]?.uri ?? resource));
+-			const file = add(resource, FileKind.FILE);
++			const items = segments.map((dir, index) => index === 0 ? root : add(dir.uri, FileKind.FOLDER, segments[index + 1]?.uri ?? resource).item);
++			const { item: file, button: fileButton } = add(resource, FileKind.FILE);
+ 
+ 			// 省略号只列折叠的路径段, 选择后仍从同一个按钮向上展开.
+ 			current.add(addDisposableListener(button, EventType.CLICK, () => {
+@@ -221,20 +223,6 @@
+ 				menu(button, hidden);
+ 			}));
+ 
+-			// Tab 和 Enter/空格沿用按钮行为. 左右键到达边界后交回状态栏.
+-			current.add(addDisposableListener(path, EventType.KEY_DOWN, event => {
+-				if ((event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') || event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) {
+-					return;
+-				}
+-				const buttons = actions.filter(action => !action.parentElement?.hidden);
+-				const index = buttons.findIndex(button => button === event.target);
+-				const next = buttons[index + (event.key === 'ArrowLeft' ? -1 : 1)];
+-				if (index >= 0 && next) {
+-					EventHelper.stop(event, true);
+-					next.focus();
+-				}
+-			}));
+-
+ 			// 仅主编辑区未绑定的 Alt+Home 进入路径, 不截走列表或用户快捷键.
+ 			current.add(addDisposableListener(layout.mainContainer, EventType.KEY_DOWN, event => {
+ 				if (event.key !== 'Home' || !event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.defaultPrevented) {
+@@ -243,7 +231,7 @@
+ 				const key = new StandardKeyboardEvent(event);
+ 				if (layout.hasFocus(Parts.EDITOR_PART) && file.getClientRects().length && keybindings.softDispatch(key, key.target).kind === ResultKind.NoMatchingKb) {
+ 					EventHelper.stop(event, true);
+-					actions[actions.length - 1].focus();
++					fileButton.focus();
+ 				}
+ 			}));
+ 
+@@ -425,26 +413,6 @@
+ 	}
+ }
+ 
+-/** 折叠次要状态栏控件, 不改写原生条目的显隐设置. */
+-function bindWidgets(statusbar: HTMLElement, hover: IHoverService): DisposableStore {
+-	const store = new DisposableStore();
+-	const moreLabel = (chinese ? '更多状态栏控件' : localize('path.widgets', "More Status Bar Widgets"));
+-	const more = append(statusbar, $('button.islands-status-more.codicon.codicon-ellipsis', {
+-		type: 'button', 'aria-label': moreLabel, 'aria-expanded': 'false'
+-	}));
+-	store.add(toDisposable(() => more.remove()));
+-	store.add(toolTip(more, hover));
+-	store.add(addDisposableListener(more, EventType.CLICK, () => more.ariaExpanded = String(more.ariaExpanded !== 'true')));
+-	store.add(addDisposableListener(statusbar, EventType.KEY_DOWN, event => {
+-		if (event.key === 'Escape' && more.ariaExpanded === 'true') {
+-			EventHelper.stop(event, true);
+-			more.ariaExpanded = 'false';
+-			more.focus();
+-		}
+-	}));
+-	return store;
+-}
+-
+ /** 按实际文字和图标宽度折叠中段, 优先保留项目根、文件和最近的父目录. */
+ function fitPath(path: HTMLElement, directories: HTMLElement[], more: HTMLElement, file: HTMLElement): void {
+ 	for (const item of directories) {
+--- a/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsStatus.ts
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsStatus.ts
+@@ -67,9 +67,8 @@
+ 		// 文件状态入口始终可从 View 访问, 即使用户单独隐藏了某个组件.
+ 		const entry = (locked: boolean) => {
+ 			const label = locked ? (chinese ? '编辑器状态 (只读)' : localize('status.locked', "Editor Status (Read-only)")) : title;
+-			return { name: title, text: locked ? '$(lock)' : '$(file-code)', tooltip: label, ariaLabel: label, command: statusCommand };
++			return { name: title, text: locked ? '$(lock)' : '$(unlock)', tooltip: label, ariaLabel: label, command: statusCommand };
+ 		};
+-		const summary = this._register(part.addEntry(entry(false), statusCommand, StatusbarAlignment.RIGHT, 100.05));
+ 		this._register(part.overrideEntry('status.editor.eol', { command: `${statusCommand}.eol` }));
+ 
+ 		const current = this._register(new DisposableStore());
+@@ -79,10 +78,18 @@
+ 			const pane = this.editors.activeEditorPane;
+ 			const input = this.editors.activeEditor;
+ 			const editor = getCodeEditor(this.editors.activeTextEditorControl);
+-			const updateLock = () => summary.update(entry(!!input?.isReadonly() || !!editor?.getOption(EditorOption.readOnly)));
+-			updateLock();
+ 			if (input) {
++				const isLocked = () => !!input.isReadonly() || !!editor?.getOption(EditorOption.readOnly);
++				const summary = current.add(part.addEntry(entry(isLocked()), statusCommand, StatusbarAlignment.RIGHT, 100.05));
++				const updateLock = () => summary.update(entry(isLocked()));
+ 				current.add(input.onDidChangeCapabilities(updateLock));
++				if (editor) {
++					current.add(editor.onDidChangeConfiguration(e => {
++						if (e.hasChanged(EditorOption.readOnly)) {
++							updateLock();
++						}
++					}));
++				}
+ 			}
+ 			if (pane) {
+ 				current.add(pane.onDidChangeControl(bind));
+@@ -113,11 +120,6 @@
+ 			current.add(editor.onDidChangeCursorSelection(updatePosition));
+ 			current.add(editor.onDidChangeModelOptions(updateOptions));
+ 			current.add(editor.onDidChangeModel(bind));
+-			current.add(editor.onDidChangeConfiguration(e => {
+-				if (e.hasChanged(EditorOption.readOnly)) {
+-					updateLock();
+-				}
+-			}));
+ 			updateOptions();
+ 		};
+ 		this._register(this.editors.onDidActiveEditorChange(bind));
+--- a/lib/vscode/src/vs/workbench/contrib/islands/browser/media/assistant.css
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/media/assistant.css
+@@ -222,7 +222,7 @@
+ 		}
+ 	}
+ 
+-	&.cloud-islands-sessions .quick-input-widget:has(.islands-history-close) {
++	&.cloud-islands-sessions .quick-input-widget[data-islands-picker="history"] {
+ 		--islands-chat-icon: var(--islands-history-icon);
+ 		/* 只收起空列表的内边距, 保留原生 listbox 和焦点. */
+ 		&:has(> .quick-input-description:not(:empty)) > .quick-input-list {
+@@ -245,6 +245,10 @@
+ 
+ 	&.cloud-islands-usage .modal-editor-part:has(.usage-editor),
+ 	&.cloud-islands-automations .modal-editor-part:has(.automations-modal-editor) {
++		/* 只移除这两类工具窗的外框按钮, 保留编辑器操作、表单和标题右键菜单. */
++		& > .modal-editor-header > .modal-editor-action-container > :is(.modal-editor-action-separator, .monaco-toolbar) {
++			display: none;
++		}
+ 		& .modal-editor-header {
+ 			background-color: var(--islands-tool);
+ 			box-shadow: inset 0 -1px var(--islands-border);
+@@ -261,7 +265,7 @@
+ 		& .modal-editor-title .label-name { font-size: 13px; font-weight: 600; color: var(--islands-text); }
+ 	}
+ 
+-	&.cloud-islands-sessions .quick-input-widget:has(.islands-history-close) .quick-input-title::before {
++	&.cloud-islands-sessions .quick-input-widget[data-islands-picker="history"] .quick-input-title::before {
+ 		content: '';
+ 		display: inline-block;
+ 		width: 18px;
+@@ -272,7 +276,7 @@
+ 		mask: var(--islands-chat-icon) center / contain no-repeat;
+ 	}
+ 
+-	&.cloud-islands-sessions .quick-input-widget:has(.islands-history-close) > .quick-input-description:not(:empty)::before,
++	&.cloud-islands-sessions .quick-input-widget[data-islands-picker="history"] > .quick-input-description:not(:empty)::before,
+ 	&.cloud-islands-usage .usage-empty::before,
+ 	&.cloud-islands-automations .automations-modal-message.islands-empty::before {
+ 		content: '';
+--- a/lib/vscode/src/vs/workbench/contrib/islands/browser/media/gitLog.css
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/media/gitLog.css
+@@ -1,10 +1,24 @@
+ /* 尺寸取自工作台面板. 面板极低时由本视图滚动, 不给列表分配负高度. */
+-.monaco-workbench.cloud-islands-layout .pane-body.islands-log-body {
++.monaco-workbench .pane-body.islands-log-body {
+ 	overflow: auto;
+ 	scrollbar-width: thin;
+ }
+ 
+-.monaco-workbench.cloud-islands-layout .islands-git-log {
++/* 窗口变窄或切到高对比度时, 已打开的日志继续使用当前工作台主题. */
++.monaco-workbench:not(.cloud-islands-layout) .islands-git-log {
++	--islands-frame: var(--vscode-panel-background);
++	--islands-tool: var(--vscode-panel-background);
++	--islands-surface: var(--vscode-panel-background);
++	--islands-text: var(--vscode-foreground);
++	--islands-muted: var(--vscode-descriptionForeground);
++	--islands-line: var(--vscode-panel-border);
++	--islands-accent: var(--vscode-focusBorder);
++	--islands-hover: var(--vscode-toolbar-hoverBackground);
++	--islands-selected: var(--vscode-list-activeSelectionBackground);
++	--islands-inactive: var(--vscode-list-inactiveSelectionBackground);
++}
++
++.monaco-workbench .islands-git-log {
+ 	container-type: size;
+ 	scrollbar-color: var(--vscode-scrollbarSlider-background) transparent;
+ 	display: flex;
+--- a/lib/vscode/src/vs/workbench/contrib/islands/browser/media/islands.css
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/media/islands.css
+@@ -69,7 +69,7 @@
+ 
+ .monaco-workbench.cloud-islands-workbench .part.titlebar,
+ .monaco-workbench.cloud-islands-workbench .part.activitybar,
+-.monaco-workbench.cloud-islands-workbench .part.statusbar.matches-shell-background {
++.monaco-workbench.cloud-islands-workbench:not(.cloud-islands-layout) .part.statusbar.matches-shell-background:not(.has-status-override) {
+ 	background-color: var(--islands-frame) !important;
+ 	color: var(--islands-text) !important;
+ 	border-color: transparent !important;
+--- a/lib/vscode/src/vs/workbench/contrib/islands/browser/media/path.css
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/media/path.css
+@@ -6,7 +6,8 @@
+ /* 路径占满状态栏左端. 右侧保留原生部件, 不创建第二组看起来相同的按钮. */
+ .monaco-workbench.cloud-islands-layout .part.statusbar {
+ 	align-items: center;
+-	padding-inline: 12px 6px;
++	padding-inline: 10px;
++	font-family: var(--vscode-font-family);
+ 	font-size: 13px;
+ 	font-variant-numeric: tabular-nums;
+ 
+@@ -22,6 +23,7 @@
+ 	> .items-container > .statusbar-item {
+ 		flex: none;
+ 		box-sizing: border-box;
++		border-radius: 4px;
+ 
+ 		> .statusbar-item-label {
+ 			box-sizing: border-box;
+@@ -37,37 +39,18 @@
+ 		> [id="status.editor.indentation"] { order: 1; }
+ 	}
+ 
+-	/* 收起次要部件时不改写显隐设置, 方向键聚焦原生条目时仍能看见并操作它.
+-	 * 进度、任务、调试和异常状态始终保留. */
+-	&:has(> .islands-status-more[aria-expanded="false"]) {
++	/* 次要部件由右键菜单展开. 保留调试、进度、异常和扩展提供的独立状态. */
++	&:not(.islands-status-expanded) {
+ 		> .items-container > .statusbar-item:is(
+ 			[id="status.host"], [id="status.problems"], [id="status.problemsVisibility"], [id="status.forwardedPorts"],
+ 			[id^="status.scm."], [id="status.workspace.folderLocation"], [id="status.workbench.keyboardLayout"],
+ 			[id="chat.statusBarEntry"], [id="codex.statusBarEntry"]
+-		):not(:focus-within, .has-background-color) {
+-			position: absolute;
+-			width: 0;
+-			height: 0;
+-			padding: 0;
+-			overflow: hidden;
+-		}
+-	}
+-
+-	> .islands-status-more {
+-		box-sizing: border-box;
+-		flex: none;
+-		width: 24px;
+-		height: 20px;
+-		padding: 0;
+-		border: 0;
+-		border-radius: 4px;
+-		background: transparent;
+-		color: inherit;
+-		cursor: pointer;
+-	}
+-
+-	> .islands-path > .islands-path-item > button,
+-	> .islands-status-more {
++		):not(.has-background-color, .warning-kind, .error-kind) {
++			display: none;
++		}
++	}
++
++	> .islands-path > .islands-path-item > button {
+ 		&:hover,
+ 		&[aria-expanded="true"] {
+ 			background-color: var(--islands-hover);
+@@ -79,26 +62,25 @@
+ 		}
+ 	}
+ 
+-	/* 调试或无工作区时, 保留能与特殊底色搭配的原生前景色. */
+-	&.matches-shell-background {
++	/* 覆盖宿主写入的主题色与浮动面板补边, 调试等临时状态仍用原生配色. */
++	&:not(.has-status-override) {
++		background-color: var(--islands-frame) !important;
++		box-shadow: none !important;
++		--status-border-top-color: transparent !important;
+ 		--vscode-statusBarItem-hoverBackground: var(--islands-hover);
+ 		--vscode-statusBarItem-hoverForeground: var(--islands-text);
++		--vscode-statusBarItem-activeBackground: var(--islands-selected);
+ 		color: var(--islands-muted) !important;
+ 
+-		> .islands-path > .islands-path-item > button:is(:hover, :focus-visible, [aria-expanded="true"]),
+-		> .islands-status-more:is(:hover, :focus-visible, [aria-expanded="true"]) {
++		> .islands-path > .islands-path-item > button:is(:hover, :focus-visible, [aria-expanded="true"]) {
+ 			color: var(--islands-text);
+ 		}
+ 	}
+ }
+ 
+ /* 通知入口已在右侧工具条, 不在两个位置各画一个铃铛. */
+-.monaco-workbench.cloud-islands-layout:has(> .islands-rail > .islands-bell:not([hidden])) .part.statusbar > .items-container > [id="status.notifications"]:not(:focus-within) {
+-	position: absolute;
+-	width: 0;
+-	height: 0;
+-	padding: 0;
+-	overflow: hidden;
++.monaco-workbench.cloud-islands-layout:has(> .islands-rail > .islands-bell:not([hidden])) .part.statusbar > .items-container > [id="status.notifications"] {
++	display: none;
+ }
+ 
+ .monaco-workbench.cloud-islands-layout .part.statusbar > .islands-path {
+@@ -152,18 +134,6 @@
+ 	.monaco-icon-label {
+ 		align-items: center;
+ 	}
+-}
+-
+-/* 只标记项目根和文件, 中间目录用名称和分隔符串联. */
+-.monaco-workbench.cloud-islands-layout.file-icons-enabled .islands-path .islands-root::before {
+-	content: '';
+-	box-sizing: border-box;
+-	flex: none;
+-	width: 9px;
+-	height: 9px;
+-	border: 1px solid var(--islands-accent);
+-	border-radius: 2px;
+-	margin-inline-end: 4px;
+ }
+ 
+ .monaco-workbench.cloud-islands-layout .islands-path-popup {
+--- a/lib/vscode/src/vs/workbench/contrib/islands/browser/media/statusWidgets.css
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/media/statusWidgets.css
+@@ -7,16 +7,8 @@
+ .monaco-workbench.cloud-islands-layout .part.statusbar > .right-items {
+ 	> [id="cloudStudio.editorStatus"] {
+ 		display: flex;
+-		order: 5;
++		order: -1;
+ 		align-items: center;
+-
+-		&::after {
+-			content: '';
+-			height: 12px;
+-			border-inline-end: 1px solid currentColor;
+-			opacity: 0.28;
+-			margin-inline: 2px;
+-		}
+ 
+ 		> .statusbar-item-label .codicon {
+ 			font-size: 15px;
+@@ -43,7 +35,7 @@
+ 	}
+ }
+ 
+-.monaco-workbench.cloud-islands-layout .part.statusbar.matches-shell-background > .right-items > .islands-status-open > .statusbar-item-label {
++.monaco-workbench.cloud-islands-layout .part.statusbar:not(.has-status-override) > .right-items > .islands-status-open > .statusbar-item-label {
+ 	background-color: var(--islands-selected);
+ 	color: var(--islands-text);
+ }
+--- a/lib/vscode/src/vs/workbench/contrib/quickaccess/browser/commandsQuickAccess.ts
++++ b/lib/vscode/src/vs/workbench/contrib/quickaccess/browser/commandsQuickAccess.ts
+@@ -84,6 +84,7 @@
+ 		super({
+ 			showAlias: !Language.isDefaultVariant(),
+ 			noResultsPick: () => ({
++				isNoResults: true,
+ 				label: localize('noCommandResults', "No matching commands"),
+ 				commandId: ''
+ 			}),
+--- a/lib/vscode/src/vs/workbench/contrib/search/browser/anythingQuickAccess.ts
++++ b/lib/vscode/src/vs/workbench/contrib/search/browser/anythingQuickAccess.ts
+@@ -109,6 +109,7 @@
+ 	static PREFIX = '';
+ 
+ 	private static readonly NO_RESULTS_PICK: IAnythingQuickPickItem = {
++		isNoResults: true,
+ 		label: localize('noAnythingResults', "No matching results")
+ 	};
+ 
+--- a/lib/vscode/src/vs/workbench/contrib/search/browser/quickTextSearch/textSearchQuickAccess.ts
++++ b/lib/vscode/src/vs/workbench/contrib/search/browser/quickTextSearch/textSearchQuickAccess.ts
+@@ -394,6 +394,7 @@
+ 			picks: syncResult,
+ 			additionalPicks: allMatches.asyncResults
+ 				.then(asyncResults => (asyncResults.length + syncResult.length === 0) ? [{
++					isNoResults: true,
+ 					label: localize('noAnythingResults', "No matching results")
+ 				}] : this._getPicksFromMatches(asyncResults, MAX_FILES_SHOWN - matches.length))
+ 				.then(picks => {
+--- a/lib/vscode/src/vs/workbench/contrib/search/browser/symbolsQuickAccess.ts
++++ b/lib/vscode/src/vs/workbench/contrib/search/browser/symbolsQuickAccess.ts
+@@ -74,6 +74,7 @@
+ 		super(SymbolsQuickAccessProvider.PREFIX, {
+ 			canAcceptInBackground: true,
+ 			noResultsPick: {
++				isNoResults: true,
+ 				label: localize('noSymbolResults', "No matching workspace symbols")
+ 			}
+ 		});

@@ -38,7 +38,7 @@
   "result":{
     "version":1,"epoch":"chat-host-A","maxWaitMs":20000,"receiptLimit":256,
     "methods":["vscode/sessionTaskCommand","vscode/sessionTaskSync","vscode/sessionTaskOperation","vscode/chatControl"],
-    "features":["delta","wait","pendingInput","guardedControl","operationReceipts","chatLinks"]
+    "features":["delta","wait","pendingInput","guardedControl","operationReceipts","chatLinks","draftControl"]
   }
 }
 ```
@@ -163,7 +163,9 @@
 }
 ```
 
-只支持 chat/turnCancelled、chat/toolCallConfirmed、chat/toolCallResultConfirmed、chat/inputCompleted. action 的其他字段遵守协商好的 AHP 版本. 返回 `{"serverSeq":86}` 表示对应动作被接受. 停止聊天只取消匹配的活跃轮次, 不级联也不解除任务. auth 引用仍走原有 MCP 授权流程.
+基础控制支持 chat/turnCancelled、chat/toolCallConfirmed、chat/toolCallResultConfirmed、chat/inputCompleted. action 的其他字段遵守协商好的 AHP 版本. 返回 `{"serverSeq":86}` 表示对应动作被接受. 停止聊天只取消匹配的活跃轮次, 不级联也不解除任务. auth 引用仍走原有 MCP 授权流程.
+
+声明 draftControl 时还支持 chat/draftChanged. 工作台能力 `vscode/workspaceCapabilities.features.guardedSend` 为 true 时支持 chat/turnStarted 和新增 queued 消息的 chat/pendingMessageSet. 这三类操作须先订阅目标聊天, 详见[发送、草稿与断线确认](./mobile-control.md#发送草稿与断线确认).
 
 宿主在应用前检查活跃轮次、输入是否仍打开、工具是否仍处于对应审批阶段. 同轮恢复或出现新的待处理请求时, 旧观察版本可能被拒绝. 两端同时处理同一事项时, 只有首次有效操作交给提供方. 通过任务增量撤下对应引用, 不按轮次把后续问题一并去重. 聊天控制超时后按 AHP 权威状态确认, 不使用任务回执.
 

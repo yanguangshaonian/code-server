@@ -28,7 +28,7 @@
 
 ```jsonl
 {"jsonrpc":"2.0","id":1,"method":"vscode/workspaceCapabilities","params":{}}
-{"jsonrpc":"2.0","id":1,"result":{"version":1,"epoch":"host-id","gatewayEpoch":"gateway-id","roots":["file:///root/workspace","file:///root/files"],"transferPath":"/api/agent-host/files","features":{"chatModifiedAt":true,"artifacts":true,"activity":true,"sessionTasks":true,"terminal":true,"providers":true,"fileManagement":true,"fileTransfer":true,"git":true,"build":true,"systemMetrics":true,"portPreview":true,"processes":true,"fileSearch":true,"snapshots":true,"state":true}}}
+{"jsonrpc":"2.0","id":1,"result":{"version":1,"epoch":"host-id","gatewayEpoch":"gateway-id","roots":["file:///root/workspace","file:///root/files"],"transferPath":"/api/agent-host/files","features":{"chatModifiedAt":true,"artifacts":true,"activity":true,"review":true,"watch":true,"runtime":true,"messageStatus":true,"draftControl":true,"guardedSend":true,"health":true,"preview":true,"sessionTasks":true,"terminal":true,"providers":true,"fileManagement":true,"fileTransfer":true,"git":true,"build":true,"systemMetrics":true,"portPreview":true,"processes":true,"fileSearch":true,"snapshots":true,"state":true}}}
 ```
 
 宿主扩展只在支持原协作协议的非 relay 连接上注册. 移动入口补充 `gatewayEpoch`、根目录、传输路径及本机能力. 根目录为配置值, 具体挂载是否存在仍以访问结果为准. 文件功能面向 Linux, 可用 `CODE_SERVER_IOS_ROOTS` 传入冒号分隔的绝对目录, 不允许文件系统根. 工作台和宿主需要同样的环境及挂载.
@@ -42,6 +42,8 @@
 | 03 | fileTransfer | [HTTP 断点、校验、发布及取消](./mobile-transfer.md) |
 | 04 | artifacts | [workspaceArtifacts: 登记产物、来源和版本](./mobile-artifacts.md) |
 | 05, 13, 18, 19 | activity | [workspaceActivity: 待办、检索、事件、任务与宿主状态](./mobile-activity.md) |
+| 02, 03 | preview | [文本、缩略图和 ZIP 目录](./mobile-control.md#文件预览) |
+| 05, 17–20 | review, watch, runtime, messageStatus, draftControl, guardedSend, health | [工作集保留与撤销、前台同步、运行状态、消息确认和共享草稿](./mobile-control.md) |
 | 06 | terminal | [AHP PTY、订阅及 terminalAccess 控制权](./mobile-terminal.md) |
 | 07, 10, 11 | portPreview, systemMetrics, processes | [workspaceSystem: 本机端口、资源与进程](./mobile-system.md) |
 | 08 | git | [workspaceGit: 查询、预览并确认变更](./mobile-git.md) |

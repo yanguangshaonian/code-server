@@ -4,6 +4,8 @@
 
 ## 待办、事件与任务
 
+当 features.review 为 true 时, inbox 可传 `includeReviews:true` 同时返回独立的 `reviewPage`. 待审文件不随已读状态消失, 后续分页与前台刷新见[移动审查协议](./mobile-control.md).
+
 ```jsonl
 {"jsonrpc":"2.0","id":1,"method":"vscode/workspaceActivity","params":{"op":"inbox"}}
 {"jsonrpc":"2.0","id":1,"result":{"kind":"snapshot","cursor":"c1","upserts":[{"id":"i1","session":"ahp-session:/S","chat":"ahp-chat:/C","turnId":"T","title":"测试","agent":"sample","kind":"approval","requestId":"tool1","epoch":"h","fromSeq":27}],"removed":[],"partial":false}}

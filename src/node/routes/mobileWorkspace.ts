@@ -5,6 +5,7 @@ import { mobileContext, MobileContext, MobileError, mobilePath, toUri } from "./
 import { mobileBuild, runningBuilds } from "./mobileBuild"
 import { mobileGit } from "./mobileGit"
 import { fileMethods, fileMutations, isVirtualRead, mobileResource, workspaceError } from "./mobileResources"
+import { mobilePreview } from "./mobilePreview"
 import { mobileSearch } from "./mobileSearch"
 import { mobileSnapshots } from "./mobileSnapshots"
 import { mobileSystem } from "./mobileSystem"
@@ -38,6 +39,7 @@ const local = new Set([
   ...Object.keys(mutations),
   "vscode/workspaceFiles",
   "vscode/workspaceSearch",
+  "vscode/workspacePreview",
   "vscode/workspaceState",
   "vscode/workspaceOperation",
   "vscode/workspaceCancel",
@@ -201,6 +203,7 @@ export class MobileWorkspace {
       portPreview: linux && ctx.proxy,
       processes: linux,
       fileSearch: linux,
+      preview: linux,
       snapshots: linux,
       state: !!this.upstream.workspaceState,
     }
@@ -241,6 +244,8 @@ export class MobileWorkspace {
         return mobileGit(ctx, p)
       case "vscode/workspaceBuild":
         return mobileBuild(ctx, p)
+      case "vscode/workspacePreview":
+        return mobilePreview(ctx, p)
       case "vscode/workspaceSearch":
         return mobileSearch(ctx, p)
       case "vscode/workspaceSnapshots":

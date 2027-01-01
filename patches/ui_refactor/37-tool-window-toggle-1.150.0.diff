@@ -1,0 +1,183 @@
+--- a/lib/vscode/src/vs/workbench/browser/parts/auxiliarybar/auxiliaryBarActions.ts
++++ b/lib/vscode/src/vs/workbench/browser/parts/auxiliarybar/auxiliaryBarActions.ts
+@@ -9,7 +9,7 @@
+ import { ContextKeyExpr } from '../../../../platform/contextkey/common/contextkey.js';
+ import { registerIcon } from '../../../../platform/theme/common/iconRegistry.js';
+ import { Categories } from '../../../../platform/action/common/actionCommonCategories.js';
+-import { AuxiliaryBarMaximizeHiddenContext, AuxiliaryBarMaximizedContext, ChatPartVisibleContext, AuxiliaryBarVisibleContext, IsAuxiliaryWindowContext, IsSessionsWindowContext, SecondarySideBarVisibleContext } from '../../../common/contextkeys.js';
++import { AuxiliaryBarMaximizeHiddenContext, AuxiliaryBarMaximizedContext, ChatPartVisibleContext, AuxiliaryBarVisibleContext, IslandsToolWindowsContext, IsAuxiliaryWindowContext, IsSessionsWindowContext, SecondarySideBarVisibleContext } from '../../../common/contextkeys.js';
+ import { ViewContainerLocation, ViewContainerLocationToString } from '../../../common/views.js';
+ import { ActivityBarPosition, IWorkbenchLayoutService, LayoutSettings, Parts } from '../../../services/layout/browser/layoutService.js';
+ import { IPaneCompositePartService } from '../../../services/panecomposite/browser/panecomposite.js';
+@@ -82,7 +82,7 @@
+ 	},
+ 	group: 'navigation',
+ 	order: 2,
+-	when: ContextKeyExpr.equals(`config.${LayoutSettings.ACTIVITY_BAR_LOCATION}`, ActivityBarPosition.DEFAULT)
++	when: ContextKeyExpr.and(IslandsToolWindowsContext.toNegated(), ContextKeyExpr.equals(`config.${LayoutSettings.ACTIVITY_BAR_LOCATION}`, ActivityBarPosition.DEFAULT))
+ });
+ 
+ registerAction2(class extends Action2 {
+@@ -286,8 +286,8 @@
+ 				id: MenuId.AuxiliaryBarTitle,
+ 				group: 'navigation',
+ 				order: 1,
+-				// Restore stays while it is maximized, also where its view container does not offer to maximize it
+-				when: ContextKeyExpr.or(CAN_MAXIMIZE, AuxiliaryBarMaximizedContext),
++				// 工具条布局不创建标题按钮, 让原生工具栏同时回收分隔线和宽度.
++				when: ContextKeyExpr.and(IslandsToolWindowsContext.toNegated(), ContextKeyExpr.or(CAN_MAXIMIZE, AuxiliaryBarMaximizedContext)),
+ 			}
+ 		});
+ 	}
+--- a/lib/vscode/src/vs/workbench/common/contextkeys.ts
++++ b/lib/vscode/src/vs/workbench/common/contextkeys.ts
+@@ -191,6 +191,7 @@
+ 
+ //#region < --- Auxiliary Bar --- >
+ 
++export const IslandsToolWindowsContext = new RawContextKey<boolean>('cloudStudio.toolWindows', false, true);
+ export const ActiveAuxiliaryContext = new RawContextKey<string>('activeAuxiliary', '', localize('activeAuxiliary', "The identifier of the active auxiliary panel"));
+ export const AuxiliaryBarMaximizeHiddenContext = new RawContextKey<boolean>('auxiliaryBarMaximizeHidden', false, localize('auxiliaryBarMaximizeHidden', "Whether the active view container of the secondary side bar does not offer to maximize it"));
+ export const AuxiliaryBarFocusContext = new RawContextKey<boolean>('auxiliaryBarFocus', false, localize('auxiliaryBarFocus', "Whether the auxiliary bar has keyboard focus"));
+--- a/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsTools.ts
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsTools.ts
+@@ -14,8 +14,9 @@
+ import { Schemas } from '../../../../base/common/network.js';
+ import { ThemeIcon } from '../../../../base/common/themables.js';
+ import { getNLSLanguage, localize } from '../../../../nls.js';
+-import { MenuItemAction, MenuRegistry } from '../../../../platform/actions/common/actions.js';
++import { MenuId, MenuItemAction, MenuRegistry } from '../../../../platform/actions/common/actions.js';
+ import { CommandsRegistry, ICommandService } from '../../../../platform/commands/common/commands.js';
++import { ContextKeyExpr, IContextKeyService } from '../../../../platform/contextkey/common/contextkey.js';
+ import { IContextMenuService, IContextViewService } from '../../../../platform/contextview/browser/contextView.js';
+ import { IHoverService } from '../../../../platform/hover/browser/hover.js';
+ import { IKeybindingService } from '../../../../platform/keybinding/common/keybinding.js';
+@@ -23,8 +24,9 @@
+ import { IWorkspaceContextService } from '../../../../platform/workspace/common/workspace.js';
+ import { PaneComposite } from '../../../browser/panecomposite.js';
+ import type { ViewPaneContainer } from '../../../browser/parts/views/viewPaneContainer.js';
++import { IslandsToolWindowsContext } from '../../../common/contextkeys.js';
+ import { EditorResourceAccessor, SideBySideEditor } from '../../../common/editor.js';
+-import { IViewDescriptor, IViewDescriptorService, ViewContainerLocation } from '../../../common/views.js';
++import { IViewDescriptor, IViewDescriptorService, ViewContainerLocation, ViewContainerLocationToString } from '../../../common/views.js';
+ import { IActivityService, NumberBadge } from '../../../services/activity/common/activity.js';
+ import { IEditorService } from '../../../services/editor/common/editorService.js';
+ import { isHorizontal, IWorkbenchLayoutService, Parts } from '../../../services/layout/browser/layoutService.js';
+@@ -85,9 +87,27 @@
+ 		@IActivityService activity: IActivityService,
+ 		@IContextViewService contextView: IContextViewService,
+ 		@IEditorService editors: IEditorService,
+-		@IWorkspaceContextService workspace: IWorkspaceContextService
++		@IWorkspaceContextService workspace: IWorkspaceContextService,
++		@IContextKeyService context: IContextKeyService
+ 	) {
+ 		super();
++		// 跟随实际布局, 与快捷键开关无关. 退出时恢复原生标题操作.
++		const toolWindows = IslandsToolWindowsContext.bindTo(context);
++		toolWindows.set(true);
++		this._register(toDisposable(() => toolWindows.reset()));
++
++		// 根据窗口当前停靠位置选择隐藏命令. 只收起窗口, 不关闭会话、文件或终端.
++		for (const [location, id] of [
++			[ViewContainerLocation.Sidebar, 'workbench.action.closeSidebar'],
++			[ViewContainerLocation.AuxiliaryBar, 'workbench.action.closeAuxiliaryBar']
++		] as const) {
++			this._register(MenuRegistry.appendMenuItem(MenuId.ViewContainerTitle, {
++				command: { id, title: hide },
++				group: 'z_window',
++				when: ContextKeyExpr.equals('viewContainerLocation', ViewContainerLocationToString(location))
++			}));
++		}
++
+ 		const rail = append(layout.mainContainer, $('nav.islands-tools', {
+ 			'aria-label': chinese ? '工具窗口' : localize('tools.label', "Tool Windows")
+ 		}));
+@@ -349,7 +369,7 @@
+ 		let picker: HTMLButtonElement | undefined;
+ 		if (toolbar) {
+ 			this._register(toDisposable(() => toolbar.remove()));
+-			// 只有这一段参与容器查询. 先给原生操作和隐藏按钮留位, 再决定项目快捷操作能放下几个.
++			// 只有这一段参与容器查询. 先给原生操作留位, 再决定项目快捷操作能放下几个.
+ 			const shortcuts = append(toolbar, $('.islands-project-actions'));
+ 			picker = dropdown(shortcuts, 'project-picker', '', anchor => {
+ 				// 项目与打开的文件优先, 扩展视图保留注册时的名称和操作.
+@@ -434,12 +454,10 @@
+ 				windowActions.push(toAction({ id: 'islands.hide', label: hide, run: () => views.closeViewContainer(PROJECT) }));
+ 				pop(isHTMLButtonElement(target) ? target : picker!, Separator.join(actions, container?.getContextMenuActions() ?? [], windowActions), container?.titleActionRunner);
+ 			});
+-			button(toolbar, 'hide', hide, () => views.closeViewContainer(PROJECT));
+ 		}
+ 
+ 		const update = () => {
+ 			// 从命令或更多菜单打开未固定窗口时, 临时显示它的按钮, 关闭后不改变用户的固定顺序.
+-			const panel = views.getVisibleViewContainer(ViewContainerLocation.Panel);
+ 			const focused = views.getFocusedView()?.id;
+ 			const focusedContainer = focused && descriptors.getViewContainerByViewId(focused)?.id;
+ 			const split = pins.indexOf('');
+@@ -450,8 +468,8 @@
+ 			for (const item of items.values()) {
+ 				const { id, node, view, label } = item;
+ 				const index = pins.indexOf(id);
+-				const current = panel && containerOf(id, view) === panel.id && visible(id, view);
+-				node.hidden = (index < 0 && !current) || !isAvailable(item);
++				const checked = visible(id, view);
++				node.hidden = (index < 0 && !checked) || !isAvailable(item);
+ 				if (node.hidden) {
+ 					continue;
+ 				}
+@@ -461,7 +479,6 @@
+ 					divider.hidden = false;
+ 					divider.style.order = String(index * 2 - 1);
+ 				}
+-				const checked = visible(id, view);
+ 				node.ariaPressed = String(checked);
+ 				node.classList.toggle('islands-focused', checked && (view ? viewId(id) === focused : id === focusedContainer));
+ 				// 同一容器的活动仅标记一次, 不在 Structure 上重复显示项目活动.
+--- a/lib/vscode/src/vs/workbench/contrib/islands/browser/media/editor.css
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/media/editor.css
+@@ -381,14 +381,6 @@
+ 			outline-offset: -2px;
+ 		}
+ 	}
+-
+-	/* 工具窗口右上角是收起, 不关闭文件或终端实例. */
+-	& > .global-actions .action-label:is(.codicon-panel-close, .codicon-auxiliarybar-close)::before {
+-		content: var(--vscode-icon-remove-content);
+-		font-family: var(--vscode-icon-remove-font-family);
+-		background: none;
+-		mask: none;
+-	}
+ }
+ 
+ .monaco-workbench.cloud-islands-layout .part.panel {
+@@ -458,10 +450,9 @@
+ 	}
+ }
+ 
+-/* 分屏仍在标签栏右键菜单, 最大化仍在命令面板. 不移除原按钮, 避免工具栏的键盘导航断开. */
++/* 分屏仍在标签栏右键菜单. 不移除原按钮, 避免工具栏的键盘导航断开. */
+ @media (hover: hover) and (pointer: fine) {
+-	.monaco-workbench.cloud-islands-layout .part.editor:not(.modal-editor-part) .editor-group-container > .title:not(:hover, :focus-within) .editor-actions .action-label:is(.codicon-split-horizontal, .codicon-split-vertical),
+-	.monaco-workbench.cloud-islands-layout :is(.part.panel, :where(.cloud-islands-sessions) .part.auxiliarybar:has(.chat-viewpane)) > .title:not(:hover, :focus-within) > .global-actions .action-label:is(.codicon-panel-maximize, .codicon-auxiliarybar-maximize):not(.checked) {
++	.monaco-workbench.cloud-islands-layout .part.editor:not(.modal-editor-part) .editor-group-container > .title:not(:hover, :focus-within) .editor-actions .action-label:is(.codicon-split-horizontal, .codicon-split-vertical) {
+ 		opacity: 0;
+ 	}
+ }
+--- a/lib/vscode/src/vs/workbench/contrib/islands/browser/media/tools.css
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/media/tools.css
+@@ -22,7 +22,6 @@
+ 	& .islands-locate { --jb-icon: url("./actions/general/locate.svg"); }
+ 	& .islands-expand { --jb-icon: url("./actions/general/expandAll.svg"); }
+ 	& .islands-collapse { --jb-icon: url("./actions/general/collapseAll.svg"); }
+-	& .islands-hide { --jb-icon: url("./actions/general/remove.svg"); }
+ 
+ 	/* 固定项超过可用高度时保留滚动, 不覆盖底部导航. */
+ 	& > .islands-tools {
+@@ -75,7 +74,6 @@
+ 
+ 	& .islands-project-bar {
+ 		display: contents;
+-		& > .islands-hide { order: 3; }
+ 		&[hidden], &:not(.islands-folders) .islands-project-actions > button:not(.islands-project-picker) { display: none; }
+ 
+ 		& > .islands-project-actions {

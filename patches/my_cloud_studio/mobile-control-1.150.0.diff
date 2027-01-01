@@ -1,0 +1,1007 @@
+--- a/lib/vscode/src/vs/platform/agentHost/browser/agentHostProtocolClient.ts
++++ b/lib/vscode/src/vs/platform/agentHost/browser/agentHostProtocolClient.ts
+@@ -2079,7 +2079,8 @@
+ 
+ 	private _guardChatControl<T extends { type: string }>(action: T): T {
+ 		const caps = this._initializeResult.get()?._meta?.['vscode.sessionTasks'];
+-		if (caps?.version === 1 && (action.type === ActionType.ChatTurnCancelled || action.type === ActionType.ChatInputCompleted ||
++		if (caps?.version === 1 && ((action.type === ActionType.ChatDraftChanged && caps.features?.includes('draftControl')) ||
++			action.type === ActionType.ChatTurnCancelled || action.type === ActionType.ChatInputCompleted ||
+ 			action.type === ActionType.ChatToolCallConfirmed || action.type === ActionType.ChatToolCallResultConfirmed)) {
+ 			const meta = (action as { _meta?: Record<string, unknown> })._meta;
+ 			return { ...action, _meta: { ...meta, 'vscode.chatControl': { epoch: caps.epoch, fromSeq: this._serverSeq } } };
+--- a/lib/vscode/src/vs/platform/agentHost/common/agentHostChangesetService.ts
++++ b/lib/vscode/src/vs/platform/agentHost/common/agentHostChangesetService.ts
+@@ -112,6 +112,9 @@
+  * git / log / session-data services are DI-injected.
+  */
+ export interface IAgentHostChangesetService {
++	/** 只读计算单个聊天的待审工作集, 不创建订阅或会话数据库. */
++	readWorkingSet?(chat: ProtocolURI, storage: ProtocolURI, directories?: readonly ProtocolURI[]): Promise<readonly { diff: ISessionFileDiff; nonce: string; turnIds: readonly string[] }[]>;
++
+ 	readonly _serviceBrand: undefined;
+ 
+ 	/**
+--- a/lib/vscode/src/vs/platform/agentHost/common/sessionTasks.ts
++++ b/lib/vscode/src/vs/platform/agentHost/common/sessionTasks.ts
+@@ -87,7 +87,7 @@
+ export const taskProtocol = {
+ 	version: 1, maxWaitMs: 20000, receiptLimit: 256,
+ 	methods: ['vscode/sessionTaskCommand', 'vscode/sessionTaskSync', 'vscode/sessionTaskOperation', 'vscode/chatControl'],
+-	features: ['delta', 'wait', 'pendingInput', 'guardedControl', 'operationReceipts', 'chatLinks'],
++	features: ['delta', 'wait', 'pendingInput', 'guardedControl', 'operationReceipts', 'chatLinks', 'draftControl'],
+ } as const;
+ 
+ export type TaskCapabilities = typeof taskProtocol & { epoch: string };
+--- a/lib/vscode/src/vs/platform/agentHost/node/agentHostChangesetService.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/agentHostChangesetService.ts
+@@ -587,6 +587,17 @@
+ 		this._scheduleStaticRecompute(chat, 'session', changedTurnId, false, clientContext, 'fileEditTracker');
+ 	}
+ 
++	async readWorkingSet(chat: ProtocolURI, storage: ProtocolURI, directories?: readonly ProtocolURI[]) {
++		const ref = await this._sessionDataService.tryOpenDatabase(URI.parse(storage));
++		if (!ref) { return []; }
++		try {
++			const scope = this._getTrackedEditFolderScope(chat, this._getEffectiveWorkingDirectories(chat) ?? directories);
++			return await computeWorkingSetFiles([{ sessionUri: storage, db: ref.object }], this._diffComputeService, scope);
++		} finally {
++			ref.dispose();
++		}
++	}
++
+ 	refreshWorkingSetChangeset(owner: ProtocolURI): void {
+ 		if (!this._hasSubscription(owner, buildWorkingSetChangesetUri(owner)) || !this._hasWorkingDirectory(owner)) {
+ 			return;
+--- a/lib/vscode/src/vs/platform/agentHost/node/agentHostStateManager.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/agentHostStateManager.ts
+@@ -188,7 +188,11 @@
+ interface IChatEntry {
+ 	// 只记录会替换控制目标的宿主事件. 文本流和用量变化不应使聊天操作失效.
+ 	turnSeq?: number;
++	turnWriter?: ActionEnvelope['origin'];
+ 	requestSeq?: number;
++	draftSeq?: number;
++	draftWriter?: { clientId: string; clientSeq: number; base: number };
++	queueSeq?: number;
+ 	/** Owning session, recorded from the registering session record; changed only by {@link AgentHostStateManager.reassignChatOwner}. */
+ 	session: string;
+ 	/** Resource the chat's persisted data is keyed by, recorded once at registration. */
+@@ -862,6 +866,27 @@
+ 	/** Returns already-hydrated state without triggering resolution or I/O. */
+ 	getChatState(chat: URI): ChatState | undefined {
+ 		return this._chatEntries.get(chat)?.state;
++	}
++
++	getDraftSeq(chat: URI, includeQueue = false): number {
++		const entry = this._chatEntries.get(chat);
++		return Math.max(entry?.draftSeq ?? 0, entry?.turnSeq ?? 0, includeQueue ? entry?.queueSeq ?? 0 : 0);
++	}
++
++	// Web 会在上次 ACK 之前连续发送输入和清空. 只承认同一客户端的有序后续动作.
++	getWebDraftBase(chat: URI, fromSeq: number, clientId: string, clientSeq: number, clearing: boolean): number {
++		const entry = this._chatEntries.get(chat);
++		if (!entry || fromSeq < 0) { return fromSeq; }
++		const follows = (prior: ActionEnvelope['origin']) => prior?.clientId === clientId && prior.clientSeq < clientSeq;
++		const writer = entry.draftWriter;
++		if (fromSeq < (entry.draftSeq ?? 0) && (!writer || !follows(writer) || fromSeq < writer.base)) {
++			return fromSeq;
++		}
++		// 本窗口发完消息后可以清掉刚才的输入, 但不能从上一轮回放文字, 也不能越过别人的轮次.
++		if (fromSeq < (entry.turnSeq ?? 0) && (!clearing || !follows(entry.turnWriter))) {
++			return fromSeq;
++		}
++		return Math.max(fromSeq, this.getDraftSeq(chat));
+ 	}
+ 
+ 	getChatControlSeq(chat: URI, cancel: boolean): number {
+@@ -3326,6 +3351,17 @@
+ 		const entry = this._chatEntries.get(channel);
+ 		if (entry && (action.type === ActionType.ChatTurnStarted || action.type === ActionType.ChatTurnResume)) {
+ 			entry.turnSeq = envelope.serverSeq;
++			entry.turnWriter = origin;
++		} else if (entry && action.type === ActionType.ChatDraftChanged) {
++			// 清空也推进版本, 旧设备不能复活已删除的草稿.
++			const prior = entry.draftWriter;
++			entry.draftWriter = origin && {
++				clientId: origin.clientId, clientSeq: origin.clientSeq,
++				base: prior?.clientId === origin.clientId ? prior.base : entry.draftSeq ?? 0,
++			};
++			entry.draftSeq = envelope.serverSeq;
++		} else if (entry && (action.type === ActionType.ChatPendingMessageSet || action.type === ActionType.ChatPendingMessageRemoved || action.type === ActionType.ChatQueuedMessagesReordered)) {
++			entry.queueSeq = envelope.serverSeq;
+ 		} else if (entry && (action.type === ActionType.ChatInputRequested || action.type === ActionType.ChatToolCallReady || action.type === ActionType.ChatToolCallComplete)) {
+ 			entry.requestSeq = envelope.serverSeq;
+ 		}
+--- a/lib/vscode/src/vs/platform/agentHost/node/agentService.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/agentService.ts
+@@ -1468,6 +1468,25 @@
+ 		this.mobileActivity = this._register(new MobileActivity(this._stateManager, {
+ 			local, readColdLocal,
+ 			history: chat => this._resolveChatAttachmentTurns(chat),
++			reviews: async (session, row) => {
++				const chat = row.resource;
++				const owner = session.resource;
++				// 使用当前归属下登记的实际存储. 移动过的聊天不能按 URI 猜测旧数据库.
++				let storage = this._chatOwnership.getChatStorageResource(chat) ?? (await this._readRecordedChatStorage(owner)).get(chat);
++				if (!storage && chat === session.defaultChat) {
++					const backing = await this._readDefaultChatBacking(URI.parse(owner));
++					if (backing.chat === chat) { storage = backing.storage; }
++				} else if (!storage) {
++					storage = creationTimeChatStorageResource(owner, chat, session.defaultChat);
++				}
++				if (!storage || !local(owner, chat) || !this._changesets.readWorkingSet) { throw new Error('无法核对工作集'); }
++				const files = await this._changesets.readWorkingSet(chat, storage, session.workingDirectories);
++				return files.flatMap(({ diff, nonce, turnIds }) => {
++					const resource = diff.after?.uri ?? diff.before?.uri;
++					if (!resource || !this.mobileArtifacts.allowsFile(resource) || (diff.before && !this.mobileArtifacts.allowsFile(diff.before.uri))) { return []; }
++					return [{ resource, nonce, turnIds, added: diff.diff?.added ?? 0, removed: diff.diff?.removed ?? 0 }];
++				});
++			},
+ 			tasks: async token => (await this.sessionTasks.sync({}, token)).upserts,
+ 		}));
+ 		this.mobileArtifacts = new MobileArtifacts(this._stateManager, {
+@@ -15157,6 +15176,27 @@
+ 			this._stateManager.rejectClientAction(channel, action, origin, conversionRejection);
+ 			return;
+ 		}
++		// 等待附件处理、会话恢复和同一客户端的前序写入后, 按当前归属及可写性核对, 再同步提交.
++		if (expectedControlSeq !== undefined && (action.type === ActionType.ChatDraftChanged ||
++			action.type === ActionType.ChatTurnStarted || action.type === ActionType.ChatPendingMessageSet)) {
++			const chat = this._stateManager.getChatState(channel);
++			const archived = isSessionStatusArchived(this._stateManager.getSessionSummary(sessionChannel)?.status) || isSessionStatusArchived(chat?.status);
++			const sending = action.type !== ActionType.ChatDraftChanged;
++			if (!chat || this._stateManager.getChatOwner(channel) !== sessionChannel || chat.interactivity === ChatInteractivity.Hidden ||
++				isChatReadOnly(chat.interactivity, archived) || this._authService.getSessionCredentialPrincipal(sessionChannel) ||
++				this._authService.getSessionCredentialPrincipal(channel) || this._stateManager.getDraftSeq(channel, sending) > expectedControlSeq) {
++				this._stateManager.rejectClientAction(channel, action, origin, '聊天、队列或草稿已变化, 请重新同步');
++				return;
++			}
++			// 新建请求不能编辑已有的排队消息或抢占正在执行的轮次.
++			const send = action;
++			if ((send.type === ActionType.ChatTurnStarted && (chat.activeTurn || chat.turns.some(turn => turn.id === send.turnId))) ||
++				(send.type === ActionType.ChatPendingMessageSet && (chat.queuedMessages?.some(message => message.id === send.id) ||
++					this.mobileActivity.hasAdmittedMessage(sessionChannel, channel, send.id)))) {
++				this._stateManager.rejectClientAction(channel, action, origin, '请先确认消息状态');
++				return;
++			}
++		}
+ 		// reducer 忽略过期动作并不能阻止提供方的副作用. 在所有异步准备结束后, 同步核对并消费仍有效的请求.
+ 		if (action.type === ActionType.ChatInputCompleted || action.type === ActionType.ChatToolCallConfirmed ||
+ 			action.type === ActionType.ChatToolCallResultConfirmed || action.type === ActionType.ChatTurnCancelled) {
+--- a/lib/vscode/src/vs/platform/agentHost/node/mobileActivity.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/mobileActivity.ts
+@@ -9,7 +9,9 @@
+ import { createRegExp } from '../../../base/common/strings.js';
+ import { hasKey } from '../../../base/common/types.js';
+ import { generateUuid } from '../../../base/common/uuid.js';
++import { buildWorkingSetChangesetUri } from '../common/changesetUri.js';
+ import { readToolCallMeta } from '../common/meta/agentToolCallMeta.js';
++import { readChatLinks } from '../common/meta/cloudStudioChatLinksMeta.js';
+ import { readSessionArtifacts } from '../common/sessionArtifacts.js';
+ import type { SessionTask } from '../common/sessionTasks.js';
+ import { ActionType } from '../common/state/sessionActions.js';
+@@ -19,8 +21,12 @@
+ import { usageSamples } from '../common/usageDashboard.js';
+ import { AGENT_HOST_CATALOG_ARTIFACT_LIMIT } from './agentHostCatalogProjection.js';
+ import type { AgentHostStateManager } from './agentHostStateManager.js';
++import { MobileControl } from './mobileControl.js';
++
++type ReviewFile = { resource: string; nonce: string; turnIds: readonly string[]; added: number; removed: number };
+ 
+ interface ActivityHost {
++	reviews(session: SessionSummary, row: SessionChatSummary): Promise<readonly ReviewFile[]>;
+ 	local(session: string, chat: string): boolean;
+ 	readColdLocal(session: string): Promise<boolean | undefined>;
+ 	history(chat: string): Promise<readonly Turn[]>;
+@@ -117,6 +123,7 @@
+ 
+ /** 同一宿主共享只读快照. 每个轮询者提供自己的基线, 读取不会消费其他端的待办. */
+ export class MobileActivity extends Disposable {
++	private readonly control: MobileControl;
+ 	private readonly snapshots = new Map<string, Snapshot>();
+ 	private readonly pages = new Map<string, Page>();
+ 	private readonly nextCold = new Map<Feed, string>();
+@@ -125,6 +132,7 @@
+ 
+ 	constructor(private readonly state: ActivityState, private readonly host: ActivityHost) {
+ 		super();
++		this.control = this._register(new MobileControl(state));
+ 		// 两次轮询之间短暂出现过的审批和已结束的普通轮次也要能看到. 历史事件没有操作权.
+ 		this._register(state.onDidEmitEnvelope(({ channel, action, rejectionReason }) => {
+ 			if (rejectionReason || !(action.type === ActionType.ChatInputRequested || action.type === ActionType.ChatToolCallReady ||
+@@ -156,6 +164,10 @@
+ 		}));
+ 	}
+ 
++	hasAdmittedMessage(session: string, chat: string, id: string): boolean {
++		return this.control.admittedTurn(session, chat, id) !== undefined;
++	}
++
+ 	private visible({ session, row }: Source): boolean {
+ 		const chat = row.resource;
+ 		const owner = this.state.getChatOwner(chat);
+@@ -169,7 +181,7 @@
+ 		check(token);
+ 		const { op, cursor } = params;
+ 		if (cursor !== undefined && (typeof cursor !== 'string' || !cursor || cursor.length > 128)) { invalid(); }
+-		if (op !== 'metrics' && op !== 'search' && op !== 'inbox' && op !== 'tasks' && op !== 'events') { invalid(); }
++		if (op !== 'runtime' && op !== 'message' && op !== 'watch' && op !== 'reviews' && op !== 'metrics' && op !== 'search' && op !== 'inbox' && op !== 'tasks' && op !== 'events') { invalid(); }
+ 		const filter = op === 'search' ? searchFilter(params) : undefined;
+ 		const sources = new Map<string, Source>();
+ 		let partial = false;
+@@ -194,6 +206,38 @@
+ 			}
+ 		}
+ 		check(token);
++		if (op === 'watch') {
++			const visible = new Set<string>();
++			for (const [chat, source] of sources) {
++				if (this.visible(source)) { visible.add(chat); visible.add(source.session.resource); }
++			}
++			return this.control.watch(visible, epoch, cursor, params.waitMs, token);
++		}
++		if (op === 'runtime' || op === 'message') {
++			const chat = params.chat;
++			if (typeof chat !== 'string' || !chat) { invalid(); }
++			const source = sources.get(chat);
++			const unavailable = () => new ProtocolError(-32008, '聊天不可用');
++			if (!source || !this.visible(source)) { throw unavailable(); }
++			const session = source.session.resource;
++			if (op === 'message') {
++				const receipt = await this.control.message(session, chat, params, () => this.host.history(chat));
++				check(token);
++				if (!this.visible(source)) { throw unavailable(); }
++				return receipt;
++			}
++			const live = this.state.getChatState(chat);
++			const pending = live?.activeTurn && !isMessageHiddenFromTranscript(live.activeTurn.message) ? requests(live.activeTurn) : [];
++			return {
++				session, chat, sampledAt: Date.now(), provider: live?.provider ?? source.row.provider ?? source.session.provider,
++				taskId: readChatLinks(source.session._meta)?.[chat]?.taskId,
++				queued: live?.queuedMessages?.filter(item => !isMessageHiddenFromTranscript(item.message)).length, pending,
++				...this.control.runtime(chat, live, pending.length > 0),
++			};
++		}
++		if (op === 'reviews') {
++			return this.reviews(sources, params, token, partial);
++		}
+ 		if (op === 'metrics') {
+ 			// 只统计此连接可见且确有活动轮次的聊天, 等审批时仍算活动. 不从历史推断.
+ 			let activeAgents = 0;
+@@ -237,7 +281,49 @@
+ 		}
+ 		const tasks = await this.host.tasks(token);
+ 		check(token);
+-		return this.sync(op, sources, tasks, cursor, epoch, partial);
++		const result = this.sync(op, sources, tasks, cursor, epoch, partial);
++		// 旧客户端仍只接收原待办枚举. 新客户端可同时获取独立的第一批待审工作集.
++		if (op === 'inbox' && params.includeReviews === true) {
++			return { ...result, reviewPage: await this.reviews(sources, {}, token, partial) };
++		}
++		return result;
++	}
++
++	// 工作集与已读、任务完成是独立状态. 限制每页访问的聊天数, 不为列清单启动提供方.
++	private async reviews(sources: Map<string, Source>, params: Record<string, unknown>, token: CancellationToken, partial: boolean) {
++		const { after, chat, limit = 12 } = params;
++		if (typeof limit !== 'number' || !Number.isSafeInteger(limit) || limit < 1 || limit > 32 ||
++			(after !== undefined && (typeof after !== 'string' || !after || after.length > 4096)) ||
++			(chat !== undefined && (typeof chat !== 'string' || !chat || after !== undefined))) { invalid(); }
++		const keys = [...sources.keys()].filter(key => (!chat || key === chat) && (!after || key > after)).sort();
++		if (chat && !keys.length) { throw new ProtocolError(-32008, '聊天不可用'); }
++		const page = keys.slice(0, limit);
++		const reviews: { session: string; chat: string; channel: string; title: string; agent: string; readOnly: boolean; files: readonly ReviewFile[] }[] = [];
++		for (const key of page) {
++			check(token);
++			const source = sources.get(key)!;
++			if (!this.visible(source)) { continue; }
++			const { session, row } = source;
++			try {
++				const files = await this.host.reviews(session, row);
++				if (!files.length || !this.visible(source)) { continue; }
++				const live = this.state.getChatState(key);
++				const archived = isSessionStatusArchived(session.status) || isSessionChatArchived(row) || isSessionStatusArchived(live?.status);
++				reviews.push({
++					session: session.resource, chat: key, channel: buildWorkingSetChangesetUri(key), files,
++					title: (live?.title || row.title || session.title).slice(0, 256), agent: live?.provider ?? row.provider ?? session.provider,
++					readOnly: isChatReadOnly(live?.interactivity ?? row.interactivity, archived),
++				});
++			} catch {
++				// 无法读取不等于审查完成. 客户端保留旧记录, 等待下一次完整快照.
++				partial = true;
++			}
++		}
++		check(token);
++		return {
++			reviews: reviews.filter(group => this.visible(sources.get(group.chat)!)),
++			next: keys.length > limit ? page.at(-1) : undefined, partial,
++		};
+ 	}
+ 
+ 	private sync(feed: Feed, sources: Map<string, Source>, tasks: readonly SessionTask[], cursor: string | undefined, epoch: string, partial: boolean) {
+--- a/lib/vscode/src/vs/platform/agentHost/node/mobileArtifacts.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/mobileArtifacts.ts
+@@ -215,6 +215,11 @@
+ export class MobileArtifacts {
+ 	private readonly roots: readonly string[];
+ 
++	allowsFile(uri: string): boolean {
++		const path = filePath(uri);
++		return !!path && this.roots.some(root => path.startsWith(root + '/'));
++	}
++
+ 	constructor(
+ 		private readonly state: AgentHostStateManager,
+ 		private readonly host: ArtifactHost,
+--- /dev/null
++++ b/lib/vscode/src/vs/platform/agentHost/node/mobileControl.ts
+@@ -0,0 +1,154 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import { createHash } from 'crypto';
++import { CancellationToken } from '../../../base/common/cancellation.js';
++import { Emitter } from '../../../base/common/event.js';
++import { Disposable, DisposableStore } from '../../../base/common/lifecycle.js';
++import { hasKey } from '../../../base/common/types.js';
++import { parseChangesetUri } from '../common/changesetUri.js';
++import { ActionType, isChangesetAction, isChatAction, isSessionAction, type ActionEnvelope } from '../common/state/sessionActions.js';
++import { ProtocolError } from '../common/state/sessionProtocol.js';
++import { isMessageHiddenFromTranscript, ResponsePartKind, ToolCallStatus, TurnState, type ChatState, type Turn } from '../common/state/sessionState.js';
++import type { AgentHostStateManager } from './agentHostStateManager.js';
++
++type Stamp = { session?: string; generating?: boolean; turnId: string; lastActivityAt: number; lastOutputAt?: number; lastTool?: string };
++type Receipt = { session: string; turnId: string };
++type WatchState = Pick<AgentHostStateManager, 'onDidEmitEnvelope' | 'onDidDeleteSession' | 'getChatState' | 'getChatOwner'>;
++
++// 只保留宿主看到的时间和标识. 不记录输入、输出、工具参数或推理正文.
++export class MobileControl extends Disposable {
++	private readonly changed = this._register(new Emitter<string>());
++	private readonly versions = new Map<string, number>();
++	private readonly activity = new Map<string, Stamp>();
++	private readonly admitted = new Map<string, Receipt>();
++
++	constructor(private readonly state: WatchState) {
++		super();
++		this._register(state.onDidEmitEnvelope(event => this.observe(event)));
++		this._register(state.onDidDeleteSession(session => {
++			for (const [id, item] of this.admitted) {
++				if (item.session === session) { this.admitted.delete(id); }
++			}
++			for (const [chat, stamp] of this.activity) {
++				if (stamp.session === session) { this.activity.delete(chat); this.versions.delete(chat); }
++			}
++			this.versions.delete(session);
++			this.changed.fire(session);
++		}));
++	}
++
++	private observe({ action, channel, serverSeq, rejectionReason }: ActionEnvelope): void {
++		if (rejectionReason !== undefined) { return; }
++		if (isChatAction(action)) {
++			const turn = this.state.getChatState(channel)?.activeTurn;
++			if (action.type === ActionType.ChatTurnStarted && action.queuedMessageId) {
++				const session = this.state.getChatOwner(channel);
++				if (session) {
++					// 出队后 turnId 由宿主分配. 短期保留映射, 结果仍查权威轮次.
++					const id = JSON.stringify([channel, action.queuedMessageId]);
++					this.admitted.delete(id);
++					this.admitted.set(id, { session, turnId: action.turnId });
++					if (this.admitted.size > 1024) { this.admitted.delete(this.admitted.keys().next().value!); }
++				}
++			}
++			if (!turn || isMessageHiddenFromTranscript(turn.message)) {
++				this.activity.delete(channel);
++			} else if (hasKey(action, { turnId: true }) && action.turnId === turn.id) {
++				const previous = this.activity.get(channel);
++				const now = Date.now();
++				const stamp: Stamp = previous?.turnId === turn.id && action.type !== ActionType.ChatTurnResume
++					? previous : { session: this.state.getChatOwner(channel), turnId: turn.id, lastActivityAt: now };
++				const output = ((action.type === ActionType.ChatDelta || action.type === ActionType.ChatReasoning) && !!action.content) ||
++					(action.type === ActionType.ChatResponsePart && action.part.kind === ResponsePartKind.Markdown && !!action.part.content);
++				const coalesce = output && stamp.lastOutputAt !== undefined && Math.floor(now / 1000) === Math.floor(stamp.lastOutputAt / 1000);
++				stamp.lastActivityAt = now;
++				stamp.generating = output;
++				if (output) { stamp.lastOutputAt = now; }
++				if (action.type === ActionType.ChatToolCallStart) { stamp.lastTool = action.toolName; }
++				this.activity.set(channel, stamp);
++				if (coalesce) { return; }
++			}
++		} else if (isChangesetAction(action)) {
++			const owner = parseChangesetUri(channel)?.ownerUri;
++			if (!owner) { return; }
++			channel = owner;
++		} else if (!isSessionAction(action)) {
++			return;
++		}
++		this.versions.delete(channel);
++		this.versions.set(channel, serverSeq);
++		if (this.versions.size > 8192) { this.versions.delete(this.versions.keys().next().value!); }
++		this.changed.fire(channel);
++	}
++
++	// 只对本次目录内的通道计算游标, 不泄露其他凭据的序号. 等待结果仅是刷新提示.
++	async watch(channels: Set<string>, epoch: string, cursor: string | undefined, waitMs: unknown, token: CancellationToken) {
++		if (waitMs === undefined) { waitMs = 0; }
++		if (typeof waitMs !== 'number' || !Number.isSafeInteger(waitMs) || waitMs < 0 || waitMs > 20000) {
++			throw new ProtocolError(-32602, '等待时间应为 0 到 20000 毫秒');
++		}
++		const ordered = [...channels].sort();
++		const revision = () => createHash('sha256').update(JSON.stringify([epoch, ordered.map(key => [key, this.versions.get(key)])])).digest('hex');
++		const current = revision();
++		if (current !== cursor || !waitMs) { return { cursor: current, changed: current !== cursor }; }
++		const listeners = new DisposableStore();
++		try {
++			const changed = await new Promise<boolean>((resolve, reject) => {
++				const timer = setTimeout(() => resolve(false), waitMs);
++				listeners.add({ dispose: () => clearTimeout(timer) });
++				listeners.add(this.changed.event(key => { if (channels.has(key)) { resolve(true); } }));
++				listeners.add(token.onCancellationRequested(() => reject(new ProtocolError(-32800, '等待已取消'))));
++			});
++			return { cursor: revision(), changed };
++		} finally {
++			listeners.dispose();
++		}
++	}
++
++	runtime(chat: string, state: ChatState | undefined, waiting: boolean) {
++		const turn = state?.activeTurn;
++		if (!turn || isMessageHiddenFromTranscript(turn.message)) {
++			return { phase: state && !turn ? 'idle' : 'unknown' };
++		}
++		const seen = this.activity.get(chat);
++		const stamp = seen?.turnId === turn.id ? seen : undefined;
++		const tools = turn.responseParts.filter(part => part.kind === ResponsePartKind.ToolCall);
++		const running = tools.filter(part => part.toolCall.status === ToolCallStatus.Running);
++		const phase = waiting ? 'inputNeeded' : running.length ? 'tool' : stamp?.generating ? 'generating' : 'running';
++		return {
++			phase, turnId: turn.id, startedAt: turn.startedAt, model: turn.message.model?.id,
++			lastActivityAt: stamp?.lastActivityAt, lastOutputAt: stamp?.lastOutputAt,
++			lastTool: stamp?.lastTool ?? tools.at(-1)?.toolCall.toolName, activeTools: running.map(part => part.toolCall.toolName),
++		};
++	}
++
++	admittedTurn(session: string, chat: string, id: string): string | undefined {
++		const receipt = this.admitted.get(JSON.stringify([chat, id]));
++		return receipt?.session === session ? receipt.turnId : undefined;
++	}
++
++	async message(session: string, chat: string, params: Record<string, unknown>, history: () => Promise<readonly Turn[]>) {
++		const { pendingId, turnId } = params;
++		const id = pendingId ?? turnId;
++		if ((pendingId !== undefined) === (turnId !== undefined) || typeof id !== 'string' || !id || id.length > 512) {
++			throw new ProtocolError(-32602, '请指定 turnId 或 pendingId');
++		}
++		const state = this.state.getChatState(chat);
++		const pending = pendingId && state?.queuedMessages?.find(item => item.id === id && !isMessageHiddenFromTranscript(item.message));
++		if (pending) { return { status: 'queued', pendingId: id }; }
++		const key = turnId === undefined ? this.admittedTurn(session, chat, id) : id;
++		if (!key) { return { status: 'unknown' }; }
++		const turns = state?.turns ?? await history();
++		const active = this.state.getChatState(chat)?.activeTurn;
++		if (active?.id === key && !isMessageHiddenFromTranscript(active.message)) {
++			return { turnId: key, status: 'running' };
++		}
++		const turn = turns.findLast(item => item.id === key && !isMessageHiddenFromTranscript(item.message));
++		if (!turn) { return { status: 'unknown' }; }
++		const status = turn.state === TurnState.Complete ? 'completed' : turn.state === TurnState.Error ? 'failed' : 'cancelled';
++		return { turnId: key, status };
++	}
++}
+--- a/lib/vscode/src/vs/platform/agentHost/node/protocolServerHandler.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/protocolServerHandler.ts
+@@ -86,6 +86,7 @@
+ import type { ChatConfigChangedAction, SessionConfigChangedAction } from '../common/state/protocol/actions.js';
+ import { MessageAttachmentKind, type AutomationEntry, type ChatState, type RootConfigState } from '../common/state/protocol/state.js';
+ import { MobileTerminalAccess } from './mobileTerminal.js';
++
+ import { ActionEnvelope, ActionType, INotification, isAnnotationsAction, isAutomationAction, isAutomationRunAction, isChangesetAction, isChatAction, isClientModelSourceAction, isSessionAction, isTerminalAction } from '../common/state/sessionActions.js';
+ import { compareProtocolVersions, isActionKnownToVersion, PROTOCOL_VERSION } from '../common/state/protocol/version/registry.js';
+ import { AgentHostTcpBudget } from '../common/agentHostTcpConnection.js';
+@@ -162,6 +163,11 @@
+ import { IAgentHostChatOwnershipService } from './agentHostChatOwnershipService.js';
+ import { ClientArtifactIntegrationEndpoint } from './artifactIntegrations/clientArtifactIntegrationEndpoint.js';
+ 
++const mobileViews = new Map([
++	['vscode/workspaceReview', 'reviews'], ['vscode/workspaceWatch', 'watch'],
++	['vscode/sessionRuntime', 'runtime'], ['vscode/messageStatus', 'message'], ['vscode/workspaceHealth', 'metrics'],
++]);
++
+ /** Default capacity of the server-side action replay buffer. */
+ const REPLAY_BUFFER_CAPACITY = 1000;
+ 
+@@ -512,6 +518,7 @@
+  */
+ interface IConnectedClient {
+ 	taskWatches?: number;
++	workspaceWatches?: number;
+ 	artifactIntegrations?: ArtifactIntegrationServer;
+ 	clientArtifactIntegrations?: ClientArtifactIntegrationEndpoint;
+ 	authenticationScope?: IAgentHostAuthenticationScope;
+@@ -3446,7 +3453,7 @@
+ 		this._logService.trace(`[ProtocolServer] dispatchAction: ${JSON.stringify(params.action.type)}`);
+ 		let action = params.action;
+ 		// Web 的乐观操作和断线重放沿用首次发送时的版本. 只消费扩展字段, 不写入聊天或传播给提供方.
+-		if (action.type === ActionType.ChatTurnCancelled || action.type === ActionType.ChatInputCompleted ||
++		if (action.type === ActionType.ChatDraftChanged || action.type === ActionType.ChatTurnCancelled || action.type === ActionType.ChatInputCompleted ||
+ 			action.type === ActionType.ChatToolCallConfirmed || action.type === ActionType.ChatToolCallResultConfirmed) {
+ 			const meta = (action as { _meta?: Record<string, unknown> })._meta;
+ 			if (isParamsObject(meta) && 'vscode.chatControl' in meta) {
+@@ -3454,6 +3461,9 @@
+ 				if (expectedControlSeq === undefined) {
+ 					expectedControlSeq = isParamsObject(guard) && guard.epoch === this._taskEpoch && typeof guard.fromSeq === 'number' &&
+ 						Number.isSafeInteger(guard.fromSeq) && guard.fromSeq <= this._stateManager.serverSeq ? guard.fromSeq : -1;
++					if (action.type === ActionType.ChatDraftChanged) {
++						expectedControlSeq = this._stateManager.getWebDraftBase(params.channel, expectedControlSeq, client.clientId, params.clientSeq, action.draft === undefined);
++					}
+ 				}
+ 				action = { ...action, _meta: Object.keys(other).length ? other : undefined } as typeof action;
+ 			}
+@@ -4769,6 +4779,41 @@
+ 			if (!isDispatchActionParams(params) || !isAhpChatChannel(params.channel) || typeof epoch !== 'string' ||
+ 				typeof fromSeq !== 'number' || !Number.isSafeInteger(fromSeq) || fromSeq < 0) { throw invalid(); }
+ 			const action = params.action;
++			if (action.type === ActionType.ChatDraftChanged || action.type === ActionType.ChatTurnStarted || action.type === ActionType.ChatPendingMessageSet) {
++				const current = this._stateManager.getChatState(params.channel);
++				if (epoch !== this._taskEpoch || fromSeq > this._stateManager.serverSeq || !current ||
++					!this._hasActiveSubscription(client, params.channel) || !this._isChannelVisible(client, params.channel)) {
++					throw new ProtocolError(taskConflict, '请重新订阅聊天后同步');
++				}
++				if (action.type === ActionType.ChatDraftChanged) {
++					if (action.draft !== undefined && (typeof action.draft?.text !== 'string' || action.draft.origin?.kind !== 'user' ||
++						(action.draft.attachments !== undefined && !Array.isArray(action.draft.attachments)))) { throw invalid(); }
++					return this._handleDispatchActionRequest(client, params, fromSeq);
++				}
++				const { clearDraftClientSeq } = params;
++				if (typeof action.message?.text !== 'string' || action.message.origin?.kind !== 'user' ||
++					(action.message.attachments !== undefined && !Array.isArray(action.message.attachments)) ||
++					(action.type === ActionType.ChatTurnStarted
++						? !validOperationId(action.turnId) || action.queuedMessageId !== undefined || typeof action.startedAt !== 'string' || !Number.isFinite(Date.parse(action.startedAt))
++						: !validOperationId(action.id) || action.kind !== 'queued') ||
++					(clearDraftClientSeq !== undefined && (typeof clearDraftClientSeq !== 'number' || !Number.isSafeInteger(clearDraftClientSeq) || clearDraftClientSeq <= params.clientSeq))) {
++					throw invalid();
++				}
++				// 发送回执和清稿回执分开. 只有明确请求且内容一致才按发送版本清空, 不能覆盖另一端刚输入的草稿.
++				const clear = clearDraftClientSeq !== undefined && current.draft?.text === action.message.text &&
++					equals(current.draft.attachments ?? [], action.message.attachments ?? []);
++				const ack = await this._handleDispatchActionRequest(client, params, fromSeq);
++				if (!clear || typeof clearDraftClientSeq !== 'number') { return { ...ack, draftCleared: false }; }
++				try {
++					const cleared = await this._handleDispatchActionRequest(client, {
++						channel: params.channel, clientSeq: clearDraftClientSeq, action: { type: ActionType.ChatDraftChanged },
++					}, ack.serverSeq);
++					return { ...ack, draftCleared: cleared.serverSeq >= 0 };
++				} catch {
++					// 不能因清稿冲突或断线把已接受的消息当作发送失败.
++					return { ...ack, draftCleared: false };
++				}
++			}
+ 			if (action.type === ActionType.ChatInputCompleted) {
+ 				if (!action.requestId || typeof action.requestId !== 'string' || !['accept', 'decline', 'cancel'].includes(action.response)) { throw invalid(); }
+ 			} else if (action.type === ActionType.ChatToolCallConfirmed || action.type === ActionType.ChatToolCallResultConfirmed) {
+@@ -4789,12 +4834,19 @@
+ 				version: 1, epoch: this._taskEpoch,
+ 				features: {
+ 					chatModifiedAt: true, artifacts: !!service.workspaceArtifacts, activity: !!service.workspaceActivity,
++					review: !!service.workspaceActivity, watch: !!service.workspaceActivity, runtime: !!service.workspaceActivity,
++					messageStatus: !!service.workspaceActivity, health: !!service.workspaceActivity, draftControl: true, guardedSend: true,
+ 					terminal: true, providers: !!service.workspaceProviders, sessionTasks: !!service.sessionTaskSync,
+ 				},
+ 			};
+ 		}
+ 		if (!isParamsObject(params)) {
+ 			throw new ProtocolError(JsonRpcErrorCodes.InvalidParams, '请提供工作台请求参数');
++		}
++		const op = mobileViews.get(method);
++		if (op === 'watch') {
++			if ((client.workspaceWatches ?? 0) >= 2) { throw new ProtocolError(-32013, '前台等待过多'); }
++			client.workspaceWatches = (client.workspaceWatches ?? 0) + 1;
+ 		}
+ 		// 使用已过滤的会话目录, 不信任客户端提供的会话列表. 断线立即取消后续读取.
+ 		const source = new CancellationTokenSource();
+@@ -4819,8 +4871,19 @@
+ 			if (source.token.isCancellationRequested) {
+ 				throw new CancellationError();
+ 			}
+-			if (method === 'vscode/workspaceActivity' && service.workspaceActivity) {
+-				return await service.workspaceActivity(params, source.token, items, this._taskEpoch);
++			if ((op || method === 'vscode/workspaceActivity') && service.workspaceActivity) {
++				if (!op && typeof params.op === 'string' && !['inbox', 'tasks', 'events', 'metrics', 'search'].includes(params.op)) {
++					throw new ProtocolError(JsonRpcErrorCodes.InvalidParams, '活动类型无效');
++				}
++				const result = await service.workspaceActivity(op ? { ...params, op } : params, source.token, items, this._taskEpoch);
++				if (op === 'metrics' && isParamsObject(result)) {
++					// 只报告本连接可见的注册与模型数, 不发探测请求, 不推断外部网关在线.
++					const providers = this._projectAgentModels(this._stateManager.rootState.agents).map(agent => ({
++						provider: agent.provider, modelCount: agent.models?.length ?? 0,
++					}));
++					return { ...result, epoch: this._taskEpoch, sampledAt: Date.now(), providers };
++				}
++				return result;
+ 			}
+ 			if (method === 'vscode/workspaceArtifacts' && service.workspaceArtifacts) {
+ 				const result = await service.workspaceArtifacts(params, source.token, items);
+@@ -4837,13 +4900,14 @@
+ 			}
+ 			throw new ProtocolError(JsonRpcErrorCodes.MethodNotFound, '宿主不支持该工作台方法');
+ 		} finally {
++			if (op === 'watch') { client.workspaceWatches = (client.workspaceWatches ?? 1) - 1; }
+ 			client.disposables.delete(disconnect);
+ 			source.dispose();
+ 		}
+ 	}
+ 
+ 	private _handleExtensionRequest(client: IConnectedClient, method: string, params: unknown): Promise<unknown> | undefined {
+-		if (['vscode/workspaceCapabilities', 'vscode/workspaceActivity', 'vscode/workspaceArtifacts', 'vscode/terminalAccess', 'vscode/workspaceProviders'].includes(method) && this._supportsSessionTasks(client.transport)) {
++		if ((mobileViews.has(method) || ['vscode/workspaceCapabilities', 'vscode/workspaceActivity', 'vscode/workspaceArtifacts', 'vscode/terminalAccess', 'vscode/workspaceProviders'].includes(method)) && this._supportsSessionTasks(client.transport)) {
+ 			return this._workspaceExtension(client, method, params);
+ 		}
+ 		if ((method.startsWith('vscode/sessionTask') || method === 'vscode/chatControl') && this._supportsSessionTasks(client.transport)) {
+--- a/lib/vscode/src/vs/platform/agentHost/node/sessionDiffAggregator.ts
++++ b/lib/vscode/src/vs/platform/agentHost/node/sessionDiffAggregator.ts
+@@ -10,7 +10,7 @@
+ import type { IDiffComputeService } from '../common/diffComputeService.js';
+ import { FileEditKind, type ISessionFileDiff } from '../common/state/sessionState.js';
+ import { buildSessionDbUri } from '../common/sessionDbUri.js';
+-import { isFileEditAcceptRecord } from './fileEditAccept.js';
++import { getUnacceptedFileEditRecords, isFileEditAcceptRecord } from './fileEditAccept.js';
+ import { getFileEditPathKey, getFileEditResourceKey, isSameFileEditPath, toFileEditResource } from './fileEditPath.js';
+ import { computeWorkingSetSources, findWorkingSetEnds, getFileEditKey, getWorkingSetNonce } from './workingSetSources.js';
+ 
+@@ -412,6 +412,7 @@
+ 	readonly diff: ISessionFileDiff;
+ 	/** See {@link getWorkingSetNonce}. */
+ 	readonly nonce: string;
++	readonly turnIds: readonly string[];
+ }
+ 
+ /** Like {@link computeWorkingSetDiffs}, with the nonce of each file's changes. */
+@@ -439,8 +440,16 @@
+ 			const hasBefore = baseline !== undefined;
+ 			const hasAfter = current !== undefined;
+ 			const lastSessionUri = sources[last.sourceIdx].sessionUri;
++			const turnIds = new Set<string>();
++			for (const { sourceIdx, rows } of workingSet.pending) {
++				// 完整保留的基线不是本次修改, 部分保留的剩余内容仍属于原轮次.
++				const pending = rows.length > 1 && isFileEditAcceptRecord(rows[0])
++					? (await getUnacceptedFileEditRecords(databases[sourceIdx], rows)).records : rows;
++				for (const row of pending) { turnIds.add(row.turnId); }
++			}
+ 			results.push({
+ 				nonce: getWorkingSetNonce(workingSet.pending),
++				turnIds: [...turnIds],
+ 				diff: {
+ 					...(hasBefore ? {
+ 						before: {
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/mobileActivity.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/mobileActivity.test.ts
+@@ -4,7 +4,7 @@
+  *--------------------------------------------------------------------------------------------*/
+ 
+ import assert from 'assert';
+-import { CancellationToken } from '../../../../base/common/cancellation.js';
++import { CancellationToken, CancellationTokenSource } from '../../../../base/common/cancellation.js';
+ import { hasKey } from '../../../../base/common/types.js';
+ import { Emitter, Event } from '../../../../base/common/event.js';
+ import { upcastPartial } from '../../../../base/test/common/mock.js';
+@@ -42,6 +42,7 @@
+ 		const tasks: SessionTask[] = [];
+ 		const access = {
+ 			local: true, resident: true, verified: true, reads: 0, seq: 7,
++			reviews: async (): Promise<{ resource: string; nonce: string; turnIds: string[]; added: number; removed: number }[]> => [],
+ 			history: async (_chat: string): Promise<readonly Turn[]> => live.turns,
+ 		};
+ 		const ended = store.add(new Emitter<{ chat: string; turn: Turn }>());
+@@ -54,7 +55,7 @@
+ 			getChatState: id => access.resident && id === chat ? live : undefined,
+ 			isShownOnlyChat: () => false, onDidEmitEnvelope: actions.event, onDidEndChatTurn: ended.event, onDidDeleteSession: Event.None,
+ 		}, {
+-			local: () => access.local, readColdLocal: async () => access.verified,
++			reviews: () => access.reviews(), local: () => access.local, readColdLocal: async () => access.verified,
+ 			history: async id => { access.reads += 1; return access.history(id); }, tasks: async () => tasks,
+ 		}));
+ 		const query = (params: Record<string, unknown>, token = CancellationToken.None) => activity.query(params, token, [catalog], 'host');
+@@ -70,6 +71,77 @@
+ 		};
+ 		return { access, catalog, chatTimes, live, query, feed, search, tasks, ended, actions };
+ 	}
++
++	test('移动控制: 独立聊天的活动、排队转执行、掉线查询和可见性', async () => {
++		const { live, actions, query, access } = setupActivity();
++		const call = async (op: string, args: object = {}) => await query({ op, chat, ...args }) as Record<string, unknown>;
++		const msg = turn('q', '不应泄漏正文').message;
++		live.queuedMessages = [{ id: 'q', message: msg }];
++		assert.strictEqual((await call('message', { pendingId: 'q' })).status, 'queued');
++		live.queuedMessages = [];
++		const active = live.activeTurn = createActiveTurn('t', msg, at);
++		actions.fire({ origin: undefined, channel: chat, serverSeq: 8, action: { type: ActionType.ChatTurnStarted, queuedMessageId: 'q', turnId: 't', message: msg, startedAt: at } });
++		assert.strictEqual((await call('message', { pendingId: 'q' })).turnId, 't');
++		actions.fire({ origin: undefined, channel: chat, serverSeq: 9, action: { type: ActionType.ChatDelta, turnId: 't', partId: 'p', content: '不应泄漏正文' } });
++		const data = await call('runtime');
++		assert.strictEqual(data.phase, 'generating');
++		assert.ok(data.lastOutputAt && !JSON.stringify(data).includes(msg.text));
++		active.responseParts.push({ kind: ResponsePartKind.ToolCall, toolCall: upcastPartial<ToolCallState>({ toolName: 'build', toolCallId: 'x', status: ToolCallStatus.Running }) });
++		assert.strictEqual((await call('runtime')).phase, 'tool');
++		active.responseParts.push({ kind: ResponsePartKind.InputRequest, request: { id: 'request', message: '选择' } });
++		assert.strictEqual((await call('runtime')).phase, 'inputNeeded');
++		live.turns.push(turn('t', '结束'));
++		live.activeTurn = undefined;
++		assert.strictEqual((await call('message', { turnId: 't' })).status, 'completed');
++		assert.strictEqual((await call('message', { turnId: 'missing' })).status, 'unknown');
++		assert.strictEqual((await call('message', { pendingId: 'q' })).status, 'completed');
++		access.resident = false;
++		assert.strictEqual((await call('message', { turnId: 't' })).status, 'completed');
++		assert.strictEqual((await call('runtime')).phase, 'unknown');
++		await assert.rejects(call('message', { pendingId: 'q', turnId: 't' }), { code: -32602 });
++		access.local = false;
++		await assert.rejects(call('runtime'), { code: -32008 });
++		await assert.rejects(call('message', { turnId: 't' }), { code: -32008 });
++	});
++
++	test('移动控制: 前台等待不会漏掉提前到达的事件, 拒绝和取消不产生虚假更新', async () => {
++		const { actions, query } = setupActivity();
++		const first = await query({ op: 'watch' }) as { cursor: string };
++		const action = { type: ActionType.ChatDraftChanged } as const;
++		actions.fire({ origin: undefined, channel: chat, serverSeq: 8, action, rejectionReason: '冲突' });
++		assert.deepStrictEqual(await query({ op: 'watch', cursor: first.cursor }), { changed: false, cursor: first.cursor });
++		actions.fire({ origin: undefined, channel: chat, serverSeq: 9, action });
++		const next = await query({ op: 'watch', cursor: first.cursor, waitMs: 1000 }) as { changed: boolean; cursor: string };
++		assert.strictEqual(next.changed, true);
++		assert.notStrictEqual(first.cursor, next.cursor);
++		assert.deepStrictEqual(await query({ op: 'watch', cursor: next.cursor, waitMs: 1 }), { changed: false, cursor: next.cursor });
++		const cancel = store.add(new CancellationTokenSource());
++		const result = assert.rejects(query({ op: 'watch', cursor: next.cursor, waitMs: 20000 }, cancel.token), (err: Error & { code?: number }) => {
++			assert.strictEqual(err.code, -32800, err.stack);
++			return true;
++		});
++		await new Promise(resolve => setTimeout(resolve, 0));
++		cancel.cancel();
++		await result;
++		await assert.rejects(query({ op: 'watch', waitMs: 20001 }), { code: -32602 });
++	});
++
++	test('移动控制: 已读聊天仍有待审项, 审查后消失, 换凭据时不返回在途文件', async () => {
++		const { query, access } = setupActivity();
++		const file = { resource: 'file:///root/workspace/a', nonce: 'n', turnIds: ['t'], added: 1, removed: 0 };
++		access.reviews = async () => [file];
++		const first = await query({ op: 'reviews' }) as { reviews: { chat: string; files: readonly unknown[] }[] };
++		assert.strictEqual(first.reviews[0].chat, chat);
++		assert.deepStrictEqual(first.reviews[0].files, [file]);
++		const inbox = await query({ op: 'inbox', includeReviews: true }) as { reviewPage: typeof first };
++		assert.deepStrictEqual(inbox.reviewPage, first);
++		access.reviews = async () => { throw new Error('读取失败'); };
++		assert.strictEqual((await query({ op: 'reviews' }) as { partial: boolean }).partial, true);
++		access.reviews = async () => [];
++		assert.deepStrictEqual((await query({ op: 'reviews' }) as typeof first).reviews, []);
++		access.reviews = async () => { access.local = false; return [file]; };
++		assert.deepStrictEqual((await query({ op: 'reviews' }) as typeof first).reviews, []);
++	});
+ 
+ 	test('普通聊天四类阻塞及跨端消费, 排除自动批准, 流式消息不会重复推送', async () => {
+ 		const { access, live, feed, actions } = setupActivity();
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/protocolServerHandler.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/protocolServerHandler.test.ts
+@@ -77,7 +77,7 @@
+ import { PROTOCOL_VERSION } from '../../common/state/protocol/version/registry.js';
+ import { isJsonRpcNotification, isJsonRpcRequest, isJsonRpcResponse, JSON_RPC_INTERNAL_ERROR, JsonRpcErrorCodes, ProtocolError, AhpErrorCodes, AHP_UNSUPPORTED_PROTOCOL_VERSION, AHP_SESSION_NOT_FOUND, AHP_AUTH_REQUIRED, type AhpNotification, type InitializeResult, type ProtocolMessage, type JsonRpcResponse, type ReconnectResult, type ResourceListResult, type ResourceWriteParams, type ResourceWriteResult, type IStateSnapshot, type SubscribeResult } from '../../common/state/sessionProtocol.js';
+ import { supportsAgentHostManagedWorktrees, supportsForceWorktreeCleanup } from '../../common/meta/agentHostWorktreeCleanupMeta.js';
+-import { ROOT_STATE_URI, AUTOMATION_CATALOG_URI, ChatInteractivity, ChatOriginKind, MessageKind, PendingMessageKind, ResponsePartKind, SessionStatus, ChangesetStatus, ToolCallCancellationReason, ToolCallConfirmationReason, ToolCallContributorKind, ToolCallStatus, ToolResultContentType, TurnState, buildChatUri, buildDefaultChatUri, buildSubagentChatUri, readSessionExternal, readSessionWorkspaceless, withSessionExternal, withSessionWorkspaceless, type AgentInfo, type ChangesetState, type ChatState, type Message, type RootState, type SessionState, type SessionSummary, type Turn } from '../../common/state/sessionState.js';
++import { ROOT_STATE_URI, AUTOMATION_CATALOG_URI, ChatInteractivity, ChatOriginKind, MessageKind, PendingMessageKind, ResponsePartKind, SessionStatus, ChangesetStatus, FileEditKind, ToolCallCancellationReason, ToolCallConfirmationReason, ToolCallContributorKind, ToolCallStatus, ToolResultContentType, TurnState, buildChatUri, buildDefaultChatUri, buildSubagentChatUri, readSessionExternal, readSessionWorkspaceless, withSessionExternal, withSessionWorkspaceless, type AgentInfo, type ChangesetState, type ChatState, type Message, type RootState, type SessionState, type SessionSummary, type Turn } from '../../common/state/sessionState.js';
+ import { ChatInputResponseKind, ModelSourceStatus, SessionInputRequestKind, TerminalClaimKind, TerminalLifecycleStatus, type AutomationEntry, type JsonPrimitive } from '../../common/state/protocol/state.js';
+ import type { ChatInputRequestWithPlanReview } from '../../common/agentHostPlanReview.js';
+ import type { SessionAddedParams, SessionSummaryChangedParams } from '../../common/state/protocol/notifications.js';
+@@ -128,7 +128,7 @@
+ import { MockAgent } from './mockAgent.js';
+ import type { IAgentServerToolHost } from '../../common/agentServerTools.js';
+ import { registerTestAgentProvider, createTestAgentService, getTestAgentServiceComposition, ProxyEnvironmentIsolatedAgentHostProxyResolver } from './agentServiceTestUtils.js';
+-import { createNoopGitService, createSessionDataService } from '../common/sessionTestHelpers.js';
++import { createNoopGitService, createSessionDataService, encodeString, TestSessionDatabase } from '../common/sessionTestHelpers.js';
+ import { FileSystemResources } from '../../node/resourceProviders/fileSystemResources.js';
+ import { AddPluginMarketplaceExtensionMethod, BrowsePluginMarketplaceExtensionMethod, InstallPluginExtensionMethod, ListPluginInstallationsExtensionMethod, ListPluginMarketplacesExtensionMethod, RefreshPluginMarketplacesExtensionMethod, RemovePluginMarketplaceExtensionMethod, SetPluginEnabledExtensionMethod, UninstallPluginExtensionMethod, type IAgentHostCustomizationManagementService } from '../../common/agentHostCustomizationManagement.js';
+ import { supportsAgentHostPluginManagement, supportsAgentHostCatalogManagement } from '../../common/meta/agentHostCustomizationManagementMeta.js';
+@@ -13782,7 +13782,8 @@
+ 	test('协作协议: 两条直连共用真实宿主, 关闭一端后另一端仍能控制和恢复', async () => {
+ 		handler.dispose();
+ 		const fileService = disposables.add(new FileService(logService));
+-		const service = disposables.add(createTestAgentService(logService, fileService, createSessionDataService(), { _serviceBrand: undefined } as IProductService, createNoopGitService()));
++		const edits = new TestSessionDatabase();
++		const service = disposables.add(createTestAgentService(logService, fileService, createSessionDataService(edits), { _serviceBrand: undefined } as IProductService, createNoopGitService()));
+ 		disposables.add(fileService.registerProvider('inmemory', disposables.add(new InMemoryFileSystemProvider())));
+ 		disposables.add(fileService.registerProvider('file', disposables.add(new InMemoryFileSystemProvider())));
+ 		const { stateManager: state, chatOwnership } = getTestAgentServiceComposition(service);
+@@ -13814,6 +13815,18 @@
+ 		assert.strictEqual(workspace.version, 1);
+ 		assert.ok(workspace.features.activity && workspace.features.artifacts && workspace.features.chatModifiedAt);
+ 		assert.ok(workspace.features.providers);
++		assert.ok(workspace.features.review && workspace.features.watch && workspace.features.runtime && workspace.features.draftControl);
++		const runtime = await rpc(phone, 'vscode/sessionRuntime', { chat: root }) as { turnId: string };
++		assert.strictEqual(runtime.turnId, 'parent');
++		const received = await rpc(phone, 'vscode/messageStatus', { chat: root, turnId: 'parent' }) as { status: string };
++		assert.strictEqual(received.status, 'running');
++		const pending = await rpc(phone, 'vscode/workspaceReview', {}) as { reviews: unknown[] };
++		assert.deepStrictEqual(pending.reviews, []);
++		const observed = await rpc(phone, 'vscode/workspaceWatch', {}) as { cursor: string };
++		assert.ok(observed.cursor);
++		const health = await rpc(phone, 'vscode/workspaceHealth', {}) as { agentHost: string };
++		assert.strictEqual(health.agentHost, 'connected');
++
+ 		await rpc(phone, 'vscode/workspaceProviders', { op: 'list' });
+ 		const metrics = await rpc(phone, 'vscode/workspaceActivity', { op: 'metrics' }) as { activeAgents: number; agentHost: string };
+ 		assert.strictEqual(metrics.agentHost, 'connected');
+@@ -13826,6 +13839,36 @@
+ 		assert.deepStrictEqual(await rpc(phone, 'vscode/terminalAccess', { mode: 'observe' }), { mode: 'observe', canInput: false, canDispose: false });
+ 		const caps = await rpc(phone, 'vscode/sessionTaskCapabilities', {}) as { version: number; epoch: string; features: string[] };
+ 		assert.strictEqual(caps.version, 1);
++		// 同一草稿从两个窗口处理, 旧版本不能清空新草稿, 旧写入也不能复活已删除的内容.
++		await rpc(phone, 'subscribe', { channel: root });
++		await rpc(desktop, 'subscribe', { channel: root });
++		const draftBase = state.serverSeq;
++		const draftControl = (device: MockProtocolTransport, clientSeq: number, fromSeq: number, text?: string) =>
++			rpc(device, 'vscode/chatControl', {
++				channel: root, clientSeq, epoch: caps.epoch, fromSeq,
++				action: { type: 'chat/draftChanged', draft: text === undefined ? undefined : { text, origin: { kind: 'user' } } },
++			});
++		await draftControl(phone, 101, draftBase, '手机');
++		const firstDraft = state.serverSeq;
++		assert.strictEqual(state.getChatState(root)?.draft?.text, '手机');
++		await assert.rejects(draftControl(desktop, 102, draftBase), { code: -32071 });
++		await draftControl(desktop, 103, firstDraft);
++		assert.strictEqual(state.getChatState(root)?.draft, undefined);
++		await assert.rejects(draftControl(phone, 104, firstDraft, '旧副本'), { code: -32071 });
++		assert.strictEqual(state.getChatState(root)?.draft, undefined);
++		await draftControl(phone, 105, state.serverSeq, '下一条');
++		const enqueue = {
++			channel: root, epoch: caps.epoch, fromSeq: state.serverSeq, clientSeq: 106, clearDraftClientSeq: 107,
++			action: { type: 'chat/pendingMessageSet', id: 'mobile-next', kind: 'queued', message: { text: '下一条', origin: { kind: 'user' } } },
++		};
++		const sendReply = await rpc(phone, 'vscode/chatControl', enqueue) as { draftCleared: boolean };
++		assert.strictEqual(sendReply.draftCleared, true);
++		assert.strictEqual(state.getChatState(root)?.draft, undefined);
++		await assert.rejects(rpc(desktop, 'vscode/chatControl', enqueue), { code: -32071 });
++		assert.deepStrictEqual(state.getChatState(root)?.queuedMessages?.map(m => m.id), ['mobile-next']);
++		await rpc(phone, 'dispatchAction', { channel: root, clientSeq: 108, action: { type: 'chat/pendingMessageRemoved', id: 'mobile-next', kind: 'queued' } });
++		await assert.rejects(rpc(phone, 'vscode/chatControl', { ...enqueue, clientSeq: 109, clearDraftClientSeq: 110 }), { code: -32071 });
++		assert.strictEqual(state.getChatState(root)?.queuedMessages?.length ?? 0, 0);
+ 		const hello = findResponse(phone.sent, 1);
+ 		assert.ok(hello && 'result' in hello);
+ 		assert.deepStrictEqual((hello.result as InitializeResult)._meta?.['vscode.sessionTasks'], caps);
+@@ -13840,7 +13883,8 @@
+ 		const connected = await ready;
+ 		assert.ok('result' in connected && !(connected.result as InitializeResult)._meta?.['vscode.sessionTasks']);
+ 		for (const method of ['vscode/sessionTaskCapabilities', 'vscode/sessionTaskSync', 'vscode/sessionTaskOperation', 'vscode/chatControl',
+-			'vscode/workspaceCapabilities', 'vscode/workspaceActivity', 'vscode/workspaceArtifacts', 'vscode/terminalAccess', 'vscode/workspaceProviders']) {
++			'vscode/workspaceCapabilities', 'vscode/workspaceActivity', 'vscode/workspaceArtifacts', 'vscode/terminalAccess', 'vscode/workspaceProviders',
++			'vscode/workspaceReview', 'vscode/workspaceWatch', 'vscode/sessionRuntime', 'vscode/messageStatus', 'vscode/workspaceHealth']) {
+ 			await assert.rejects(rpc(relay, method, {}), { code: -32601 });
+ 		}
+ 		assert.ok(caps.features.includes('chatLinks'));
+@@ -13951,6 +13995,88 @@
+ 		state.removeSession(session.toString());
+ 		assert.deepStrictEqual((await sync({})).upserts, []);
+ 		assert.strictEqual(service.withChatLinks([prior])[0]._meta?.['vscode.chatLinks'], undefined);
++
++		const independent = await service.createSession({ legacyChatUris: false, provider: agent.id, workingDirectories: [URI.file('/root/workspace/sample')] });
++		const other = state.getDefaultChat(independent.toString())!;
++		await rpc(phone, 'subscribe', { channel: other });
++		const base = state.serverSeq;
++		const webDraft = (clientSeq: number, text?: string) => rpc(phone, 'dispatchAction', {
++			channel: other, clientSeq, action: {
++				type: 'chat/draftChanged', draft: text ? { text, origin: { kind: 'user' } } : undefined,
++				_meta: { 'vscode.chatControl': { epoch: caps.epoch, fromSeq: base } },
++			},
++		});
++		// 一次往返前连续输入与清空, 旧回放不能覆盖后来的清空.
++		await webDraft(111, '短暂输入');
++		await webDraft(112);
++		await webDraft(111, '短暂输入');
++		assert.strictEqual(state.getChatState(other)?.draft, undefined);
++		// Web 发出消息后, 清空动作可能在开始轮次的回执到达之前就已送出.
++		await webDraft(113, '发送');
++		const start = { channel: other, clientSeq: 114, epoch: caps.epoch, fromSeq: state.serverSeq, action: chatTurnStarted('native-new', '发送') };
++		await rpc(phone, 'vscode/chatControl', start);
++		await assert.rejects(rpc(phone, 'vscode/chatControl', { ...start, clientSeq: 115 }), { code: -32071 });
++		assert.strictEqual(state.getActiveTurnId(other), 'native-new');
++		await webDraft(116);
++		assert.strictEqual(state.getChatState(other)?.draft, undefined);
++		await webDraft(117, '上一轮稿件');
++		assert.strictEqual(state.getChatState(other)?.draft, undefined);
++
++		const row = { filePath: '/root/workspace/sample/example.ts', kind: FileEditKind.Edit, turnId: 'native-new', addedLines: 1, removedLines: 1, afterContent: encodeString('changed') };
++		edits.addEdit({ ...row, beforeContent: encodeString('old'), toolCallId: 'edit' });
++		const review = async () => await rpc(phone, 'vscode/workspaceReview', { chat: other }) as {
++			reviews: { chat: string; channel: string; files: { nonce: string; turnIds: string[] }[] }[]; partial: boolean;
++		};
++		const page = await review();
++		assert.strictEqual(page.reviews.length, 1, JSON.stringify(page));
++		assert.strictEqual(page.reviews[0].chat, other);
++		const file = page.reviews[0].files[0];
++		assert.deepStrictEqual(file.turnIds, ['native-new']);
++		assert.strictEqual(file.nonce, 'edit');
++		const reviewChannel = page.reviews[0].channel;
++		await rpc(phone, 'subscribe', { channel: reviewChannel });
++		const readyReview = () => state.getChangesetState(reviewChannel)?.status === ChangesetStatus.Ready;
++		if (!readyReview()) {
++			await Event.toPromise(Event.filter(state.onDidEmitEnvelope, event => event.channel === reviewChannel && readyReview()));
++		}
++		const targetFile = { kind: 'resource', resource: URI.file(row.filePath).toString(), nonce: file.nonce };
++		const accept = (nonce: string) => rpc(phone, 'invokeChangesetOperation', {
++			channel: reviewChannel, operationId: 'accept-changes', target: { ...targetFile, nonce },
++		});
++		await assert.rejects(accept('stale'), { code: AhpErrorCodes.Conflict });
++		assert.strictEqual((await review()).reviews.length, 1);
++		await accept(file.nonce);
++		assert.deepStrictEqual((await review()).reviews, []);
++
++		// file 已绑定本测试的内存文件系统. 新改动撤销后应恢复刚才保留的版本, 不能回滚到最初内容.
++		const resource = URI.file(row.filePath);
++		await fileService.createFile(resource, VSBuffer.fromString('latest'));
++		edits.addEdit({ ...row, toolCallId: 'edit-again', beforeContent: row.afterContent, afterContent: encodeString('latest') });
++		state.dispatchServerAction(other, chatTurnComplete('native-new', 1));
++		const updated = (await review()).reviews[0].files[0];
++		assert.strictEqual(updated.nonce, 'edit-again');
++		const discard = (nonce: string) => rpc(phone, 'invokeChangesetOperation', {
++			channel: reviewChannel, operationId: 'discard-changes', target: { ...targetFile, nonce },
++		});
++		await assert.rejects(discard(file.nonce), { code: AhpErrorCodes.Conflict });
++		assert.strictEqual((await fileService.readFile(resource)).value.toString(), 'latest');
++		await discard(updated.nonce);
++		assert.strictEqual((await fileService.readFile(resource)).value.toString(), 'changed');
++		assert.deepStrictEqual((await review()).reviews, []);
++		const done = await rpc(phone, 'vscode/messageStatus', { chat: other, turnId: 'native-new' }) as { status: string };
++		assert.strictEqual(done.status, 'completed');
++		// 回执丢失后, 即使刷新版本重试也不能把已出队的 ID 当成新消息.
++		state.dispatchServerAction(other, { ...chatTurnStarted('consumed', '下一条'), queuedMessageId: 'received' });
++		await assert.rejects(rpc(phone, 'vscode/chatControl', {
++			channel: other, clientSeq: 118, epoch: caps.epoch, fromSeq: state.serverSeq, action: { ...enqueue.action, id: 'received' },
++		}), { code: -32071 });
++		assert.strictEqual(state.getChatState(other)?.queuedMessages?.length ?? 0, 0);
++		state.dispatchServerAction(other, chatTurnComplete('consumed', 1));
++		state.dispatchServerAction(independent.toString(), { type: ActionType.SessionIsArchivedChanged, isArchived: true });
++		await assert.rejects(rpc(phone, 'vscode/chatControl', {
++			...start, fromSeq: state.serverSeq, clientSeq: 119, action: chatTurnStarted('archived-turn', '不可发送'),
++		}), { code: -32071 });
++		assert.strictEqual(state.getActiveTurnId(other), undefined);
+ 	});
+ 
+ 	test('协作任务拒绝 relay 控制及无效操作', async () => {
+--- a/lib/vscode/src/vs/platform/agentHost/test/node/sessionDiffAggregator.test.ts
++++ b/lib/vscode/src/vs/platform/agentHost/test/node/sessionDiffAggregator.test.ts
+@@ -10,7 +10,7 @@
+ import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../base/test/common/utils.js';
+ import { FileEditKind, type ISessionFileDiff } from '../../common/state/sessionState.js';
+ import { encodeString, TestDiffComputeService, TestSessionDatabase } from '../common/sessionTestHelpers.js';
+-import { computeSessionDiffs, computeTurnDiffs, computeTurnsDiffs, computeUnionedDiffs, computeWorkingSetDiffs } from '../../node/sessionDiffAggregator.js';
++import { computeSessionDiffs, computeTurnDiffs, computeTurnsDiffs, computeUnionedDiffs, computeWorkingSetDiffs, computeWorkingSetFiles } from '../../node/sessionDiffAggregator.js';
+ import { parseSessionDbUri } from '../../common/sessionDbUri.js';
+ import { InProcessDiffComputeService } from './inProcessDiffComputeService.js';
+ 
+@@ -782,6 +782,17 @@
+ 		);
+ 	});
+ 
++	test('待审来源不含已全部保留的旧轮次, 保留部分接受的轮次', async () => {
++		for (const partial of [true, false]) {
++			const db = new TestSessionDatabase();
++			const row = { filePath: '/repo/a', kind: FileEditKind.Edit, addedLines: undefined, removedLines: undefined };
++			db.addEdit({ ...row, turnId: 't1', toolCallId: 'vscode-accept-1', beforeContent: encodeString(partial ? 'a' : 'ab'), afterContent: encodeString('ab') });
++			db.addEdit({ ...row, turnId: 't2', toolCallId: 'tc2', beforeContent: encodeString('ab'), afterContent: encodeString('abc') });
++			const files = await computeWorkingSetFiles([{ sessionUri: TEST_SESSION_URI, db }], new InProcessDiffComputeService());
++			assert.deepStrictEqual(files[0].turnIds, partial ? ['t1', 't2'] : ['t2']);
++		}
++	});
++
+ 	test('counts the lines of a turn as git does, in the turn, the session and the Working Set', async () => {
+ 		const db = new TestSessionDatabase();
+ 		db.addEdit({
+@@ -799,6 +810,8 @@
+ 		const diffService = new InProcessDiffComputeService();
+ 		const sorted = (diffs: readonly ISessionFileDiff[]) => diffs.map(simplify).sort((x, y) => (x.uri ?? '').localeCompare(y.uri ?? ''));
+ 
++		const pending = await computeWorkingSetFiles([{ sessionUri: TEST_SESSION_URI, db }], diffService);
++		assert.deepStrictEqual(pending.map(f => [f.nonce, f.turnIds]).sort(), [['tc1', ['t1']], ['tc2', ['t1']]]);
+ 		const expected = [simpleDiff('/repo/math.js', 4, 0), simpleDiff('/repo/notes.md', 1, 0)];
+ 		assert.deepStrictEqual({
+ 			turn: sorted(await computeTurnDiffs(TEST_SESSION_URI, db, diffService, 't1')),

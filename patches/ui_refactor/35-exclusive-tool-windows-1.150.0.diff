@@ -1,0 +1,229 @@
+--- a/lib/vscode/src/vs/workbench/browser/parts/panel/panelPart.ts
++++ b/lib/vscode/src/vs/workbench/browser/parts/panel/panelPart.ts
+@@ -90,7 +90,11 @@
+ 	) {
+ 		super(
+ 			Parts.PANEL_PART,
+-			{ hasTitle: true, trailingSeparator: true },
++			{
++				hasTitle: true, trailingSeparator: true,
++				// 跟随实际布局而非用户配置. 窄屏和禅模式回退时交还原生高度.
++				titleHeight: () => layoutService.mainContainer.classList.contains('cloud-islands-layout') ? 0 : undefined
++			},
+ 			PanelPart.activePanelSettingsKey,
+ 			ActivePanelContext.bindTo(contextKeyService),
+ 			PanelFocusContext.bindTo(contextKeyService),
+--- a/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsTools.ts
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsTools.ts
+@@ -21,12 +21,14 @@
+ import { IKeybindingService } from '../../../../platform/keybinding/common/keybinding.js';
+ import { IStorageService, StorageScope, StorageTarget } from '../../../../platform/storage/common/storage.js';
+ import { IWorkspaceContextService } from '../../../../platform/workspace/common/workspace.js';
++import { PaneComposite } from '../../../browser/panecomposite.js';
+ import type { ViewPaneContainer } from '../../../browser/parts/views/viewPaneContainer.js';
+ import { EditorResourceAccessor, SideBySideEditor } from '../../../common/editor.js';
+ import { IViewDescriptor, IViewDescriptorService, ViewContainerLocation } from '../../../common/views.js';
+ import { IActivityService, NumberBadge } from '../../../services/activity/common/activity.js';
+ import { IEditorService } from '../../../services/editor/common/editorService.js';
+-import { IWorkbenchLayoutService, Parts } from '../../../services/layout/browser/layoutService.js';
++import { isHorizontal, IWorkbenchLayoutService, Parts } from '../../../services/layout/browser/layoutService.js';
++import { IPaneCompositePartService } from '../../../services/panecomposite/browser/panecomposite.js';
+ import { IViewsService } from '../../../services/views/common/viewsService.js';
+ import { ChatViewId } from '../../chat/browser/chat.js';
+ import { VIEWLET_ID as DEBUG } from '../../debug/common/debug.js';
+@@ -34,7 +36,7 @@
+ import { VIEW_ID as FILES, VIEWLET_ID as PROJECT } from '../../files/common/files.js';
+ import { Markers } from '../../markers/common/markers.js';
+ import { VIEWLET_ID as VCS } from '../../scm/common/scm.js';
+-import { TERMINAL_VIEW_ID } from '../../terminal/common/terminal.js';
++import { TerminalCommandId, TERMINAL_VIEW_ID } from '../../terminal/common/terminal.js';
+ import { railNavigation, toolTip } from './islandsControls.js';
+ import './media/tools.css';
+ 
+@@ -73,6 +75,7 @@
+ 	constructor(
+ 		@IWorkbenchLayoutService layout: IWorkbenchLayoutService,
+ 		@IViewsService views: IViewsService,
++		@IPaneCompositePartService composites: IPaneCompositePartService,
+ 		@IViewDescriptorService descriptors: IViewDescriptorService,
+ 		@IContextMenuService menus: IContextMenuService,
+ 		@ICommandService commands: ICommandService,
+@@ -105,7 +108,7 @@
+ 
+ 		// 菜单跟随按钮布局. 退出模式时只收起自己打开的菜单.
+ 		let owner: HTMLElement | undefined;
+-		const pop = (anchor: HTMLElement, actions: IAction[], actionRunner?: IActionRunner) => {
++		const pop = (anchor: HTMLElement, actions: IAction[], actionRunner?: IActionRunner, panel?: PaneComposite) => {
+ 			if (!actions.length) {
+ 				return;
+ 			}
+@@ -113,6 +116,7 @@
+ 			const selection = actions.findIndex(a => a.checked);
+ 			menus.showContextMenu({
+ 				getAnchor: () => anchor, getActions: () => actions, actionRunner,
++				getActionsContext: () => panel?.getActionsContext(),
+ 				getKeyBinding: action => keys.lookupKeybinding(action.id),
+ 				anchorAxisAlignment: rail.contains(anchor) ? AnchorAxisAlignment.HORIZONTAL : AnchorAxisAlignment.VERTICAL,
+ 				autoSelectItem: selection < 0 ? true : selection,
+@@ -294,6 +298,24 @@
+ 			if (active) {
+ 				actions.push(toAction({ id: 'islands.focus', label: chinese ? '聚焦工具窗口' : localize('tools.focus', "Focus Tool Window"), run: () => openTool(id, view) }));
+ 			}
++			// 只取当前工具的命令, 不重新构造公共面板选择器. 组合框由已有的终端和调试会话选择命令代替.
++			const current = active && composites.getActivePaneComposite(ViewContainerLocation.Panel);
++			const panel = current instanceof PaneComposite && current.getId() === containerOf(id, view) ? current : undefined;
++			if (panel) {
++				if (layout.getPanelAlignment() === 'center' || !isHorizontal(layout.getPanelPosition())) {
++					actions.push(toAction({
++						id: 'workbench.action.toggleMaximizedPanel',
++						label: layout.isPanelMaximized() ? (chinese ? '还原工具窗口' : localize('tools.restoreSize', "Restore Tool Window"))
++							: (chinese ? '最大化工具窗口' : localize('tools.maximize', "Maximize Tool Window")),
++						run: () => layout.toggleMaximizedPanel()
++					}));
++				}
++				const primary = panel.getActions().filter(a => a.label && a.id !== TerminalCommandId.SwitchTerminal && a.id !== 'workbench.action.debug.selectRepl');
++				const commands = Separator.join(primary, panel.getSecondaryActions().slice());
++				if (commands.length) {
++					actions.push(new SubmenuAction('islands.toolActions', chinese ? '工具操作' : localize('tools.actions', "Tool Window Actions"), commands));
++				}
++			}
+ 			// 移动跨过分界时切换上下组, 不改变工具窗口在工作台的停靠位置.
+ 			const index = pins.indexOf(id);
+ 			const move = (offset: number, label: string) => toAction({
+@@ -307,17 +329,15 @@
+ 					node.focus();
+ 				}
+ 			});
+-			pop(node, Separator.join(actions, [
++			const arrange = index < 0 ? [] : [
+ 				move(-1, chinese ? '上移' : localize('tools.up', "Move Up")),
+-				move(1, chinese ? '下移' : localize('tools.down', "Move Down")), pinAction(item)
+-			], [reset]));
++				move(1, chinese ? '下移' : localize('tools.down', "Move Down"))
++			];
++			pop(node, Separator.join(actions, [...arrange, pinAction(item)], [reset]), panel?.getActionRunner(), panel);
+ 		});
+ 
+-		const titleOf = (part: Parts.SIDEBAR_PART | Parts.PANEL_PART) => {
+-			const container = layout.getContainer(mainWindow, part);
+-			return container && Array.from(container.children).find((child): child is HTMLElement => isHTMLElement(child) && child.classList.contains('title'));
+-		};
+-		const title = titleOf(Parts.SIDEBAR_PART);
++		const sidebar = layout.getContainer(mainWindow, Parts.SIDEBAR_PART);
++		const title = sidebar && Array.from(sidebar.children).find((child): child is HTMLElement => isHTMLElement(child) && child.classList.contains('title'));
+ 		const toolbar = title && append(title, $('.islands-project-bar'));
+ 		const currentView = () => projectViews().find(d => views.isViewVisible(d.id));
+ 		const setTitle = (node: HTMLButtonElement, label: string) => {
+@@ -417,29 +437,9 @@
+ 			button(toolbar, 'hide', hide, () => views.closeViewContainer(PROJECT));
+ 		}
+ 
+-		const panel = titleOf(Parts.PANEL_PART);
+-		// 标题只标识当前工具窗口. 跨窗口切换由工具条及其“更多”菜单统一提供.
+-		const panelTitle = panel && append(panel, $('h2.islands-panel-title', { tabIndex: 0 }));
+-		if (panelTitle) {
+-			this._register(toDisposable(() => panelTitle.remove()));
+-			onContext(panelTitle, () => {
+-				const current = views.getVisibleViewContainer(ViewContainerLocation.Panel);
+-				if (current) {
+-					const item = Array.from(items.values()).find(t => containerOf(t.id, t.view) === current.id);
+-					pop(panelTitle, [...(item ? [pinAction(item)] : []), toAction({ id: 'islands.hide', label: hide, run: () => views.closeViewContainer(current.id) })]);
+-				}
+-			});
+-		}
+-
+ 		const update = () => {
+-			if (panelTitle) {
+-				const current = views.getVisibleViewContainer(ViewContainerLocation.Panel);
+-				panelTitle.hidden = !current;
+-				const label = current ? descriptors.getViewContainerModel(current).title : '';
+-				if (panelTitle.textContent !== label) {
+-					panelTitle.textContent = label;
+-				}
+-			}
++			// 从命令或更多菜单打开未固定窗口时, 临时显示它的按钮, 关闭后不改变用户的固定顺序.
++			const panel = views.getVisibleViewContainer(ViewContainerLocation.Panel);
+ 			const focused = views.getFocusedView()?.id;
+ 			const focusedContainer = focused && descriptors.getViewContainerByViewId(focused)?.id;
+ 			const split = pins.indexOf('');
+@@ -450,12 +450,13 @@
+ 			for (const item of items.values()) {
+ 				const { id, node, view, label } = item;
+ 				const index = pins.indexOf(id);
+-				node.hidden = index < 0 || !isAvailable(item);
++				const current = panel && containerOf(id, view) === panel.id && visible(id, view);
++				node.hidden = (index < 0 && !current) || !isAvailable(item);
+ 				if (node.hidden) {
+ 					continue;
+ 				}
+ 				hasTool = true;
+-				node.style.order = String(index * 2);
++				node.style.order = String((index < 0 ? pins.length : index) * 2);
+ 				if (id === outline && index > 0 && index < split) {
+ 					divider.hidden = false;
+ 					divider.style.order = String(index * 2 - 1);
+@@ -509,7 +510,13 @@
+ 			this._register(projectModel.onDidAddVisibleViewDescriptors(update));
+ 			this._register(projectModel.onDidRemoveVisibleViewDescriptors(update));
+ 		}
+-		this._register(views.onDidChangeViewContainerVisibility(update));
++		this._register(views.onDidChangeViewContainerVisibility(() => {
++			// 外部命令切换工具时, 已展开的操作菜单不能继续对另一个窗口执行.
++			if (owner && rail.contains(owner) && owner !== more) {
++				contextView.hideContextView(true);
++			}
++			update();
++		}));
+ 		this._register(views.onDidChangeViewVisibility(update));
+ 		this._register(views.onDidChangeFocusedView(update));
+ 		this._register(descriptors.onDidChangeViewContainers(refresh));
+--- a/lib/vscode/src/vs/workbench/contrib/islands/browser/media/tools.css
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/media/tools.css
+@@ -207,31 +207,7 @@
+ 	}
+ }
+ 
+-.monaco-workbench.cloud-islands-layout .part.panel > .composite.title:has(> .islands-panel-title:not([hidden])) {
+-	& > :is(.composite-bar-container, .title-label) { display: none !important; }
+-	& > .islands-panel-title {
+-		order: -1;
+-		box-sizing: border-box;
+-		flex: 0 1 auto;
+-		min-width: 0;
+-		max-width: 40%;
+-		overflow: hidden;
+-		text-overflow: ellipsis;
+-		white-space: nowrap;
+-		margin: 0 auto 0 10px;
+-		font: 600 13px/24px "Cloud Studio Inter", var(--vscode-font-family, system-ui), sans-serif;
+-		color: var(--islands-text);
+-		cursor: default;
+-		&:focus-visible {
+-			outline: 1px solid var(--islands-accent);
+-			outline-offset: -1px;
+-			border-radius: 3px;
+-		}
+-	}
+-	& > .title-actions {
+-		flex: 1 1 0;
+-		min-width: 0;
+-		& .action-item.islands-output-channel { overflow: hidden; }
+-		& .action-item.islands-output-channel .action-label { min-width: 0; }
+-	}
++/* 面板只容纳当前工具. 保留原节点供退出布局时恢复, 不留空白行或可聚焦的隐藏按钮. */
++.monaco-workbench.cloud-islands-layout .part.panel > .composite.title {
++	display: none !important;
+ }
+--- a/lib/vscode/src/vs/workbench/browser/parts/views/viewPane.ts
++++ b/lib/vscode/src/vs/workbench/browser/parts/views/viewPane.ts
+@@ -879,6 +879,10 @@
+ 	}
+ 
+ 	override shouldShowFilterInHeader(): boolean {
++		// 单视图的筛选框原本合并到公共面板标题. 无标题时复用窄布局的正文筛选框.
++		if (!this.headerVisible && this.element.closest('.cloud-islands-layout .part.panel')) {
++			return false;
++		}
+ 		return !(this.dimension && this.dimension.width < 600 && this.dimension.height > 100);
+ 	}
+ 

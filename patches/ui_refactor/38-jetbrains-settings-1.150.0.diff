@@ -1,0 +1,129 @@
+--- a/lib/vscode/src/vs/workbench/browser/parts/panel/panelPart.ts
++++ b/lib/vscode/src/vs/workbench/browser/parts/panel/panelPart.ts
+@@ -6,7 +6,6 @@
+ import './media/panelpart.css';
+ import { localize } from '../../../../nls.js';
+ import { IAction, Separator, SubmenuAction, toAction } from '../../../../base/common/actions.js';
+-import { IToolBarResponsiveBehaviorOptions } from '../../../../base/browser/ui/toolbar/toolbar.js';
+ import { ActionsOrientation } from '../../../../base/browser/ui/actionbar/actionbar.js';
+ import { ActivePanelContext, PanelFocusContext } from '../../../common/contextkeys.js';
+ import { isHorizontal, IWorkbenchLayoutService, Parts, Position } from '../../../services/layout/browser/layoutService.js';
+@@ -219,20 +218,6 @@
+ 		super.layout(dimensions.width, dimensions.height, top, left);
+ 	}
+ 
+-	protected override getToolbarResponsiveBehavior(): IToolBarResponsiveBehaviorOptions | undefined {
+-		// 标题栏早于 Islands 布局创建. 只在启用布局的窗口使用原生工具栏的更多菜单.
+-		const ui = this.configurationService.getValue<{ enabled?: boolean; layout?: boolean }>('cloudStudio.ui');
+-		if (ui?.enabled !== true || (ui.layout !== undefined && ui.layout !== true)) {
+-			return undefined;
+-		}
+-
+-		return {
+-			enabled: true, kind: 'all', minItems: 0, actionMinWidth: 22, reserveMinWidth: false,
+-			getAvailableWidth: () => this.layoutService.mainContainer.classList.contains('cloud-islands-layout')
+-				? this.toolBar?.getElement().getBoundingClientRect().width ?? 0 : Number.POSITIVE_INFINITY
+-		};
+-	}
+-
+ 	protected override shouldShowCompositeBar(): boolean {
+ 		return true;
+ 	}
+--- a/lib/vscode/src/vs/workbench/contrib/islands/browser/islands.contribution.ts
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islands.contribution.ts
+@@ -16,7 +16,7 @@
+ import { IWorkbenchContribution, registerWorkbenchContribution2, WorkbenchPhase } from '../../../common/contributions.js';
+ import { IWorkbenchEnvironmentService } from '../../../services/environment/common/environmentService.js';
+ import { isHorizontal, IWorkbenchLayoutService, Parts } from '../../../services/layout/browser/layoutService.js';
+-import { islandsDefaults, islandsSetting, readIslandsOptions, useIslandsLayout } from '../common/islands.js';
++import { islandsDefaults, islandsSetting, islandsSettingsGroup, readIslandsOptions, useIslandsLayout } from '../common/islands.js';
+ import { IslandsFrame } from './islandsFrame.js';
+ import './media/islands.css';
+ import './media/files.css';
+@@ -71,8 +71,7 @@
+ const chinese = getNLSLanguage() === 'zh-cn';
+ 
+ Registry.as<IConfigurationRegistry>(Extensions.Configuration).registerConfiguration({
+-	id: 'cloudStudio',
+-	title: 'Cloud Studio',
++	...islandsSettingsGroup,
+ 	properties: {
+ 		[islandsSetting]: {
+ 			type: 'object',
+--- a/lib/vscode/src/vs/workbench/contrib/islands/common/islands.ts
++++ b/lib/vscode/src/vs/workbench/contrib/islands/common/islands.ts
+@@ -5,6 +5,8 @@
+ 
+ /* Cloud Studio: 只在窗口启动时读取一次设置, 不写入主题或布局首选项. */
+ 
++// 分组只负责设置页的展示, JSON 始终使用同一个对象键.
++export const islandsSettingsGroup = { id: 'jetbrains', title: 'JetBrains' };
+ export const islandsSetting = 'cloudStudio.ui';
+ 
+ export const islandsDefaults = {
+--- a/lib/vscode/src/vs/workbench/contrib/preferences/browser/settingsLayout.ts
++++ b/lib/vscode/src/vs/workbench/contrib/preferences/browser/settingsLayout.ts
+@@ -7,6 +7,7 @@
+ import { localize } from '../../../../nls.js';
+ import { ISetting, ISettingsGroup } from '../../../services/preferences/common/preferences.js';
+ import { ChatAIDisabledSettingId } from '../../../../platform/chat/common/chatSettings.js';
++import { islandsSetting, islandsSettingsGroup } from '../../islands/common/islands.js';
+ 
+ export interface ITOCFilter {
+ 	include?: {
+@@ -166,6 +167,11 @@
+ 			]
+ 		},
+ 		{
++			id: islandsSettingsGroup.id,
++			label: islandsSettingsGroup.title,
++			settings: [islandsSetting]
++		},
++		{
+ 			id: 'window',
+ 			label: localize('window', "Window"),
+ 			settings: ['window.*'],
+--- a/lib/vscode/src/vs/workbench/contrib/preferences/browser/settingsTreeModels.ts
++++ b/lib/vscode/src/vs/workbench/contrib/preferences/browser/settingsTreeModels.ts
+@@ -24,6 +24,7 @@
+ import { IExtensionSetting, ISearchResult, ISetting, ISettingMatch, SettingMatchType, SettingValueType } from '../../../services/preferences/common/preferences.js';
+ import { IUserDataProfileService } from '../../../services/userDataProfile/common/userDataProfile.js';
+ import { AGENTS_WINDOW_SETTING_TAG, ENABLE_EXTENSION_TOGGLE_SETTINGS, ENABLE_LANGUAGE_FILTER, EXP_ASSIGNMENT_SETTING_TAG, MODIFIED_SETTING_TAG, POLICY_SETTING_TAG, REQUIRE_TRUSTED_WORKSPACE_SETTING_TAG, compareTwoNullableNumbers, wordifyKey } from '../common/preferences.js';
++import { islandsSetting, islandsSettingsGroup } from '../../islands/common/islands.js';
+ import { SettingsTarget } from './preferencesWidgets.js';
+ import { ITOCEntry, tocData } from './settingsLayout.js';
+ import { IExperimentalSettingsService } from '../../../services/configuration/common/experimentalSettings.js';
+@@ -810,6 +811,8 @@
+ export function settingKeyToDisplayFormat(key: string, groupId: string = '', isLanguageTagSetting: boolean = false): { category: string; label: string } {
+ 	let displayLabel: string | undefined;
+ 	switch (key) {
++		case islandsSetting:
++			return { category: groupId === islandsSettingsGroup.id ? '' : islandsSettingsGroup.title, label: 'UI' };
+ 		case AgentSandboxSettingId.AgentSandboxAllowNetwork:
+ 			displayLabel = localize('agentSandbox.allowNetwork.label', "Allow Outbound Connections");
+ 			break;
+--- a/lib/vscode/src/vs/workbench/contrib/preferences/test/browser/settingsTreeModels.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/preferences/test/browser/settingsTreeModels.test.ts
+@@ -9,6 +9,7 @@
+ import { toDisposable } from '../../../../../base/common/lifecycle.js';
+ import { ManagedSettingValue } from '../../../../../base/common/policy.js';
+ import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../base/test/common/utils.js';
++import { tocData } from '../../browser/settingsLayout.js';
+ import { settingKeyToDisplayFormat, parseQuery, IParsedQuery, sanitizeId, SearchResultModel, SearchResultIdx, ISettingsEditorViewState, SettingsTreeSettingElement, SettingsTreeModel } from '../../browser/settingsTreeModels.js';
+ import { mock } from '../../../../../base/test/common/mock.js';
+ import { ILanguageService } from '../../../../../editor/common/languages/language.js';
+@@ -832,6 +833,14 @@
+ });
+ 
+ suite('SettingsTree', () => {
++	test('JetBrains groups the existing UI object without splitting its keys', () => {
++		const groups = tocData.children?.filter(group => group.label === 'JetBrains') ?? [];
++		assert.strictEqual(groups.length, 1);
++		assert.deepStrictEqual(groups[0].settings, ['cloudStudio.ui']);
++		assert.deepStrictEqual(settingKeyToDisplayFormat('cloudStudio.ui', groups[0].id), { category: '', label: 'UI' });
++		assert.deepStrictEqual(settingKeyToDisplayFormat('cloudStudio.ui'), { category: 'JetBrains', label: 'UI' });
++	});
++
+ 	test('settingKeyToDisplayFormat - sandbox outbound connections', () => {
+ 		assert.deepStrictEqual([
+ 			settingKeyToDisplayFormat(AgentSandboxSettingId.AgentSandboxAllowNetwork),

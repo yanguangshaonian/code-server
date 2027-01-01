@@ -1,0 +1,925 @@
+--- a/lib/vscode/src/vs/sessions/browser/parts/mobile/mobileTitlebarPart.ts
++++ b/lib/vscode/src/vs/sessions/browser/parts/mobile/mobileTitlebarPart.ts
+@@ -24,7 +24,6 @@
+ import { getMainWindowHost, ISessionHost, ISessionHostService } from '../../../../workbench/services/sessions/browser/sessionHost.js';
+ import { ISessionFileChange } from '../../../../workbench/services/sessions/common/session.js';
+ import { IsNewChatSessionContext } from '../../../../workbench/contrib/sessions/common/contextkeys.js';
+-import { CloudStudioSessionGroupsEnabled, getCloudStudioNewGroupLabel, NEW_CLOUD_STUDIO_GROUP_COMMAND_ID } from '../../../../workbench/contrib/sessions/browser/cloudStudioSessionGroups.js';
+ import { SideBarVisibleContext } from '../../../../workbench/common/contextkeys.js';
+ import { AgentsWindowMenus } from '../../agentsWindowMenus.js';
+ import { ChatEntitlement, ChatEntitlementService, IChatEntitlementService } from '../../../../workbench/services/chat/common/chatEntitlementService.js';
+@@ -184,9 +183,6 @@
+ 
+ 		// New session button (+) — shown when in a chat, hidden on welcome.
+ 		// Always rightmost when in a chat.
+-		const newGroupButton = append(this.element, $('button.mobile-top-bar-button', { type: 'button', 'aria-label': getCloudStudioNewGroupLabel().value }));
+-		append(newGroupButton, $('span')).classList.add(...ThemeIcon.asClassNameArray(Codicon.newFolder));
+-		this._register(addDisposableListener(newGroupButton, EventType.CLICK, () => this.commandService.executeCommand(NEW_CLOUD_STUDIO_GROUP_COMMAND_ID)));
+ 		const newSessionButton = append(this.element, $('button.mobile-top-bar-button.mobile-new-session-button'));
+ 		newSessionButton.setAttribute('aria-label', localize('mobileTopBar.newSessionAria', "New session"));
+ 		const newSessionIcon = append(newSessionButton, $('span'));
+@@ -272,7 +268,7 @@
+ 		// show. The latter is important because on desktop/electron or
+ 		// when no agent hosts are configured the toolbar can be empty —
+ 		// in that case we keep the title visible.
+-		const newChatKeySet = new Set([IsNewChatSessionContext.key, CloudStudioSessionGroupsEnabled.key]);
++		const newChatKeySet = new Set([IsNewChatSessionContext.key]);
+ 		const updateCenterMode = () => {
+ 			const isNewChat = !!IsNewChatSessionContext.getValue(contextKeyService);
+ 			const hasActions = toolbar.getItemsLength() > 0;
+@@ -280,7 +276,6 @@
+ 
+ 			// Right slot: swap between [+] (in-chat) and [account] (welcome)
+ 			newSessionButton.style.display = isNewChat ? 'none' : '';
+-			newGroupButton.style.display = !isNewChat && CloudStudioSessionGroupsEnabled.getValue(contextKeyService) ? '' : 'none';
+ 			this.accountButton.style.display = isNewChat ? '' : 'none';
+ 
+ 			// Changes pill follows the in-chat state — hidden on welcome.
+--- a/lib/vscode/src/vs/sessions/contrib/sessions/browser/views/sessionsViewActions.ts
++++ b/lib/vscode/src/vs/sessions/contrib/sessions/browser/views/sessionsViewActions.ts
+@@ -16,13 +16,12 @@
+ import { CLOSE_MOBILE_SIDEBAR_DRAWER_COMMAND_ID } from '../../../../browser/workbench.js';
+ import { EditorsVisibleContext, EditorAreaFocusContext, IsSessionsWindowContext } from '../../../../../workbench/common/contextkeys.js';
+ import { SessionsCategories } from '../../../../../workbench/contrib/sessions/common/categories.js';
+-import { IsNewChatSessionContext, IsPhoneLayoutContext, SessionItemIsMultiSelectionContext, SessionsListRearrangeContext } from '../../../../../workbench/contrib/sessions/common/contextkeys.js';
++import { IsNewChatSessionContext, IsPhoneLayoutContext, SessionItemIsMultiSelectionContext } from '../../../../../workbench/contrib/sessions/common/contextkeys.js';
+ import { SessionGroupToolbarMenuId, SessionGroupIsComparisonContext, ISessionGroupItem, NEW_SESSION_IN_GROUP_ACTION_ID, NEW_SESSION_IN_FOCUSED_GROUP_COMMAND_ID, SessionsListFocusedGroupContext } from '../../../../../workbench/contrib/sessions/browser/views/sessionsListCommon.js';
+-import { getSessionsRootFolder } from '../../../../../workbench/contrib/sessions/browser/views/sessionsListHelpers.js';
+ import { ISession } from '../../../../../workbench/services/sessions/common/session.js';
+ import { ISessionGroupsService } from '../../../../../workbench/contrib/sessions/browser/sessionGroupsService.js';
+ import { SessionsViewId, SessionsView, getActiveSessionsView, SessionsViewFocusedContext } from '../../../../../workbench/contrib/sessions/browser/views/sessionsView.js';
+-import { CloudStudioSessionGroupsEnabled, getCloudStudioNewGroupLabel, getCloudStudioProjectPath, ICloudStudioSessionGroups, NEW_CLOUD_STUDIO_GROUP_COMMAND_ID } from '../../../../../workbench/contrib/sessions/browser/cloudStudioSessionGroups.js';
++import { ICloudStudioSessionGroups } from '../../../../../workbench/contrib/sessions/browser/cloudStudioSessionGroups.js';
+ import { Menus } from '../../../../../workbench/contrib/sessions/browser/menus.js';
+ import { AgentsWindowMenus } from '../../../../browser/agentsWindowMenus.js';
+ import { ISessionsManagementService } from '../../../../../workbench/contrib/sessions/common/sessionsManagement.js';
+@@ -251,29 +250,6 @@
+ 	primary: KeyMod.CtrlCmd | KeyCode.KeyO,
+ });
+ 
+-registerAction2(class NewCloudStudioSessionGroupAction extends Action2 {
+-	constructor() {
+-		const when = ContextKeyExpr.and(CloudStudioSessionGroupsEnabled, ChatContextKeys.enabled);
+-		super({
+-			id: NEW_CLOUD_STUDIO_GROUP_COMMAND_ID,
+-			title: getCloudStudioNewGroupLabel(),
+-			icon: Codicon.newFolder,
+-			precondition: when,
+-			menu: [
+-				{ id: Menus.SidebarSessionsHeader, group: 'navigation', order: 1, when: ContextKeyExpr.and(when, SessionsListRearrangeContext.negate()) },
+-				{ id: Menus.MobileSessionsDrawerHeader, group: 'navigation', order: 1, when },
+-			],
+-		});
+-	}
+-
+-	async run(accessor: ServicesAccessor): Promise<void> {
+-		const groups = accessor.get(ICloudStudioSessionGroups);
+-		const session = getMainWindowHost(accessor.get(ISessionHostService)).session.get();
+-		const folder = session && session.providerId === LOCAL_AGENT_HOST_PROVIDER_ID ? getSessionsRootFolder([session]) : undefined;
+-		await groups.createGroup(getCloudStudioProjectPath(folder));
+-	}
+-});
+-
+ /** Opens a new session that will be added to the given group. */
+ async function openNewSessionInGroup(accessor: ServicesAccessor, context: ISessionGroupItem | undefined): Promise<void> {
+ 	if (!context || context.comparison) {
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsControl.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsControl.ts
+@@ -11,6 +11,8 @@
+ import { IInstantiationService } from '../../../../../platform/instantiation/common/instantiation.js';
+ import { IOpenEvent, WorkbenchCompressibleAsyncDataTree } from '../../../../../platform/list/browser/listService.js';
+ import { $, append, EventHelper, addDisposableListener, EventType, getWindow, hide, setVisibility } from '../../../../../base/browser/dom.js';
++import Severity from '../../../../../base/common/severity.js';
++import { InlineEditInputBox } from '../../../../browser/parts/views/inlineEditInputBox.js';
+ import { StandardKeyboardEvent } from '../../../../../base/browser/keyboardEvent.js';
+ import { KeyCode } from '../../../../../base/common/keyCodes.js';
+ import { localize } from '../../../../../nls.js';
+@@ -22,7 +24,7 @@
+ import { IMenuService, MenuId } from '../../../../../platform/actions/common/actions.js';
+ import { getAgentHostProviderForTelemetry, IChatSessionsService } from '../../common/chatSessionsService.js';
+ import { Emitter, Event } from '../../../../../base/common/event.js';
+-import { Disposable, IDisposable, MutableDisposable, toDisposable } from '../../../../../base/common/lifecycle.js';
++import { Disposable, DisposableStore, IDisposable, MutableDisposable, toDisposable } from '../../../../../base/common/lifecycle.js';
+ import { CancellationToken } from '../../../../../base/common/cancellation.js';
+ import { onUnexpectedError } from '../../../../../base/common/errors.js';
+ import { Throttler } from '../../../../../base/common/async.js';
+@@ -98,6 +100,12 @@
+ 	private sessionsList: WorkbenchCompressibleAsyncDataTree<IAgentSessionsModel, AgentSessionListItem, FuzzyScore> | undefined;
+ 	private sessionsDataSource: AgentSessionsDataSource | undefined;
+ 	private sessionRenderer: AgentSessionRenderer | undefined;
++	private editingGroup?: {
++		readonly group: ICloudStudioSessionGroup;
++		value: string;
++		selection?: { start: number; end: number };
++		input?: InlineEditInputBox;
++	};
+ 	private readonly tasks: SessionListTasks | undefined;
+ 	private readonly sessionReveal = this._register(new MutableDisposable());
+ 	private readonly _onDidOpenSession = this._register(new Emitter<URI>());
+@@ -403,7 +411,10 @@
+ 			[
+ 				sessionRenderer,
+ 				chatRenderer,
+-				this.instantiationService.createInstance(AgentSessionSectionRenderer, { hideSectionCount: this.options.hideSectionCount }),
++				this.instantiationService.createInstance(AgentSessionSectionRenderer, {
++					hideSectionCount: this.options.hideSectionCount,
++					renderGroupEdit: (id, label, edit) => this.renderGroupEdit(id, label, edit),
++				}),
+ 				new AgentSessionShowMoreRenderer({ compactLabel: this.options.compactShowMore }),
+ 				new AgentSessionShowLessRenderer(),
+ 			],
+@@ -869,7 +880,7 @@
+ 		if (section.cloudStudioGroup && this.options.cloudStudioGroups && this.options.openGroupSession) {
+ 			const group = section.cloudStudioGroup;
+ 			const open = this.options.openGroupSession;
+-			const actions = this.options.cloudStudioGroups.groupActions(group, () => open(group));
++			const actions = this.options.cloudStudioGroups.groupActions(group, () => open(group), target => this.editGroup(target));
+ 			actions.push(this.options.cloudStudioGroups.deleteAction(group, () => this.sessionsDataSource?.organizedRows ?? [], rows => this.deleteCloudStudioConversations(rows)));
+ 			this.contextMenuService.showContextMenu({ getActions: () => actions, getAnchor: () => anchor });
+ 			return;
+@@ -886,6 +897,84 @@
+ 		});
+ 
+ 		menu.dispose();
++	}
++
++	private async editGroup(group: ICloudStudioSessionGroup): Promise<void> {
++		const list = this.sessionsList;
++		if (!list || !this.visible || this._store.isDisposed) {
++			return;
++		}
++		// 创建会刷新异步树. 从当前节点按 ID 查找, 不能沿用打开菜单时的旧行对象.
++		list.closeFind();
++		await this.update();
++		if (!this.visible || this._store.isDisposed) {
++			return;
++		}
++		const pending = [...list.getNode().children];
++		while (pending.length) {
++			const node = pending.pop()!;
++			const parent = node.element;
++			if (!isAgentSessionSection(parent) || !parent.cloudStudioGroup) {
++				continue;
++			}
++			if (parent.cloudStudioGroup.id === group.parentId) {
++				await list.expand(parent);
++				if (!this.visible || this._store.isDisposed || !list.hasNode(parent) || !this.options.cloudStudioGroups?.inProject(group)) {
++					return;
++				}
++				const row = list.getNode(parent).children.find(child => isAgentSessionSection(child.element) && child.element.cloudStudioGroup?.id === group.id)?.element;
++				if (isAgentSessionSection(row)) {
++					list.reveal(row);
++					this.editingGroup = { group, value: group.name };
++					list.rerender(row);
++				}
++				return;
++			}
++			pending.push(...node.children);
++		}
++	}
++
++	private renderGroupEdit(id: string, label: HTMLElement, store: DisposableStore): void {
++		const edit = this.editingGroup;
++		const groups = this.options.cloudStudioGroups;
++		if (!edit || edit.group.id !== id || !groups || edit.input) {
++			return;
++		}
++
++		label.textContent = '';
++		const editor = edit.input = this.instantiationService.createInstance(InlineEditInputBox, label, {
++			validationMessage: value => {
++				const content = groups.validateName(edit.group, value);
++				return content ? { content, severity: Severity.Error } : null;
++			},
++			onFinish: async (value, success) => {
++				if (this.editingGroup === edit) {
++					this.editingGroup = undefined;
++					store.clear();
++					label.textContent = groups.getGroup(id)?.name ?? edit.group.name;
++					if (success) {
++						groups.run(groups.renameGroup(edit.group, value));
++					}
++				}
++			},
++		}, { ariaLabel: localize('sessionGroupName', "Group name"), value: edit.value, selection: edit.selection });
++
++		// 后台会话更新会重绘行. 保留草稿和选区, 真正移出列表时不再抢回键盘焦点.
++		const input = editor.inputBox.inputElement;
++		store.add(toDisposable(() => {
++			edit.value = input.value;
++			edit.selection = { start: input.selectionStart ?? 0, end: input.selectionEnd ?? 0 };
++			edit.input = undefined;
++			editor.dispose();
++			queueMicrotask(() => {
++				if (this.editingGroup === edit && !edit.input) {
++					this.editingGroup = undefined;
++				}
++			});
++		}));
++		for (const event of [EventType.KEY_DOWN, EventType.MOUSE_DOWN, EventType.CLICK]) {
++			store.add(addDisposableListener(input, event, e => e.stopPropagation()));
++		}
+ 	}
+ 
+ 	/** 删除分组里的会话: agent 工作台按资源交给会话服务删除. */
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsViewer.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsViewer.ts
+@@ -963,10 +963,12 @@
+ 	readonly count: HTMLSpanElement;
+ 	readonly toolbar: MenuWorkbenchToolBar;
+ 	readonly contextKeyService: IContextKeyService;
++	readonly edit: DisposableStore;
+ 	readonly disposables: IDisposable;
+ }
+ 
+ export interface IAgentSessionSectionRendererOptions {
++	readonly renderGroupEdit?: (id: string, label: HTMLElement, edit: DisposableStore) => void;
+ 	readonly hideSectionCount?: boolean;
+ }
+ 
+@@ -1053,6 +1055,7 @@
+ 			statusIcon: disposables.add(new AgentSessionStatusIcon(elements.status, getAgentSessionStatusIcon, this.accessibilityService, 'agent-session-project-status')),
+ 			label: elements.label,
+ 			count: elements.count,
++			edit: disposables.add(new DisposableStore()),
+ 			toolbar,
+ 			contextKeyService,
+ 			disposables
+@@ -1073,7 +1076,11 @@
+ 			: element.element.projectKey === CloudStudioSystemGroup.Automations ? Codicon.calendar : Codicon.folder;
+ 		template.icon.className = `agent-session-project-icon ${ThemeIcon.asClassName(icon)}`;
+ 		template.icon.hidden = element.element.projectKey === undefined;
++		template.edit.clear();
+ 		template.label.textContent = element.element.label;
++		if (element.element.cloudStudioGroup) {
++			this.sectionOptions.renderGroupEdit?.(element.element.cloudStudioGroup.id, template.label, template.edit);
++		}
+ 
+ 		const sessions = element.element.subtreeSessions ?? element.element.sessions;
+ 		const status = isProject ? getProjectStatus(sessions, !element.element.subtreeSessions) : undefined;
+@@ -1110,6 +1117,7 @@
+ 	}
+ 
+ 	disposeElement(element: ITreeNode<IAgentSessionSection, FuzzyScore>, index: number, template: IAgentSessionSectionTemplate, details?: ITreeElementRenderDetails): void {
++		template.edit.clear();
+ 		template.statusIcon.reset();
+ 	}
+ 
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/media/agentsessionsviewer.css
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/media/agentsessionsviewer.css
+@@ -687,6 +687,17 @@
+ 			white-space: nowrap;
+ 		}
+ 
++		.agent-session-section-label .monaco-inputbox {
++			width: 100%;
++			height: 20px;
++			line-height: 18px;
++
++			.input {
++				padding: 0 4px;
++				font-size: inherit;
++			}
++		}
++
+ 		.agent-session-project-icon,
+ 		.agent-session-project-status-slot {
+ 			flex-shrink: 0;
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/chatViewPane.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/chatViewPane.ts
+@@ -96,7 +96,7 @@
+ import { IProgressService } from '../../../../../../platform/progress/common/progress.js';
+ import { CHAT_WIDGET_VIEW_STATE_CACHE_LIMIT, ChatViewId, IChatWidgetService, IChatWidgetViewModelChangeEvent, IChatWidgetViewState, setModelPreservingInputTypedWhileLoading } from '../../chat.js';
+ import { IChatViewHostNewChatOptions, IChatViewHostService, IChatViewHostShownSession, IChatViewNewChatTarget } from '../../chatViewHost.js';
+-import { getCloudStudioNewGroupLabel, getCloudStudioProjectPath, ICloudStudioSessionGroup, ICloudStudioSessionGroups, supportsCloudStudioSessionGroups } from '../../../../sessions/browser/cloudStudioSessionGroups.js';
++import { ICloudStudioSessionGroup, ICloudStudioSessionGroups, supportsCloudStudioSessionGroups } from '../../../../sessions/browser/cloudStudioSessionGroups.js';
+ import { IWorkspaceTrustRequestService } from '../../../../../../platform/workspace/common/workspaceTrust.js';
+ import { IActivityService, ProgressBadge } from '../../../../../services/activity/common/activity.js';
+ import { DeferredPromise, disposableTimeout, raceCancellation, RunOnceScheduler, SequencerByKey } from '../../../../../../base/common/async.js';
+@@ -1045,15 +1045,6 @@
+ 			}
+ 		};
+ 		if (groups) {
+-			newSessionButtonContainer.classList.add('cloud-studio-session-group-buttons');
+-			const newGroupButton = this._register(new Button(newSessionButtonContainer, { ...defaultButtonStyles, secondary: true, title: true }));
+-			newGroupButton.label = getCloudStudioNewGroupLabel().value;
+-			this._register(newGroupButton.onDidClick(() => {
+-				const folder = this.instantiationService.invokeFunction(accessor => getNewSessionContextFolder(accessor))
+-					?? this.newSessionFolderService.getDefaultFolder()
+-					?? this.workspaceContextService.getWorkspace().folders[0]?.uri;
+-				groups.run(groups.createGroup(getCloudStudioProjectPath(folder)));
+-			}));
+ 			this._register(this.chatSessionsService.onDidCommitSession(({ original, committed }) => {
+ 				const session = this.agentSessionsService.model.getSession(committed);
+ 				groups.commitDraft(original, committed, getCloudStudioAgentSessionProjectPath(session));
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/media/chatViewPane.css
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/widgetHosts/viewPane/media/chatViewPane.css
+@@ -169,12 +169,6 @@
+ 
+ 	.agent-sessions-new-button-container {
+ 		padding: 8px;
+-
+-		&.cloud-studio-session-group-buttons {
+-			display: grid;
+-			grid-template-columns: repeat(2, minmax(0, 1fr));
+-			gap: 4px;
+-		}
+ 	}
+ }
+ 
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentSessionsDataSource.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentSessionsDataSource.test.ts
+@@ -4,19 +4,25 @@
+  *--------------------------------------------------------------------------------------------*/
+ 
+ import assert from 'assert';
++import { IContextMenuDelegate } from '../../../../../../base/browser/contextmenu.js';
++import { IContextMenuService } from '../../../../../../platform/contextview/browser/contextView.js';
++import { HoverPosition } from '../../../../../../base/browser/ui/hover/hoverWidget.js';
++import { toDisposable } from '../../../../../../base/common/lifecycle.js';
++import { AgentSessionsControl } from '../../../browser/agentSessions/agentSessionsControl.js';
++import { IAgentSessionsService } from '../../../browser/agentSessions/agentSessionsService.js';
++import { MockChatSessionsService } from '../../common/mockChatSessionsService.js';
+ import { useFakeTimers } from 'sinon';
+ import { URI } from '../../../../../../base/common/uri.js';
+ import { Schemas } from '../../../../../../base/common/network.js';
+-import { upcastPartial } from '../../../../../../base/test/common/mock.js';
++import { mock, upcastPartial } from '../../../../../../base/test/common/mock.js';
+ import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../../base/test/common/utils.js';
+ import { AMBIENT_AGENT_HOST_AUTHORITY, IAgentHostConnectionsService, IAgentHostSessionIdentity } from '../../../../../../platform/agentHost/common/agentHostConnectionsService.js';
+ import { AgentSessionsDataSource, AgentSessionListItem, IAgentSessionsFilter, sessionDateFromNow, getRepositoryName, AgentSessionsSorter, groupAgentSessionsByDate, getAgentSessionStatusIcon, AgentSessionsIdentityProvider, getCloudStudioAgentSessionProjectPath, AgentSessionsDragAndDrop } from '../../../browser/agentSessions/agentSessionsViewer.js';
+ import { AgentSessionSection, IAgentSession, IAgentSessionSection, IAgentSessionsModel, isAgentSession, isAgentSessionSection, isAgentSessionShowLess, isAgentSessionShowMore } from '../../../browser/agentSessions/agentSessionsModel.js';
+-import { ChatSessionStatus } from '../../../common/chatSessionsService.js';
++import { ChatSessionStatus, IChatSessionsService } from '../../../common/chatSessionsService.js';
+ import { ITreeSorter } from '../../../../../../base/browser/ui/tree/tree.js';
+ import { Codicon } from '../../../../../../base/common/codicons.js';
+ import { Event } from '../../../../../../base/common/event.js';
+-import { IQuickInputService } from '../../../../../../platform/quickinput/common/quickInput.js';
+ import { AgentSessionsGrouping, AgentSessionsSorting } from '../../../browser/agentSessions/agentSessionsFilter.js';
+ import { shouldShowSessionInPicker } from '../../../browser/agentSessions/agentSessionsPicker.js';
+ import { themeColorFromId } from '../../../../../../base/common/themables.js';
+@@ -300,13 +306,84 @@
+ 
+ 		async function createProjectGroups(paths: string[]) {
+ 			const services = workbenchInstantiationService(undefined, disposables);
+-			services.stub(IQuickInputService, upcastPartial<IQuickInputService>({ input: async () => 'child' }));
+ 			const groups = disposables.add(services.createInstance(CloudStudioSessionGroups));
+ 			const changed = Event.toPromise(groups.onDidChange);
+ 			groups.ensureDefaults(paths.map(projectPath => ({ id: projectPath, projectPath, label: projectPath, value: undefined })));
+ 			await changed;
+ 			return { services, groups };
+ 		}
++
++		test('父组右键创建后展开并选中默认名, 刷新保留选区, Enter 保存, Esc 保留新组', async () => {
++			const { services, groups } = await createProjectGroups(['/app']);
++			const [root] = groups.getChildGroups(undefined);
++			const sibling = await groups.createSubgroup(root);
++
++			const menu = new class extends mock<IContextMenuService>() {
++				override readonly onDidShowContextMenu = Event.None;
++				override readonly onDidHideContextMenu = Event.None;
++				delegate?: IContextMenuDelegate;
++				override showContextMenu(delegate: IContextMenuDelegate): void { this.delegate = delegate; }
++			};
++			services.stub(IContextMenuService, menu);
++			services.stub(IChatSessionsService, new MockChatSessionsService());
++			services.stub(IAgentSessionsService, new class extends mock<IAgentSessionsService>() {
++				override readonly model = createMockModel([]);
++				override readonly onDidChangeSessionArchivedState = Event.None;
++			});
++			const container = document.body.appendChild(document.createElement('div'));
++			disposables.add(toDisposable(() => container.remove()));
++			const control = disposables.add(services.createInstance(AgentSessionsControl, container, {
++				overrideStyles: {}, source: 'test', cloudStudioGroups: groups, openGroupSession: async () => { },
++				filter: createMockFilter({ groupBy: AgentSessionsGrouping.Project }),
++				createNewChat: () => { }, getHoverPosition: () => HoverPosition.BELOW, trackActiveEditorSession: () => false,
++			}));
++			control.layout(360, 260);
++			await control.update();
++			control.collapseAllSections();
++			const input = () => container.querySelector<HTMLInputElement>('.agent-session-section-label input')!;
++			const create = async (parent: string) => {
++				const label = Array.from(container.querySelectorAll<HTMLElement>('.agent-session-section-label')).find(el => el.textContent === parent);
++				assert.ok(label, parent);
++				menu.delegate = undefined;
++				label.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2 }));
++				const action = (menu.delegate as IContextMenuDelegate | undefined)?.getActions().find(action => action.id === 'cloudStudio.newSubgroup');
++				assert.ok(action);
++				await action.run();
++				assert.ok(input());
++				assert.strictEqual(document.activeElement, input());
++				assert.deepStrictEqual([input().selectionStart, input().selectionEnd], [0, input().value.length]);
++			};
++			await create(root.name);
++			const created = groups.getChildGroups(root.id).find(child => child.name === input().value)!;
++			assert.ok(created);
++			assert.notStrictEqual(created.id, sibling.id);
++			input().value = sibling.name;
++			input().dispatchEvent(new InputEvent('input', { bubbles: true }));
++			input().dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', keyCode: 13, bubbles: true }));
++			assert.ok(input(), '重名时应保留编辑框以便修正');
++			assert.strictEqual(groups.getGroup(created.id)?.name, created.name);
++			input().value = '收件箱';
++			input().dispatchEvent(new InputEvent('input', { bubbles: true }));
++			input().setSelectionRange(1, 2);
++			await control.update();
++			assert.strictEqual(input().value, '收件箱');
++			assert.strictEqual(document.activeElement, input());
++			assert.deepStrictEqual([input().selectionStart, input().selectionEnd], [1, 2]);
++			const changed = Event.toPromise(groups.onDidChange);
++			input().dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', keyCode: 13, bubbles: true }));
++			await changed;
++			await control.update();
++			assert.strictEqual(groups.getGroup(created.id)?.name, '收件箱');
++			assert.ok(!input());
++
++			await create('收件箱');
++			const name = input().value;
++			input().value = '不要保存';
++			input().dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', keyCode: 27, bubbles: true }));
++			await control.update();
++			assert.ok(!input());
++			assert.deepStrictEqual(groups.getChildGroups(created.id).map(group => group.name), [name]);
++		});
+ 
+ 		test('工作区菜单只列出窗口内的真实路径, 同名项目不合并, 重复选择不触发刷新', async () => {
+ 			const { groups } = await createProjectGroups(['/projects/one', '/projects/two', '/other/one', '/projects-old/app']);
+@@ -385,7 +462,7 @@
+ 		test('keeps system headers out of project trees', async () => {
+ 			const { groups } = await createProjectGroups(['/app']);
+ 			const [app] = groups.getChildGroups(undefined);
+-			await groups.createGroup(app.projectPath, app);
++			await groups.createSubgroup(app);
+ 			const [child] = groups.getChildGroups(app.id);
+ 			const chats = CloudStudioSystemGroup.Chats;
+ 			const center = ListViewTargetSector.CENTER_TOP;
+--- a/lib/vscode/src/vs/workbench/contrib/sessions/browser/cloudStudioSessionGroups.ts
++++ b/lib/vscode/src/vs/workbench/contrib/sessions/browser/cloudStudioSessionGroups.ts
+@@ -18,12 +18,12 @@
+ import { isObject } from '../../../../base/common/types.js';
+ import { URI } from '../../../../base/common/uri.js';
+ import { generateUuid } from '../../../../base/common/uuid.js';
+-import { getNLSLanguage, localize, localize2 } from '../../../../nls.js';
++import { getNLSLanguage, localize } from '../../../../nls.js';
+ import { AMBIENT_AGENT_HOST_AUTHORITY, IAgentHostConnectionsService } from '../../../../platform/agentHost/common/agentHostConnectionsService.js';
+ import { appendDefaultGroup } from '../../../../platform/agentHost/common/cloudStudioProjectGroups.js';
+ import { getRepositoryRootFromWorktree } from '../../../../platform/agentHost/common/worktreePaths.js';
+ import { IContextKey, IContextKeyService, RawContextKey } from '../../../../platform/contextkey/common/contextkey.js';
+-import { IDialogService, IFileDialogService } from '../../../../platform/dialogs/common/dialogs.js';
++import { IDialogService } from '../../../../platform/dialogs/common/dialogs.js';
+ import { InstantiationType, registerSingleton } from '../../../../platform/instantiation/common/extensions.js';
+ import { createDecorator, IInstantiationService } from '../../../../platform/instantiation/common/instantiation.js';
+ import { INotificationService } from '../../../../platform/notification/common/notification.js';
+@@ -36,13 +36,6 @@
+ 
+ const GROUPS_KEY = 'cloudStudio.sessionGroups.v1';
+ export const CloudStudioSessionGroupsEnabled = new RawContextKey<boolean>('cloudStudio.sessionGroupsEnabled', false);
+-export const NEW_CLOUD_STUDIO_GROUP_COMMAND_ID = 'cloudStudio.newSessionGroup';
+-
+-/** 官方语言包不含此定制文案, 跟随已加载的界面语言提供简体中文. */
+-export function getCloudStudioNewGroupLabel() {
+-	const label = localize2('cloudStudio.newGroup', "New Subgroup");
+-	return getNLSLanguage() === 'zh-cn' ? { ...label, value: '新建子分组' } : label;
+-}
+ 
+ /** 官方语言包不含这些定制文案, 跟随已加载的界面语言在已本地化的文案和简体中文之间选择. */
+ function cloudStudioText(localized: string, simplifiedChinese: string): string {
+@@ -230,7 +223,6 @@
+ 		@IContextKeyService contextKeys: IContextKeyService,
+ 		@INotificationService private readonly notifications: INotificationService,
+ 		@IQuickInputService private readonly input: IQuickInputService,
+-		@IFileDialogService private readonly dialogs: IFileDialogService,
+ 		@IInstantiationService private readonly instantiationService: IInstantiationService,
+ 	) {
+ 		super();
+@@ -415,59 +407,70 @@
+ 		return ids;
+ 	}
+ 
+-	async createGroup(projectPath: string | undefined, parent?: ICloudStudioSessionGroup): Promise<void> {
+-		if (parent) {
+-			projectPath = parent.projectPath;
+-		} else if (!projectPath) {
+-			const choice = await this.dialogs.showOpenDialog({
+-				title: localize('cloudStudio.selectProject', "Select Project Folder"),
+-				availableFileSystems: [Schemas.vscodeRemote],
+-				canSelectFolders: true, canSelectFiles: false,
+-			});
+-			if (!choice?.length) {
+-				return;
+-			}
+-			projectPath = getCloudStudioProjectPath(choice[0]);
+-		}
+-		if (!projectPath) {
+-			throw new Error(localize('cloudStudio.invalidProject', "Select a project folder on the connected server."));
+-		}
+-		const path = projectPath;
+-		// 在副本上找默认根. 取消输入不写入空组, 并发创建时按最新状态重算.
+-		const name = await this.readName(parent?.id ?? appendDefaultGroup([...this.groups], path), undefined, parent ? this.groupPath(parent) : path);
+-		if (name !== undefined) {
+-			await this.update(state => {
+-				const groups = [...state.groups];
+-				const parentId = parent?.id ?? appendDefaultGroup(groups, path);
+-				if (!groups.some(group => group.id === parentId && group.projectPath === path)) {
+-					throw new Error(localize('cloudStudio.groupMoveChanged', "The group or its destination changed. Start the move again."));
+-				}
+-				this.checkName(state, name, parentId);
+-				groups.push({ id: generateUuid(), name, projectPath: path, parentId, createdAt: Date.now() });
+-				return { ...state, groups };
+-			});
+-		}
+-	}
+-
+-	groupActions(group: ICloudStudioSessionGroup, open: () => void | Promise<void>): IAction[] {
++	async createSubgroup(parent: ICloudStudioSessionGroup): Promise<ICloudStudioSessionGroup> {
++		const id = generateUuid();
++		const base = cloudStudioText(localize('cloudStudio.defaultGroupName', "New Group"), '新建分组');
++		await this.update(state => {
++			if (!this.inProject(parent) || !state.groups.some(group => group.id === parent.id && group.projectPath === parent.projectPath)) {
++				throw new Error(localize('cloudStudio.groupsConflict', "Session groups changed in another window. Try again."));
++			}
++
++			// 其他窗口可能刚好用了同一默认名. 每次重试都按最新的同级分组重新编号.
++			const used = new Set(state.groups.filter(group => group.parentId === parent.id).map(group => group.name.toLowerCase()));
++			let name = base;
++			for (let suffix = 2; used.has(name.toLowerCase()); suffix += 1) {
++				name = `${base} ${suffix}`;
++			}
++			const child = { id, name, projectPath: parent.projectPath, parentId: parent.id, createdAt: Date.now() };
++			return { ...state, groups: [...state.groups, child] };
++		});
++		return this.getGroup(id)!;
++	}
++
++	private nameError(state: IGroupsState, name: string, parentId?: string, id?: string): string | undefined {
++		if (!name) {
++			return localize('cloudStudio.emptyGroupName', "Enter a group name.");
++		}
++		const existing = groupWithName(state.groups, name, parentId);
++		return existing && existing.id !== id ? localize('cloudStudio.duplicateGroupName', "There is already a group with this name here.") : undefined;
++	}
++
++	validateName(group: ICloudStudioSessionGroup, value: string): string | undefined {
++		return this.nameError(this.state, value.trim(), group.parentId, group.id);
++	}
++
++	async renameGroup(group: ICloudStudioSessionGroup, value: string): Promise<void> {
++		const name = value.trim();
++		if (name === group.name) {
++			return;
++		}
++		await this.update(state => {
++			// 编辑期间其他窗口可能已改名、移动或删除. 不用旧草稿覆盖新的分组状态.
++			const current = state.groups.find(item => item.id === group.id);
++			if (!current?.parentId || current.parentId !== group.parentId || current.name !== group.name || current.projectPath !== group.projectPath || !this.inProject(current)) {
++				throw new Error(localize('cloudStudio.groupsConflict', "Session groups changed in another window. Try again."));
++			}
++			const error = this.nameError(state, name, group.parentId, group.id);
++			if (error) {
++				throw new Error(error);
++			}
++			return { ...state, groups: state.groups.map(item => item.id === group.id ? { ...item, name } : item) };
++		});
++	}
++
++	groupActions(group: ICloudStudioSessionGroup, open: () => void | Promise<void>, edit: (target: ICloudStudioSessionGroup) => void | Promise<void>): IAction[] {
+ 		const actions = [
+ 			toAction({ id: 'cloudStudio.newSessionInGroup', label: cloudStudioText(localize('cloudStudio.newSessionInGroup', "New Session Here"), "在此新建会话"), run: open }),
+ 		];
+ 		if (group.parentId !== undefined) {
+-			actions.push(toAction({ id: 'cloudStudio.renameGroup', label: cloudStudioText(localize('cloudStudio.renameGroup', "Rename Group"), '重命名分组'), run: async () => {
+-				const name = await this.readName(group.parentId, group);
+-				if (name !== undefined && name !== group.name) {
+-					await this.update(state => {
+-						if (!state.groups.some(item => item.id === group.id && item.parentId === group.parentId && item.parentId !== undefined)) {
+-							throw new Error(localize('cloudStudio.groupMoveChanged', "The group or its destination changed. Start the move again."));
+-						}
+-						this.checkName(state, name, group.parentId, group.id);
+-						return { ...state, groups: state.groups.map(item => item.id === group.id ? { ...item, name } : item) };
+-					});
+-				}
+-			} }));
+-		}
+-		actions.push(toAction({ id: 'cloudStudio.newSubgroup', label: getCloudStudioNewGroupLabel().value, run: () => this.createGroup(group.projectPath, group) }));
++			actions.push(toAction({ id: 'cloudStudio.renameGroup', label: cloudStudioText(localize('cloudStudio.renameGroup', "Rename Group"), '重命名分组'), run: () => edit(group) }));
++		}
++
++		// 只有发起操作的列表进入编辑. 其他客户端只接收已保存的默认组.
++		actions.push(toAction({ id: 'cloudStudio.newSubgroup', label: cloudStudioText(localize('cloudStudio.newGroup', "New Subgroup"), '新建子分组'), run: async () => {
++			const child = await this.createSubgroup(group);
++			await edit(child);
++		} }));
+ 		return actions;
+ 	}
+ 
+@@ -638,7 +641,7 @@
+ 		return state.groups.some(group => group.id === groupId) ? groupId : undefined;
+ 	}
+ 
+-	private inProject(group: ICloudStudioSessionGroup): boolean {
++	inProject(group: ICloudStudioSessionGroup): boolean {
+ 		const path = this.sessionProjectPath;
+ 		return !path || group.projectPath === path;
+ 	}
+@@ -691,29 +694,6 @@
+ 	private groupPath(group: ICloudStudioSessionGroup): string {
+ 		const parent = group.parentId ? this.getGroup(group.parentId) : undefined;
+ 		return parent ? `${this.groupPath(parent)} › ${group.name}` : group.name;
+-	}
+-
+-	private async readName(parentId: string | undefined, group?: ICloudStudioSessionGroup, parentLabel?: string): Promise<string | undefined> {
+-		return (await this.input.input({
+-			title: group ? cloudStudioText(localize('cloudStudio.renameGroup', "Rename Group"), '重命名分组') : `${getCloudStudioNewGroupLabel().value} · ${parentLabel}`,
+-			value: group?.name,
+-			validateInput: async value => this.nameError(this.state, value.trim(), parentId, group?.id),
+-		}))?.trim();
+-	}
+-
+-	private nameError(state: IGroupsState, name: string, parentId?: string, id?: string): string | undefined {
+-		if (!name) {
+-			return localize('cloudStudio.emptyGroupName', "Enter a group name.");
+-		}
+-		const existing = groupWithName(state.groups, name, parentId);
+-		return existing && existing.id !== id ? localize('cloudStudio.duplicateGroupName', "There is already a group with this name here.") : undefined;
+-	}
+-
+-	private checkName(state: IGroupsState, name: string, parentId?: string, id?: string): void {
+-		const error = this.nameError(state, name, parentId, id);
+-		if (error) {
+-			throw new Error(error);
+-		}
+ 	}
+ 
+ 	private read(raw: string | undefined): void {
+--- a/lib/vscode/src/vs/workbench/contrib/sessions/browser/views/sessionsList.ts
++++ b/lib/vscode/src/vs/workbench/contrib/sessions/browser/views/sessionsList.ts
+@@ -87,7 +87,7 @@
+ import { IRecentSessionWorkspace, ISessionWorkspacesService } from '../../../../services/sessions/common/sessionWorkspaces.js';
+ import { getSessionWorkspaceCssColor } from '../../../../services/sessions/common/sessionWorkspaceAppearance.js';
+ import { EDIT_SESSION_GROUP_COMMAND_ID, EDIT_SESSION_WORKSPACE_COMMAND_ID, INewSessionGroupOptions, NEW_SESSION_GROUP_COMMAND_ID, SESSION_WORKSPACE_EDITOR_WHEN } from '../workspaceEditor/sessionWorkspaceEditorCommands.js';
+-import { CloudStudioSessionGroups, getCloudStudioProjectPath, ICloudStudioConversation, ICloudStudioGroupLayout, ICloudStudioSessionGroups, supportsCloudStudioSessionGroups } from '../cloudStudioSessionGroups.js';
++import { CloudStudioSessionGroups, getCloudStudioProjectPath, ICloudStudioConversation, ICloudStudioGroupLayout, ICloudStudioSessionGroup, ICloudStudioSessionGroups, supportsCloudStudioSessionGroups } from '../cloudStudioSessionGroups.js';
+ import { ISessionSectionOrderService } from '../../../../services/sessions/browser/sessionSectionOrderService.js';
+ import { IWorkbenchAssignmentService } from '../../../../services/assignment/common/assignmentService.js';
+ import { OPEN_SESSION_COMPARISON_COMMAND_ID } from '../../common/sessionComparisonConstants.js';
+@@ -707,6 +707,7 @@
+ 
+ 	/** The group whose header is currently showing its inline name editor. */
+ 	private _editingGroupId: string | undefined;
++	private editingCloudGroup: ICloudStudioSessionGroup | undefined;
+ 	private _groupRenderer!: SessionGroupRenderer;
+ 	private readonly groupAppearancePicker: SessionGroupAppearancePicker;
+ 	private readonly appearanceCustomization: AppearanceCustomization;
+@@ -815,7 +816,13 @@
+ 		this.cloudStudioGroups = groupService?.enabled ? groupService : undefined;
+ 		const groups = this.cloudStudioGroups;
+ 		if (groups) {
+-			this._register(groups.onDidChange(() => this.scheduleListUpdate()));
++			this._register(groups.onDidChange(() => {
++				const edit = this.editingCloudGroup;
++				if (edit && (!groups.getGroup(edit.id) || !groups.inProject(edit))) {
++					this.editingCloudGroup = undefined;
++				}
++				this.scheduleListUpdate();
++			}));
+ 			this._register(_sessionsManagementService.onDidReplaceNewDraftSession(({ from, to }) => groups.replaceDraft(from.resource, to.resource)));
+ 			this._register(_sessionsManagementService.onDidReplaceSession(({ from, to }) => groups.replaceDraft(from.resource, to.resource)));
+ 			this._register(_sessionsManagementService.onDidDiscardNewSession(session => groups.discardDraft(session.resource)));
+@@ -2383,7 +2390,7 @@
+ 					sessions: [...sessions],
+ 					subtreeSessions: [...new Set([...sessions, ...subgroups.flatMap(subgroup => subgroup.element.subtreeSessions)])],
+ 					isEmpty: rows.length === 0 && subgroups.length === 0,
+-					editing: false,
++					editing: this.editingCloudGroup?.id === group.id,
+ 				};
+ 				if (!children.length) {
+ 					children.push({ element: { placeholder: true, sectionId, label: localize('noSessionInGroup', "No sessions") } });
+@@ -3961,9 +3968,14 @@
+ 	}
+ 
+ 	private commitGroupEdit(group: ISessionGroup, name: string, restoreListFocus: boolean): void {
++		const cloud = this.editingCloudGroup;
++		const native = this._editingGroupId === group.id;
++		this.editingCloudGroup = undefined;
+ 		this._editingGroupId = undefined;
+ 		const trimmed = name.trim();
+-		if (trimmed) {
++		if (cloud && this.cloudStudioGroups && cloud.id === group.id && trimmed) {
++			this.cloudStudioGroups.run(this.cloudStudioGroups.renameGroup(cloud, trimmed));
++		} else if (native && trimmed) {
+ 			this._sessionGroupsService.renameGroup(group.id, trimmed);
+ 		}
+ 		this.update();
+@@ -3973,6 +3985,7 @@
+ 	}
+ 
+ 	private cancelGroupEdit(group: ISessionGroup): void {
++		this.editingCloudGroup = undefined;
+ 		this._editingGroupId = undefined;
+ 		this.update();
+ 		if (this.appearanceCustomization.enabled) {
+@@ -5067,7 +5080,7 @@
+ 		try {
+ 			// Exactly the New menu; without the Group editor it has no New Group..., and groups are created from a session's or a header's context menu
+ 			return Separator.join(...menu.getActions().map(([, actions]) => actions.flatMap(action =>
+-				action.id !== NEW_SESSION_GROUP_COMMAND_ID ? [action] : this.isInboxLayout() ? [] : [this.getCreateGroupAction()])));
++				action.id !== NEW_SESSION_GROUP_COMMAND_ID ? [action] : this.cloudStudioGroups || this.isInboxLayout() ? [] : [this.getCreateGroupAction()])));
+ 		} finally {
+ 			menu.dispose();
+ 		}
+@@ -5155,7 +5168,7 @@
+ 			}
+ 		}
+ 		// The separate Groups and Workspaces headers offer creating in their toolbars, not their context menus, and Chats holds no groups
+-		if (grouping !== SessionsGrouping.Inbox && section.id !== QUICK_CHATS_SECTION_ID && !((section.id === GROUPS_SECTION_ID || section.id === WORKSPACES_SECTION_ID) && this.canOpenWorkspaceEditor())) {
++		if (!this.cloudStudioGroups && grouping !== SessionsGrouping.Inbox && section.id !== QUICK_CHATS_SECTION_ID && !((section.id === GROUPS_SECTION_ID || section.id === WORKSPACES_SECTION_ID) && this.canOpenWorkspaceEditor())) {
+ 			organize.push(this.getCreateGroupAction());
+ 		}
+ 		groups.push(['2_organize', organize]);
+@@ -5263,6 +5276,12 @@
+ 		if (group && cloudGroups) {
+ 			const actions = cloudGroups.groupActions(group, async () => {
+ 				await this.commandService.executeCommand('sessionsView.newSessionInGroup', groupItem);
++			}, target => {
++				if (this.visible && !this._store.isDisposed && cloudGroups.inProject(target)) {
++					this.closeFind();
++					this.editingCloudGroup = target;
++					this.revealCreatedGroup(target.id, target.parentId);
++				}
+ 			});
+ 			actions.push(cloudGroups.deleteAction(group, () => this.cloudStudioRows, rows => this.deleteCloudStudioRows(rows)));
+ 			this.contextMenuService.showContextMenu({ getActions: () => actions, getAnchor: () => anchor });
+--- a/lib/vscode/src/vs/workbench/contrib/sessions/browser/workspaceEditor/sessionWorkspaceEditor.contribution.ts
++++ b/lib/vscode/src/vs/workbench/contrib/sessions/browser/workspaceEditor/sessionWorkspaceEditor.contribution.ts
+@@ -45,6 +45,7 @@
+ import { SessionWorkspaceEditor } from './sessionWorkspaceEditor.js';
+ import { SessionGroupEditorAccessibilityHelp, SessionWorkspaceEditorAccessibilityHelp } from './sessionWorkspaceEditorAccessibilityHelp.js';
+ import { EDIT_SESSION_GROUP_COMMAND_ID, EDIT_SESSION_WORKSPACE_COMMAND_ID, INewSessionGroupOptions, NEW_SESSION_GROUP_COMMAND_ID, NEW_SESSION_WORKSPACE_COMMAND_ID, OPEN_SESSION_WORKSPACE_IN_EDITOR_COMMAND_ID, REMOVE_SESSION_WORKSPACE_COMMAND_ID, SESSION_WORKSPACE_EDITOR_WHEN, SessionWorkspaceEditorAvailableContext } from './sessionWorkspaceEditorCommands.js';
++import { CloudStudioSessionGroupsEnabled } from '../cloudStudioSessionGroups.js';
+ import { SessionWorkspaceEditorInput } from './sessionWorkspaceEditorInput.js';
+ import { SessionWorkspaceRenamePlacementContribution } from './sessionWorkspaceRenamePlacement.js';
+ import { ContextKeyExpr, IContextKeyService } from '../../../../../platform/contextkey/common/contextkey.js';
+@@ -426,18 +427,19 @@
+ 
+ registerAction2(class NewSessionGroupAction extends Action2 {
+ 	constructor() {
++		const when = ContextKeyExpr.and(SESSION_WORKSPACE_EDITOR_WHEN, CloudStudioSessionGroupsEnabled.negate());
+ 		super({
+ 			id: NEW_SESSION_GROUP_COMMAND_ID,
+ 			title: localize2('newGroup', "New Group..."),
+ 			category: CHAT_CATEGORY,
+ 			icon: Codicon.add,
+ 			f1: true,
+-			precondition: SESSION_WORKSPACE_EDITOR_WHEN,
++			precondition: when,
+ 			menu: [
+ 				// The separate Groups header of Group by Workspace, inline only
+-				{ id: SessionSectionToolbarMenuId, group: 'navigation', order: 0, when: ContextKeyExpr.and(SESSION_WORKSPACE_EDITOR_WHEN, SessionSectionTypeContext.isEqualTo(GROUPS_SECTION_ID)) },
++				{ id: SessionSectionToolbarMenuId, group: 'navigation', order: 0, when: ContextKeyExpr.and(when, SessionSectionTypeContext.isEqualTo(GROUPS_SECTION_ID)) },
+ 				// The sessions header's New menu, after New Workspace..., where the list holds groups
+-				{ id: Menus.SidebarSessionsNew, group: '3_group', order: 0, when: ContextKeyExpr.and(SESSION_WORKSPACE_EDITOR_WHEN, SessionsViewGroupingContext.notEqualsTo(SessionsGrouping.Inbox)) },
++				{ id: Menus.SidebarSessionsNew, group: '3_group', order: 0, when: ContextKeyExpr.and(when, SessionsViewGroupingContext.notEqualsTo(SessionsGrouping.Inbox)) },
+ 			],
+ 		});
+ 	}
+--- a/lib/vscode/src/vs/workbench/contrib/sessions/test/browser/cloudStudioSessionGroups.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/sessions/test/browser/cloudStudioSessionGroups.test.ts
+@@ -14,7 +14,6 @@
+ import { TestInstantiationService } from '../../../../../platform/instantiation/test/common/instantiationServiceMock.js';
+ import { IContextKeyService } from '../../../../../platform/contextkey/common/contextkey.js';
+ import { MockContextKeyService } from '../../../../../platform/keybinding/test/common/mockKeybindingService.js';
+-import { IQuickInputService } from '../../../../../platform/quickinput/common/quickInput.js';
+ import { IStorageService } from '../../../../../platform/storage/common/storage.js';
+ import { IWorkbenchEnvironmentService } from '../../../../services/environment/common/environmentService.js';
+ import { CloudStudioSessionGroups } from '../../browser/cloudStudioSessionGroups.js';
+@@ -24,7 +23,7 @@
+ 	const row = (id: string, sourceParent?: string) => ({ id, sourceParent, label: id, projectPath: '/repo', value: id });
+ 	const rows = [row('main'), row('main#child', 'main'), row('main#fork', 'main#child')];
+ 
+-	async function setupGroups(names: string[] = []) {
++	async function setupGroups() {
+ 		const services = store.add(new TestInstantiationService());
+ 		services.stub(IWorkbenchEnvironmentService, {});
+ 		services.stub(IContextKeyService, store.add(new MockContextKeyService()));
+@@ -33,7 +32,6 @@
+ 		let raw = JSON.stringify({ groups, placements });
+ 		let conflict: string | undefined;
+ 		let writes = 0;
+-		services.stub(IQuickInputService, { input: async () => names.shift() });
+ 		services.stub(IStorageService, {
+ 			readApplicationSharedValue: async () => raw,
+ 			compareAndSwapApplicationSharedValue: async (_key, _previous, value) => {
+@@ -50,7 +48,9 @@
+ 		const service = store.add(services.createInstance(CloudStudioSessionGroups));
+ 		service.ensureDefaults(rows);
+ 		await new Promise<void>(resolve => store.add(service.onDidChange(resolve)));
+-		return { service, writes: () => writes, conflict: () => {
++		return { service, writes: () => writes, concurrent: (name: string) => {
++			conflict = JSON.stringify({ groups: [...groups, { id: 'other', parentId: 'a', projectPath: '/a', name, createdAt: 1 }], placements });
++		}, conflict: () => {
+ 			conflict = JSON.stringify({ groups, placements: { ...placements, main: { groupId: 'c', parentId: null } } });
+ 		} };
+ 	}
+@@ -81,28 +81,59 @@
+ 		assert.deepStrictEqual(moves, ['b']);
+ 	});
+ 
+-	test('顶栏新建只能放进项目, 同名项目按完整路径区分, 取消不落空分组', async () => {
+-		const { service } = await setupGroups(['后端', '前端', '后端']);
+-		await service.createGroup('/one/app');
+-		await service.createGroup('/one/app');
+-		await service.createGroup('/two/app');
+-		await service.createGroup('/cancelled');
++	test('父组菜单先保存默认组, 仅创建者收到编辑请求, 同名项目按路径区分', async () => {
++		const { service } = await setupGroups();
++		const ready = new Promise<void>(resolve => store.add(service.onDidChange(resolve)));
++		service.ensureDefaults(['/one/app', '/two/app'].map(projectPath => ({ ...row(projectPath), projectPath })));
++		await ready;
+ 		const projects = service.getChildGroups(undefined).filter(group => group.projectPath.endsWith('/app'));
+ 		assert.deepStrictEqual(projects.map(group => group.name).sort(), ['app', 'app (/two/app)']);
+-		assert.ok(!service.groups.some(group => group.projectPath === '/cancelled'));
++		const edits: string[] = [];
++		const menu = (group: typeof projects[number]) => service.groupActions(group, () => { }, child => {
++			assert.ok(child.name && service.getGroup(child.id)?.name === child.name);
++			assert.strictEqual(child.projectPath, group.projectPath);
++			assert.strictEqual(child.parentId, group.id);
++			edits.push(child.id);
++		});
+ 		for (const group of projects) {
+-			const subgroups = service.getChildGroups(group.id);
+-			assert.strictEqual(subgroups.length, group.projectPath === '/one/app' ? 2 : 1);
+-			assert.ok(subgroups.every(sub => sub.projectPath === group.projectPath));
+-			assert.ok(!service.groupActions(group, () => { }).some(action => action.id === 'cloudStudio.renameGroup'));
+-			assert.ok(service.groupActions(subgroups[0], () => { }).some(action => action.id === 'cloudStudio.renameGroup'));
++			assert.ok(!menu(group).some(action => action.id === 'cloudStudio.renameGroup'));
++			await menu(group).find(action => action.id === 'cloudStudio.newSubgroup')!.run();
++			const [child] = service.getChildGroups(group.id);
++			assert.strictEqual(edits.at(-1), child.id);
++			assert.ok(menu(child).some(action => action.id === 'cloudStudio.renameGroup'));
++			await menu(child).find(action => action.id === 'cloudStudio.newSubgroup')!.run();
++			assert.strictEqual(service.getChildGroups(child.id)[0].id, edits.at(-1));
+ 		}
++		assert.strictEqual(edits.length, 4);
++	});
++
++	test('并发创建重算同级默认名, 取消或不修改不再写入, 重命名不能覆盖其他编辑', async () => {
++		const { service, writes, concurrent } = await setupGroups();
++		const parent = service.getGroup('a')!;
++		const first = await service.createSubgroup(service.getGroup('b')!);
++		concurrent(first.name.toUpperCase());
++		const child = await service.createSubgroup(parent);
++		assert.strictEqual(child.name, first.name + ' 2');
++		const next = await service.createSubgroup(parent);
++		assert.strictEqual(next.name, first.name + ' 3');
++		const count = writes();
++		await service.renameGroup(child, child.name);
++		await assert.rejects(service.renameGroup(child, '  '));
++		await assert.rejects(service.renameGroup(child, first.name));
++		await assert.rejects(service.renameGroup(parent, '根'));
++		assert.strictEqual(writes(), count);
++		await service.renameGroup(child, '  收件箱  ');
++		await assert.rejects(service.renameGroup(child, '过期编辑'));
++		assert.strictEqual(service.getGroup(child.id)?.name, '收件箱');
++		await service.moveGroup(next.id, { parentId: child.id });
++		await assert.rejects(service.renameGroup(next, '已移动'));
++		assert.strictEqual(service.getGroup(next.id)?.name, next.name);
+ 	});
+ 
+ 	test('项目根只可排序, 子组只可在本项目嵌套, 不能提升、跨项目或成环', async () => {
+-		const { service } = await setupGroups(['one', 'two']);
+-		await service.createGroup('/a');
+-		await service.createGroup('/a');
++		const { service } = await setupGroups();
++		await service.createSubgroup(service.getGroup('a')!);
++		await service.createSubgroup(service.getGroup('a')!);
+ 		const [one, two] = service.getChildGroups('a');
+ 		assert.strictEqual(service.getGroupDrop('b', 'a', ListViewTargetSector.CENTER_TOP), undefined);
+ 		assert.strictEqual(service.getGroupDrop(one.id, 'a', ListViewTargetSector.TOP), undefined);
+@@ -131,11 +162,24 @@
+ 		assert.strictEqual(service.project(visible).placements.get('main')?.groupId, 'a');
+ 	});
+ 
+-	test('父组在输入期间失效时不写入孤立子组', async () => {
+-		const { service, writes } = await setupGroups(['未提交的名称']);
++	test('切换项目后不再接受旧菜单创建和重命名', async () => {
++		const { service, writes } = await setupGroups();
++		const parent = service.getGroup('a')!;
++		const child = await service.createSubgroup(parent);
++		let editing = false;
++		const menu = service.groupActions(parent, () => { }, () => { editing = true; });
++		service.setSessionProject(URI.file('/b'));
++		await assert.rejects(async () => menu.find(action => action.id === 'cloudStudio.newSubgroup')!.run());
++		assert.strictEqual(editing, false);
++		await assert.rejects(service.renameGroup(child, '不应写入'));
++		assert.strictEqual(writes(), 1);
++	});
++
++	test('父组在菜单打开后失效时不写入孤立子组', async () => {
++		const { service, writes } = await setupGroups();
+ 		const parent = service.getGroup('a')!;
+ 		await service.deleteGroups(['a']);
+-		await assert.rejects(service.createGroup('/a', parent));
++		await assert.rejects(service.createSubgroup(parent));
+ 		assert.strictEqual(writes(), 1);
+ 		assert.ok(!service.groups.some(group => group.parentId === 'a'));
+ 	});

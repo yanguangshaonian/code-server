@@ -1,0 +1,981 @@
+--- a/lib/vscode/src/vs/platform/configuration/common/configurationModels.ts
++++ b/lib/vscode/src/vs/platform/configuration/common/configurationModels.ts
+@@ -307,6 +307,7 @@
+ }
+ 
+ export interface ConfigurationParseOptions {
++	transformSettings?: (raw: IStringDictionary<unknown>) => IStringDictionary<unknown>;
+ 	skipUnregistered?: boolean;
+ 	scopes?: ConfigurationScope[];
+ 	skipRestricted?: boolean;
+@@ -353,9 +354,16 @@
+ 
+ 	public parseRaw(raw: IStringDictionary<unknown>, options?: ConfigurationParseOptions): void {
+ 		this._raw = raw;
++		if (raw && options?.transformSettings) {
++			raw = this.transformSettings(raw, options.transformSettings);
++		}
+ 		const { contents, keys, overrides, restricted, hasExcludedProperties } = this.doParseRaw(raw, options);
+ 		this._configurationModel = new ConfigurationModel(contents, keys, overrides, hasExcludedProperties ? [raw] : undefined /* raw has not changed */, this.logService);
+ 		this._restrictedConfigurations = restricted || [];
++	}
++
++	protected transformSettings(raw: IStringDictionary<unknown>, transform: NonNullable<ConfigurationParseOptions['transformSettings']>): IStringDictionary<unknown> {
++		return transform(raw);
+ 	}
+ 
+ 	private doParseContent(content: string): IStringDictionary<unknown> {
+--- a/lib/vscode/src/vs/workbench/browser/layout.ts
++++ b/lib/vscode/src/vs/workbench/browser/layout.ts
+@@ -3,6 +3,7 @@
+  *  Licensed under the MIT License. See License.txt in the project root for license information.
+  *--------------------------------------------------------------------------------------------*/
+ 
++import { useIslandsSettings } from '../services/configuration/common/islandsSettings.js';
+ import { Disposable, DisposableMap, DisposableStore, IDisposable, MutableDisposable, toDisposable } from '../../base/common/lifecycle.js';
+ import { Event, Emitter } from '../../base/common/event.js';
+ import { onUnexpectedError } from '../../base/common/errors.js';
+@@ -4134,7 +4135,9 @@
+ 		}
+ 
+ 		if (key === LayoutStateKeys.ACTIVITYBAR_HIDDEN) {
+-			this.configurationService.updateValue(LayoutSettings.ACTIVITY_BAR_LOCATION, value ? ActivityBarPosition.HIDDEN : undefined);
++			// 原版可能已隐藏活动栏. 显示时显式覆盖它, 而不是删除当前模式的设置.
++			const visible = useIslandsSettings(this.configurationService, LayoutSettings.ACTIVITY_BAR_LOCATION) ? ActivityBarPosition.DEFAULT : undefined;
++			this.configurationService.updateValue(LayoutSettings.ACTIVITY_BAR_LOCATION, value ? ActivityBarPosition.HIDDEN : visible);
+ 		} else if (key === LayoutStateKeys.STATUSBAR_HIDDEN) {
+ 			this.configurationService.updateValue(LegacyWorkbenchLayoutSettings.STATUSBAR_VISIBLE, !value);
+ 		} else if (key === LayoutStateKeys.SIDEBAR_POSITON) {
+--- a/lib/vscode/src/vs/workbench/contrib/islands/common/islands.ts
++++ b/lib/vscode/src/vs/workbench/contrib/islands/common/islands.ts
+@@ -7,7 +7,7 @@
+ 
+ // 分组只负责设置页的展示, JSON 始终使用同一个对象键.
+ export const islandsSettingsGroup = { id: 'jetbrains', title: 'JetBrains' };
+-export const islandsSetting = 'cloudStudio.ui';
++export { islandsSetting } from '../../../services/configuration/common/islandsSettings.js';
+ 
+ export const islandsDefaults = {
+ 	enabled: false,
+--- a/lib/vscode/src/vs/workbench/contrib/preferences/browser/preferencesRenderers.ts
++++ b/lib/vscode/src/vs/workbench/contrib/preferences/browser/preferencesRenderers.ts
+@@ -3,6 +3,7 @@
+  *  Licensed under the MIT License. See License.txt in the project root for license information.
+  *--------------------------------------------------------------------------------------------*/
+ 
++import { islandsSetting } from '../../../services/configuration/common/islandsSettings.js';
+ import { EventHelper, getDomNodePagePosition } from '../../../../base/browser/dom.js';
+ import { IAction, SubmenuAction } from '../../../../base/common/actions.js';
+ import { Delayer } from '../../../../base/common/async.js';
+@@ -551,6 +552,10 @@
+ 						}
+ 						continue;
+ 					}
++					// 非应用级文件允许只含覆盖值的容器, 不能把它标成不生效的应用设置.
++					if (setting.key === islandsSetting && setting.value && Object.keys(setting.value).length === 1 && Object.hasOwn(setting.value, 'settings')) {
++						continue;
++					}
+ 					if (setting.key === mcpConfigurationSection && this.settingsEditorModel instanceof WorkspaceConfigurationEditorModel) {
+ 						continue;
+ 					}
+--- a/lib/vscode/src/vs/workbench/contrib/preferences/browser/settingsEditor2.ts
++++ b/lib/vscode/src/vs/workbench/contrib/preferences/browser/settingsEditor2.ts
+@@ -3,6 +3,7 @@
+  *  Licensed under the MIT License. See License.txt in the project root for license information.
+  *--------------------------------------------------------------------------------------------*/
+ 
++import { useIslandsSettings } from '../../../services/configuration/common/islandsSettings.js';
+ import * as DOM from '../../../../base/browser/dom.js';
+ import { getFocusedContextView } from '../../../../base/browser/ui/contextview/contextview.js';
+ import { StandardKeyboardEvent } from '../../../../base/browser/keyboardEvent.js';
+@@ -1459,7 +1460,7 @@
+ 
+ 		// If the user is changing the value back to the default, and we're not targeting a workspace scope, do a 'reset' instead
+ 		const inspected = this.configurationService.inspect(key, overrides);
+-		if (!userPassedInManualReset && inspected.defaultValue === value) {
++		if (!userPassedInManualReset && inspected.defaultValue === value && !useIslandsSettings(this.configurationService, key)) {
+ 			value = undefined;
+ 		}
+ 
+--- a/lib/vscode/src/vs/workbench/contrib/preferences/browser/settingsTree.ts
++++ b/lib/vscode/src/vs/workbench/contrib/preferences/browser/settingsTree.ts
+@@ -3,6 +3,7 @@
+  *  Licensed under the MIT License. See License.txt in the project root for license information.
+  *--------------------------------------------------------------------------------------------*/
+ 
++import { useIslandsSettings } from '../../../services/configuration/common/islandsSettings.js';
+ import { BrowserFeatures } from '../../../../base/browser/canIUse.js';
+ import * as DOM from '../../../../base/browser/dom.js';
+ import * as domStylesheetsJs from '../../../../base/browser/domStylesheets.js';
+@@ -1395,7 +1396,9 @@
+ 				newValue.push(e.newItem.value.data.toString());
+ 			}
+ 
++			// 清空列表是显式选择空值, 不能当作重置后重新继承原版列表.
+ 			if (
++				!useIslandsSettings(this._configService, template.context.setting.key) &&
+ 				template.context.settingsTarget !== ConfigurationTarget.WORKSPACE &&
+ 				!URI.isUri(template.context.settingsTarget) &&
+ 				template.context.defaultValue &&
+@@ -1555,7 +1558,7 @@
+ 				}
+ 			});
+ 
+-			const newObject = Object.keys(newValue).length === 0 ? undefined : newValue;
++			const newObject = Object.keys(newValue).length === 0 && !useIslandsSettings(this._configService, template.context.setting.key) ? undefined : newValue;
+ 			template.objectDropdownWidget!.setValue(newItems);
+ 			template.onChange?.(newObject);
+ 		}
+@@ -1651,7 +1654,7 @@
+ 				}
+ 			});
+ 
+-			const newObject = Object.keys(newValue).length === 0 ? undefined : newValue;
++			const newObject = Object.keys(newValue).length === 0 && !useIslandsSettings(this._configService, template.context.setting.key) ? undefined : newValue;
+ 			template.objectCheckboxWidget!.setValue(newItems);
+ 			template.onChange?.(newObject);
+ 
+@@ -1738,7 +1741,7 @@
+ 
+ 			this._onDidChangeSetting.fire({
+ 				key: template.context.setting.key,
+-				value: Object.keys(newValue).length === 0 ? undefined : sortKeys(newValue),
++				value: Object.keys(newValue).length === 0 && !useIslandsSettings(this._configService, template.context.setting.key) ? undefined : sortKeys(newValue),
+ 				type: template.context.valueType,
+ 				manualReset: false,
+ 				scope: template.context.setting.scope
+@@ -2875,7 +2878,7 @@
+ 			currentValue.push(this.setting.key);
+ 		}
+ 
+-		this.configService.updateValue('settingsSync.ignoredSettings', currentValue.length ? currentValue : undefined, ConfigurationTarget.USER);
++		this.configService.updateValue('settingsSync.ignoredSettings', currentValue.length || useIslandsSettings(this.configService, 'settingsSync.ignoredSettings') ? currentValue : undefined, ConfigurationTarget.USER);
+ 
+ 		return Promise.resolve(undefined);
+ 	}
+@@ -2913,12 +2916,13 @@
+ 			value.push(this.setting.key);
+ 		}
+ 
+-		const newValue = distinct(value);
++		const keys = distinct(value);
++		const newValue = keys.length || useIslandsSettings(this.configService, APPLY_ALL_PROFILES_SETTING) ? keys : undefined;
+ 		if (this.checked) {
+ 			await this.configService.updateValue(this.setting.key, this.configService.inspect(this.setting.key).application?.value, ConfigurationTarget.USER_LOCAL);
+-			await this.configService.updateValue(APPLY_ALL_PROFILES_SETTING, newValue.length ? newValue : undefined, ConfigurationTarget.USER_LOCAL);
++			await this.configService.updateValue(APPLY_ALL_PROFILES_SETTING, newValue, ConfigurationTarget.USER_LOCAL);
+ 		} else {
+-			await this.configService.updateValue(APPLY_ALL_PROFILES_SETTING, newValue.length ? newValue : undefined, ConfigurationTarget.USER_LOCAL);
++			await this.configService.updateValue(APPLY_ALL_PROFILES_SETTING, newValue, ConfigurationTarget.USER_LOCAL);
+ 			await this.configService.updateValue(this.setting.key, this.configService.inspect(this.setting.key).userLocal?.value, ConfigurationTarget.USER_LOCAL);
+ 		}
+ 	}
+--- a/lib/vscode/src/vs/workbench/contrib/preferences/test/browser/settingsTree.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/preferences/test/browser/settingsTree.test.ts
+@@ -121,12 +121,13 @@
+ 	suiteTeardown(() => registry.deregisterConfigurations([configurationNode]));
+ 
+ 	suite('array overrides', () => {
+-		function renderArray(settingsTarget: SettingsTarget, defaultValue: string[], inherited = false) {
++		function renderArray(settingsTarget: SettingsTarget, defaultValue: string[], inherited = false, isolated = false) {
+ 			const key = 'terminal.integrated.commandsToSkipShell';
+ 			const userValue = [...defaultValue, '-workbench.action.quickOpen'];
+ 			const defaults = new TestConfigurationService({ [key]: defaultValue });
+ 			const scoped = new TestConfigurationService(inherited ? {} : { [key]: userValue });
+ 			const configuration = new class extends TestConfigurationService {
++				readonly islandsSettings = { enabled: isolated };
+ 				isSettingAppliedForAllProfiles(): boolean { return false; }
+ 				override inspect<T>(key: string, overrides?: IConfigurationOverrides): IConfigurationValue<T> {
+ 					const inspected = super.inspect<T>(key, overrides);
+@@ -224,6 +225,13 @@
+ 			});
+ 		}
+ 
++		test('JetBrains: 删除列表最后一项与重置覆盖是两个不同的操作', async () => {
++			const { changes, removeLastItem, reset } = renderArray(ConfigurationTarget.USER_LOCAL, [], false, true);
++			removeLastItem();
++			await reset();
++			assert.deepStrictEqual(changes, [{ value: [], manualReset: false }, { value: undefined, manualReset: true }]);
++		});
++
+ 		test('Reset Setting still removes the Agents array override and restores inheritance', async () => {
+ 			const { changes, reset, render, scoped, key, element, userValue } = renderArray(ConfigurationTarget.WORKSPACE, []);
+ 			await reset();
+--- a/lib/vscode/src/vs/workbench/services/configuration/browser/agents/agentsConfigurationService.ts
++++ b/lib/vscode/src/vs/workbench/services/configuration/browser/agents/agentsConfigurationService.ts
+@@ -3,6 +3,7 @@
+  *  Licensed under the MIT License. See License.txt in the project root for license information.
+  *--------------------------------------------------------------------------------------------*/
+ 
++import { editSetting, IslandsSettings, settingPath, useIslandsSettings } from '../../common/islandsSettings.js';
+ import { localize } from '../../../../../nls.js';
+ import { onUnexpectedError } from '../../../../../base/common/errors.js';
+ import { Emitter, Event } from '../../../../../base/common/event.js';
+@@ -12,7 +13,7 @@
+ import { Promises, Queue } from '../../../../../base/common/async.js';
+ import { VSBuffer } from '../../../../../base/common/buffer.js';
+ import { JSONPath, ParseError, parse } from '../../../../../base/common/json.js';
+-import { applyEdits, setProperty } from '../../../../../base/common/jsonEdit.js';
++import { applyEdits } from '../../../../../base/common/jsonEdit.js';
+ import { Edit, FormattingOptions } from '../../../../../base/common/jsonFormatter.js';
+ import { deepClone, equals } from '../../../../../base/common/objects.js';
+ import { distinct, equals as arrayEquals } from '../../../../../base/common/arrays.js';
+@@ -21,7 +22,7 @@
+ import { ChatAIDisabledSettingId } from '../../../../../platform/chat/common/chatSettings.js';
+ import { ConfigurationChangeEvent, ConfigurationModel, ConfigurationParseOptions } from '../../../../../platform/configuration/common/configurationModels.js';
+ import { IPolicyConfiguration, NullPolicyConfiguration, PolicyConfiguration } from '../../../../../platform/configuration/common/configurations.js';
+-import { Extensions, IConfigurationRegistry, IRegisteredConfigurationPropertySchema, keyFromOverrideIdentifiers } from '../../../../../platform/configuration/common/configurationRegistry.js';
++import { Extensions, IConfigurationRegistry, IRegisteredConfigurationPropertySchema } from '../../../../../platform/configuration/common/configurationRegistry.js';
+ import { IFileService, FileOperationError, FileOperationResult } from '../../../../../platform/files/common/files.js';
+ import { IInstantiationService } from '../../../../../platform/instantiation/common/instantiation.js';
+ import { ILogService } from '../../../../../platform/log/common/log.js';
+@@ -101,6 +102,8 @@
+ 
+ export class AgentsConfigurationService extends Disposable implements IWorkbenchConfigurationService {
+ 
++	readonly islandsSettings = new IslandsSettings();
++
+ 	declare readonly _serviceBrand: undefined;
+ 
+ 	private _configuration: Configuration;
+@@ -150,11 +153,11 @@
+ 		const userDataProfilesService = this.agentsMode ? options?.userDataProfilesService : undefined;
+ 		if (userDataProfilesService && !userDataProfileService.currentProfile.isDefault && !userDataProfileService.currentProfile.useDefaultFlags?.settings) {
+ 			this.applicationSettingsResource = userDataProfilesService.defaultProfile.settingsResource;
+-			this.applicationConfiguration = this._register(new ApplicationConfiguration(userDataProfilesService, fileService, uriIdentityService, logService, [...this.readOnlyKeys]));
++			this.applicationConfiguration = this._register(new ApplicationConfiguration(userDataProfilesService, fileService, uriIdentityService, logService, [...this.readOnlyKeys], this.islandsSettings.readUser));
+ 			this._register(this.applicationConfiguration.onDidChangeConfiguration(model => this.onApplicationConfigurationChanged(model)));
+ 		}
+ 		this.userConfiguration = this._register(new UserConfiguration(userDataProfileService.currentProfile.settingsResource, userDataProfileService.currentProfile.tasksResource, userDataProfileService.currentProfile.mcpResource, this.getUserParseOptions(undefined), fileService, uriIdentityService, logService));
+-		this.workspaceConfiguration = this._register(new WorkspaceConfiguration({ needsCaching: () => false, read: async () => '', write: async () => { }, remove: async () => { } }, fileService, uriIdentityService, logService));
++		this.workspaceConfiguration = this._register(new WorkspaceConfiguration({ needsCaching: () => false, read: async () => '', write: async () => { }, remove: async () => { } }, fileService, uriIdentityService, logService, this.islandsSettings.read));
+ 
+ 		this._configuration = new Configuration(
+ 			ConfigurationModel.createEmptyModel(logService),
+@@ -191,6 +194,7 @@
+ 			// Without a workspace settings file, the workspace settings stay empty
+ 			workspaceSettingsFile ? this.workspaceConfiguration.initialize({ id: workspace.id, configPath: workspaceSettingsFile }, true) : Promise.resolve(),
+ 		]);
++		this.islandsSettings.finishInitialization();
+ 		this.workspaceConfiguration.reparseWorkspaceSettings({ exclude: [...this.readOnlyKeys] });
+ 		const userModel = this.applicationConfiguration ? this.userConfiguration.reparse(this.getUserParseOptions(applicationModel)) : initialUserModel;
+ 
+@@ -281,7 +285,7 @@
+ 			targets.push(...this.deriveConfigurationTargets(key, value, inspect));
+ 
+ 			// Remove the setting, if the value is same as default value and is updated only in user target
+-			if (equals(value, inspect.defaultValue) && targets.length === 1 && targets[0] === ConfigurationTarget.USER) {
++			if (!useIslandsSettings(this, key) && equals(value, inspect.defaultValue) && targets.length === 1 && targets[0] === ConfigurationTarget.USER) {
+ 				value = undefined;
+ 			}
+ 		}
+@@ -302,7 +306,7 @@
+ 			throw new Error('Cannot write configuration because the configuration service is not yet ready to accept writes.');
+ 		}
+ 
+-		let path = overrides?.overrideIdentifiers?.length ? [keyFromOverrideIdentifiers(overrides.overrideIdentifiers), key] : [key];
++		let path = settingPath(this, key, overrides?.overrideIdentifiers);
+ 
+ 		const settingsResource = this.getSettingsResource(key, target, overrides?.resource ?? undefined);
+ 
+@@ -449,10 +453,11 @@
+ 	 */
+ 	private getUserParseOptions(applicationModel: ConfigurationModel | undefined): Partial<ConfigurationParseOptions> {
+ 		if (!this.applicationConfiguration) {
+-			return { exclude: [...this.readOnlyKeys] };
++			return { transformSettings: this.islandsSettings.readUser, exclude: [...this.readOnlyKeys] };
+ 		}
+ 		const allProfilesSettings = applicationModel?.getValue<string[]>(APPLY_ALL_PROFILES_SETTING);
+ 		return {
++			transformSettings: this.islandsSettings.read,
+ 			scopes: PROFILE_SCOPES,
+ 			exclude: [...this.readOnlyKeys, ...(Array.isArray(allProfilesSettings) ? allProfilesSettings : [])]
+ 		};
+@@ -603,7 +608,7 @@
+ 	}
+ 
+ 	private createFolderConfiguration(folder: IWorkspaceFolder): FolderConfiguration {
+-		return new FolderConfiguration(false, folder, FOLDER_CONFIG_FOLDER_NAME, WorkbenchState.WORKSPACE, true, this.fileService, this.uriIdentityService, this.logService, { needsCaching: () => false, read: async () => '', write: async () => { }, remove: async () => { } }, [...this.readOnlyKeys]);
++		return new FolderConfiguration(false, folder, FOLDER_CONFIG_FOLDER_NAME, WorkbenchState.WORKSPACE, true, this.fileService, this.uriIdentityService, this.logService, { needsCaching: () => false, read: async () => '', write: async () => { }, remove: async () => { } }, [...this.readOnlyKeys], this.islandsSettings.read);
+ 	}
+ 
+ 	private onWorkspaceFoldersChanged(e: IWorkspaceFoldersChangeEvent): void {
+@@ -774,7 +779,7 @@
+ 			}];
+ 		}
+ 
+-		return setProperty(content, path, value, { tabSize, insertSpaces, eol });
++		return editSetting(content, path, value, { tabSize, insertSpaces, eol });
+ 	}
+ 
+ 	private _formattingOptions: Required<FormattingOptions> | undefined;
+--- a/lib/vscode/src/vs/workbench/services/configuration/browser/configuration.ts
++++ b/lib/vscode/src/vs/workbench/services/configuration/browser/configuration.ts
+@@ -139,8 +139,9 @@
+ 		uriIdentityService: IUriIdentityService,
+ 		logService: ILogService,
+ 		exclude?: string[],
++		transformSettings?: ConfigurationParseOptions['transformSettings'],
+ 	) {
+-		super(userDataProfilesService.defaultProfile.settingsResource, { scopes: APPLICATION_SCOPES, skipUnregistered: true, exclude }, uriIdentityService.extUri, fileService, logService);
++		super(userDataProfilesService.defaultProfile.settingsResource, { transformSettings, scopes: APPLICATION_SCOPES, skipUnregistered: true, exclude }, uriIdentityService.extUri, fileService, logService);
+ 		this._register(this.onDidChange(() => this.reloadConfigurationScheduler.schedule()));
+ 		this.reloadConfigurationScheduler = this._register(new RunOnceScheduler(() => this.loadConfiguration().then(configurationModel => this._onDidChangeConfiguration.fire(configurationModel)), 50));
+ 	}
+@@ -399,14 +400,15 @@
+ 		fileService: IFileService,
+ 		uriIdentityService: IUriIdentityService,
+ 		remoteAgentService: IRemoteAgentService,
+-		logService: ILogService
++		logService: ILogService,
++		private readonly transformSettings?: ConfigurationParseOptions['transformSettings'],
+ 	) {
+ 		super();
+ 		this._fileService = fileService;
+-		this._userConfiguration = this._cachedConfiguration = new CachedRemoteUserConfiguration(remoteAuthority, configurationCache, { scopes: REMOTE_MACHINE_SCOPES }, logService);
++		this._userConfiguration = this._cachedConfiguration = new CachedRemoteUserConfiguration(remoteAuthority, configurationCache, { transformSettings, scopes: REMOTE_MACHINE_SCOPES }, logService);
+ 		remoteAgentService.getEnvironment().then(async environment => {
+ 			if (environment) {
+-				const userConfiguration = this._register(new FileServiceBasedRemoteUserConfiguration(environment.settingsPath, { scopes: REMOTE_MACHINE_SCOPES }, this._fileService, uriIdentityService, logService));
++				const userConfiguration = this._register(new FileServiceBasedRemoteUserConfiguration(environment.settingsPath, { transformSettings, scopes: REMOTE_MACHINE_SCOPES }, this._fileService, uriIdentityService, logService));
+ 				this._register(userConfiguration.onDidChangeConfiguration(configurationModel => this.onDidUserConfigurationChange(configurationModel)));
+ 				this._userConfigurationInitializationPromise = userConfiguration.initialize();
+ 				const configurationModel = await this._userConfigurationInitializationPromise;
+@@ -439,7 +441,7 @@
+ 	}
+ 
+ 	reparse(): ConfigurationModel {
+-		return this._userConfiguration.reparse({ scopes: REMOTE_MACHINE_SCOPES });
++		return this._userConfiguration.reparse({ transformSettings: this.transformSettings, scopes: REMOTE_MACHINE_SCOPES });
+ 	}
+ 
+ 	getRestrictedSettings(): string[] {
+@@ -664,6 +666,7 @@
+ 		private readonly fileService: IFileService,
+ 		private readonly uriIdentityService: IUriIdentityService,
+ 		private readonly logService: ILogService,
++		private readonly transformSettings?: ConfigurationParseOptions['transformSettings'],
+ 	) {
+ 		super();
+ 		this.fileService = fileService;
+@@ -686,7 +689,7 @@
+ 
+ 	async reload(): Promise<void> {
+ 		if (this._workspaceIdentifier) {
+-			await this._workspaceConfiguration.load(this._workspaceIdentifier, { scopes: WORKSPACE_SCOPES, skipRestricted: this.isUntrusted(), skipUnregistered: this.isUntrusted() });
++			await this._workspaceConfiguration.load(this._workspaceIdentifier, { transformSettings: this.transformSettings, scopes: WORKSPACE_SCOPES, skipRestricted: this.isUntrusted(), skipUnregistered: this.isUntrusted() });
+ 		}
+ 	}
+ 
+@@ -716,7 +719,7 @@
+ 	}
+ 
+ 	reparseWorkspaceSettings(configurationParseOptions?: ConfigurationParseOptions): ConfigurationModel {
+-		this._workspaceConfiguration.reparseWorkspaceSettings({ scopes: WORKSPACE_SCOPES, skipRestricted: this.isUntrusted(), skipUnregistered: this.isUntrusted(), ...configurationParseOptions });
++		this._workspaceConfiguration.reparseWorkspaceSettings({ transformSettings: this.transformSettings, scopes: WORKSPACE_SCOPES, skipRestricted: this.isUntrusted(), skipUnregistered: this.isUntrusted(), ...configurationParseOptions });
+ 		return this.getConfiguration();
+ 	}
+ 
+@@ -728,7 +731,7 @@
+ 		await whenProviderRegistered(workspaceIdentifier.configPath, this.fileService);
+ 		if (!(this._workspaceConfiguration instanceof FileServiceBasedWorkspaceConfiguration)) {
+ 			const fileServiceBasedWorkspaceConfiguration = this._register(new FileServiceBasedWorkspaceConfiguration(this.fileService, this.uriIdentityService, this.logService));
+-			await fileServiceBasedWorkspaceConfiguration.load(workspaceIdentifier, { scopes: WORKSPACE_SCOPES, skipRestricted: this.isUntrusted(), skipUnregistered: this.isUntrusted() });
++			await fileServiceBasedWorkspaceConfiguration.load(workspaceIdentifier, { transformSettings: this.transformSettings, scopes: WORKSPACE_SCOPES, skipRestricted: this.isUntrusted(), skipUnregistered: this.isUntrusted() });
+ 			this.doInitialize(fileServiceBasedWorkspaceConfiguration);
+ 			this.onDidWorkspaceConfigurationChange(false, true);
+ 		}
+@@ -1047,6 +1050,7 @@
+ 		logService: ILogService,
+ 		private readonly configurationCache: IConfigurationCache,
+ 		private exclude: string[] = [],
++		private readonly transformSettings?: ConfigurationParseOptions['transformSettings'],
+ 	) {
+ 		super();
+ 
+@@ -1095,7 +1099,7 @@
+ 	}
+ 
+ 	private getParseOptions(): ConfigurationParseOptions {
+-		return { scopes: this.scopes, skipRestricted: this.isUntrusted(), skipUnregistered: this.isUntrusted(), exclude: this.exclude };
++		return { transformSettings: this.transformSettings, scopes: this.scopes, skipRestricted: this.isUntrusted(), skipUnregistered: this.isUntrusted(), exclude: this.exclude };
+ 	}
+ 
+ 	private isUntrusted(): boolean {
+--- a/lib/vscode/src/vs/workbench/services/configuration/browser/configurationService.ts
++++ b/lib/vscode/src/vs/workbench/services/configuration/browser/configurationService.ts
+@@ -3,6 +3,7 @@
+  *  Licensed under the MIT License. See License.txt in the project root for license information.
+  *--------------------------------------------------------------------------------------------*/
+ 
++import { islandsSetting, IslandsSettings, useIslandsSettings } from '../common/islandsSettings.js';
+ import { URI } from '../../../../base/common/uri.js';
+ import { Event, Emitter } from '../../../../base/common/event.js';
+ import { ResourceMap } from '../../../../base/common/map.js';
+@@ -67,6 +68,8 @@
+ 
+ export class WorkspaceService extends Disposable implements IWorkbenchConfigurationService, IWorkbenchWorkspaceContextService {
+ 
++	readonly islandsSettings = new IslandsSettings();
++
+ 	public _serviceBrand: undefined;
+ 
+ 	private workspace!: Workspace;
+@@ -142,10 +145,10 @@
+ 		this._configuration = new Configuration(this.defaultConfiguration.configurationModel, this.policyConfiguration.configurationModel, ConfigurationModel.createEmptyModel(logService), ConfigurationModel.createEmptyModel(logService), ConfigurationModel.createEmptyModel(logService), ConfigurationModel.createEmptyModel(logService), new ResourceMap(), ConfigurationModel.createEmptyModel(logService), new ResourceMap<ConfigurationModel>(), this.workspace, logService);
+ 		this.applicationConfigurationDisposables = this._register(new DisposableStore());
+ 		this.createApplicationConfiguration();
+-		this.localUserConfiguration = this._register(new UserConfiguration(userDataProfileService.currentProfile.settingsResource, userDataProfileService.currentProfile.tasksResource, userDataProfileService.currentProfile.mcpResource, { scopes: getLocalUserConfigurationScopes(userDataProfileService.currentProfile, !!remoteAuthority) }, fileService, uriIdentityService, logService));
++		this.localUserConfiguration = this._register(new UserConfiguration(userDataProfileService.currentProfile.settingsResource, userDataProfileService.currentProfile.tasksResource, userDataProfileService.currentProfile.mcpResource, { transformSettings: this.applicationConfiguration ? this.islandsSettings.read : this.islandsSettings.readUser, scopes: getLocalUserConfigurationScopes(userDataProfileService.currentProfile, !!remoteAuthority) }, fileService, uriIdentityService, logService));
+ 		this._register(this.localUserConfiguration.onDidChangeConfiguration(userConfiguration => this.onLocalUserConfigurationChanged(userConfiguration)));
+ 		if (remoteAuthority) {
+-			const remoteUserConfiguration = this.remoteUserConfiguration = this._register(new RemoteUserConfiguration(remoteAuthority, configurationCache, fileService, uriIdentityService, remoteAgentService, logService));
++			const remoteUserConfiguration = this.remoteUserConfiguration = this._register(new RemoteUserConfiguration(remoteAuthority, configurationCache, fileService, uriIdentityService, remoteAgentService, logService, this.islandsSettings.read));
+ 			this._register(remoteUserConfiguration.onDidInitialize(remoteUserConfigurationModel => {
+ 				this._register(remoteUserConfiguration.onDidChangeConfiguration(remoteUserConfigurationModel => this.onRemoteUserConfigurationChanged(remoteUserConfigurationModel)));
+ 				this.onRemoteUserConfigurationChanged(remoteUserConfigurationModel);
+@@ -155,7 +158,7 @@
+ 			this.initRemoteUserConfigurationBarrier.open();
+ 		}
+ 
+-		this.workspaceConfiguration = this._register(new WorkspaceConfiguration(configurationCache, fileService, uriIdentityService, logService));
++		this.workspaceConfiguration = this._register(new WorkspaceConfiguration(configurationCache, fileService, uriIdentityService, logService, this.islandsSettings.read));
+ 		// Changes of the workspace file are queued with the workspace edits and the workspaces the window shows, so that a
+ 		// change of a workspace file the window no longer shows never applies to the workspace it shows
+ 		this._register(this.workspaceConfiguration.onDidUpdateConfiguration(fromCache => {
+@@ -180,7 +183,7 @@
+ 		if (this.userDataProfileService.currentProfile.isDefault || this.userDataProfileService.currentProfile.useDefaultFlags?.settings) {
+ 			this.applicationConfiguration = null;
+ 		} else {
+-			this.applicationConfiguration = this.applicationConfigurationDisposables.add(this._register(new ApplicationConfiguration(this.userDataProfilesService, this.fileService, this.uriIdentityService, this.logService)));
++			this.applicationConfiguration = this.applicationConfigurationDisposables.add(this._register(new ApplicationConfiguration(this.userDataProfilesService, this.fileService, this.uriIdentityService, this.logService, undefined, this.islandsSettings.readUser)));
+ 			this.applicationConfigurationDisposables.add(this.applicationConfiguration.onDidChangeConfiguration(configurationModel => this.onApplicationConfigurationChanged(configurationModel)));
+ 		}
+ 	}
+@@ -466,7 +469,7 @@
+ 			targets.push(...this.deriveConfigurationTargets(key, value, inspect));
+ 
+ 			// Remove the setting, if the value is same as default value and is updated only in user target
+-			if (equals(value, inspect.defaultValue) && targets.length === 1 && (targets[0] === ConfigurationTarget.USER || targets[0] === ConfigurationTarget.USER_LOCAL)) {
++			if (!useIslandsSettings(this, key) && equals(value, inspect.defaultValue) && targets.length === 1 && (targets[0] === ConfigurationTarget.USER || targets[0] === ConfigurationTarget.USER_LOCAL)) {
+ 				value = undefined;
+ 			}
+ 		}
+@@ -786,6 +789,16 @@
+ 				const applicationConfigurationModel = await initApplicationConfigurationPromise;
+ 				result[0] = this.localUserConfiguration.reparse({ exclude: applicationConfigurationModel.getValue(APPLY_ALL_PROFILES_SETTING) });
+ 			}
++			this.islandsSettings.finishInitialization();
++			// 远程和工作区可能先于本地开关加载, 复用其原始快照, 不再读取文件.
++			if (this.islandsSettings.enabled) {
++				if (this.remoteUserConfiguration) {
++					result[1] = this.remoteUserConfiguration.reparse();
++				}
++				if (this.getWorkbenchState() === WorkbenchState.WORKSPACE) {
++					this.workspaceConfiguration.reparseWorkspaceSettings();
++				}
++			}
+ 			mark('code/didInitUserConfiguration');
+ 			return result;
+ 		};
+@@ -902,7 +915,7 @@
+ 	private onUserDataProfileChanged(e: DidChangeUserDataProfileEvent): void {
+ 		e.join((async () => {
+ 			const promises: Promise<ConfigurationModel>[] = [];
+-			promises.push(this.localUserConfiguration.reset(e.profile.settingsResource, e.profile.tasksResource, e.profile.mcpResource, { scopes: getLocalUserConfigurationScopes(e.profile, !!this.remoteUserConfiguration) }));
++			promises.push(this.localUserConfiguration.reset(e.profile.settingsResource, e.profile.tasksResource, e.profile.mcpResource, { transformSettings: this.islandsSettings.read, scopes: getLocalUserConfigurationScopes(e.profile, !!this.remoteUserConfiguration) }));
+ 			if (e.previous.isDefault !== e.profile.isDefault
+ 				|| !!e.previous.useDefaultFlags?.settings !== !!e.profile.useDefaultFlags?.settings) {
+ 				this.createApplicationConfiguration();
+@@ -1145,7 +1158,7 @@
+ 		return Promise.all([...folders.map(folder => {
+ 			let folderConfiguration = this.cachedFolderConfigs.get(folder.uri);
+ 			if (!folderConfiguration) {
+-				folderConfiguration = new FolderConfiguration(!this.initialized, folder, FOLDER_CONFIG_FOLDER_NAME, this.getWorkbenchState(), this.isWorkspaceTrusted, this.fileService, this.uriIdentityService, this.logService, this.configurationCache);
++				folderConfiguration = new FolderConfiguration(!this.initialized, folder, FOLDER_CONFIG_FOLDER_NAME, this.getWorkbenchState(), this.isWorkspaceTrusted, this.fileService, this.uriIdentityService, this.logService, this.configurationCache, undefined, this.islandsSettings.read);
+ 				folderConfiguration.addRelated(folderConfiguration.onDidChange(() => this.onWorkspaceFolderConfigurationChanged(folder)));
+ 				this.cachedFolderConfigs.set(folder.uri, folderConfiguration);
+ 			}
+@@ -1482,6 +1495,21 @@
+ 			},
+ 			additionalProperties: false
+ 		};
++		// 仅扩展 JSON 编辑器的提示. 设置页仍按原来的九个布尔开关渲染.
++		for (const schema of new Set([userSettingsSchema, profileSettingsSchema, machineSettingsSchema, workspaceSettingsSchema, folderSettingsSchema])) {
++			const { [islandsSetting]: ui, ...properties } = schema.properties!;
++			schema.properties = {
++				...schema.properties,
++				[islandsSetting]: {
++					type: 'object', additionalProperties: false, ...ui,
++					properties: {
++						...ui?.properties,
++						settings: { type: 'object', properties, patternProperties: schema.patternProperties }
++					}
++				}
++			};
++		}
++
+ 		this.registerSchemas({
+ 			defaultSettingsSchema,
+ 			userSettingsSchema,
+--- a/lib/vscode/src/vs/workbench/services/configuration/common/configuration.ts
++++ b/lib/vscode/src/vs/workbench/services/configuration/common/configuration.ts
+@@ -69,6 +69,8 @@
+ 
+ export const IWorkbenchConfigurationService = refineServiceDecorator<IConfigurationService, IWorkbenchConfigurationService>(IConfigurationService);
+ export interface IWorkbenchConfigurationService extends IConfigurationService {
++	readonly islandsSettings?: { readonly enabled: boolean };
++
+ 	/**
+ 	 * Restricted settings defined in each configuration target
+ 	 */
+--- a/lib/vscode/src/vs/workbench/services/configuration/common/configurationEditing.ts
++++ b/lib/vscode/src/vs/workbench/services/configuration/common/configurationEditing.ts
+@@ -6,7 +6,7 @@
+ import * as nls from '../../../../nls.js';
+ import { URI } from '../../../../base/common/uri.js';
+ import * as json from '../../../../base/common/json.js';
+-import { setProperty } from '../../../../base/common/jsonEdit.js';
++import { editSetting, settingPath } from './islandsSettings.js';
+ import { Queue } from '../../../../base/common/async.js';
+ import { Edit, FormattingOptions } from '../../../../base/common/jsonFormatter.js';
+ import { Registry } from '../../../../platform/registry/common/platform.js';
+@@ -16,7 +16,7 @@
+ import { FOLDER_SETTINGS_PATH, WORKSPACE_STANDALONE_CONFIGURATIONS, TASKS_CONFIGURATION_KEY, LAUNCH_CONFIGURATION_KEY, USER_STANDALONE_CONFIGURATIONS, TASKS_DEFAULT, FOLDER_SCOPES, IWorkbenchConfigurationService, APPLICATION_SCOPES, MCP_CONFIGURATION_KEY } from './configuration.js';
+ import { FileOperationError, FileOperationResult, IFileService } from '../../../../platform/files/common/files.js';
+ import { IResolvedTextEditorModel, ITextModelService } from '../../../../editor/common/services/resolverService.js';
+-import { IConfigurationRegistry, Extensions as ConfigurationExtensions, ConfigurationScope, keyFromOverrideIdentifiers, OVERRIDE_PROPERTY_REGEX } from '../../../../platform/configuration/common/configurationRegistry.js';
++import { IConfigurationRegistry, Extensions as ConfigurationExtensions, ConfigurationScope, OVERRIDE_PROPERTY_REGEX } from '../../../../platform/configuration/common/configurationRegistry.js';
+ import { IEditorService } from '../../editor/common/editorService.js';
+ import { INotificationService, Severity } from '../../../../platform/notification/common/notification.js';
+ import { IOpenSettingsOptions, IPreferencesService } from '../../preferences/common/preferences.js';
+@@ -247,7 +247,7 @@
+ 
+ 	private getEdits({ value, jsonPath }: IConfigurationEditOperation, modelContent: string, formattingOptions: FormattingOptions): Edit[] {
+ 		if (jsonPath.length) {
+-			return setProperty(modelContent, jsonPath, value, formattingOptions);
++			return editSetting(modelContent, jsonPath, value, formattingOptions);
+ 		}
+ 
+ 		// Without jsonPath, the entire configuration file is being replaced, so we just use JSON.stringify
+@@ -608,7 +608,7 @@
+ 		const key = config.key;
+ 		const configurationProperties = Registry.as<IConfigurationRegistry>(ConfigurationExtensions.Configuration).getConfigurationProperties();
+ 		const configurationScope = configurationProperties[key]?.scope;
+-		let jsonPath = overrides.overrideIdentifiers?.length ? [keyFromOverrideIdentifiers(overrides.overrideIdentifiers), key] : [key];
++		let jsonPath = settingPath(this.configurationService, key, overrides.overrideIdentifiers);
+ 		if (target === EditableConfigurationTarget.USER_LOCAL || target === EditableConfigurationTarget.USER_REMOTE) {
+ 			return { key, jsonPath, value: config.value, resource: this.getConfigurationFileResource(target, key, '', null, configurationScope) ?? undefined, target };
+ 		}
+--- a/lib/vscode/src/vs/workbench/services/configuration/common/configurationModels.ts
++++ b/lib/vscode/src/vs/workbench/services/configuration/common/configurationModels.ts
+@@ -28,6 +28,11 @@
+ 		this._settingsModelParser = new ConfigurationModelParser(name, logService);
+ 		this._launchModel = ConfigurationModel.createEmptyModel(logService);
+ 		this._tasksModel = ConfigurationModel.createEmptyModel(logService);
++	}
++
++	// 工作区外层还包含 folders、launch 和 tasks, 只转换内部 settings.
++	protected override transformSettings(raw: IStringDictionary<unknown>): IStringDictionary<unknown> {
++		return raw;
+ 	}
+ 
+ 	get folders(): IStoredWorkspaceFolder[] {
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/services/configuration/common/islandsSettings.ts
+@@ -0,0 +1,95 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import { IStringDictionary } from '../../../../base/common/collections.js';
++import { findNodeAtLocation, JSONPath, parseTree, setObjectProperty } from '../../../../base/common/json.js';
++import { applyEdits, setProperty } from '../../../../base/common/jsonEdit.js';
++import { Edit, FormattingOptions } from '../../../../base/common/jsonFormatter.js';
++import { isAndroid, isIOS, isMobile } from '../../../../base/common/platform.js';
++import { isObject } from '../../../../base/common/types.js';
++import type { IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
++import { keyFromOverrideIdentifiers, OVERRIDE_PROPERTY_REGEX } from '../../../../platform/configuration/common/configurationRegistry.js';
++import type { IWorkbenchConfigurationService } from './configuration.js';
++
++export const islandsSetting = 'cloudStudio.ui';
++
++type Settings = IStringDictionary<unknown>;
++
++// 模式属于窗口, 不跟随配置文件监听、工作区切换或临时隐藏布局而变化.
++export class IslandsSettings {
++	private active: boolean | undefined;
++
++	get enabled(): boolean { return this.active === true; }
++
++	// 只有本地应用设置能决定开关. 空文件或首次启动时没有设置文件也要锁定原版.
++	readonly readUser = (raw: Settings): Settings => {
++		const ui = raw[islandsSetting];
++		this.active ??= !isMobile && !isAndroid && !isIOS && isObject(ui) && Object.hasOwn(ui, 'enabled') && (ui as Settings).enabled === true;
++		return this.read(raw);
++	};
++
++	finishInitialization(): void {
++		this.active ??= false;
++	}
++
++	// 每个文件在原有作用域、信任、策略和语言过滤前展开. 保持原始快照供重新解析.
++	readonly read = (raw: Settings): Settings => {
++		const ui = raw[islandsSetting];
++		if (!isObject(ui) || !Object.hasOwn(ui, 'settings')) {
++			return raw;
++		}
++
++		const { settings, ...switches } = ui as Settings;
++		const result = { ...raw };
++		if (Object.keys(switches).length) {
++			result[islandsSetting] = switches;
++		} else {
++			delete result[islandsSetting];
++		}
++
++		if (this.enabled && isObject(settings)) {
++			for (const [key, value] of Object.entries(settings)) {
++				// 模式自身不能再次嵌套, 也不能从覆盖值改写开关.
++				if (key === 'cloudStudio' || key === islandsSetting || key.startsWith(islandsSetting + '.')) {
++					continue;
++				}
++				// 同一语言的其他设置继续继承. 普通对象设置与原生写入一样按键替换.
++				const previous = result[key];
++				setObjectProperty(result, key, OVERRIDE_PROPERTY_REGEX.test(key) && isObject(previous) && isObject(value) ? { ...previous, ...value } : value);
++			}
++		}
++		return result;
++	};
++}
++
++export function useIslandsSettings(service: IConfigurationService, key: string): boolean {
++	return key !== islandsSetting && (service as IWorkbenchConfigurationService).islandsSettings?.enabled === true;
++}
++
++// 保留逻辑键用于原有权限和目标检查, 仅在写入设置文件时改变物理路径.
++export function settingPath(service: IConfigurationService, key: string, languages?: string[] | null): string[] {
++	const path = languages?.length ? [keyFromOverrideIdentifiers(languages), key] : [key];
++	return useIslandsSettings(service, key) ? [islandsSetting, 'settings', ...path] : path;
++}
++
++export function editSetting(content: string, path: JSONPath, value: unknown, formatting: FormattingOptions): Edit[] {
++	// 设置页只管理布尔开关. 从写入队列中的最新文本修改开关, 保留覆盖值及其中的 JSONC 注释.
++	if (path.length === 1 && path[0] === islandsSetting) {
++		const ui = findNodeAtLocation(parseTree(content), path);
++		if (ui && findNodeAtLocation(ui, ['settings'])) {
++			const switches: Settings = isObject(value) ? value as Settings : {};
++			const keys = new Set([...Object.keys(switches), ...ui.children!.map(child => child.children![0].value as string)]);
++			let updated = content;
++			for (const key of keys) {
++				if (key !== 'settings') {
++					updated = applyEdits(updated, setProperty(updated, [islandsSetting, key], Object.hasOwn(switches, key) ? switches[key] : undefined, formatting));
++				}
++			}
++			return updated === content ? [] : [{ offset: 0, length: content.length, content: updated }];
++		}
++	}
++
++	return setProperty(content, path, value, formatting);
++}
+--- a/lib/vscode/src/vs/workbench/services/configuration/test/browser/agents/agentsConfigurationService.test.ts
++++ b/lib/vscode/src/vs/workbench/services/configuration/test/browser/agents/agentsConfigurationService.test.ts
+@@ -242,6 +242,65 @@
+ 		await testObject.initialize();
+ 	});
+ 
++	test('JetBrains: 并发修改开关和偏好, 关闭、重开及重置不破坏其他设置', async () => {
++		const file = userDataProfileService.currentProfile.settingsResource;
++		const key = 'sessionsConfigurationService.testSetting';
++		const root = 'cloudStudio.ui';
++		const read = async (resource: URI) => JSON.parse((await fileService.readFile(resource)).value.toString());
++		const reload = async () => {
++			testObject.dispose();
++			testObject = createConfigurationService(new NullPolicyService());
++			await testObject.initialize();
++		};
++		await fileService.writeFile(file, VSBuffer.fromString(JSON.stringify({ [key]: 'base', [root]: { enabled: true, settings: { [key]: 'active' } } })));
++		await reload();
++		assert.strictEqual(testObject.getValue(key), 'active');
++		await Promise.all([
++			testObject.updateValue(key, 'saved', ConfigurationTarget.USER),
++			testObject.updateValue(root, { enabled: false }, ConfigurationTarget.USER),
++		]);
++		assert.strictEqual(testObject.getValue(key), 'saved');
++		assert.deepStrictEqual(await read(file), { [key]: 'base', [root]: { enabled: false, settings: { [key]: 'saved' } } });
++		await reload();
++		assert.strictEqual(testObject.getValue(key), 'base');
++		await testObject.updateValue(root, { enabled: true }, ConfigurationTarget.USER);
++		await reload();
++		assert.strictEqual(testObject.getValue(key), 'saved');
++		await testObject.updateValue(key, 'project', ConfigurationTarget.WORKSPACE);
++		assert.deepStrictEqual(await read(workspaceConfigResource), { folders: [], settings: { [root]: { settings: { [key]: 'project' } } } });
++		assert.strictEqual(testObject.getValue(key), 'project');
++		await testObject.updateValue(root, undefined, ConfigurationTarget.USER);
++		assert.strictEqual((await read(file))[root].settings[key], 'saved');
++		await reload();
++		assert.strictEqual(testObject.getValue(key), 'base');
++	});
++
++	test('JetBrains: 保留文件夹设置的优先级、只读限制和 JSONC 内容', async () => {
++		const key = 'sessionsConfigurationService.testSetting';
++		const locked = 'sessionsConfigurationService.agentsWindowReadOnly';
++		const file = userDataProfileService.currentProfile.settingsResource;
++		await fileService.writeFile(file, VSBuffer.fromString(`{
++			"cloudStudio.ui": { "enabled": true, "settings": {
++				// 保留用户的说明
++				"${locked}": "ignored", "${key}": "user"
++			} }
++		}`));
++		testObject.dispose();
++		testObject = createConfigurationService(new NullPolicyService());
++		await testObject.initialize();
++		assert.strictEqual(testObject.getValue(locked), 'readOnlyDefault');
++		await assert.rejects(testObject.updateValue(locked, 'ignored'), /read-only/);
++		const folder = joinPath(ROOT, 'folder');
++		await workspaceService.addFolders([{ uri: folder }]);
++		await testObject.updateValue(key, 'folder', { resource: folder }, ConfigurationTarget.WORKSPACE_FOLDER);
++		const folderFile = joinPath(folder, '.vscode', 'settings.json');
++		assert.deepStrictEqual(JSON.parse((await fileService.readFile(folderFile)).value.toString()), { 'cloudStudio.ui': { settings: { [key]: 'folder' } } });
++		assert.strictEqual(testObject.getValue(key, { resource: folder }), 'folder');
++		assert.strictEqual(testObject.getValue(key), 'user');
++		await testObject.updateValue('cloudStudio.ui', { enabled: true, layout: false }, ConfigurationTarget.USER);
++		assert.ok((await fileService.readFile(file)).value.toString().includes('// 保留用户的说明'));
++	});
++
+ 	suite('account policy', () => {
+ 		test('initializes policy definitions after defaults are available', async () => {
+ 			const { policyService } = await initializeAccountPolicy({ chat_agent_enabled: false, mcp: false });
+--- a/lib/vscode/src/vs/workbench/services/configuration/test/browser/configurationService.test.ts
++++ b/lib/vscode/src/vs/workbench/services/configuration/test/browser/configurationService.test.ts
+@@ -3,6 +3,9 @@
+  *  Licensed under the MIT License. See License.txt in the project root for license information.
+  *--------------------------------------------------------------------------------------------*/
+ 
++import { ThemeConfiguration } from '../../../themes/common/themeConfiguration.js';
++import { IWorkbenchColorTheme, ThemeSettings } from '../../../themes/common/workbenchThemeService.js';
++import { IHostColorSchemeService } from '../../../themes/common/hostColorSchemeService.js';
+ import assert from 'assert';
+ import * as sinon from 'sinon';
+ import { URI } from '../../../../../base/common/uri.js';
+@@ -2308,6 +2311,95 @@
+ 		workspaceService.acquireInstantiationService(instantiationService);
+ 	});
+ 
++	suite('JetBrains settings', () => {
++		const key = 'configurationService.folder.testSetting';
++		const languageKey = 'configurationService.folder.languageSetting';
++		const root = 'cloudStudio.ui';
++		const folder = joinPath(ROOT, 'a');
++		const workspaceSettings = joinPath(folder, '.vscode', 'settings.json');
++		const read = async (resource: URI) => JSON.parse((await fileService.readFile(resource)).value.toString());
++
++		// 每次创建新的窗口服务, 用内存文件验证重载前后的配置和实际写入位置.
++		async function openWindow() {
++			testObject.dispose();
++			const service = testObject = disposables.add(new WorkspaceService(
++				{ configurationCache: new ConfigurationCache() }, environmentService, userDataProfileService,
++				instantiationService.get(IUserDataProfilesService), fileService, instantiationService.get(IRemoteAgentService),
++				disposables.add(new UriIdentityService(fileService)), new NullLogService(), new NullPolicyService()));
++			instantiationService.stub(IConfigurationService, service);
++			instantiationService.stub(IWorkspaceContextService, service);
++			await service.initialize(convertToWorkspacePayload(folder));
++			service.acquireInstantiationService(instantiationService);
++			return service;
++		}
++
++		test('原生设置、显式默认值与重置只修改当前模式', async () => {
++			const file = userDataProfileService.currentProfile.settingsResource;
++			await fileService.writeFile(file, VSBuffer.fromString(JSON.stringify({ [key]: 'original', [root]: { enabled: true, layout: false } })));
++			const service = await openWindow();
++			await service.updateValue(key, 'isSet');
++			assert.strictEqual(service.getValue(key), 'isSet');
++			assert.deepStrictEqual(await read(file), { [key]: 'original', [root]: { enabled: true, layout: false, settings: { [key]: 'isSet' } } });
++			await service.updateValue(key, undefined, ConfigurationTarget.USER_LOCAL);
++			assert.strictEqual(service.getValue(key), 'original');
++			assert.strictEqual((await read(file))[key], 'original');
++		});
++
++		test('语言、工作区与内存仍隔离, 受限设置仍服从信任规则', async () => {
++			const file = userDataProfileService.currentProfile.settingsResource;
++			const restricted = 'configurationService.folder.restrictedSetting';
++			const original = { [languageKey]: 'before' };
++			await fileService.writeFile(file, VSBuffer.fromString(JSON.stringify({ '[cpp]': original, [root]: { enabled: true } })));
++			await fileService.writeFile(workspaceSettings, VSBuffer.fromString(JSON.stringify({ [key]: 'base', [root]: { settings: { [restricted]: 'unsafe' } } })));
++			const service = await openWindow();
++			service.updateWorkspaceTrust(false);
++			assert.strictEqual(service.getValue(restricted), 'isSet');
++			service.updateWorkspaceTrust(true);
++			assert.strictEqual(service.getValue(restricted), 'unsafe');
++			const cpp = { overrideIdentifier: 'cpp' };
++			await Promise.all([
++				service.updateValue(languageKey, 'after', cpp, ConfigurationTarget.USER_LOCAL),
++				service.updateValue(key, 'workspace', ConfigurationTarget.WORKSPACE),
++			]);
++			assert.strictEqual(service.getValue(languageKey, cpp), 'after');
++			assert.strictEqual(service.getValue(languageKey), 'isSet');
++			assert.deepStrictEqual((await read(file))['[cpp]'], original);
++			assert.strictEqual((await read(file))[root].settings['[cpp]'][languageKey], 'after');
++			assert.strictEqual((await read(workspaceSettings))[root].settings[key], 'workspace');
++			await service.updateValue(languageKey, undefined, cpp, ConfigurationTarget.USER_LOCAL);
++			assert.strictEqual(service.getValue(languageKey, cpp), 'before');
++			await service.updateValue(key, 'memory', ConfigurationTarget.MEMORY);
++			assert.strictEqual(service.getValue(key), 'memory');
++			assert.strictEqual((await read(workspaceSettings))[key], 'base');
++		});
++
++		test('原生主题选择默认主题时覆盖旧值, 独立任务文件不套用设置路径', async () => {
++			const file = userDataProfileService.currentProfile.settingsResource;
++			const themeKey = ThemeSettings.COLOR_THEME;
++			await fileService.writeFile(file, VSBuffer.fromString(JSON.stringify({ [themeKey]: 'Original', [root]: { enabled: true } })));
++			const service = await openWindow();
++			const theme = new ThemeConfiguration(service, upcastPartial<IHostColorSchemeService>({ highContrast: false, dark: false }));
++			const defaultTheme = service.inspect<string>(themeKey).defaultValue!;
++			await theme.setColorTheme(upcastPartial<IWorkbenchColorTheme>({ settingsId: defaultTheme }), ConfigurationTarget.USER);
++			assert.strictEqual(theme.colorTheme, defaultTheme);
++			assert.strictEqual((await read(file))[themeKey], 'Original');
++			assert.strictEqual((await read(file))[root].settings[themeKey], defaultTheme);
++			await service.updateValue('tasks.version', '2.0.0', ConfigurationTarget.WORKSPACE);
++			assert.strictEqual((await read(joinPath(folder, '.vscode', 'tasks.json'))).version, '2.0.0');
++		});
++
++		test('工作区不能开启模式, 原版编辑保留休眠的覆盖值', async () => {
++			const file = userDataProfileService.currentProfile.settingsResource;
++			const ui = { enabled: false, settings: { [key]: 'isolated' } };
++			await fileService.writeFile(file, VSBuffer.fromString(JSON.stringify({ [key]: 'base', [root]: ui })));
++			await fileService.writeFile(workspaceSettings, VSBuffer.fromString(JSON.stringify({ [root]: { enabled: true, settings: { [key]: 'wrong' } } })));
++			const service = await openWindow();
++			assert.strictEqual(service.getValue(key), 'base');
++			await service.updateValue(key, 'new', ConfigurationTarget.USER_LOCAL);
++			assert.deepStrictEqual(await read(file), { [key]: 'new', [root]: ui });
++		});
++	});
++
+ 	test('setFolderLocation() keeps memory settings', async () => {
+ 		const folder = testObject.getWorkspace().folders[0].uri;
+ 		const resource = joinPath(folder, 'a.txt');
+@@ -4438,6 +4530,25 @@
+ 		}));
+ 	}
+ 
++	test('JetBrains: 远端设置单独保存, 远端开关不改变本地模式', async () => {
++		const key = 'configurationService.remote.machineSetting';
++		const local = userDataProfileService.currentProfile.settingsResource;
++		const base = { [key]: 'base', 'cloudStudio.ui': { enabled: false, settings: { [key]: 'remote' } } };
++		registerRemoteFileSystemProvider();
++		await fileService.writeFile(local, VSBuffer.fromString('{ "cloudStudio.ui": { "enabled": true } }'));
++		await fileService.writeFile(machineSettingsResource, VSBuffer.fromString(JSON.stringify(base)));
++		resolveRemoteEnvironment();
++		await initialize();
++		await testObject.whenRemoteConfigurationLoaded();
++		assert.strictEqual(testObject.getValue(key), 'remote');
++		await testObject.updateValue(key, 'changed', ConfigurationTarget.USER_REMOTE);
++		assert.strictEqual(testObject.getValue(key), 'changed');
++		const result = JSON.parse((await fileService.readFile(machineSettingsResource)).value.toString());
++		assert.strictEqual(result[key], 'base');
++		assert.strictEqual(result['cloudStudio.ui'].settings[key], 'changed');
++		assert.deepStrictEqual(JSON.parse((await fileService.readFile(local)).value.toString()), { 'cloudStudio.ui': { enabled: true } });
++	});
++
+ 	test('remote machine settings override globals', () => runWithFakedTimers<void>({ useFakeTimers: true }, async () => {
+ 		await fileService.writeFile(machineSettingsResource, VSBuffer.fromString('{ "configurationService.remote.machineSetting": "remoteValue" }'));
+ 		registerRemoteFileSystemProvider();
+--- a/lib/vscode/src/vs/workbench/services/preferences/browser/preferencesService.ts
++++ b/lib/vscode/src/vs/workbench/services/preferences/browser/preferencesService.ts
+@@ -5,7 +5,9 @@
+ 
+ import { getErrorMessage } from '../../../../base/common/errors.js';
+ import { Emitter, Event } from '../../../../base/common/event.js';
+-import { parse } from '../../../../base/common/json.js';
++import { findNodeAtLocation, getNodeValue, Node, parse, parseTree } from '../../../../base/common/json.js';
++import { Range } from '../../../../editor/common/core/range.js';
++import { settingPath, useIslandsSettings } from '../../configuration/common/islandsSettings.js';
+ import { Disposable, IDisposable, MutableDisposable } from '../../../../base/common/lifecycle.js';
+ import * as network from '../../../../base/common/network.js';
+ import { URI } from '../../../../base/common/uri.js';
+@@ -609,14 +611,39 @@
+ 
+ 		let position = null;
+ 		const type = schema?.type ?? 'object' /* Type not defined or is an Override Identifier */;
+-		let setting = settingsModel.getPreference(settingKey);
++		const isolated = useIslandsSettings(this.configurationService, settingKey);
++		const path = settingPath(this.configurationService, settingKey);
++		if (settingsModel instanceof WorkspaceConfigurationEditorModel) {
++			path.unshift('settings');
++		}
++
++		// “在 JSON 中编辑”直接写文本模型, 不能把光标放在同名的原版设置上.
++		const findSetting = (): Pick<ISetting, 'keyRange' | 'valueRange' | 'value'> | undefined => {
++			if (isolated) {
++				const node = findNodeAtLocation(parseTree(model.getValue()), path);
++				const key = node?.parent?.children?.[0];
++				if (node && key) {
++					const range = (part: Node) => Range.fromPositions(model.getPositionAt(part.offset), model.getPositionAt(part.offset + part.length));
++					return { keyRange: range(key), valueRange: range(node), value: getNodeValue(node) };
++				}
++				if (edit) {
++					return undefined;
++				}
++			}
++			return settingsModel.getPreference(settingKey);
++		};
++
++		let setting = findSetting();
+ 		if (!setting && edit) {
+-			let defaultValue = (type === 'object' || type === 'array') ? this.configurationService.inspect(settingKey).defaultValue : getDefaultValue(type);
++			// 有同层原值时以它为编辑起点, 避免插入空对象覆盖已有的颜色等配置.
++			let defaultValue = isolated ? settingsModel.getPreference(settingKey)?.value : undefined;
++			if (defaultValue === undefined) {
++				defaultValue = (type === 'object' || type === 'array') ? this.configurationService.inspect(settingKey).defaultValue : getDefaultValue(type);
++			}
+ 			defaultValue = defaultValue === undefined && isOverrideProperty ? {} : defaultValue;
+ 			if (defaultValue !== undefined) {
+-				const key = settingsModel instanceof WorkspaceConfigurationEditorModel ? ['settings', settingKey] : [settingKey];
+-				await this.jsonEditingService.write(settingsModel.uri!, [{ path: key, value: defaultValue }], false);
+-				setting = settingsModel.getPreference(settingKey);
++				await this.jsonEditingService.write(settingsModel.uri!, [{ path, value: defaultValue }], false);
++				setting = findSetting();
+ 			}
+ 		}
+ 
+--- a/lib/vscode/src/vs/workbench/services/themes/common/themeConfiguration.ts
++++ b/lib/vscode/src/vs/workbench/services/themes/common/themeConfiguration.ts
+@@ -3,6 +3,7 @@
+  *  Licensed under the MIT License. See License.txt in the project root for license information.
+  *--------------------------------------------------------------------------------------------*/
+ 
++import { useIslandsSettings } from '../../configuration/common/islandsSettings.js';
+ import * as nls from '../../../../nls.js';
+ import * as types from '../../../../base/common/types.js';
+ import { Registry } from '../../../../platform/registry/common/platform.js';
+@@ -421,7 +422,7 @@
+ 		if (settingsTarget === ConfigurationTarget.USER) {
+ 			if (value === settings.userValue) {
+ 				return Promise.resolve(undefined); // nothing to do
+-			} else if (value === settings.defaultValue) {
++			} else if (value === settings.defaultValue && !useIslandsSettings(this.configurationService, key)) {
+ 				if (types.isUndefined(settings.userValue)) {
+ 					return Promise.resolve(undefined); // nothing to do
+ 				}
+--- a/lib/vscode/src/vs/workbench/services/workspaces/browser/abstractWorkspaceEditingService.ts
++++ b/lib/vscode/src/vs/workbench/services/workspaces/browser/abstractWorkspaceEditingService.ts
+@@ -3,6 +3,7 @@
+  *  Licensed under the MIT License. See License.txt in the project root for license information.
+  *--------------------------------------------------------------------------------------------*/
+ 
++import { islandsSetting } from '../../configuration/common/islandsSettings.js';
+ import { FolderLocationChangeReason, IResolvedFolderLocation, IWorkspaceFolderLocationService } from '../../../../platform/workspace/common/folderLocations.js';
+ import { IDidEnterWorkspaceEvent, IWillRemoveFoldersEvent, IWorkspaceEditingService, IWorkspaceFoldersEditOptions } from '../common/workspaceEditing.js';
+ import { CancellationToken } from '../../../../base/common/cancellation.js';
+@@ -699,7 +700,9 @@
+ 			}
+ 		}
+ 
+-		return this.jsonEditingService.write(toWorkspace.configPath, [{ path: ['settings'], value: targetWorkspaceConfiguration }], true);
++		// 复制的是当前生效值, 不能把模式偏好摊平到新工作区的原版设置.
++		const path = this.configurationService.islandsSettings?.enabled ? ['settings', islandsSetting, 'settings'] : ['settings'];
++		return this.jsonEditingService.write(toWorkspace.configPath, [{ path, value: targetWorkspaceConfiguration }], true);
+ 	}
+ 
+ 	private async trustWorkspaceConfiguration(configPathURI: URI): Promise<void> {

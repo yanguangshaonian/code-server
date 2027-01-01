@@ -81,7 +81,7 @@ async function inDirectory<T>(
     await handle.close()
   }
 }
-async function openFile(ctx: MobileContext, filename: string, expected: Stats): Promise<FileHandle> {
+export async function openFile(ctx: MobileContext, filename: string, expected: Stats): Promise<FileHandle> {
   const file = await fs.open(filename, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
   try {
     const actual = await file.stat()

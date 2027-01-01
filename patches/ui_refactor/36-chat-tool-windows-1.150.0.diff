@@ -1,0 +1,513 @@
+--- a/lib/vscode/src/vs/sessions/contrib/automations/browser/automationsModalWidget.ts
++++ b/lib/vscode/src/vs/sessions/contrib/automations/browser/automationsModalWidget.ts
+@@ -166,6 +166,7 @@
+ 			inputBoxStyles: defaultInputBoxStyles,
+ 		}));
+ 		this._register(this.search.onDidChange(() => this.renderRows()));
++		const actions = dom.$('.automations-modal-actions');
+ 		// 只清除搜索文本, 保留状态、排序和会话筛选. 用 InputBox 的事件刷新表格和焦点.
+ 		const workbench = this.domNode.closest<HTMLElement>('.monaco-workbench');
+ 		if (workbench) {
+@@ -189,7 +190,18 @@
+ 				}
+ 			};
+ 			this._register(this.search.onDidChange(updateClear));
+-			this._register(dom.sharedMutationObserver.observe(workbench, this._store, { attributes: true, attributeFilter: ['class'] })(updateClear));
++			// 两种布局共用同一组创建命令. 切换模式时保留搜索内容和详情.
++			const updateLayout = () => {
++				const host = enabled() ? title : controls;
++				if (actions.parentElement !== host) {
++					host.appendChild(actions);
++				}
++				updateClear();
++			};
++			this._register(dom.sharedMutationObserver.observe(workbench, this._store, { attributes: true, attributeFilter: ['class'] })(updateLayout));
++			if (enabled()) {
++				updateLayout();
++			}
+ 			// 弹窗会在捕获阶段用 Escape 关闭自身. 仅本组件的非空搜索先消费一次, 空搜索照常关闭.
+ 			this._register(dom.addDisposableListener(workbench, dom.EventType.KEY_DOWN, event => {
+ 				if (event.isComposing || event.defaultPrevented || event.altKey || event.shiftKey
+@@ -231,7 +243,11 @@
+ 			this.renderRows();
+ 			status(localize('automations.modal.sortChanged', "Sorted by {0}.", option.text));
+ 		}));
+-		this._register(scopedInstantiationService.createInstance(MenuWorkbenchToolBar, dom.append(controls, dom.$('.automations-modal-actions')), AgentsWindowMenus.AutomationsModalToolbar, {
++		// 原版仍放在排序框后.
++		if (!actions.parentElement) {
++			controls.appendChild(actions);
++		}
++		this._register(scopedInstantiationService.createInstance(MenuWorkbenchToolBar, actions, AgentsWindowMenus.AutomationsModalToolbar, {
+ 			ariaLabel: localize('automations.modal.actions', "Automation actions"),
+ 			actionRunner,
+ 			menuOptions: { arg: actionContext },
+@@ -330,6 +346,8 @@
+ 		}));
+ 		const resizeObserver = this._register(new dom.DisposableResizeObserver('AutomationsTable', () => this.layout(), dom.getWindow(this.domNode)));
+ 		this._register(resizeObserver.observe(this.domNode));
++		// 空状态切换和工具栏折行也会改变表格可用高度, 外层窗口大小可能不变.
++		this._register(resizeObserver.observe(this.tableContainer));
+ 		this._register(scopedInstantiationService.createInstance(AutomationImportDropTarget, this.domNode));
+ 		const configurationChanged = observableSignalFromEvent(this, configurationService.onDidChangeConfiguration);
+ 		const remotesChanged = observableSignalFromEvent(this, Event.any(remoteAgentHostService.onDidChangeConfiguredEntries, remoteAgentHostService.onDidChangeConnections));
+@@ -553,6 +571,7 @@
+ 			}
+ 		}
+ 		const state = this.automationService.catalogueState.get();
++		this.message.classList.toggle('islands-empty', !this.rows.length);
+ 		this.message.textContent = state === 'loading' ? localize('automations.modal.loading', "Loading automations...")
+ 			: state === 'error' ? localize('automations.modal.error', "The catalogue could not be read completely. Use Refresh to try again.")
+ 				: this.showUnavailableMessage ? localize('automations.modal.unavailable', "Some providers are unavailable. Showing available automations.")
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsPicker.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsPicker.ts
+@@ -7,7 +7,7 @@
+ import { Codicon } from '../../../../../base/common/codicons.js';
+ import { DisposableStore } from '../../../../../base/common/lifecycle.js';
+ import { ThemeIcon } from '../../../../../base/common/themables.js';
+-import { localize } from '../../../../../nls.js';
++import { getNLSLanguage, localize } from '../../../../../nls.js';
+ import { ICommandService } from '../../../../../platform/commands/common/commands.js';
+ import { IConfigurationService } from '../../../../../platform/configuration/common/configuration.js';
+ import { IContextKeyService } from '../../../../../platform/contextkey/common/contextkey.js';
+@@ -86,6 +86,7 @@
+ }
+ 
+ export interface IAgentSessionsPickerOptions {
++	readonly historyTitle?: string;
+ 	overrideSessionOpen?(session: IAgentSession, openOptions?: ISessionOpenOptions): Promise<void>;
+ }
+ 
+@@ -119,6 +120,39 @@
+ 		}));
+ 		picker.canAcceptInBackground = true;
+ 		picker.placeholder = localize('chatAgentPickerPlaceholder', "Search agent sessions by name");
++
++		// 只有工具栏的聊天历史采用独立搜索窗. 复用原有分组、筛选、权限和打开逻辑.
++		if (this.options?.historyTitle) {
++			const zh = getNLSLanguage() === 'zh-cn';
++			picker.title = this.options.historyTitle;
++			picker.matchOnDescription = true;
++			picker.placeholder = zh ? '搜索聊天记录' : localize('history.search', "Search chats");
++			const close = {
++				iconClass: ThemeIcon.asClassName(Codicon.close) + ' islands-history-close',
++				tooltip: zh ? '关闭' : localize('history.close', "Close")
++			};
++			picker.buttons = [close];
++			disposables.add(picker.onDidTriggerButton(button => {
++				if (button === close) {
++					picker.hide();
++				}
++			}));
++
++			// 只看选择器实际筛选后的活动项, 不额外维护一份搜索结果.
++			const updateEmpty = () => {
++				const message = picker.activeItems.length ? undefined : picker.value
++					? (zh ? '没有匹配的聊天' : localize('history.noMatches', "No matching chats"))
++					: (zh ? '暂无聊天记录' : localize('history.empty', "No recent chats"));
++				if (picker.description !== message) {
++					picker.description = message;
++				}
++			};
++			disposables.add(picker.onDidChangeActive(updateEmpty));
++			disposables.add(picker.onDidChangeValue(updateEmpty));
++			if (!picker.items.length) {
++				updateEmpty();
++			}
++		}
+ 
+ 		disposables.add(picker.onDidAccept(e => {
+ 			const pick = picker.selectedItems[0];
+--- a/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsAssistant.ts
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsAssistant.ts
+@@ -105,13 +105,10 @@
+ 		this.trackTarget();
+ 		const historyId = 'cloudStudio.islands.chatHistory';
+ 		const historyTitle = chinese ? '聊天历史记录' : localize('history', "Chat History");
+-		this._register(CommandsRegistry.registerCommand(historyId, accessor => {
+-			// ViewTitle 的命令上下文没有按钮引用. 空会话的原生标题隐藏, 只锚定可见的历史按钮, 溢出时默认居中.
+-			// eslint-disable-next-line eslint-js/no-restricted-syntax
+-			const buttons = root.querySelectorAll<HTMLElement>(':is(.composite.title, .pane-header) .action-label.codicon-history');
+-			const anchor = Array.from(buttons).find(button => button.ariaLabel === historyTitle && button.getClientRects().length);
+-			return accessor.get(IInstantiationService).createInstance(AgentSessionsPicker, anchor, undefined).pickAgentSession();
+-		}));
++		// 与最近文件共用居中搜索窗, 不再依赖标题按钮的位置或溢出状态.
++		this._register(CommandsRegistry.registerCommand(historyId, accessor =>
++			accessor.get(IInstantiationService).createInstance(AgentSessionsPicker, undefined, { historyTitle }).pickAgentSession()
++		));
+ 		this._register(MenuRegistry.appendMenuItem(MenuId.ViewTitle, {
+ 			command: { id: historyId, title: historyTitle, icon: Codicon.history },
+ 			group: 'navigation', order: -2, when: inView
+--- a/lib/vscode/src/vs/workbench/contrib/islands/browser/media/assistant.css
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/media/assistant.css
+@@ -202,30 +202,191 @@
+ 	}
+ }
+ 
+-/* 任务表仍使用原生行高、滚动容器及选择状态. 窄窗口优先给搜索框完整一行. */
+-.monaco-workbench.cloud-islands-layout.cloud-islands-automations .automations-modal-widget {
+-	padding: 12px 16px;
+-	gap: 16px;
+-
+-	& .automations-modal-search .monaco-inputbox:has(.action-item) input { padding-inline-end: 26px; }
+-	& .automations-modal-content { gap: 8px; }
+-	& .automations-modal-title h2 { font-size: 16px; overflow-wrap: anywhere; }
+-	& .automations-modal-controls { gap: 6px; padding-block: 4px; }
+-	& .automations-modal-actions { margin-inline-start: auto; }
+-	&.narrow .automations-modal-search { flex-basis: 100%; }
+-	& .automations-modal-sort { min-width: 0; flex: 0 1 220px; }
++/* 限定在聊天标题工具栏和各自的工具窗口, 不替换其他视图中的同名图标. */
++.monaco-workbench.cloud-islands-layout {
++	--islands-history-icon: url('./files/jb-history.svg');
++	--islands-usage-icon: url('./files/jb-statistics.svg');
++	--islands-automation-icon: url('./files/jb-calendar.svg');
++
++	&.cloud-islands-actions :is(.part:has(.chat-viewpane) > .composite.title, .chat-viewpane-container > .pane-header) {
++		& .action-label.codicon-history { --islands-chat-icon: var(--islands-history-icon); }
++		& .action-label.codicon-graph { --islands-chat-icon: var(--islands-usage-icon); }
++		& .action-label.codicon-calendar { --islands-chat-icon: var(--islands-automation-icon); }
++		& .action-label:is(.codicon-history, .codicon-graph, .codicon-calendar)::before {
++			content: '';
++			display: block;
++			width: 18px;
++			height: 18px;
++			background: currentColor;
++			mask: var(--islands-chat-icon) center / contain no-repeat;
++		}
++	}
++
++	&.cloud-islands-sessions .quick-input-widget:has(.islands-history-close) {
++		--islands-chat-icon: var(--islands-history-icon);
++		/* 只收起空列表的内边距, 保留原生 listbox 和焦点. */
++		&:has(> .quick-input-description:not(:empty)) > .quick-input-list {
++			padding-block: 0;
++			border: none;
++			& > .monaco-list { padding-block: 0; }
++		}
++		& > .quick-input-description:not(:empty) {
++			order: 1;
++			text-align: center;
++			padding: 24px 8px 32px;
++			margin: 0 12px;
++			border-top: 1px solid var(--islands-border);
++			color: var(--islands-muted);
++		}
++	}
++
++	&.cloud-islands-usage .modal-editor-part:has(.usage-editor) { --islands-chat-icon: var(--islands-usage-icon); }
++	&.cloud-islands-automations .modal-editor-part:has(.automations-modal-editor) { --islands-chat-icon: var(--islands-automation-icon); }
++
++	&.cloud-islands-usage .modal-editor-part:has(.usage-editor),
++	&.cloud-islands-automations .modal-editor-part:has(.automations-modal-editor) {
++		& .modal-editor-header {
++			background-color: var(--islands-tool);
++			box-shadow: inset 0 -1px var(--islands-border);
++		}
++		& .modal-editor-title .monaco-icon-label::before {
++			content: '';
++			display: block;
++			width: 18px;
++			padding: 0;
++			margin-inline-end: 7px;
++			background: var(--islands-glyph);
++			mask: var(--islands-chat-icon) center / 18px no-repeat;
++		}
++		& .modal-editor-title .label-name { font-size: 13px; font-weight: 600; color: var(--islands-text); }
++	}
++
++	&.cloud-islands-sessions .quick-input-widget:has(.islands-history-close) .quick-input-title::before {
++		content: '';
++		display: inline-block;
++		width: 18px;
++		height: 18px;
++		vertical-align: middle;
++		margin-inline-end: 7px;
++		background: var(--islands-glyph);
++		mask: var(--islands-chat-icon) center / contain no-repeat;
++	}
++
++	&.cloud-islands-sessions .quick-input-widget:has(.islands-history-close) > .quick-input-description:not(:empty)::before,
++	&.cloud-islands-usage .usage-empty::before,
++	&.cloud-islands-automations .automations-modal-message.islands-empty::before {
++		content: '';
++		display: block;
++		width: 32px;
++		height: 32px;
++		margin: 0 auto 10px;
++		background: var(--islands-muted);
++		mask: var(--islands-chat-icon) center / contain no-repeat;
++	}
++}
++
++/* 任务筛选和创建分行. 沿用原生虚拟表格的行高、排序、详情和滚动容器. */
++.monaco-workbench.cloud-islands-layout.cloud-islands-automations .automations-modal-editor .automations-modal-widget {
++	padding: 8px;
++	gap: 8px;
++	background: var(--islands-frame);
++	border-radius: 0;
++	scrollbar-width: thin;
++	scrollbar-color: var(--vscode-scrollbarSlider-background, var(--islands-line)) transparent;
++	--vscode-dropdown-background: var(--islands-surface);
++	--vscode-dropdown-border: var(--islands-line);
++	--vscode-dropdown-foreground: var(--islands-text);
++	--vscode-button-secondaryBackground: var(--islands-tool);
++	--vscode-button-secondaryForeground: var(--islands-text);
++	--vscode-button-secondaryHoverBackground: var(--islands-inactive);
++	--vscode-button-secondaryBorder: var(--islands-line);
++
++	& :is(.automations-modal-content, .automations-modal-detail) {
++		background: var(--islands-surface);
++		padding: 12px;
++		border: none;
++		border-radius: 8px;
++		overflow-wrap: anywhere;
++		scrollbar-width: thin;
++	}
++	& .automations-modal-content { container-type: inline-size; gap: 10px; overflow-y: auto; }
++	& .automations-modal-title { flex-wrap: wrap; gap: 8px; }
++	& .automations-modal-title h2 { font-size: 14px; min-width: 0; }
++	& .automations-modal-actions { margin-inline-start: auto; max-width: 100%; }
++	& .automations-modal-actions .actions-container { flex-wrap: wrap; row-gap: 6px; }
++	& .automations-modal-actions .monaco-button { min-height: 27px; }
++	& .automations-modal-actions .monaco-button-dropdown > .monaco-button:first-child { border-radius: 5px 0 0 5px; }
++	& .automations-modal-actions .monaco-button-dropdown > .monaco-button:last-child { border-radius: 0 5px 5px 0; }
++	& .automations-modal-description {
++		color: var(--islands-muted);
++		font-size: 12px;
++	}
++	& .automations-modal-controls {
++		gap: 8px;
++		padding-block: 10px 0;
++		border-top: 1px solid var(--islands-border);
++	}
++	& .automations-modal-sort { color: var(--islands-muted); min-width: 0; flex: 0 1 210px; }
++	& .automations-modal-filter { flex: 0 1 136px; }
++	& .automations-modal-controls .monaco-select-box { min-height: 28px; border-radius: 5px; }
++	& .automations-modal-search .monaco-inputbox {
++		&::before {
++			content: '';
++			position: absolute;
++			inset: 5px auto auto 7px;
++			width: 16px;
++			height: 16px;
++			pointer-events: none;
++			background: var(--islands-muted);
++			mask: url('./actions/general/search.svg') center / contain no-repeat;
++		}
++		& input.input { height: 26px; padding-inline-start: 28px; }
++		&:has(.action-item) input.input { padding-inline-end: 26px; }
++		&:focus-within { outline: 2px solid var(--islands-accent); outline-offset: -1px; }
++	}
++	& .automations-modal-message { color: var(--islands-muted); }
++	& .automations-modal-message.islands-empty {
++		flex: 1;
++		display: flex;
++		flex-direction: column;
++		justify-content: center;
++		min-height: 108px;
++		text-align: center;
++		font-size: 13px;
++	}
++	& .automations-modal-message.islands-empty + .automations-modal-table { display: none; }
+ 	& .automations-modal-table {
+-		box-shadow: 0 0 0 1px var(--islands-border);
++		min-height: 110px;
++		border: 1px solid var(--islands-border);
+ 		border-radius: 6px;
+ 		font-variant-numeric: tabular-nums;
+ 	}
++	& .automations-modal-table .monaco-table-th { font-weight: 500; background: var(--islands-tool); }
+ 	& .automations-modal-table .monaco-list-row {
+ 		&:not(.selected, .focused):hover { background-color: var(--islands-hover); }
+ 		&.focused.selected { box-shadow: inset 2px 0 var(--islands-accent); }
+ 	}
+-	& .automations-modal-detail { padding-inline-start: 12px; }
+-	&.narrow .automations-modal-detail { padding-inline-start: 0; }
+ 	& .automations-modal-detail h3 { margin-block: 6px; font-size: 13px; }
++	&.narrow .automations-modal-content { overflow-y: visible; flex-grow: 1; }
++	@container (max-width: 560px) {
++		& .automations-modal-search { flex-basis: 100%; }
++		& .automations-modal-sort { flex-grow: 1; }
++	}
++}
++
++.monaco-workbench.cloud-islands-layout.cloud-islands-automations .monaco-dialog-box.automation-dialog {
++	& .automation-titlebar {
++		padding: 14px 44px 12px 14px;
++		font-size: 14px;
++		color: var(--islands-text);
++		border-bottom: 1px solid var(--islands-border);
++		margin-bottom: 12px;
++	}
++	& .automation-dialog-footer-row {
++		background: var(--islands-tool);
++		border-color: var(--islands-border);
++	}
++	& .automation-dialog-footer-actions > .monaco-button { min-width: 74px; min-height: 28px; }
+ }
+ 
+ /* 编辑区按触发条件、会话和高级选项分组, 警告及确认按钮保留在原生滚动区之外. */
+@@ -242,50 +403,112 @@
+ 	}
+ }
+ 
+-/* 统计和性能共用固定页签. 只压缩筛选器与表格, 不改变日期网格的定位. */
+-.monaco-workbench.cloud-islands-layout.cloud-islands-usage .usage-board {
+-	padding: 0 12px 12px;
+-	scroll-padding-top: 76px;
+-	scrollbar-width: thin;
+-
+-	& > header {
+-		position: sticky;
+-		z-index: 4;
+-		top: 0;
+-		background: var(--islands-frame);
+-		padding-block: 4px;
+-		border-bottom: 1px solid var(--islands-border);
+-	}
+-
+-	& h2 { font-size: 13px; gap: 4px; }
+-	& h2 button { padding: 6px 9px; font-weight: 500; }
+-	& h2 button[aria-pressed="true"] {
+-		background: var(--islands-surface);
+-		border-radius: 5px 5px 0 0;
+-	}
+-	& .usage-filters {
+-		margin: 8px 0;
+-		padding: 8px;
+-		background: var(--islands-surface);
+-		border-radius: 8px;
+-		gap: 4px;
+-	}
+-	& .usage-options { gap: 2px 4px; }
+-	& .usage-options label { padding: 3px 7px; }
+-	& .usage-body { gap: 8px; }
+-	& .usage-card { padding: 10px 12px; }
+-	& h3 { font-size: 13px; }
+-	& .perf-table { --surface: var(--islands-surface); }
+-	& .usage-options label:has(input:focus-visible) { outline: 2px solid var(--islands-accent); }
+-	& .perf-scroll { scroll-padding-block-start: 36px; border-radius: 5px; }
+-	& .perf-table :is(td, th) { height: 30px; font-variant-numeric: tabular-nums; }
+-	& .perf-table th:is([aria-sort="ascending"], [aria-sort="descending"]) {
+-		color: var(--islands-accent);
+-		box-shadow: inset 0 -2px var(--islands-accent);
+-	}
+-	& .perf-table tbody tr:focus-within > * {
+-		background: var(--islands-selected);
+-		color: var(--islands-text);
+-	}
+-	& .perf-table button:focus-visible { outline: 2px solid var(--islands-accent); outline-offset: -2px; }
++/* 保留原来记录滚动位置的主体. 统计和性能共用一列筛选, 卡片只按右侧可用宽度折行. */
++.monaco-workbench.cloud-islands-layout.cloud-islands-usage .usage-editor {
++	container-type: size;
++	& .usage-board {
++		padding: 0;
++		scroll-padding-top: 78px;
++		scrollbar-color: var(--vscode-scrollbarSlider-background, var(--islands-line)) transparent;
++		scrollbar-width: thin;
++		& > header {
++			position: sticky;
++			z-index: 4;
++			top: 0;
++			background: var(--islands-surface);
++			padding: 0 14px;
++			gap: 0 8px;
++			border-bottom: 1px solid var(--islands-border);
++		}
++		& h2 { display: flex; flex-wrap: wrap; font-size: 13px; gap: 2px; }
++		& h2 button {
++			color: var(--islands-muted);
++			padding: 10px 9px;
++			border: none;
++			font-weight: 500;
++			border-radius: 0;
++			&[aria-pressed="true"] {
++				color: var(--islands-text);
++				box-shadow: inset 0 -2px var(--islands-accent);
++			}
++			&:focus-visible { outline-offset: -2px; }
++		}
++		& .usage-status { padding-block: 4px; overflow-wrap: anywhere; }
++		& .usage-filters {
++			margin: 0;
++			padding: 8px;
++			background: var(--islands-tool);
++			gap: 8px;
++			align-content: start;
++			overflow-y: auto;
++			scrollbar-width: thin;
++			max-height: 36cqh;
++		}
++		& .usage-options {
++			gap: 2px 4px;
++			min-width: 0;
++			& > span { padding: 4px 8px; font-weight: 500; }
++			& label { min-height: 28px; padding: 3px 8px; max-width: 100%; }
++			& label span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
++			& label:has(input:focus-visible) { outline: 2px solid var(--islands-accent); outline-offset: -2px; }
++			& input:focus-visible { outline: none; }
++		}
++		& .usage-content { container-type: inline-size; padding: 8px; min-width: 0; }
++		& .usage-body { gap: 8px; }
++		& .usage-card { padding: 10px 12px; border-radius: 8px; }
++		& .usage-empty { padding: 38px 12px; }
++		& h3 { font-size: 13px; }
++		& .usage-stats { background: var(--islands-tool); border-radius: 6px; }
++		& .usage-stats > div { min-width: 0; overflow-wrap: anywhere; }
++		& .perf-options button { border-radius: 5px; }
++		& .perf-table { --surface: var(--islands-surface); }
++		& .perf-scroll { scroll-padding-block-start: 36px; border-radius: 5px; }
++		& .perf-table :is(td, th) { height: 30px; font-variant-numeric: tabular-nums; }
++		& .perf-table th:is([aria-sort="ascending"], [aria-sort="descending"]) {
++			color: var(--islands-accent);
++			box-shadow: inset 0 -2px var(--islands-accent);
++		}
++		& .perf-table tbody tr:focus-within > * {
++			background: var(--islands-selected);
++			color: var(--islands-text);
++		}
++		& .perf-table button:focus-visible { outline: 2px solid var(--islands-accent); outline-offset: -2px; }
++	}
++
++	@container (min-width: 760px) {
++		& .usage-board {
++			display: grid;
++			grid-template-columns: clamp(180px, 18%, 240px) minmax(0, 1fr);
++			grid-template-rows: max-content 1fr;
++			& > header, & > .usage-content { grid-column: 2; }
++			& .usage-filters {
++				grid-column: 1;
++				grid-row: 1 / 3;
++				position: sticky;
++				top: 0;
++				align-self: start;
++				height: 100cqh;
++				max-height: none;
++				border-inline-end: 1px solid var(--islands-border);
++			}
++			& .usage-options {
++				display: grid;
++				grid-template-columns: minmax(0, 1fr);
++				& > span { width: auto; }
++				/* 使用整行选中态, 保留原生单选框的键盘行为和辅助技术语义. */
++				& label { gap: 8px; }
++				& input {
++					width: 12px;
++					height: 12px;
++					border: none;
++					border-radius: 0;
++					&:checked {
++						background: var(--islands-accent);
++						mask: url('./actions/actions/checked.svg') center / contain no-repeat;
++					}
++				}
++				& + .usage-options { padding-top: 8px; border-top: 1px solid var(--islands-border); }
++			}
++		}
++	}
+ }
+--- /dev/null
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/media/files/jb-history.svg
+@@ -0,0 +1,3 @@
++<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 20 20" stroke="#6C707E" stroke-width="1.5" fill="none" stroke-linecap="round" stroke-linejoin="round">
++<path d="M3 4v4h4M3 8a7.25 7.25 0 1 1 .5 5M10 6v4l3 2"/>
++</svg>

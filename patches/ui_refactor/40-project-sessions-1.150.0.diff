@@ -1,0 +1,735 @@
+--- /dev/null
++++ b/lib/vscode/src/vs/platform/agentHost/common/cloudStudioProjectGroups.ts
+@@ -0,0 +1,35 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import { posix } from '../../../base/common/path.js';
++import { generateUuid } from '../../../base/common/uuid.js';
++
++interface ProjectGroup {
++	readonly id: string;
++	readonly name: string;
++	readonly projectPath: string;
++	readonly parentId?: string;
++	readonly createdAt: number;
++}
++
++// Web、Agents 和移动入口按服务器路径认项目. 目录同名时只给后加入的根补路径, 不改已有分组和引用.
++export function appendDefaultGroup(groups: ProjectGroup[], projectPath: string): string {
++	const name = posix.basename(projectPath) || projectPath;
++	const qualified = `${name} (${projectPath})`;
++	const roots = groups.filter(group => group.parentId === undefined);
++	const current = roots.find(group => group.projectPath === projectPath &&
++		(group.name === name || group.name === qualified || group.name.startsWith(qualified + ' ')));
++	if (current) {
++		return current.id;
++	}
++	const used = new Set(roots.map(group => group.name.toLowerCase()));
++	let candidate = name;
++	for (let suffix = 1; used.has(candidate.toLowerCase()); suffix += 1) {
++		candidate = suffix === 1 ? qualified : `${qualified} ${suffix}`;
++	}
++	const id = generateUuid();
++	groups.push({ id, name: candidate, projectPath, createdAt: Date.now() });
++	return id;
++}
+--- a/lib/vscode/src/vs/server/node/mobileState.ts
++++ b/lib/vscode/src/vs/server/node/mobileState.ts
+@@ -11,6 +11,7 @@
+ import { URI } from '../../base/common/uri.js';
+ import { generateUuid } from '../../base/common/uuid.js';
+ import type { IStorage } from '../../base/parts/storage/common/storage.js';
++import { appendDefaultGroup } from '../../platform/agentHost/common/cloudStudioProjectGroups.js';
+ import { getRepositoryRootFromWorktree } from '../../platform/agentHost/common/worktreePaths.js';
+ 
+ // 分组与 Web 共用原始文档. 设备偏好单独分区, 不覆盖某台设备的本地编辑器或最近列表.
+@@ -187,6 +188,12 @@
+ 		const target = action === 'renameGroup' ? find(id) : undefined;
+ 		const parent = action === 'createGroup' && params.parentId !== undefined ? find(params.parentId) : undefined;
+ 		fields(params, 'name', target ? 'id' : parent ? 'parentId' : 'projectPath');
++		// 兼容旧客户端附带的 name, 但项目根只由已校验的目录生成.
++		if (!parent && !target) {
++			check(project && (params.name === undefined || text(params.name, 128)), '需要有效的项目目录');
++			return appendDefaultGroup(state.groups, project);
++		}
++		check(!target || target.parentId !== undefined, '项目根不能重命名');
+ 		check(text(params.name, 128), '分组名称无效');
+ 		const name = params.name.trim();
+ 		const parentId = target?.parentId ?? parent?.id;
+--- a/lib/vscode/src/vs/server/test/node/mobileState.test.ts
++++ b/lib/vscode/src/vs/server/test/node/mobileState.test.ts
+@@ -5,6 +5,7 @@
+ 
+ import assert from 'assert';
+ import { promises as fs } from 'fs';
++import { posix } from '../../../base/common/path.js';
+ import { InMemoryStorageDatabase, Storage, StorageHint } from '../../../base/parts/storage/common/storage.js';
+ import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../base/test/common/utils.js';
+ import { createMobileState } from '../../node/mobileState.js';
+@@ -61,6 +62,11 @@
+ 		assert.deepStrictEqual(events, [groupKey]);
+ 		assert.ok(added.createdId && !Array.isArray(added.value));
+ 		assert.strictEqual(added.value.groups[0].projectPath, projectPath);
++		assert.strictEqual(added.value.groups[0].name, posix.basename(projectPath));
++		const again = await workspaceState({ ...groups, action: 'createGroup', projectPath, expectedVersion: added.version });
++		assert.strictEqual(again.createdId, added.createdId);
++		assert.deepStrictEqual(events, [groupKey]);
++		await assert.rejects(workspaceState({ ...groups, action: 'renameGroup', id: added.createdId, name: '其他名称', expectedVersion: added.version }), { code: -32602 });
+ 		assert.strictEqual(added.value.rootOrder, undefined);
+ 		const pinned = await workspaceState({ ...groups, action: 'pinGroup', id: added.createdId, expectedVersion: added.version });
+ 		assert.ok(!Array.isArray(pinned.value));
+@@ -91,8 +97,8 @@
+ 	test('两个连接同版本只允许一个写入, Web 先写时旧请求被拒绝', async () => {
+ 		const { storage, connect, workspaceState, readSessionGroups } = setupState();
+ 		await storage.set(groupKey, JSON.stringify(initial));
+-		const start = await workspaceState(groups);
+-		const update = { ...groups, action: 'renameGroup', id: 'a', expectedVersion: start.version };
++		const start = await workspaceState({ ...groups, action: 'createGroup', name: '子组', parentId: 'a', expectedVersion: (await workspaceState(groups)).version });
++		const update = { ...groups, action: 'renameGroup', id: start.createdId, expectedVersion: start.version };
+ 		const results = await Promise.allSettled(['甲', '乙'].map(name => connect().workspaceState({ ...update, name })));
+ 		assert.strictEqual(results.filter(result => result.status === 'fulfilled').length, 1);
+ 		const conflict = results.find(r => r.status === 'rejected');
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostNewSessionFolderService.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostNewSessionFolderService.ts
+@@ -11,6 +11,7 @@
+ import { extUriBiasedIgnorePathCase, isEqual, type IExtUri } from '../../../../../../base/common/resources.js';
+ import { URI } from '../../../../../../base/common/uri.js';
+ import { CODEX_AGENT_PROVIDER_ID, COPILOT_CLI_AGENT_PROVIDER_ID } from '../../../../../../platform/agentHost/common/agent.js';
++import { IContextKeyService } from '../../../../../../platform/contextkey/common/contextkey.js';
+ import { createDecorator, ServicesAccessor } from '../../../../../../platform/instantiation/common/instantiation.js';
+ import { InstantiationType, registerSingleton } from '../../../../../../platform/instantiation/common/extensions.js';
+ import { IUriIdentityService } from '../../../../../../platform/uriIdentity/common/uriIdentity.js';
+@@ -20,6 +21,7 @@
+ import { IEditorService } from '../../../../../services/editor/common/editorService.js';
+ import { IWorkbenchEnvironmentService } from '../../../../../services/environment/common/environmentService.js';
+ import { IExplorerService } from '../../../../files/browser/files.js';
++import { ChatContextKeys } from '../../../common/actions/chatContextKeys.js';
+ import { IChatService } from '../../../common/chatService/chatService.js';
+ import { IAgentsModeService } from '../../../../../services/agentsMode/common/agentsMode.js';
+ 
+@@ -31,10 +33,19 @@
+ 
+ /** Capture the editor context before a new chat can take focus. */
+ export function getNewSessionContextFolder(accessor: ServicesAccessor, options?: { readonly editorOnly?: boolean }): URI | undefined {
+-	if (accessor.get(IWorkbenchEnvironmentService).isSessionsWindow) {
++	const environment = accessor.get(IWorkbenchEnvironmentService);
++	if (environment.isSessionsWindow) {
+ 		return undefined;
+ 	}
+ 	const workspace = accessor.get(IWorkspaceContextService);
++	// 顶栏显式选择优先于仍在另一项目打开的编辑器. 不改变已绑定的聊天或无项目聊天.
++	if (isWeb && environment.remoteAuthority) {
++		const value = ChatContextKeys.agentSessionProject.getValue(accessor.get(IContextKeyService));
++		const project = value ? URI.parse(value) : undefined;
++		if (project && workspace.isInsideWorkspace(project)) {
++			return project;
++		}
++	}
+ 	const editor = accessor.get(IEditorService).activeEditor;
+ 	const resource = EditorResourceAccessor.getOriginalUri(editor, {
+ 		supportSideBySide: SideBySideEditor.PRIMARY,
+--- a/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsViewer.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/browser/agentSessions/agentSessionsViewer.ts
+@@ -1506,6 +1506,14 @@
+ 			const revealed = sessions.find(session => session.resource.toString() === this.revealedSession?.toString());
+ 			let filteredSessions = sessions.filter(session => session === revealed || !this.filter?.exclude(session));
+ 			if (this.filter?.groupResults?.() === AgentSessionsGrouping.Project) {
++				// 项目是列表边界, 显式定位、置顶与归档不能绕过. 公共对话和自动化不属于任一项目.
++				const path = this.cloudStudioGroups?.sessionProjectPath;
++				if (path) {
++					filteredSessions = filteredSessions.filter(session => {
++						const project = getCloudStudioAgentSessionProjectPath(session);
++						return project === path || session.metadata?.workspaceless === true || (!project && session.metadata?.isAutomation === true);
++					});
++				}
+ 				filteredSessions = latestFolderlessAutomationSessions(filteredSessions);
+ 			}
+ 
+--- a/lib/vscode/src/vs/workbench/contrib/chat/common/actions/chatContextKeys.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/common/actions/chatContextKeys.ts
+@@ -206,6 +206,8 @@
+ 	export const sideChatsInSidePane = new RawContextKey<boolean>('chatSideChatsInSidePane', false, { type: 'boolean', description: localize('chatSideChatsInSidePane', "True when side chats open as tabs of the side panel of the Agents window.") });
+ 	export const chatSessionSupportsRename = new RawContextKey<boolean>('chatSessionSupportsRename', false, { type: 'boolean', description: localize('chatSessionSupportsRename', "True when the current chat session supports renaming.") });
+ 	export const agentSessionSection = new RawContextKey<string>('agentSessionSection', '', { type: 'string', description: localize('agentSessionSection', "The section of the current agent session section item.") });
++	// 顶栏项目只属于当前窗口, 不改已绑定的聊天目录或共享工作区状态.
++	export const agentSessionProject = new RawContextKey<string>('cloudStudio.sessionProject', '');
+ 	export const agentSessionSystemGroup = new RawContextKey<string>('agentSessionSystemGroup', '');
+ 	export const isArchivedAgentSession = new RawContextKey<boolean>('agentSessionIsArchived', false, { type: 'boolean', description: localize('agentSessionIsArchived', "True when the agent session item is archived.") });
+ 	export const isPinnedAgentSession = new RawContextKey<boolean>('agentSessionIsPinned', false, { type: 'boolean', description: localize('agentSessionIsPinned', "True when the agent session item is pinned.") });
+--- a/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentSessionsDataSource.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/chat/test/browser/agentSessions/agentSessionsDataSource.test.ts
+@@ -16,6 +16,7 @@
+ import { ITreeSorter } from '../../../../../../base/browser/ui/tree/tree.js';
+ import { Codicon } from '../../../../../../base/common/codicons.js';
+ import { Event } from '../../../../../../base/common/event.js';
++import { IQuickInputService } from '../../../../../../platform/quickinput/common/quickInput.js';
+ import { AgentSessionsGrouping, AgentSessionsSorting } from '../../../browser/agentSessions/agentSessionsFilter.js';
+ import { shouldShowSessionInPicker } from '../../../browser/agentSessions/agentSessionsPicker.js';
+ import { themeColorFromId } from '../../../../../../base/common/themables.js';
+@@ -299,12 +300,54 @@
+ 
+ 		async function createProjectGroups(paths: string[]) {
+ 			const services = workbenchInstantiationService(undefined, disposables);
++			services.stub(IQuickInputService, upcastPartial<IQuickInputService>({ input: async () => 'child' }));
+ 			const groups = disposables.add(services.createInstance(CloudStudioSessionGroups));
+ 			const changed = Event.toPromise(groups.onDidChange);
+ 			groups.ensureDefaults(paths.map(projectPath => ({ id: projectPath, projectPath, label: projectPath, value: undefined })));
+ 			await changed;
+ 			return { services, groups };
+ 		}
++
++		test('工作区菜单只列出窗口内的真实路径, 同名项目不合并, 重复选择不触发刷新', async () => {
++			const { groups } = await createProjectGroups(['/projects/one', '/projects/two', '/other/one', '/projects-old/app']);
++			const root = groups.folderUri('/projects');
++			const folders = [{ uri: root, name: 'Root' }, { uri: groups.folderUri('/other/one'), name: 'one' }];
++			const options = groups.workspaceProjects(folders);
++			assert.deepStrictEqual([...options.keys()], ['/projects', '/other/one', '/projects/one', '/projects/two']);
++			let changes = 0;
++			disposables.add(groups.onDidChange(() => { changes += 1; }));
++			groups.setSessionProject(root);
++			groups.setSessionProject(groups.folderUri('/projects'));
++			assert.strictEqual(changes, 1);
++			assert.deepStrictEqual([...groups.workspaceProjects(folders).keys()], [...options.keys()]);
++			groups.setSessionProject(undefined);
++			assert.strictEqual(changes, 2);
++		});
++
++		test('项目范围按服务器路径切换, 不泄漏置顶、归档及显式定位的其他项目, 保留公共系统组', async () => {
++			const { groups } = await createProjectGroups(['/one/app', '/two/app']);
++			const first = createMockSession({ id: 'first', metadata: { workingDirectoryPath: '/one/app.worktrees/fix' } });
++			const second = createMockSession({ id: 'second', isPinned: true, metadata: { projectPath: '/two/app' } });
++			const archived = createMockSession({ id: 'archive', isArchived: true, metadata: { projectPath: '/two/app' } });
++			const chat = createMockSession({ id: 'chat', metadata: { workspaceless: true, workingDirectoryPath: '/scratch' } });
++			const task = createMockSession({ id: 'auto', metadata: { workspaceless: true, isAutomation: true } });
++			const model = createMockModel([first, second, archived, chat, task]);
++			const source = disposables.add(new AgentSessionsDataSource(createMockFilter({ groupBy: AgentSessionsGrouping.Project }), createMockSorter(), undefined, undefined, groups));
++			const sections = () => getSectionsFromResult(source.getChildren(model));
++			const ids = () => sections().flatMap(group => group.sessions.map(s => s.resource.toString())).sort();
++			const expectOnly = (...sessions: IAgentSession[]) => assert.deepStrictEqual(ids(), [chat, task, ...sessions].map(s => s.resource.toString()).sort());
++			source.setRevealedSession(second.resource);
++			groups.setSessionProject(URI.file('/one/app'));
++			expectOnly(first);
++			assert.deepStrictEqual(sections().flatMap(item => item.cloudStudioGroup?.projectPath ?? []), ['/one/app']);
++			groups.setSessionProject(URI.file('/two/app/'));
++			expectOnly(second, archived);
++			groups.setSessionProject(URI.file('/none'));
++			expectOnly();
++			groups.setSessionProject(undefined);
++			expectOnly(first, second, archived);
++			assert.strictEqual(groups.groups.length, 2);
++		});
+ 
+ 		test('keeps system groups visible and sortable when all sessions are filtered out', async () => {
+ 			const { services, groups } = await createProjectGroups(['/a', '/b']);
+@@ -340,11 +383,13 @@
+ 		});
+ 
+ 		test('keeps system headers out of project trees', async () => {
+-			const { groups } = await createProjectGroups(['/app', '/child']);
+-			const [app, child] = groups.getChildGroups(undefined);
++			const { groups } = await createProjectGroups(['/app']);
++			const [app] = groups.getChildGroups(undefined);
++			await groups.createGroup(app.projectPath, app);
++			const [child] = groups.getChildGroups(app.id);
+ 			const chats = CloudStudioSystemGroup.Chats;
+ 			const center = ListViewTargetSector.CENTER_TOP;
+-			await groups.moveGroup(child.id, groups.getGroupDrop(child.id, app.id, center)!);
++			assert.ok(child);
+ 			assert.strictEqual(groups.getGroupDrop(chats, child.id, ListViewTargetSector.TOP), undefined);
+ 			assert.strictEqual(groups.getGroupDrop(chats, app.id, center), undefined);
+ 			assert.strictEqual(groups.getGroupDrop(app.id, chats, center), undefined);
+--- a/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsHeader.ts
++++ b/lib/vscode/src/vs/workbench/contrib/islands/browser/islandsHeader.ts
+@@ -45,6 +45,7 @@
+ import { ADD_CONFIGURATION_ID, DEBUG_CONFIGURE_COMMAND_ID, DEBUG_CONFIGURE_LABEL, DEBUG_RUN_COMMAND_ID, DEBUG_RUN_LABEL, DEBUG_START_COMMAND_ID, DEBUG_START_LABEL, DISCONNECT_AND_SUSPEND_ID, DISCONNECT_ID, DISCONNECT_LABEL, FOCUS_SESSION_ID, RESTART_LABEL, RESTART_SESSION_ID, SELECT_DEBUG_SESSION_ID, SELECT_DEBUG_SESSION_LABEL, STOP_ID, STOP_LABEL } from '../../debug/browser/debugCommands.js';
+ import { CONTEXT_DEBUGGERS_AVAILABLE, CONTEXT_FOCUSED_SESSION_IS_ATTACH, IDebugService, IDebugSession, State, VIEWLET_ID as DEBUG_VIEW } from '../../debug/common/debug.js';
+ import { ISCMViewService, VIEWLET_ID as SCM_VIEW } from '../../scm/common/scm.js';
++import { ICloudStudioSessionGroups, supportsCloudStudioSessionGroups } from '../../sessions/browser/cloudStudioSessionGroups.js';
+ import { branchMenuCommands } from './islandsBranchActions.js';
+ import { toolTip } from './islandsControls.js';
+ import { IslandsSearch } from './islandsSearch.js';
+@@ -319,7 +320,7 @@
+ 					getKeyBinding: item => binding(item.id),
+ 					getMenuClassName: () => 'islands-header-popup',
+ 					anchorAlignment: name === 'project' || name === 'branch' ? AnchorAlignment.LEFT : AnchorAlignment.RIGHT,
+-					getCheckedActionsRepresentation: () => name === 'config' ? 'radio' : 'checkbox',
++					getCheckedActionsRepresentation: () => name === 'config' || name === 'project' ? 'radio' : 'checkbox',
+ 					autoSelectItem: selected >= 0 ? selected : true,
+ 					onHide: cancelled => {
+ 						element.ariaExpanded = 'false';
+@@ -356,6 +357,10 @@
+ 			const command = MenuRegistry.getCommand(id);
+ 			return command ? [instantiation.createInstance(MenuItemAction, command, undefined, undefined, undefined, undefined)] : [];
+ 		});
++		// 当前工作区内只切换会话范围. 最近项目仍由宿主决定在本窗口还是新窗口打开.
++		const groupService = supportsCloudStudioSessionGroups(storage) ? instantiation.invokeFunction(accessor => accessor.get(ICloudStudioSessionGroups)) : undefined;
++		const sessionGroups = groupService?.enabled ? groupService : undefined;
++		const availableProjects = () => sessionGroups?.workspaceProjects(workspace.getWorkspace().folders);
+ 		const project = dropdown('project', (chinese ? '项目' : localize('islands.project', "Project")), async () => {
+ 			const { workspaces: recent } = await workspaces.getRecentlyOpened();
+ 			const ids = ['cloudStudio.welcome', 'workbench.action.newWindow', 'workbench.action.files.openFolder', 'workbench.action.openWorkspace'];
+@@ -376,8 +381,24 @@
+ 				});
+ 			});
+ 			const all = MenuRegistry.getCommand('workbench.action.openRecent')!;
++			const available = [...(availableProjects() ?? [])];
++			const counts = new Map<string, number>();
++			for (const [, folder] of available) { counts.set(folder.name, (counts.get(folder.name) ?? 0) + 1); }
++			const choices = available.map(([path, folder], index) => {
++				const label = counts.get(folder.name)! > 1 ? `${folder.name} — ${path}` : folder.name;
++				return toAction({
++					id: 'islands.sessionProject.' + index, label: unmnemonicLabel(truncateMiddle(label, 64)), tooltip: path,
++					checked: sessionGroups?.sessionProjectPath === path,
++					run: () => {
++						// 菜单打开期间工作区可能已变, 不采纳过期的目录.
++						const current = availableProjects()?.get(path);
++						if (current && !this._store.isDisposed) { sessionGroups?.setSessionProject(current.uri); }
++					}
++				});
++			});
+ 			return [
+-				...open,
++				...section(chinese ? '工作区项目' : localize('islands.workspaceProjects', "Workspace Projects"), choices),
++				...(choices.length ? [new Separator()] : []), ...open,
+ 				...section(chinese ? '最近的项目' : localize('islands.recentProjects', "Recent Projects"), items),
+ 				new Separator(), instantiation.createInstance(MenuItemAction, all, undefined, undefined, undefined, undefined)
+ 			];
+@@ -385,16 +406,26 @@
+ 		const badge = append(project, $('span.islands-initial', { 'aria-hidden': 'true' }));
+ 		const projectName = append(project, $('span.islands-label'));
+ 		icon(project, Codicon.chevronDown);
+-		const projectChanged = Event.any(workspace.onDidChangeWorkspaceName, workspace.onDidChangeWorkspaceFolders, workspace.onDidChangeWorkbenchState, labels.onDidChangeFormatters);
++		const projectChanged = Event.any(workspace.onDidChangeWorkspaceName, workspace.onDidChangeWorkspaceFolders, workspace.onDidChangeWorkbenchState, labels.onDidChangeFormatters, sessionGroups?.onDidChange ?? Event.None);
+ 		this._register(Event.runAndSubscribe(projectChanged, () => {
++			if (this._store.isDisposed) { return; }
+ 			const current = workspace.getWorkspace();
+-			const name = labels.getWorkspaceLabel(current, { verbose: Verbosity.SHORT }) || (chinese ? '项目' : localize('islands.project', "Project"));
++			const options = availableProjects();
++			const selected = options?.get(sessionGroups?.sessionProjectPath ?? '') ?? options?.values().next().value;
++			sessionGroups?.setSessionProject(selected?.uri);
++			const name = selected?.name || labels.getWorkspaceLabel(current, { verbose: Verbosity.SHORT }) || (chinese ? '项目' : localize('islands.project', "Project"));
+ 			projectName.textContent = name;
+-			project.ariaLabel = (chinese ? `切换项目: ${name}` : localize('islands.switchProject', "Switch Project: {0}", name));
++			const title = selected ? `${name} — ${selected.uri.path}` : name;
++			project.ariaLabel = (chinese ? `切换项目: ${title}` : localize('islands.switchProject', "Switch Project: {0}", title));
+ 			const parts = name.split(/[\s._-]+/u).filter(Boolean).slice(0, 2);
+ 			badge.textContent = (parts.length === 2 && parts.every(part => /^[a-z0-9]/i.test(part)) ? parts[0][0] + parts[1][0] : Array.from(name)[0]).toUpperCase();
+ 			header.style.setProperty('--islands-hue', String(210 + Math.abs(hash(current.id)) % 60));
+ 		}));
++
++		// 退出新布局时恢复原界面的完整列表, 不改变实际会话目录.
++		if (sessionGroups) {
++			this._register(toDisposable(() => sessionGroups.setSessionProject(undefined)));
++		}
+ 
+ 		// 跟随当前仓库. Git 检出、提交、同步时与原生状态栏一起禁用切换.
+ 		const sourceControl = chinese ? '版本控制' : localize('islands.scm', "Version Control");
+--- a/lib/vscode/src/vs/workbench/contrib/sessions/browser/cloudStudioSessionGroups.ts
++++ b/lib/vscode/src/vs/workbench/contrib/sessions/browser/cloudStudioSessionGroups.ts
+@@ -20,8 +20,9 @@
+ import { generateUuid } from '../../../../base/common/uuid.js';
+ import { getNLSLanguage, localize, localize2 } from '../../../../nls.js';
+ import { AMBIENT_AGENT_HOST_AUTHORITY, IAgentHostConnectionsService } from '../../../../platform/agentHost/common/agentHostConnectionsService.js';
++import { appendDefaultGroup } from '../../../../platform/agentHost/common/cloudStudioProjectGroups.js';
+ import { getRepositoryRootFromWorktree } from '../../../../platform/agentHost/common/worktreePaths.js';
+-import { IContextKeyService, RawContextKey } from '../../../../platform/contextkey/common/contextkey.js';
++import { IContextKey, IContextKeyService, RawContextKey } from '../../../../platform/contextkey/common/contextkey.js';
+ import { IDialogService, IFileDialogService } from '../../../../platform/dialogs/common/dialogs.js';
+ import { InstantiationType, registerSingleton } from '../../../../platform/instantiation/common/extensions.js';
+ import { createDecorator, IInstantiationService } from '../../../../platform/instantiation/common/instantiation.js';
+@@ -30,6 +31,7 @@
+ import { IStorageService, StorageScope } from '../../../../platform/storage/common/storage.js';
+ import { IWorkbenchEnvironmentService } from '../../../services/environment/common/environmentService.js';
+ import { RemoteWorkbenchStorageService } from '../../../services/storage/common/remoteStorageService.js';
++import { ChatContextKeys } from '../../chat/common/actions/chatContextKeys.js';
+ import type { ISessionGroup, ISessionGroupPlacement } from './sessionGroupsService.js';
+ 
+ const GROUPS_KEY = 'cloudStudio.sessionGroups.v1';
+@@ -38,8 +40,8 @@
+ 
+ /** 官方语言包不含此定制文案, 跟随已加载的界面语言提供简体中文. */
+ export function getCloudStudioNewGroupLabel() {
+-	const label = localize2('cloudStudio.newGroup', "New Group");
+-	return getNLSLanguage() === 'zh-cn' ? { ...label, value: "新建分组" } : label;
++	const label = localize2('cloudStudio.newGroup', "New Subgroup");
++	return getNLSLanguage() === 'zh-cn' ? { ...label, value: '新建子分组' } : label;
+ }
+ 
+ /** 官方语言包不含这些定制文案, 跟随已加载的界面语言在已本地化的文案和简体中文之间选择. */
+@@ -138,10 +140,6 @@
+ 	// 共享分组记录服务器的 URI 路径, 不使用浏览器所在平台的文件系统规则.
+ 	const localFolder = normalizePath(folder.with({ scheme: Schemas.vscodeRemote }));
+ 	return extUri.removeTrailingPathSeparator(getRepositoryRootFromWorktree(localFolder) ?? localFolder).path;
+-}
+-
+-function projectName(path: string): string {
+-	return basename(URI.from({ scheme: Schemas.vscodeRemote, path })) || path;
+ }
+ 
+ function sameName(a: string, b: string): boolean {
+@@ -178,24 +176,6 @@
+ 		effect: { type: ListDragOverEffectType.Move, position },
+ 		feedback: edge === 'after' && targetIndex !== undefined ? [targetIndex + renderedRows - 1] : undefined,
+ 	};
+-}
+-
+-function appendDefaultGroup(groups: ICloudStudioSessionGroup[], projectPath: string): string {
+-	const name = projectName(projectPath);
+-	const qualifiedName = `${name} (${projectPath})`;
+-	let candidate = name;
+-	for (let suffix = 1; ; suffix += 1) {
+-		const existing = groupWithName(groups, candidate);
+-		if (!existing) {
+-			const id = generateUuid();
+-			groups.push({ id, name: candidate, projectPath, createdAt: Date.now() });
+-			return id;
+-		}
+-		if (existing.projectPath === projectPath) {
+-			return existing.id;
+-		}
+-		candidate = suffix === 1 ? qualifiedName : `${qualifiedName} ${suffix}`;
+-	}
+ }
+ 
+ function getPlacements<T>(rows: readonly ICloudStudioConversation<T>[], state: IGroupsState): Map<string, IConversationPlacement> {
+@@ -256,6 +236,7 @@
+ 		super();
+ 		this.enabled = !!environment.remoteAuthority && supportsCloudStudioSessionGroups(storage);
+ 		CloudStudioSessionGroupsEnabled.bindTo(contextKeys).set(this.enabled);
++		this.selectedProject = ChatContextKeys.agentSessionProject.bindTo(contextKeys);
+ 		if (this.enabled) {
+ 			this.read(this.storage.get(GROUPS_KEY, StorageScope.APPLICATION_SHARED));
+ 			this._register(this.storage.onDidChangeValue(StorageScope.APPLICATION_SHARED, GROUPS_KEY, this._store)(() => {
+@@ -265,11 +246,49 @@
+ 		}
+ 	}
+ 
++	// 仅由新布局的项目菜单持有, 不写入共享分组或其他窗口的配置.
++	private readonly selectedProject: IContextKey<string>;
++	get sessionProjectPath(): string | undefined {
++		const value = this.selectedProject.get();
++		return value ? getCloudStudioProjectPath(URI.parse(value)) : undefined;
++	}
++
++	setSessionProject(folder: URI | undefined): void {
++		const value = folder?.toString() ?? '';
++		if (this.selectedProject.get() !== value) {
++			this.selectedProject.set(value);
++			this.onDidChangeEmitter.fire();
++		}
++	}
++
++	// 工作区可以直接打开多个项目, 也可以打开包含多个已有项目的父目录. 不扫描磁盘或合并同名目录.
++	workspaceProjects(folders: readonly { uri: URI; name: string }[]) {
++		const projects = new Map<string, { uri: URI; name: string }>();
++		for (const folder of folders) {
++			const path = getCloudStudioProjectPath(folder.uri);
++			if (path && !projects.has(path)) { projects.set(path, folder); }
++		}
++		for (const { projectPath } of this.groups) {
++			if (projects.has(projectPath)) { continue; }
++			const uri = this.folderUri(projectPath);
++			if (getCloudStudioProjectPath(uri) === projectPath && folders.some(folder => extUri.isEqualOrParent(uri, folder.uri))) {
++				projects.set(projectPath, { uri, name: basename(uri) || projectPath });
++			}
++		}
++		return projects;
++	}
++
+ 	get groups(): readonly ICloudStudioSessionGroup[] { return this.state.groups; }
+ 	get rootOrder(): readonly string[] | undefined { return this.state.rootOrder; }
+ 
+ 	getChildGroups(parentId: string | undefined): ICloudStudioSessionGroup[] {
+-		const groups = orderedChildGroups(this.state.groups, parentId);
++		const path = this.sessionProjectPath;
++		const groups = orderedChildGroups(this.state.groups, parentId).filter(group => !path || group.projectPath === path);
++		if (path && parentId === undefined) {
++			// 旧版允许跨项目嵌套, 隐藏外部父组后仍保留当前项目分支.
++			const ids = new Set(this.groups.filter(group => group.projectPath === path).map(group => group.id));
++			groups.push(...this.groups.filter(group => group.projectPath === path && group.parentId !== undefined && !ids.has(group.parentId)));
++		}
+ 		if (parentId === undefined) {
+ 			sortCloudStudioRoots(groups, this.rootOrder, group => group.id);
+ 		}
+@@ -294,12 +313,17 @@
+ 
+ 	project<T>(rows: readonly ICloudStudioConversation<T>[], inventory: readonly ICloudStudioConversation<unknown>[] = rows): ICloudStudioGroupLayout<T> {
+ 		const savedPlacements = getPlacements(inventory, this.state);
++		const path = this.sessionProjectPath;
+ 		const visibleIds = new Set(rows.map(row => row.id));
+ 		const placements = new Map<string, IConversationPlacement>();
+ 		const roots = new Map<string, ICloudStudioConversation<T>[]>();
+ 		const children = new Map<string, ICloudStudioConversation<T>[]>();
+ 		for (const row of rows) {
+ 			const placement = savedPlacements.get(row.id);
++			// 老数据可把会话放进其他项目. 范围按实际工作目录判断, 不因切换项目重写保存的位置.
++			if (path && (row.projectPath !== path || (placement && this.getGroup(placement.groupId)?.projectPath !== path))) {
++				continue;
++			}
+ 			if (placement) {
+ 				// 当前筛选隐藏父节点时, 仍在原分组显示这条会话.
+ 				let parentId = placement.parentId;
+@@ -368,7 +392,9 @@
+ 				return state;
+ 			}
+ 			const groups = [...state.groups];
+-			const target = groupId ?? (projectPath && appendDefaultGroup(groups, projectPath));
++			const assigned = groupId && groups.find(group => group.id === groupId);
++			const target = assigned && (!projectPath || assigned.projectPath === projectPath)
++				? assigned.id : projectPath && appendDefaultGroup(groups, projectPath);
+ 			if (!target) {
+ 				return state;
+ 			}
+@@ -407,29 +433,42 @@
+ 			throw new Error(localize('cloudStudio.invalidProject', "Select a project folder on the connected server."));
+ 		}
+ 		const path = projectPath;
+-		const name = await this.readName(parent?.id);
++		// 在副本上找默认根. 取消输入不写入空组, 并发创建时按最新状态重算.
++		const name = await this.readName(parent?.id ?? appendDefaultGroup([...this.groups], path), undefined, parent ? this.groupPath(parent) : path);
+ 		if (name !== undefined) {
+ 			await this.update(state => {
+-				this.checkName(state, name, parent?.id);
+-				return { ...state, groups: [...state.groups, { id: generateUuid(), name, projectPath: path, parentId: parent?.id, createdAt: Date.now() }] };
++				const groups = [...state.groups];
++				const parentId = parent?.id ?? appendDefaultGroup(groups, path);
++				if (!groups.some(group => group.id === parentId && group.projectPath === path)) {
++					throw new Error(localize('cloudStudio.groupMoveChanged', "The group or its destination changed. Start the move again."));
++				}
++				this.checkName(state, name, parentId);
++				groups.push({ id: generateUuid(), name, projectPath: path, parentId, createdAt: Date.now() });
++				return { ...state, groups };
+ 			});
+ 		}
+ 	}
+ 
+ 	groupActions(group: ICloudStudioSessionGroup, open: () => void | Promise<void>): IAction[] {
+-		return [
++		const actions = [
+ 			toAction({ id: 'cloudStudio.newSessionInGroup', label: cloudStudioText(localize('cloudStudio.newSessionInGroup', "New Session Here"), "在此新建会话"), run: open }),
+-			toAction({ id: 'cloudStudio.renameGroup', label: cloudStudioText(localize('cloudStudio.renameGroup', "Rename Group"), "重命名分组"), run: async () => {
++		];
++		if (group.parentId !== undefined) {
++			actions.push(toAction({ id: 'cloudStudio.renameGroup', label: cloudStudioText(localize('cloudStudio.renameGroup', "Rename Group"), '重命名分组'), run: async () => {
+ 				const name = await this.readName(group.parentId, group);
+ 				if (name !== undefined && name !== group.name) {
+ 					await this.update(state => {
++						if (!state.groups.some(item => item.id === group.id && item.parentId === group.parentId && item.parentId !== undefined)) {
++							throw new Error(localize('cloudStudio.groupMoveChanged', "The group or its destination changed. Start the move again."));
++						}
+ 						this.checkName(state, name, group.parentId, group.id);
+ 						return { ...state, groups: state.groups.map(item => item.id === group.id ? { ...item, name } : item) };
+ 					});
+ 				}
+-			} }),
+-			toAction({ id: 'cloudStudio.newSubgroup', label: cloudStudioText(localize('cloudStudio.newSubgroup', "New Subgroup"), "新建子分组"), run: () => this.createGroup(group.projectPath, group) }),
+-		];
++			} }));
++		}
++		actions.push(toAction({ id: 'cloudStudio.newSubgroup', label: getCloudStudioNewGroupLabel().value, run: () => this.createGroup(group.projectPath, group) }));
++		return actions;
+ 	}
+ 
+ 	getGroupDrop(id: string, targetId: string, sector: ListViewTargetSector | undefined): ICloudStudioGroupDrop | undefined {
+@@ -468,8 +507,7 @@
+ 
+ 			if (parentId === undefined) {
+ 				// 不给其他顶层项目写入 order, 以免旧临时目录被误判成手动调整过的项目.
+-				const groups = state.groups.map(group => group.id === id && group.parentId !== undefined ? { ...group, parentId, order: undefined } : group);
+-				return { ...state, groups, rootOrder: order };
++				return { ...state, rootOrder: order };
+ 			}
+ 			const ranks = new Map(order.map((key, index) => [key, index]));
+ 			const groups = state.groups.map(group => ranks.has(group.id) ? { ...group, parentId, order: ranks.get(group.id) } : group);
+@@ -506,6 +544,10 @@
+ 
+ 	private async deleteGroup(group: ICloudStudioSessionGroup, rows: () => readonly ICloudStudioConversation<unknown>[], deleteRows: (rows: readonly ICloudStudioConversation<unknown>[]) => Promise<void>): Promise<void> {
+ 		const subtree = this.collectSubtree(this.groups, [group.id]);
++		if (this.groups.some(item => subtree.has(item.id) && !this.inProject(item))) {
++			this.notifications.error(cloudStudioText(localize('cloudStudio.crossProjectDelete', "This group contains other projects. Review the full list before deleting it."), '此分组还含有其他项目, 请从完整列表中核对后再删除.'));
++			return;
++		}
+ 
+ 		// 落在子树里的会话行; 会话删除后它自己的对话随之消失.
+ 		const inventory = rows();
+@@ -557,7 +599,10 @@
+ 			}
+ 		} else {
+ 			const group = state.groups.find(item => item.id === id);
+-			if (!group || this.nameError(state, group.name, parentId, id) || (!placement && group.parentId === parentId)) {
++			// 项目根只能同级排序, 子组不能拖出项目或变成新的根.
++			if (!group || !this.inProject(group) || (group.parentId === undefined) !== (parentId === undefined) ||
++				(parentId !== undefined && !state.groups.some(parent => parent.id === parentId && parent.projectPath === group.projectPath)) ||
++				this.nameError(state, group.name, parentId, id) || (!placement && group.parentId === parentId)) {
+ 				return false;
+ 			}
+ 		}
+@@ -585,28 +630,35 @@
+ 	// 只认完整清单里的主会话. 过滤后显示在顶层的子聊天或孤立的聊天 URI 不能单独移动.
+ 	private moveSource(rows: readonly ICloudStudioConversation<unknown>[], id: string, state: IGroupsState): string | undefined {
+ 		const row = rows.find(item => item.id === id);
+-		if (!row || row.sourceParent !== undefined || id.includes('#')) {
++		const project = this.sessionProjectPath;
++		if (!row || (project && project !== row.projectPath) || row.sourceParent !== undefined || id.includes('#')) {
+ 			return undefined;
+ 		}
+ 		const groupId = state.placements.get(id)?.groupId;
+ 		return state.groups.some(group => group.id === groupId) ? groupId : undefined;
+ 	}
+ 
++	private inProject(group: ICloudStudioSessionGroup): boolean {
++		const path = this.sessionProjectPath;
++		return !path || group.projectPath === path;
++	}
++
+ 	canMove(rows: readonly ICloudStudioConversation<unknown>[], id: string, groupId: string): boolean {
+ 		const from = this.moveSource(rows, id, this.state);
+-		return !!from && from !== groupId && !!this.getGroup(groupId);
++		const target = this.getGroup(groupId);
++		return !!from && from !== groupId && !!target && this.inProject(target);
+ 	}
+ 
+ 	moveAction(rows: () => readonly ICloudStudioConversation<unknown>[], id: string): IAction | undefined {
+ 		const from = this.moveSource(rows(), id, this.state);
+-		if (!from || this.groups.length < 2) {
++		if (!from || !this.groups.some(group => group.id !== from && this.inProject(group))) {
+ 			return undefined;
+ 		}
+ 		return toAction({
+ 			id: 'cloudStudio.moveToGroup',
+ 			label: localize('cloudStudio.moveToGroup', "Move to Group…"),
+ 			run: async () => {
+-				const candidates = this.groups.filter(group => group.id !== from);
++				const candidates = this.groups.filter(group => group.id !== from && this.inProject(group));
+ 				const target = await this.input.pick(candidates.map(group => ({ group, label: this.groupPath(group), description: group.projectPath })), {
+ 					placeHolder: localize('cloudStudio.moveTarget', "Select a destination group"),
+ 				});
+@@ -623,7 +675,7 @@
+ 		}
+ 		await this.update(state => {
+ 			// 选择器打开期间或多端写入冲突后, 不覆盖已变化的来源与目标.
+-			if (!state.groups.some(group => group.id === groupId) || this.moveSource(rows(), id, state) !== from) {
++			if (!state.groups.some(group => group.id === groupId && this.inProject(group)) || this.moveSource(rows(), id, state) !== from) {
+ 				throw new Error(localize('cloudStudio.moveChanged', "The session position changed. Start the move again."));
+ 			}
+ 			const placements = new Map(state.placements);
+@@ -641,9 +693,9 @@
+ 		return parent ? `${this.groupPath(parent)} › ${group.name}` : group.name;
+ 	}
+ 
+-	private async readName(parentId: string | undefined, group?: ICloudStudioSessionGroup): Promise<string | undefined> {
++	private async readName(parentId: string | undefined, group?: ICloudStudioSessionGroup, parentLabel?: string): Promise<string | undefined> {
+ 		return (await this.input.input({
+-			title: group ? cloudStudioText(localize('cloudStudio.renameGroup', "Rename Group"), "重命名分组") : getCloudStudioNewGroupLabel().value,
++			title: group ? cloudStudioText(localize('cloudStudio.renameGroup', "Rename Group"), '重命名分组') : `${getCloudStudioNewGroupLabel().value} · ${parentLabel}`,
+ 			value: group?.name,
+ 			validateInput: async value => this.nameError(this.state, value.trim(), parentId, group?.id),
+ 		}))?.trim();
+--- a/lib/vscode/src/vs/workbench/contrib/sessions/test/browser/cloudStudioSessionGroups.test.ts
++++ b/lib/vscode/src/vs/workbench/contrib/sessions/test/browser/cloudStudioSessionGroups.test.ts
+@@ -5,6 +5,7 @@
+ 
+ import assert from 'assert';
+ import { ElementsDragAndDropData, ListViewTargetSector } from '../../../../../base/browser/ui/list/listView.js';
++import { URI } from '../../../../../base/common/uri.js';
+ import { upcastPartial } from '../../../../../base/test/common/mock.js';
+ import { ISession } from '../../../../services/sessions/common/session.js';
+ import { ISessionGroupItem, SessionChatItem } from '../../browser/views/sessionsListCommon.js';
+@@ -13,6 +14,7 @@
+ import { TestInstantiationService } from '../../../../../platform/instantiation/test/common/instantiationServiceMock.js';
+ import { IContextKeyService } from '../../../../../platform/contextkey/common/contextkey.js';
+ import { MockContextKeyService } from '../../../../../platform/keybinding/test/common/mockKeybindingService.js';
++import { IQuickInputService } from '../../../../../platform/quickinput/common/quickInput.js';
+ import { IStorageService } from '../../../../../platform/storage/common/storage.js';
+ import { IWorkbenchEnvironmentService } from '../../../../services/environment/common/environmentService.js';
+ import { CloudStudioSessionGroups } from '../../browser/cloudStudioSessionGroups.js';
+@@ -22,7 +24,7 @@
+ 	const row = (id: string, sourceParent?: string) => ({ id, sourceParent, label: id, projectPath: '/repo', value: id });
+ 	const rows = [row('main'), row('main#child', 'main'), row('main#fork', 'main#child')];
+ 
+-	async function setupGroups() {
++	async function setupGroups(names: string[] = []) {
+ 		const services = store.add(new TestInstantiationService());
+ 		services.stub(IWorkbenchEnvironmentService, {});
+ 		services.stub(IContextKeyService, store.add(new MockContextKeyService()));
+@@ -31,6 +33,7 @@
+ 		let raw = JSON.stringify({ groups, placements });
+ 		let conflict: string | undefined;
+ 		let writes = 0;
++		services.stub(IQuickInputService, { input: async () => names.shift() });
+ 		services.stub(IStorageService, {
+ 			readApplicationSharedValue: async () => raw,
+ 			compareAndSwapApplicationSharedValue: async (_key, _previous, value) => {
+@@ -78,16 +81,63 @@
+ 		assert.deepStrictEqual(moves, ['b']);
+ 	});
+ 
+-	test('分组仍可嵌套和排序, 不能成环, 系统组不能作为会话目的地', async () => {
+-		const { service } = await setupGroups();
+-		const nest = service.getGroupDrop('b', 'a', ListViewTargetSector.CENTER_TOP);
++	test('顶栏新建只能放进项目, 同名项目按完整路径区分, 取消不落空分组', async () => {
++		const { service } = await setupGroups(['后端', '前端', '后端']);
++		await service.createGroup('/one/app');
++		await service.createGroup('/one/app');
++		await service.createGroup('/two/app');
++		await service.createGroup('/cancelled');
++		const projects = service.getChildGroups(undefined).filter(group => group.projectPath.endsWith('/app'));
++		assert.deepStrictEqual(projects.map(group => group.name).sort(), ['app', 'app (/two/app)']);
++		assert.ok(!service.groups.some(group => group.projectPath === '/cancelled'));
++		for (const group of projects) {
++			const subgroups = service.getChildGroups(group.id);
++			assert.strictEqual(subgroups.length, group.projectPath === '/one/app' ? 2 : 1);
++			assert.ok(subgroups.every(sub => sub.projectPath === group.projectPath));
++			assert.ok(!service.groupActions(group, () => { }).some(action => action.id === 'cloudStudio.renameGroup'));
++			assert.ok(service.groupActions(subgroups[0], () => { }).some(action => action.id === 'cloudStudio.renameGroup'));
++		}
++	});
++
++	test('项目根只可排序, 子组只可在本项目嵌套, 不能提升、跨项目或成环', async () => {
++		const { service } = await setupGroups(['one', 'two']);
++		await service.createGroup('/a');
++		await service.createGroup('/a');
++		const [one, two] = service.getChildGroups('a');
++		assert.strictEqual(service.getGroupDrop('b', 'a', ListViewTargetSector.CENTER_TOP), undefined);
++		assert.strictEqual(service.getGroupDrop(one.id, 'a', ListViewTargetSector.TOP), undefined);
++		assert.strictEqual(service.getGroupDrop(one.id, 'b', ListViewTargetSector.CENTER_TOP), undefined);
++		await assert.rejects(service.moveGroup(one.id, { parentId: undefined, placement: { siblingId: 'a', position: 'before' } }));
++		const nest = service.getGroupDrop(two.id, one.id, ListViewTargetSector.CENTER_TOP);
+ 		assert.ok(nest);
+-		await service.moveGroup('b', nest);
+-		assert.strictEqual(service.getGroup('b')?.parentId, 'a');
+-		assert.strictEqual(service.getGroupDrop('a', 'b', ListViewTargetSector.CENTER_TOP), undefined);
++		await service.moveGroup(two.id, nest);
++		assert.strictEqual(service.getGroup(two.id)?.parentId, one.id);
++		assert.strictEqual(service.getGroupDrop(one.id, two.id, ListViewTargetSector.CENTER_TOP), undefined);
+ 		assert.ok(service.getGroupDrop('c', 'a', ListViewTargetSector.TOP));
+ 		assert.strictEqual(service.canMove(rows, 'main', 'cloud-studio:automations'), false);
+ 		assert.strictEqual(service.canMove(rows, 'main', 'cloud-studio:chats'), false);
++	});
++
++	test('切换项目后过期的移动不能把上个项目的对话移入当前项目', async () => {
++		const { service, writes } = await setupGroups();
++		const visible = [{ ...row('main'), projectPath: '/a' }];
++		service.setSessionProject(URI.file('/a'));
++		assert.strictEqual(service.canMove(visible, 'main', 'b'), false);
++		service.setSessionProject(URI.file('/b'));
++		assert.strictEqual(service.canMove(visible, 'main', 'b'), false);
++		await service.requestMove(() => visible, 'main', 'b');
++		assert.strictEqual(writes(), 0);
++		service.setSessionProject(undefined);
++		assert.strictEqual(service.project(visible).placements.get('main')?.groupId, 'a');
++	});
++
++	test('父组在输入期间失效时不写入孤立子组', async () => {
++		const { service, writes } = await setupGroups(['未提交的名称']);
++		const parent = service.getGroup('a')!;
++		await service.deleteGroups(['a']);
++		await assert.rejects(service.createGroup('/a', parent));
++		assert.strictEqual(writes(), 1);
++		assert.ok(!service.groups.some(group => group.parentId === 'a'));
+ 	});
+ 
+ 	test('旧子节点分组不覆盖真实来源, 筛选后仍不能单独移动', async () => {
